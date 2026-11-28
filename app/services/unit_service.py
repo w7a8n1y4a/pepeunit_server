@@ -44,7 +44,6 @@ from app.dto.enum import (
     OperationTaskType,
     OrderByDate,
     OwnershipType,
-    PermissionEntities,
     ReservedEnvVariableName,
     StaticRepoFileName,
     UnitIOTypeEnum,
@@ -85,7 +84,6 @@ from app.services.access_service import AccessService
 from app.services.background import BackgroundService
 from app.services.icon_image import IconImage
 from app.services.operation_task_service import OperationTaskService
-from app.services.permission_service import PermissionService
 from app.services.unit_env_serializer import UnitEnvSerializer
 from app.services.unit_env_size import UnitEnvSize
 from app.services.unit_io_service import UnitIOService
@@ -109,7 +107,6 @@ class UnitService:
         unit_io_repository: UnitIORepository = Depends(),
         unit_log_repository: UnitLogRepository = Depends(),
         access_service: AccessService = Depends(),
-        permission_service: PermissionService = Depends(),
         operation_task_service: OperationTaskService = Depends(),
         unit_io_service: UnitIOService = Depends(),
         unit_manifest_service: UnitManifestService = Depends(),
@@ -121,7 +118,6 @@ class UnitService:
         self.unit_io_repository = unit_io_repository
         self.unit_log_repository = unit_log_repository
         self.access_service = access_service
-        self.permission_service = permission_service
         self.operation_task_service = operation_task_service
         self.unit_io_service = unit_io_service
         self.unit_manifest_service = unit_manifest_service
@@ -147,7 +143,6 @@ class UnitService:
                 IconImage.generate(str(unit.uuid))
             ).uuid
             self.unit_repository.stage(unit)
-            self.permission_service.stage_new_unit_permissions(unit)
             result = self.unit_io_service.synchronize(unit, manifest)
             snapshot = copy.deepcopy(result)
             self.unit_repository.db.commit()
@@ -646,18 +641,9 @@ class UnitService:
         self.access_service.authorization.check_access(
             [AgentType.BOT, AgentType.USER, AgentType.UNIT]
         )
-        restriction = self.access_service.authorization.access_restriction(
-            resource_type=PermissionEntities.UNIT
-        )
-
-        filters.visibility_level = (
-            self.access_service.authorization.get_available_visibility_levels(
-                filters.visibility_level, restriction
-            )
-        )
         return self.unit_repository.list(
             filters,
-            restriction=restriction,
+            viewer=self.access_service.current_agent,
             is_include_output_unit_ios=is_include_output_unit_ios,
         )
 

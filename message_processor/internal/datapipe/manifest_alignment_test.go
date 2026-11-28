@@ -193,3 +193,42 @@ func TestSnapshotIsolatesUnitsWithMismatchedIO(t *testing.T) {
 		t.Fatal("valid link was not loaded")
 	}
 }
+
+func TestReservedInputLinkRequiresItsCreator(t *testing.T) {
+	unit := database.UnitVersionSelection{UnitUUID: uuid.New(), RepoUUID: uuid.New()}
+	owner := uuid.New()
+	outsider := uuid.New()
+	input := database.ProcessorUnitIO{
+		UUID: uuid.New(), UnitUUID: unit.UnitUUID, CreatorUUID: owner,
+		Direction: inputDirection, TopicName: "reset",
+	}
+	output := database.ProcessorUnitIO{
+		UUID: uuid.New(), UnitUUID: unit.UnitUUID, CreatorUUID: owner,
+		Direction: outputDirection, TopicName: "status",
+	}
+	commits := map[uuid.UUID]string{unit.UnitUUID: "commit"}
+	manifests := map[manifestVersion]manifestIO{
+		{repoUUID: unit.RepoUUID, commit: "commit"}: {
+			Input:          ioDeclarations{"reset": {"type": "object"}},
+			Output:         ioDeclarations{"status": {"type": "object"}},
+			ReservedInputs: []string{"reset"},
+		},
+	}
+	rows := database.ProcessorRows{
+		Units:   []database.UnitVersionSelection{unit},
+		UnitIOs: []database.ProcessorUnitIO{input, output},
+		Links: []database.ProcessorLink{
+			{OutputUUID: output.UUID, InputUUID: input.UUID, CreatorUUID: &outsider},
+		},
+	}
+	snapshot := buildSnapshot(rows, commits, manifests)
+	if _, found := snapshot.links[output.UUID.String()][input.UUID.String()]; found {
+		t.Fatal("a link to a reserved Input was accepted without its creator")
+	}
+
+	rows.Links[0].CreatorUUID = &owner
+	snapshot = buildSnapshot(rows, commits, manifests)
+	if _, found := snapshot.links[output.UUID.String()][input.UUID.String()]; !found {
+		t.Fatal("the reserved Input's creator could not authorize a link")
+	}
+}

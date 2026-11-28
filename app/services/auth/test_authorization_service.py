@@ -2,6 +2,7 @@ import uuid
 from unittest.mock import MagicMock
 
 import pytest
+from sqlmodel import Session
 
 from app.configs.errors import NoAccessError
 from app.domain.unit_io_model import UnitIO
@@ -10,7 +11,6 @@ from app.dto.agent.abc import Agent
 from app.dto.enum import (
     AgentType,
     OwnershipType,
-    PermissionEntities,
     UserRole,
     VisibilityLevel,
 )
@@ -19,8 +19,8 @@ from app.services.auth.authorization_service import AuthorizationService
 
 
 @pytest.fixture
-def mock_permission_repo():
-    return MagicMock(spec=PermissionRepository)
+def permission_db():
+    return MagicMock(spec=Session)
 
 
 @pytest.fixture
@@ -29,8 +29,10 @@ def mock_agent():
 
 
 @pytest.fixture
-def authorization_service(mock_permission_repo, mock_agent):
-    return AuthorizationService(mock_permission_repo, mock_agent)
+def authorization_service(permission_db, mock_agent):
+    return AuthorizationService(
+        PermissionRepository(permission_db), mock_agent
+    )
 
 
 def test_check_access_allowed_agent_type(authorization_service, mock_agent):
@@ -172,28 +174,26 @@ def test_check_visibility_internal_disallowed(
 
 
 def test_check_visibility_private_allowed(
-    authorization_service, mock_agent, mock_permission_repo
+    authorization_service, mock_agent, permission_db
 ):
     mock_agent.type = AgentType.USER
     mock_agent.uuid = uuid.uuid4()
-    entity = MagicMock()
-    entity.visibility_level = VisibilityLevel.PRIVATE
-    entity.uuid = uuid.uuid4()
-    entity.__class__.__name__ = "Unit"
-    mock_permission_repo.check.return_value = True
+    entity = Unit(
+        visibility_level=VisibilityLevel.PRIVATE, creator_uuid=uuid.uuid4()
+    )
+    permission_db.scalar.return_value = True
     authorization_service.check_visibility(entity)
 
 
 def test_check_visibility_private_disallowed(
-    authorization_service, mock_agent, mock_permission_repo
+    authorization_service, mock_agent, permission_db
 ):
     mock_agent.type = AgentType.USER
     mock_agent.uuid = uuid.uuid4()
-    entity = MagicMock()
-    entity.visibility_level = VisibilityLevel.PRIVATE
-    entity.uuid = uuid.uuid4()
-    entity.__class__.__name__ = "Unit"
-    mock_permission_repo.check.return_value = False
+    entity = Unit(
+        visibility_level=VisibilityLevel.PRIVATE, creator_uuid=uuid.uuid4()
+    )
+    permission_db.scalar.return_value = False
     with pytest.raises(NoAccessError):
         authorization_service.check_visibility(entity)
 
@@ -208,51 +208,40 @@ def test_check_visibility_private_bot_disallowed(
         authorization_service.check_visibility(entity)
 
 
-def test_access_restriction(
-    authorization_service, mock_permission_repo, mock_agent
+@pytest.mark.parametrize("resource_type", [Unit, UnitIO])
+@pytest.mark.parametrize("agent_type", [AgentType.USER, AgentType.UNIT])
+def test_private_owner_does_not_need_grant(
+    authorization_service, mock_agent, permission_db, resource_type, agent_type
 ):
-    mock_agent.type = AgentType.USER
+    mock_agent.type = agent_type
     mock_agent.uuid = uuid.uuid4()
+    unit_uuid = (
+        mock_agent.uuid if agent_type == AgentType.UNIT else uuid.uuid4()
+    )
+    fields = {
+        "visibility_level": VisibilityLevel.PRIVATE,
+        "creator_uuid": mock_agent.uuid
+        if agent_type == AgentType.USER
+        else uuid.uuid4(),
+    }
+    resource = (
+        Unit(uuid=unit_uuid, **fields)
+        if resource_type is Unit
+        else UnitIO(unit_uuid=unit_uuid, **fields)
+    )
 
-    mock_permission_repo.get_agent_resources.return_value = [
-        MagicMock(resource_uuid=uuid.uuid4()),
-        MagicMock(resource_uuid=uuid.uuid4()),
-    ]
-    result = authorization_service.access_restriction(PermissionEntities.UNIT)
-    assert len(result) == 2
+    authorization_service.check_visibility(resource)
+
+    permission_db.scalar.assert_not_called()
 
 
-def test_get_available_visibility_levels_bot(
+def test_unit_ownership_requires_own_unit_io(
     authorization_service, mock_agent
 ):
-    mock_agent.type = AgentType.BOT
-    result = authorization_service.get_available_visibility_levels(
-        [VisibilityLevel.PUBLIC, VisibilityLevel.INTERNAL]
-    )
-    assert result == [VisibilityLevel.PUBLIC]
-    assert (
-        authorization_service.get_available_visibility_levels(
-            [VisibilityLevel.INTERNAL]
-        )
-        == []
-    )
+    mock_agent.type = AgentType.UNIT
+    mock_agent.uuid = uuid.uuid4()
+    mock_agent.name = "test"
+    node = UnitIO(unit_uuid=uuid.uuid4())
 
-
-def test_get_available_visibility_levels_user_with_restriction(
-    authorization_service, mock_agent
-):
-    mock_agent.type = AgentType.USER
-    result = authorization_service.get_available_visibility_levels(
-        [VisibilityLevel.PRIVATE], [uuid.uuid4()]
-    )
-    assert result == [VisibilityLevel.PRIVATE]
-
-
-def test_get_available_visibility_levels_user_without_restriction(
-    authorization_service, mock_agent
-):
-    mock_agent.type = AgentType.USER
-    result = authorization_service.get_available_visibility_levels(
-        [VisibilityLevel.PRIVATE, VisibilityLevel.INTERNAL]
-    )
-    assert result == [VisibilityLevel.INTERNAL]
+    with pytest.raises(NoAccessError):
+        authorization_service.check_ownership(node, [OwnershipType.UNIT])

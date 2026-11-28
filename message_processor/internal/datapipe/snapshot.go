@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 
 	"message_processor/internal/database"
 	"message_processor/internal/logging"
@@ -26,7 +27,8 @@ type manifestVersion struct {
 
 type snapshotUnitIO struct {
 	database.ProcessorUnitIO
-	definition ioField
+	definition    ioField
+	reservedInput bool
 }
 
 type Snapshot struct {
@@ -244,7 +246,11 @@ func buildSnapshot(
 			delete(units, node.UnitUUID)
 			continue
 		}
-		snapshot.unitIOs[node.UUID.String()] = snapshotUnitIO{ProcessorUnitIO: node, definition: definition}
+		snapshot.unitIOs[node.UUID.String()] = snapshotUnitIO{
+			ProcessorUnitIO: node,
+			definition:      definition,
+			reservedInput:   node.Direction == inputDirection && slices.Contains(definitions.ReservedInputs, node.TopicName),
+		}
 		counts[node.UnitUUID]++
 	}
 	for unitUUID, definitions := range units {
@@ -269,6 +275,10 @@ func buildSnapshot(
 		}
 		if source.Direction != outputDirection || target.Direction != inputDirection {
 			logging.Warningf("Skipping invalid link %s -> %s: expected Output and Input", output, input)
+			continue
+		}
+		if target.reservedInput && (link.CreatorUUID == nil || *link.CreatorUUID != target.CreatorUUID) {
+			logging.Warningf("Skipping link %s -> %s: reserved Input requires its creator's approval", output, input)
 			continue
 		}
 		if snapshot.links[output] == nil {

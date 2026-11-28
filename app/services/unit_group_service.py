@@ -119,7 +119,9 @@ class UnitGroupService:
         self.access_service.authorization.check_ownership(
             group, [OwnershipType.CREATOR]
         )
-        return self.unit_repository.list_for_group(group.uuid, filters)
+        return self.unit_repository.list_for_group(
+            group.uuid, filters, self.access_service.current_agent
+        )
 
     def link_unit(self, uuid: uuid_pkg.UUID, unit_uuid: uuid_pkg.UUID) -> None:
         self.access_service.authorization.check_access([AgentType.USER])

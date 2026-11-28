@@ -196,7 +196,6 @@ class ServiceFactory:
             unit_repository=self.unit_repository,
             user_repository=self.user_repository,
             operation_task_service=self.get_operation_task_service(),
-            permission_service=self.permission_service,
             access_service=self.access_service,
             unit_manifest_service=self.get_unit_manifest_service(),
         )
@@ -215,7 +214,6 @@ class ServiceFactory:
             unit_io_repository=self.unit_io_repository,
             unit_log_repository=self.unit_log_repository,
             access_service=self.access_service,
-            permission_service=self.permission_service,
             operation_task_service=self.get_operation_task_service(),
             unit_io_service=self.get_unit_io_service(),
             unit_manifest_service=self.get_unit_manifest_service(),
@@ -229,7 +227,6 @@ class ServiceFactory:
             link_repository=self.link_repository,
             unit_log_repository=self.unit_log_repository,
             data_pipe_repository=self.data_pipe_repository,
-            permission_service=self.permission_service,
             access_service=self.access_service,
             unit_manifest_service=self.get_unit_manifest_service(),
         )

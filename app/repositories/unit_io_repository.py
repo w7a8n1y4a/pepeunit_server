@@ -3,23 +3,29 @@ from datetime import UTC, datetime
 
 from fastapi import Depends
 from fastapi.params import Query
-from sqlalchemy import func
+from sqlalchemy import func, or_
+from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
 
 from app.configs.db import get_session
 from app.domain.link_model import Link
-from app.domain.permission_model import PermissionBaseType
 from app.domain.unit_io_model import UnitIO
 from app.domain.unit_model import Unit
-from app.dto.enum import UuidEntity, VisibilityLevel
+from app.dto.agent.abc import Agent
+from app.dto.enum import (
+    AgentType,
+    PermissionEntities,
+    UuidEntity,
+    VisibilityLevel,
+)
 from app.repositories.base_repository import BaseRepository
+from app.repositories.link_repository import LinkRepository
 from app.repositories.permission_repository import PermissionRepository
 from app.repositories.utils import (
     apply_enums,
     apply_ilike_search_string,
     apply_offset_and_limit,
     apply_orders_by,
-    apply_restriction,
 )
 from app.schemas.pydantic.unit_io import UnitIOFilter
 from app.services.utils import get_visibility_level_priority
@@ -35,7 +41,6 @@ class UnitIORepository(BaseRepository):
         unit: Unit,
         is_compilable_unit: bool,
         unit_ios: list[UnitIO],
-        permissions: list[PermissionBaseType],
     ) -> Unit:
         existing = (
             self.db.query(UnitIO).filter(UnitIO.unit_uuid == unit.uuid).all()
@@ -62,13 +67,6 @@ class UnitIORepository(BaseRepository):
             if (item.type, item.topic_name) not in retained
         ]
         self.db.add_all(added)
-        self.db.flush()
-        added_uuids = {item.uuid for item in added}
-        self.db.add_all(
-            PermissionRepository.base_type_to_domain(permission)
-            for permission in permissions
-            if permission.resource_uuid in added_uuids
-        )
         unit.is_compilable_unit = is_compilable_unit
         unit.last_update_datetime = now
         return unit
@@ -98,14 +96,31 @@ class UnitIORepository(BaseRepository):
         }
 
     def list(
-        self, filters: UnitIOFilter, restriction: list[str] = None
+        self, filters: UnitIOFilter, viewer: Agent | None = None
     ) -> tuple[int, list[UnitIO]]:
         query = self.db.query(UnitIO)
 
         if filters.output_uuid:
-            query = query.join(Link, Link.input_uuid == UnitIO.uuid).filter(
-                Link.output_uuid == filters.output_uuid
+            output = aliased(UnitIO)
+            links = (
+                select(Link.uuid)
+                .join(output, output.uuid == Link.output_uuid)
+                .where(
+                    Link.input_uuid == UnitIO.uuid,
+                    Link.output_uuid == filters.output_uuid,
+                )
             )
+            if viewer is not None:
+                links = links.where(
+                    PermissionRepository.visibility_clause(
+                        output, PermissionEntities.UNIT_IO, viewer
+                    )
+                )
+                if viewer.type == AgentType.UNIT:
+                    links = links.where(
+                        LinkRepository.input_allows_link(UnitIO)
+                    )
+            query = query.filter(links.correlate(UnitIO).exists())
 
         filters.uuids = (
             filters.uuids.default
@@ -137,7 +152,18 @@ class UnitIORepository(BaseRepository):
         }
         query = apply_enums(query, filters, fields)
 
-        query = apply_restriction(query, filters, UnitIO, restriction)
+        if viewer is not None:
+            visible = PermissionRepository.visibility_clause(
+                UnitIO, PermissionEntities.UNIT_IO, viewer
+            )
+            if filters.output_uuid and viewer.type == AgentType.UNIT:
+                visible = or_(
+                    visible,
+                    LinkRepository.target_of_owned_output(
+                        UnitIO, viewer.uuid, filters.output_uuid
+                    ),
+                )
+            query = query.filter(visible)
 
         fields = {"order_by_create_date": UnitIO.create_datetime}
         query = apply_orders_by(query, filters, fields)

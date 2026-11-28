@@ -1,7 +1,8 @@
 import uuid as uuid_pkg
+from typing import ClassVar
 
 from pydantic import BaseModel
-from sqlalchemy import Column, ForeignKey
+from sqlalchemy import Column, ForeignKey, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlmodel import Field, SQLModel
 
@@ -12,6 +13,17 @@ class Permission(SQLModel, table=True):
     """Permissions"""
 
     __tablename__ = "permissions"
+    PAIR_CONSTRAINT: ClassVar[str] = "uq_permissions_agent_resource"
+    __table_args__ = (
+        UniqueConstraint(
+            "agent_user_uuid",
+            "agent_unit_uuid",
+            "resource_unit_uuid",
+            "resource_unit_io_uuid",
+            name=PAIR_CONSTRAINT,
+            postgresql_nulls_not_distinct=True,
+        ),
+    )
 
     uuid: uuid_pkg.UUID = Field(
         primary_key=True,

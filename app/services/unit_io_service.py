@@ -1,8 +1,6 @@
 import base64
-import contextlib
 import datetime as dt
 import json
-import logging
 import uuid as uuid_pkg
 
 from fastapi import Depends, UploadFile
@@ -12,8 +10,6 @@ from starlette.concurrency import run_in_threadpool
 from app import runtime
 from app.configs.error_codes import ErrorCode
 from app.configs.errors import (
-    CustomException,
-    CustomPermissionError,
     DataPipeError,
     FeatureFlagError,
     MqttError,
@@ -39,7 +35,6 @@ from app.dto.enum import (
     OrderByDate,
     OwnershipType,
     PayloadCodec,
-    PermissionEntities,
     ProcessingPolicyType,
     ReservedInputBaseTopic,
     ReservedOutputBaseTopic,
@@ -73,7 +68,6 @@ from app.schemas.pydantic.unit_manifest import (
     UnitDefinition,
 )
 from app.services.access_service import AccessService
-from app.services.permission_service import PermissionService
 from app.services.unit_io_compatibility import (
     UnitIOCompatibility,
     UnitIOCompatibilityResult,
@@ -112,7 +106,6 @@ class UnitIOService:
         unit_log_repository: UnitLogRepository = Depends(),
         data_pipe_repository: DataPipeRepository = Depends(),
         link_repository: LinkRepository = Depends(),
-        permission_service: PermissionService = Depends(),
         access_service: AccessService = Depends(),
         unit_manifest_service: UnitManifestService = Depends(),
     ) -> None:
@@ -123,7 +116,6 @@ class UnitIOService:
         self.unit_log_repository = unit_log_repository
         self.data_pipe_repository = data_pipe_repository
         self.link_repository = link_repository
-        self.permission_service = permission_service
         self.access_service = access_service
         self.unit_manifest_service = unit_manifest_service
 
@@ -227,18 +219,8 @@ class UnitIOService:
             )
             for name in declarations
         ]
-        permissions = [
-            permission
-            for unit_io in unit_ios
-            for permission in self.permission_service.default_unit_permissions(
-                unit, unit_io
-            )
-        ]
         return self.unit_io_repository.synchronize(
-            unit,
-            manifest.is_compilable,
-            unit_ios,
-            permissions,
+            unit, manifest.is_compilable, unit_ios
         )
 
     async def update(self, uuid: uuid_pkg.UUID, data: UnitIOUpdate) -> UnitIO:
@@ -292,10 +274,15 @@ class UnitIOService:
         unit_io = self.unit_io_repository.get(UnitIO(uuid=uuid))
         is_valid_object(unit_io, NotFoundEntity.UNIT_IO)
         self.is_valid_input_unit_io(unit_io)
-        self.access_service.authorization.check_ownership(
-            unit_io, [OwnershipType.UNIT_TO_INPUT_NODE]
-        )
-        self.access_service.authorization.check_visibility(unit_io)
+        if unit_io.topic_name in ReservedInputBaseTopic:
+            self.access_service.authorization.check_ownership(
+                unit_io, [OwnershipType.CREATOR, OwnershipType.UNIT]
+            )
+        else:
+            self.access_service.authorization.check_ownership(
+                unit_io, [OwnershipType.UNIT_TO_INPUT_NODE]
+            )
+            self.access_service.authorization.check_visibility(unit_io)
 
         selected_commit, manifest = self.read_selected_manifest(
             unit_io.unit_uuid
@@ -493,6 +480,10 @@ class UnitIOService:
         is_valid_object(input_node, NotFoundEntity.UNIT_IO)
         self.is_valid_input_unit_io(input_node)
         self.access_service.authorization.check_visibility(input_node)
+        if input_node.topic_name in ReservedInputBaseTopic:
+            self.access_service.authorization.check_ownership(
+                input_node, [OwnershipType.CREATOR]
+            )
         return output_node, input_node
 
     def read_selected_manifest(
@@ -590,22 +581,6 @@ class UnitIOService:
             msg = f"Output and Input are incompatible at {path} ({compatibility.issue.value})"
             raise UnitIOError(msg, code=ErrorCode.LINK_INCOMPATIBLE)
 
-        with contextlib.suppress(CustomPermissionError):
-            self.permission_service.create_by_domains(
-                Unit(uuid=output_node.unit_uuid), input_node
-            )
-
-        with contextlib.suppress(CustomPermissionError):
-            self.permission_service.create_by_domains(
-                Unit(uuid=input_node.unit_uuid), output_node
-            )
-
-        with contextlib.suppress(CustomPermissionError):
-            self.permission_service.create_by_domains(
-                Unit(uuid=output_node.unit_uuid),
-                Unit(uuid=input_node.unit_uuid),
-            )
-
         link = self.link_repository.create(new_link)
         notify_message_processor()
 
@@ -616,20 +591,9 @@ class UnitIOService:
             [AgentType.BOT, AgentType.USER]
         )
 
-        restriction = self.access_service.authorization.access_restriction(
-            resource_type=PermissionEntities.UNIT_IO
-        )
-
-        filters = UnitIOFilter.unlimited(unit_uuid=unit_uuid)
-
-        filters.visibility_level = (
-            self.access_service.authorization.get_available_visibility_levels(
-                filters.visibility_level, restriction
-            )
-        )
-
         count, unit_ios = self.unit_io_repository.list(
-            filters=filters, restriction=restriction
+            filters=UnitIOFilter.unlimited(unit_uuid=unit_uuid),
+            viewer=self.access_service.current_agent,
         )
 
         return count, self.link_repository.get_by_nodes(unit_ios)
@@ -711,6 +675,7 @@ class UnitIOService:
 
         unit_io = self.unit_io_repository.get(UnitIO(uuid=uuid))
         is_valid_object(unit_io, NotFoundEntity.UNIT_IO)
+        self.access_service.authorization.check_visibility(unit_io)
 
         self.is_valid_active_data_pipe(unit_io)
         self.is_valid_filled_config(unit_io)
@@ -854,15 +819,6 @@ class UnitIOService:
                 link, [OwnershipType.CREATOR]
             )
 
-        try:
-            self.permission_service.delete(
-                output_node.unit_uuid, input_uuid, is_api=False
-            )
-        except CustomException as ex:
-            logging.info(ex)
-            # At the time of deletion, the user may have already deleted access,
-            # so there should be immunity to this error.
-
         self.link_repository.delete(link)
         notify_message_processor()
 
@@ -870,16 +826,9 @@ class UnitIOService:
         self.access_service.authorization.check_access(
             [AgentType.BOT, AgentType.USER, AgentType.UNIT]
         )
-        restriction = self.access_service.authorization.access_restriction(
-            resource_type=PermissionEntities.UNIT_IO
+        return self.unit_io_repository.list(
+            filters, viewer=self.access_service.current_agent
         )
-        filters.visibility_level = (
-            self.access_service.authorization.get_available_visibility_levels(
-                filters.visibility_level, restriction
-            )
-        )
-
-        return self.unit_io_repository.list(filters, restriction=restriction)
 
     def set_state(self, unit_io_uuid: uuid_pkg.UUID, state: str) -> UnitIO:
         unit_io = self.unit_io_repository.get(UnitIO(uuid=unit_io_uuid))

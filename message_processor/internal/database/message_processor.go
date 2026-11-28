@@ -28,8 +28,9 @@ type ProcessorUnitIO struct {
 }
 
 type ProcessorLink struct {
-	OutputUUID uuid.UUID
-	InputUUID  uuid.UUID
+	OutputUUID  uuid.UUID
+	InputUUID   uuid.UUID
+	CreatorUUID *uuid.UUID
 }
 
 type ProcessorRows struct {
@@ -62,7 +63,7 @@ func (db *PostgresDB) ReadProcessorRows(ctx context.Context) (ProcessorRows, err
 		return ProcessorRows{}, fmt.Errorf("read UnitIOs: %w", err)
 	}
 	links, err := processorRows[ProcessorLink](ctx, tx, `
-		SELECT output_uuid, input_uuid FROM links`)
+		SELECT output_uuid, input_uuid, creator_uuid FROM links`)
 	if err != nil {
 		return ProcessorRows{}, fmt.Errorf("read links: %w", err)
 	}

@@ -5,14 +5,10 @@ from fastapi import Depends
 from app.configs.error_codes import ErrorCode
 from app.configs.errors import CustomPermissionError
 from app.domain.permission_model import PermissionBaseType
-from app.domain.unit_io_model import UnitIO
-from app.domain.unit_model import Unit
-from app.domain.user_model import User
 from app.dto.enum import (
     AgentType,
     NotFoundEntity,
     OwnershipType,
-    PermissionEntities,
     UuidEntity,
 )
 from app.repositories.permission_repository import PermissionRepository
@@ -30,149 +26,70 @@ class PermissionService:
         self.access_service = access_service
         self.permission_repository = permission_repository
 
-    def create(
-        self,
-        data: PermissionCreate | PermissionBaseType,
-        is_api: bool = True,
-    ) -> PermissionBaseType:
+    def create(self, data: PermissionCreate) -> PermissionBaseType:
+        self.access_service.authorization.check_access([AgentType.USER])
         is_valid_uuid(data.agent_uuid, UuidEntity.PERMISSION_AGENT)
         is_valid_uuid(data.resource_uuid, UuidEntity.PERMISSION_RESOURCE)
+        self.permission_repository.is_valid_agent_type(data.agent_type)
+        self.permission_repository.is_valid_resource_type(data.resource_type)
 
-        if is_api:
-            self.access_service.authorization.check_access([AgentType.USER])
+        permission = PermissionBaseType(**data.model_dump())
+        resource = self.permission_repository.get_resource(permission)
+        is_valid_object(resource, NotFoundEntity(data.resource_type))
+        self.access_service.authorization.check_ownership(
+            resource, [OwnershipType.CREATOR]
+        )
 
-        new_permission = PermissionBaseType(**data.dict())
-
-        self.permission_repository.is_valid_agent_type(new_permission)
-        self.permission_repository.is_valid_resource_type(new_permission)
-
-        resource = self.permission_repository.get_resource(new_permission)
-        is_valid_object(resource, NotFoundEntity(new_permission.resource_type))
-
-        if is_api:
-            self.access_service.authorization.check_ownership(
-                resource, [[OwnershipType.CREATOR]]
-            )
-
-        agent = self.permission_repository.get_agent(new_permission)
-        is_valid_object(agent, NotFoundEntity(new_permission.agent_type))
-
-        if self.permission_repository.check(new_permission):
-            msg = "Permission is exist"
+        agent = self.permission_repository.get_agent(permission)
+        is_valid_object(agent, NotFoundEntity(data.agent_type))
+        if (
+            self.permission_repository.owner_uuid(resource, data.agent_type)
+            == agent.uuid
+        ):
+            msg = "Permission already exists through ownership"
             raise CustomPermissionError(msg, code=ErrorCode.PERMISSION_EXISTS)
 
-        return self.permission_repository.create(new_permission)
-
-    def create_by_domains(
-        self, agent: User | Unit, resource: Unit | UnitIO
-    ) -> PermissionBaseType:
-        agent_type = agent.__class__.__name__
-        resource_type = resource.__class__.__name__
-
-        new_permission = PermissionBaseType(
-            agent_uuid=agent.uuid,
-            agent_type=agent_type,
-            resource_uuid=resource.uuid,
-            resource_type=resource_type,
-        )
-
-        return self.create(new_permission, is_api=False)
-
-    @staticmethod
-    def default_unit_permissions(
-        unit: Unit, resource: Unit | UnitIO
-    ) -> list[PermissionBaseType]:
-        resource_type = (
-            PermissionEntities.UNIT
-            if isinstance(resource, Unit)
-            else PermissionEntities.UNIT_IO
-        )
-        return [
-            PermissionBaseType(
-                agent_uuid=agent_uuid,
-                agent_type=agent_type,
-                resource_uuid=resource.uuid,
-                resource_type=resource_type,
-            )
-            for agent_type, agent_uuid in (
-                (PermissionEntities.UNIT, unit.uuid),
-                (PermissionEntities.USER, unit.creator_uuid),
-            )
-        ]
-
-    def stage_new_unit_permissions(self, unit: Unit) -> None:
-        self.permission_repository.stage(
-            self.default_unit_permissions(unit, unit)
-        )
+        return self.permission_repository.create(permission)
 
     def get_resource_agents(
         self, filters: PermissionFilter
     ) -> tuple[int, list[PermissionBaseType]]:
-        is_valid_uuid(filters.resource_uuid, UuidEntity.PERMISSION_RESOURCE)
-
         self.access_service.authorization.check_access([AgentType.USER])
+        is_valid_uuid(filters.resource_uuid, UuidEntity.PERMISSION_RESOURCE)
+        self.permission_repository.is_valid_resource_type(
+            filters.resource_type
+        )
 
-        resource_entity = self.permission_repository.get_resource(
+        resource = self.permission_repository.get_resource(
             PermissionBaseType(
                 resource_uuid=filters.resource_uuid,
                 resource_type=filters.resource_type,
             )
         )
-
-        is_valid_object(resource_entity, NotFoundEntity(filters.resource_type))
-
+        is_valid_object(resource, NotFoundEntity(filters.resource_type))
         self.access_service.authorization.check_ownership(
-            resource_entity, [[OwnershipType.CREATOR]]
+            resource, [OwnershipType.CREATOR]
         )
-
         return self.permission_repository.get_resource_agents(filters)
 
     def delete(
-        self,
-        agent_uuid: uuid_pkg.UUID,
-        resource_uuid: uuid_pkg.UUID,
-        is_api: bool = True,
+        self, agent_uuid: uuid_pkg.UUID, resource_uuid: uuid_pkg.UUID
     ) -> None:
-        if is_api:
-            self.access_service.authorization.check_access([AgentType.USER])
-
-        permission = self.permission_repository.get_by_uuid(
-            agent_uuid=agent_uuid, resource_uuid=resource_uuid
+        self.access_service.authorization.check_access([AgentType.USER])
+        permission = self.permission_repository.get_for_pair(
+            agent_uuid, resource_uuid
         )
         is_valid_object(permission, NotFoundEntity.PERMISSION)
 
-        base_permission = self.permission_repository.domain_to_base_type(
-            permission
-        )
-        agent = self.permission_repository.get_agent(base_permission)
-        resource = self.permission_repository.get_resource(base_permission)
-
-        # available delete permission - creator and resource agent
-        if is_api and self.access_service.current_agent.uuid != agent.uuid:
-            self.access_service.authorization.check_ownership(
-                resource, [[OwnershipType.CREATOR]]
-            )
-
-        if agent.uuid == resource.uuid:
-            msg = "A resource's access to itself cannot be removed"
-            raise CustomPermissionError(
-                msg, code=ErrorCode.PERMISSION_SELF_ACCESS
-            )
-
-        if agent.uuid == resource.creator_uuid:
-            msg = "The creator of the resource cannot remove his access to the resource"
-            raise CustomPermissionError(
-                msg, code=ErrorCode.PERMISSION_CREATOR_ACCESS
-            )
-
         if (
-            isinstance(agent, Unit)
-            and isinstance(resource, UnitIO)
-            and resource.unit_uuid == agent.uuid
+            permission.agent_user_uuid
+            != self.access_service.current_agent.uuid
         ):
-            msg = "You cannot remove a Unit's access to its child UnitIOs"
-            raise CustomPermissionError(
-                msg, code=ErrorCode.PERMISSION_UNIT_CHILD_IO
+            resource = self.permission_repository.get_resource(
+                self.permission_repository.domain_to_base_type(permission)
+            )
+            self.access_service.authorization.check_ownership(
+                resource, [OwnershipType.CREATOR]
             )
 
-        return self.permission_repository.delete(permission)
+        self.permission_repository.delete(permission)

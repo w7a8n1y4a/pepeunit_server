@@ -23,8 +23,9 @@ type ioField = map[string]any
 type ioDeclarations map[string]ioField
 
 type manifestIO struct {
-	Input  ioDeclarations `json:"input"`
-	Output ioDeclarations `json:"output"`
+	Input          ioDeclarations `json:"input"`
+	Output         ioDeclarations `json:"output"`
+	ReservedInputs []string       `json:"reserved_inputs"`
 }
 
 type manifestSource struct {

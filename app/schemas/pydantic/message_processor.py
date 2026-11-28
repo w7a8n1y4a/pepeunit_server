@@ -3,6 +3,7 @@ from typing import TypedDict
 
 from pydantic import Base64Bytes, BaseModel
 
+from app.dto.enum import ReservedInputBaseTopic
 from app.schemas.pydantic.unit_manifest import FieldDeclarations
 
 
@@ -30,6 +31,7 @@ class SnapshotCommitResult(TypedDict, total=False):
 class SnapshotManifestFields(TypedDict):
     input: FieldDeclarations
     output: FieldDeclarations
+    reserved_inputs: list[ReservedInputBaseTopic]
 
 
 class SnapshotManifestResult(TypedDict, total=False):

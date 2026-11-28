@@ -142,7 +142,7 @@ def test_sdk_downloads_env_and_persists_encrypted_state(
     sdk_unit.download_env(str(download))
     assert FileManager.read_env(download)["TEST_PROFILE"] == profile
     sdk_unit.download_env(sdk_unit.env_file_path)
-    assert sdk_unit.settings.TEST_PROFILE == profile
+    assert profile == sdk_unit.settings.TEST_PROFILE
 
     key = sdk_unit.settings.PU_ENCRYPT_KEY
     cipher = AesGcmCipher()
@@ -170,7 +170,7 @@ def test_sdk_downloads_env_and_persists_encrypted_state(
 
 def test_sdk_discovers_linked_unit(
     sdk_unit: PepeunitClient,
-    auxiliary_unit: Unit,
+    private_crud_unit: Unit,
     regular_user_token: str,
     database: Session,
     cc: Client,
@@ -178,7 +178,7 @@ def test_sdk_discovers_linked_unit(
     sdk_unit.refresh_io_topics()
     output = sdk_unit.io_topics.output[COUNTER_OUTPUT]
     target = unit_service(database, cc, regular_user_token).get_io_topics(
-        auxiliary_unit.uuid
+        private_crud_unit.uuid
     )
     link = LinkCreate(
         output_uuid=uuid_pkg.UUID(IOTopic.uuid_from_topic(output.topic)),
@@ -203,8 +203,28 @@ def test_sdk_discovers_linked_unit(
     units = rest.get_units_by_ios(input_uuids, limit=1)
     assert units["count"] == 1
     assert [unit["uuid"] for unit in units["units"]] == [
-        str(auxiliary_unit.uuid)
+        str(private_crud_unit.uuid)
     ]
+
+    unit_token = unit_service(database, cc, regular_user_token).generate_token(
+        uuid_pkg.UUID(str(sdk_unit.settings.unit_uuid))
+    )
+    response = api_request("GET", f"/unit_ios/{link.input_uuid}", unit_token)
+    assert response.status_code == 403
+    response = api_request(
+        "GET", f"/units/{private_crud_unit.uuid}", unit_token
+    )
+    assert response.status_code == 403
+
+    response = api_request(
+        "DELETE",
+        "/unit_ios/delete_link",
+        regular_user_token,
+        params=link.model_dump(mode="json"),
+    )
+    assert response.status_code == 204
+    assert rest.get_input_by_output(output.topic, limit=1)["unit_ios"] == []
+    assert rest.get_units_by_ios(input_uuids, limit=1)["units"] == []
 
 
 def test_sdk_syncs_and_exports_every_log_level(

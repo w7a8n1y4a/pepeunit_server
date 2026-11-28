@@ -56,7 +56,6 @@ from app.services.access_service import AccessService
 from app.services.background import BackgroundService
 from app.services.icon_image import IconImage
 from app.services.operation_task_service import OperationTaskService
-from app.services.permission_service import PermissionService
 from app.services.unit_manifest_service import UnitManifestService
 from app.services.validators import (
     is_valid_json,
@@ -73,7 +72,6 @@ class RepoService:
         unit_repository: UnitRepository = Depends(),
         user_repository: UserRepository = Depends(),
         operation_task_service: OperationTaskService = Depends(),
-        permission_service: PermissionService = Depends(),
         access_service: AccessService = Depends(),
         unit_manifest_service: UnitManifestService = Depends(),
     ) -> None:
@@ -83,7 +81,6 @@ class RepoService:
         self.user_repository = user_repository
         self.operation_task_service = operation_task_service
         self.git_repo_repository = GitRepoRepository()
-        self.permission_service = permission_service
         self.access_service = access_service
         self.unit_manifest_service = unit_manifest_service
 

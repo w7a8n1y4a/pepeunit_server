@@ -1,9 +1,7 @@
-import uuid as uuid_pkg
 from collections.abc import Sequence
 
 from app.configs.error_codes import ErrorCode
 from app.configs.errors import NoAccessError
-from app.domain.permission_model import PermissionBaseType
 from app.domain.repo_model import Repo
 from app.domain.unit_io_model import UnitIO
 from app.domain.unit_model import Unit
@@ -12,12 +10,9 @@ from app.dto.enum import (
     AgentType,
     CredentialStatus,
     OwnershipType,
-    PermissionEntities,
     UserRole,
-    VisibilityLevel,
 )
 from app.repositories.permission_repository import PermissionRepository
-from app.repositories.utils import resolve_query_default
 
 
 class AuthorizationService:
@@ -81,8 +76,9 @@ class AuthorizationService:
         if (
             OwnershipType.UNIT in ownership_types
             and self.current_agent.type == AgentType.UNIT
-            and isinstance(entity, Unit)
-            and entity.uuid != self.current_agent.uuid
+            and isinstance(entity, (Unit, UnitIO))
+            and PermissionRepository.owner_uuid(entity, AgentType.UNIT)
+            != self.current_agent.uuid
         ):
             msg = f"The Unit {self.current_agent.name} requesting the information does not have access to it"
             raise NoAccessError(msg, code=ErrorCode.ACCESS_UNIT_REQUEST_DENIED)
@@ -111,34 +107,17 @@ class AuthorizationService:
             msg = "Private Repo is not allowed"
             raise NoAccessError(msg, code=ErrorCode.ACCESS_PRIVATE_REPO)
 
-    def check_visibility(self, check_entity):
+    def check_visibility(self, check_entity: Unit | UnitIO | Repo) -> None:
         if isinstance(check_entity, Repo):
             self._check_repo_visibility(check_entity)
             return
 
-        if (
-            self.current_agent.type == AgentType.BACKEND
-            or check_entity.visibility_level == VisibilityLevel.PUBLIC
-        ):
+        if self.permission_repo.can_view(check_entity, self.current_agent):
             return
 
-        if check_entity.visibility_level == VisibilityLevel.INTERNAL:
-            self._require_user_or_unit("Internal")
-            return
-
-        if check_entity.visibility_level == VisibilityLevel.PRIVATE:
-            self._require_user_or_unit("Private")
-            permission_check = PermissionBaseType(
-                agent_type=self.current_agent.type,
-                agent_uuid=self.current_agent.uuid,
-                resource_type=check_entity.__class__.__name__,
-                resource_uuid=check_entity.uuid,
-            )
-            if not self.permission_repo.check(permission_check):
-                msg = "Private visibility level is not allowed"
-                raise NoAccessError(
-                    msg, code=ErrorCode.ACCESS_PRIVATE_VISIBILITY
-                )
+        self._require_user_or_unit(check_entity.visibility_level)
+        msg = "Private visibility level is not allowed"
+        raise NoAccessError(msg, code=ErrorCode.ACCESS_PRIVATE_VISIBILITY)
 
     def check_repo_access(self, check_entity):
         if not isinstance(check_entity, Repo):
@@ -173,33 +152,3 @@ class AuthorizationService:
                 raise NoAccessError(
                     msg, code=ErrorCode.ACCESS_PLATFORM_CREDENTIALS_STATUS
                 )
-
-    def access_restriction(
-        self, resource_type: PermissionEntities | None = None
-    ) -> list[uuid_pkg]:
-        return [
-            item.resource_uuid
-            for item in self.permission_repo.get_agent_resources(
-                PermissionBaseType(
-                    agent_type=AgentType.USER
-                    if self.current_agent.type == AgentType.BOT
-                    else self.current_agent.type,
-                    agent_uuid=self.current_agent.uuid,
-                    resource_type=resource_type,
-                )
-            )
-        ]
-
-    def get_available_visibility_levels(
-        self,
-        levels: Sequence[str] | None,
-        restriction: Sequence[uuid_pkg.UUID] | None = None,
-    ) -> list[VisibilityLevel]:
-        requested = resolve_query_default(levels) or []
-        if self.current_agent.type == AgentType.BOT:
-            allowed = (VisibilityLevel.PUBLIC,)
-        elif restriction:
-            allowed = tuple(VisibilityLevel)
-        else:
-            allowed = (VisibilityLevel.PUBLIC, VisibilityLevel.INTERNAL)
-        return [level for level in allowed if level in requested]

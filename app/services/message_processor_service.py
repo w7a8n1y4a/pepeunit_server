@@ -8,6 +8,7 @@ from pydantic import TypeAdapter
 from app.configs.errors import GitRepoError
 from app.domain.repo_model import Repo
 from app.domain.unit_model import Unit
+from app.dto.enum import ReservedInputBaseTopic
 from app.repositories.git_repo_repository import GitRepoRepository
 from app.repositories.unit_manifest_repository import UnitManifestRepository
 from app.schemas.pydantic.message_processor import (
@@ -70,14 +71,22 @@ class MessageProcessorService:
         manifests = []
         for source in sources:
             try:
-                manifest, _ = service.parse_repo_manifest(source.content)
+                manifest, dictionary = service.parse_repo_manifest(
+                    source.content
+                )
             except GitRepoError as error:
                 manifests.append(SnapshotManifestResult(error=str(error)))
             else:
                 manifests.append(
                     SnapshotManifestResult(
                         manifest=SnapshotManifestFields(
-                            input=manifest.input, output=manifest.output
+                            input=manifest.input,
+                            output=manifest.output,
+                            reserved_inputs=[
+                                name
+                                for name in ReservedInputBaseTopic
+                                if name in dictionary.input
+                            ],
                         )
                     )
                 )

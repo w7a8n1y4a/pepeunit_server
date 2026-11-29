@@ -22,3 +22,9 @@ Backend Pepeunit REST API, MQTT, Telegram Bot и [DataPipe](https://pepeunit.com
 ## Лицензия
 
 [AGPL-3.0](LICENSE)
+
+## API E2E
+
+Run `make test-api-e2e` using the instance's existing environment. The suite
+uses HTTP and MQTT and can target independent backend implementations.
+See the [API E2E configuration and coverage](tests/api_e2e/README.md).

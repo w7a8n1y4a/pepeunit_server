@@ -27,7 +27,7 @@ from fastapi import BackgroundTasks, FastAPI, Request
 
 from app import runtime, settings
 from app.configs.error_codes import ErrorCode
-from app.configs.errors import NoAccessError, ValidationError
+from app.configs.errors import ValidationError
 from app.domain.dashboard_model import Dashboard
 from app.domain.instance_settings_model import InstanceSettings
 from app.domain.notification_model import Notification
@@ -37,6 +37,7 @@ from app.domain.repo_model import Repo
 from app.domain.unit_io_model import UnitIO
 from app.domain.unit_model import Unit
 from app.domain.user_model import User
+from app.dto.agent.abc import AgentUser
 from app.dto.clickhouse.log import UnitLog
 from app.dto.enum import (
     BackendTopicCommand,
@@ -68,6 +69,8 @@ from app.schemas.bot.telegram_dispatcher import TelegramDispatcher
 from app.schemas.pydantic.metrics import BaseMetricsRead
 from app.schemas.pydantic.unit import SelectedVersionRead
 from app.services import user_service
+from app.services.auth.authorization_service import AuthorizationService
+from app.services.peer_service import PeerService
 from app.services.startup_service import StartupService
 from app.services.telegram_command_service import (
     TelegramCommandService,
@@ -626,7 +629,6 @@ class TestTelegramBot:
         task = OperationTask()
         peer_service.scan_one.return_value = task
         peer_service.scan_all.return_value = task
-        peer_service.start_integration_tests.return_value = task
         peer_factory = Mock(return_value=peer_service)
         monkeypatch.setattr(
             peer_bot_router, "get_bot_peer_service", peer_factory
@@ -675,19 +677,6 @@ class TestTelegramBot:
                 str(task.uuid)
                 in telegram.methods(AnswerCallbackQuery)[-1].text
             )
-        await telegram.tap(
-            control_id, telegram.button_data(control, "Run integration tests")
-        )
-        peer_service.start_integration_tests.assert_called_once()
-        msg = "Admin role required"
-        peer_service.start_integration_tests.side_effect = NoAccessError(
-            msg, code=ErrorCode.ACCESS_ROLE_NOT_ALLOWED
-        )
-        await telegram.tap(control_id, "Control_decres_IntegrationTests_0")
-        answer = telegram.methods(AnswerCallbackQuery)[-1]
-        assert answer.show_alert
-        assert answer.text == msg
-
         dashboard = Dashboard(name="Demo")
         grafana = Mock()
         grafana.list_dashboards.return_value = (1, [dashboard])
@@ -701,6 +690,54 @@ class TestTelegramBot:
             -1
         ].reply_markup.inline_keyboard[1][0]
         assert button.url.endswith(f"/dashboard/{dashboard.uuid}")
+
+    @pytest.mark.asyncio
+    async def test_only_owner_can_run_integration_tests(
+        self, telegram: TelegramScenario, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        user = telegram.link(UserRole.ADMIN)
+        agent = AgentUser(**user.model_dump())
+        access = Mock(
+            current_agent=agent,
+            authorization=AuthorizationService(Mock(), agent),
+        )
+        task = OperationTask()
+        operations = Mock()
+        operations.create.return_value = task
+        launcher = PeerService(
+            operation_task_service=operations, access_service=access
+        )
+        monkeypatch.setattr(
+            control_bot_router,
+            "get_bot_peer_service",
+            Mock(return_value=launcher),
+        )
+
+        await telegram.say("/control")
+        control = telegram.methods(SendMessage)[-1]
+        label = "Run integration tests"
+        assert all(
+            button.text != label
+            for row in control.reply_markup.inline_keyboard
+            for button in row
+        )
+
+        user.role = agent.role = UserRole.OWNER
+        control_id = await telegram.say("/control")
+        control = telegram.methods(SendMessage)[-1]
+        tests_button = telegram.button_data(control, label)
+        await telegram.tap(control_id, tests_button)
+        assert str(task.uuid) in telegram.methods(AnswerCallbackQuery)[-1].text
+        operations.create.assert_called_once()
+        operations.schedule.assert_called_once()
+
+        user.role = agent.role = UserRole.ADMIN
+        await telegram.tap(control_id, tests_button)
+        answer = telegram.methods(AnswerCallbackQuery)[-1]
+        assert answer.show_alert
+        assert "Owner" in answer.text
+        operations.create.assert_called_once()
+        operations.schedule.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_webhook_registration_sets_secret_on_existing_url(

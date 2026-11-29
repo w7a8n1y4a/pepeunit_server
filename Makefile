@@ -1,4 +1,4 @@
-.PHONY: help install install-all update-deps test-module test-integration test-load-rest test-load-mqtt lint migrate migrate-rollback build-data-pipe start clean
+.PHONY: help install install-all update-deps test-module test-api-e2e test-integration test-load-rest test-load-mqtt lint migrate migrate-rollback build-data-pipe start clean
 
 help:
 	@echo "Pepeunit Backend - Commands:"
@@ -13,7 +13,7 @@ help:
 	@echo "migrate:          Apply all database migrations"
 	@echo "migrate-rollback: Rollback last database migration"
 	@echo "test-module:      Run module tests"
-	@echo "test-integration: Run integration tests"
+	@echo "test-api-e2e:     Run API E2E tests against the running instance from .env"
 	@echo "test-load-rest:   Run REST API load testing"
 	@echo "test-load-mqtt:   Run MQTT load testing"
 
@@ -33,9 +33,10 @@ test-module:
 	@echo "Module test run..."
 	uv run pytest app -v
 
-test-integration:
-	@echo "Integration test run..."
-	uv run --locked --reinstall-package pepeunit-client pytest tests/integration -c tests/pytest.ini -v
+test-api-e2e:
+	uv run --locked -m scripts.run_api_e2e $(API_E2E_ARGS)
+
+test-integration: test-api-e2e
 
 test-load-rest:
 	@echo "REST load test run..."

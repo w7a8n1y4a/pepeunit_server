@@ -145,7 +145,7 @@
   storage calls and background loops.
 - Keep DataPipe configuration field names and enum values in sync between
   `app/validators/data_pipe.py` and `data_pipe/internal/types/datapipe.go`.
-  Integration examples are in `tests/data/yaml/integra/`.
+  API E2E examples are in `tests/api_e2e/data/datapipe/`.
 
 ## Checks
 
@@ -154,7 +154,9 @@
   Check the DataPipe build with `make build-data-pipe`.
 - Put `test_*.py` module tests next to the code in `app/` and run
   `make test-module`.
-- Put integration scenarios in `tests/integration/services/`. Use fixtures
-  from `tests/integration/fixtures/` and helpers from `tests/integration/helpers/`.
-  Mark feature-dependent tests with the markers defined in `tests/pytest.ini`.
-  Run `make test-integration` against a configured test instance.
+- Put API E2E scenarios in `tests/api_e2e/` and keep them independent of `app`.
+  Exercise and verify behavior through the public HTTP and MQTT interfaces.
+  PostgreSQL may be used for fixture setup and restoring that state.
+  Limit backend support for tests to Owner-triggered launch and cleanup.
+  Mark feature-dependent tests in `tests/api_e2e/pytest.ini`. Run
+  `make test-api-e2e` against the running instance configured in `.env`.

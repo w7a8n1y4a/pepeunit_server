@@ -22,6 +22,7 @@ class Agent(ABC, BaseModel):
     panel_uuid: uuid_pkg.UUID | None = None
 
     def generate_agent_token(self, access_token_exp: int | None = None) -> str:
+        backend_expiration = access_token_exp
         if not access_token_exp:
             access_token_exp = datetime.now(UTC) + timedelta(
                 seconds=runtime.get().pu_instance_user_auth_token_expiration
@@ -44,8 +45,11 @@ class Agent(ABC, BaseModel):
                 "HS256",
             )
         elif self.type == AgentType.BACKEND:
+            payload = {"domain": settings.pu_domain, "type": self.type}
+            if backend_expiration is not None:
+                payload["exp"] = backend_expiration
             token = jwt.encode(
-                {"domain": settings.pu_domain, "type": self.type},
+                payload,
                 settings.pu_secret_key,
                 "HS256",
             )

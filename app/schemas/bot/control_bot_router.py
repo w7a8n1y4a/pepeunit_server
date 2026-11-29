@@ -42,9 +42,11 @@ class ControlBotRouter(TelegramRouter):
             access.authorization.check_access(
                 [AgentType.USER], [UserRole.ADMIN]
             )
+            can_run_tests = access.authorization.role_is_allowed(
+                access.current_agent.role, (UserRole.OWNER,)
+            )
 
         actions = [
-            (DecreesNames.INTEGRATION_TESTS, "Run integration tests"),
             (DecreesNames.UPDATE_ALL_REPOS, "Update all repositories"),
             (
                 DecreesNames.UPDATE_ALL_UNITS_FIRMWARE,
@@ -52,7 +54,11 @@ class ControlBotRouter(TelegramRouter):
             ),
         ]
         if runtime.get().pu_ff_federation_enable:
-            actions.insert(1, (DecreesNames.SCAN_ALL, "Scan all peers"))
+            actions.insert(0, (DecreesNames.SCAN_ALL, "Scan all peers"))
+        if can_run_tests:
+            actions.insert(
+                0, (DecreesNames.INTEGRATION_TESTS, "Run integration tests")
+            )
 
         builder = InlineKeyboardBuilder()
         for decree, label in actions:

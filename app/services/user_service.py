@@ -1,8 +1,10 @@
 import datetime as dt
 import json
+import logging
 import secrets
 import uuid as uuid_pkg
 
+import httpx
 from fastapi import Depends
 
 from app import runtime
@@ -48,6 +50,7 @@ class UserService:
     VERIFICATION_CODE_BYTES = 24
     LEGACY_VERIFICATION_CODE_LENGTH = 8
     VERIFICATION_CODE_TTL = 60
+    API_E2E_LOGIN_PREFIX = "api_e2e_"
 
     def __init__(
         self,
@@ -252,6 +255,34 @@ class UserService:
     def list(self, filters: UserFilter) -> tuple[int, list[User]]:
         self.access_service.authorization.check_access([AgentType.USER])
         return self.user_repository.list(filters)
+
+    def delete_api_e2e_user(
+        self, uuid: uuid_pkg.UUID, hash_public_key: str
+    ) -> None:
+        self.access_service.authorization.check_access([AgentType.BACKEND])
+        user = self.user_repository.get(User(uuid=uuid), for_update=True)
+        if (
+            user is None
+            or user.hash_public_key != hash_public_key
+            or user.role == UserRole.OWNER
+            or user.telegram_chat_id is not None
+            or not (user.login or "").startswith(self.API_E2E_LOGIN_PREFIX)
+        ):
+            return
+
+        if user.grafana_org_id:
+            try:
+                name = self.data_pipe_repository.get_org_name(
+                    user.grafana_org_id
+                )
+                if name == user.hash_public_key:
+                    self.data_pipe_repository.delete_org(user.grafana_org_id)
+            except httpx.HTTPError:
+                logging.exception(
+                    "Could not delete API E2E Grafana organization %s",
+                    user.grafana_org_id,
+                )
+        self.user_repository.delete(user)
 
     def _check_user_count(self) -> None:
         limit = int(runtime.get().pu_instance_user_max_count)

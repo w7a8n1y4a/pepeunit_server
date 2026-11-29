@@ -133,3 +133,12 @@ def get_users(
     return UsersResult(
         count=count, users=[UserRead(**user.dict()) for user in users]
     )
+
+
+@router.delete("/api_e2e/{uuid}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_api_e2e_user(
+    uuid: uuid_pkg.UUID,
+    hash_public_key: str,
+    user_service: UserService = Depends(get_user_service),
+) -> None:
+    user_service.delete_api_e2e_user(uuid, hash_public_key)

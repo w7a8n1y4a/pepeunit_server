@@ -1,8 +1,6 @@
 import asyncio
 import logging
 import random
-import shlex
-import subprocess
 import uuid as uuid_pkg
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
@@ -22,6 +20,7 @@ from app.configs.errors import (
 from app.domain.operation_task_model import OperationTask
 from app.domain.peer_model import Peer
 from app.domain.repo_model import Repo
+from app.dto.agent.abc import Agent
 from app.dto.enum import (
     AgentType,
     GitPlatform,
@@ -69,6 +68,7 @@ from app.schemas.pydantic.repo import (
     RepoFilter,
 )
 from app.services.access_service import AccessService
+from app.services.api_e2e_runner import ApiE2ERunner
 from app.services.background import BackgroundService
 from app.services.metrics_service import MetricsService
 from app.services.operation_task_service import OperationTaskService
@@ -86,9 +86,6 @@ class PeerService:
     SCAN_ALL_COOLDOWN = timedelta(minutes=10)
 
     BLOCKING_STATUS_CODES = (403, 451)
-    INTEGRATION_TEST_COMMAND = (
-        "uv run pytest tests/integration -c tests/pytest.ini -v"
-    )
 
     def __init__(
         self,
@@ -324,8 +321,9 @@ class PeerService:
     def start_integration_tests(self) -> OperationTask:
         self.access_service.authorization.check_access(
             [AgentType.USER],
-            [UserRole.ADMIN],
+            [UserRole.OWNER],
         )
+        caller = self.access_service.current_agent
 
         task = self.operation_task_service.create(
             OperationTaskCreate(
@@ -335,28 +333,17 @@ class PeerService:
 
         def operation(_db):
             with BackgroundService() as services:
-                service = services.get_peer_service()
-                log = service.run_integration_tests()
-                service.refresh_cache()
-                return log
+                services.get_peer_service().refresh_cache()
+            return self.run_integration_tests(caller)
 
         self.operation_task_service.schedule(task, operation)
         return task
 
-    def run_integration_tests(self) -> str:
-        process = subprocess.run(
-            shlex.split(self.INTEGRATION_TEST_COMMAND),
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-
-        # a raw test log is stored as is, IntegrationTestsStats parses it
-        log = f"{process.stdout}{process.stderr}".strip()
-
-        if process.returncode:
+    def run_integration_tests(self, caller: Agent) -> str:
+        status, log = ApiE2ERunner().run(caller)
+        if status:
             raise InstanceError(
-                log or "Integration tests failed",
+                log or "API E2E tests failed",
                 code=ErrorCode.INSTANCE_INTEGRATION_TESTS_FAILED,
             )
 

@@ -1,6 +1,5 @@
 import base64
 import enum
-import json
 import string
 from typing import ClassVar, Literal
 from urllib.parse import urlparse
@@ -9,6 +8,7 @@ import toml
 from pydantic import (
     BaseModel,
     Field,
+    SecretStr,
     ValidationError,
     ValidationInfo,
     field_validator,
@@ -329,56 +329,29 @@ class GrafanaSettings(BaseModel):
     pu_grafana_admin_password: str = Field(default="", max_length=128)
 
 
-class IntegrationTestSettings(SettingsValidationMixin, BaseModel):
-    pu_test_integration_clear_data: bool = True
-    pu_test_integration_github_public_repo_url: str = Field(
-        default="https://github.com/w7a8n1y4a/github_unit_pub_test.git",
-        max_length=512,
+class ApiE2ELauncherSettings(SettingsValidationMixin, BaseModel):
+    pu_test_api_e2e_clear_data: bool = True
+    pu_test_api_e2e_universal_repo_url: str = Field(default="", max_length=512)
+    pu_test_api_e2e_github_public_repo_url: str = Field(
+        default="", max_length=512
     )
-    pu_test_integration_gitlab_public_repo_url: str = Field(
-        default="https://git.pepemoss.com/pepe/pepeunit/units/gitlab_unit_pub_test.git",
-        max_length=512,
+    pu_test_api_e2e_gitlab_public_repo_url: str = Field(
+        default="", max_length=512
     )
-    pu_test_integration_universal_repo_url: str = Field(
-        default="https://git.pepemoss.com/pepe/pepeunit/units/universal_test_unit.git",
-        max_length=512,
-    )
-    pu_test_integration_private_repo_enable: bool = False
-    pu_test_integration_private_repo_json: str = Field(
-        default="", max_length=8192
-    )
-    # Empty keeps a random chat id for the data pipe recipient
-    pu_test_integration_telegram_chat_id: str = Field(
-        default="", max_length=32
-    )
+    pu_test_api_e2e_private_repo_json: SecretStr = SecretStr("")
 
     @field_validator(
-        "pu_test_integration_github_public_repo_url",
-        "pu_test_integration_gitlab_public_repo_url",
-        "pu_test_integration_universal_repo_url",
+        "pu_test_api_e2e_universal_repo_url",
+        "pu_test_api_e2e_github_public_repo_url",
+        "pu_test_api_e2e_gitlab_public_repo_url",
     )
     @classmethod
-    def validate_repo_url(cls, value: str, info: ValidationInfo) -> str:
-        return cls.require_http_url(value, cls.env_name(info))
-
-    @model_validator(mode="after")
-    def validate_private_repo_json(self):
-        if self.pu_test_integration_private_repo_enable:
-            raw = self.pu_test_integration_private_repo_json.strip()
-            if not raw:
-                msg = (
-                    "PU_TEST_INTEGRATION_PRIVATE_REPO_JSON is required "
-                    "when PU_TEST_INTEGRATION_PRIVATE_REPO_ENABLE=True"
-                )
-                raise ValueError(msg)
-            try:
-                json.loads(raw)
-            except json.JSONDecodeError as exc:
-                msg = (
-                    "PU_TEST_INTEGRATION_PRIVATE_REPO_JSON must be valid JSON"
-                )
-                raise ValueError(msg) from exc
-        return self
+    def validate_api_e2e_repo_url(
+        cls, value: str, info: ValidationInfo
+    ) -> str:
+        return (
+            cls.require_http_url(value, cls.env_name(info)) if value else value
+        )
 
 
 class LoadTestSettings(SettingsValidationMixin, BaseModel):
@@ -421,7 +394,7 @@ class Settings(
     NotificationSettings,
     MqttSettings,
     GrafanaSettings,
-    IntegrationTestSettings,
+    ApiE2ELauncherSettings,
     LoadTestSettings,
 ):
     model_config = SettingsConfigDict(

@@ -299,7 +299,7 @@ module_test:image:master:
     - docker container prune -f
     - docker images -f "dangling=true" -q | xargs -r docker rmi || true
 
-integration_test:image:master:
+api_e2e_test:image:master:
   stage: test
   tags:
     - shell-build-runer
@@ -309,22 +309,21 @@ integration_test:image:master:
     - if: $CI_COMMIT_REF_NAME == "master" && $CI_PIPELINE_SOURCE != "merge_request_event"
       when: on_success
     - when: never
-  before_script:
-    - echo "Waiting for the backend to be responsive..."
-    - export PU_DOMAIN=$(grep '^PU_DOMAIN=' $ENV_FILE | cut -d '=' -f2)
   script:
+    - docker build -f DockerfileLoad -t pepeunit-api-e2e-test .
     - |
-      for i in {1..30}; do
-        if curl -s -o /dev/null -w "%{http_code}" https://$PU_DOMAIN/pepeunit/api/v1/instances/current | grep -q "200"; then
-          echo "Backend is responsive, continuing..."
-          break
-        else
-          echo "Waiting for backend to respond..."
-          sleep 1
+      test_env=()
+      for name in \
+        PU_TEST_API_E2E_CLEAR_DATA \
+        PU_TEST_API_E2E_GITHUB_PUBLIC_REPO_URL \
+        PU_TEST_API_E2E_GITLAB_PUBLIC_REPO_URL \
+        PU_TEST_API_E2E_UNIVERSAL_REPO_URL \
+        PU_TEST_API_E2E_PRIVATE_REPO_JSON; do
+        if [[ -v "$name" ]]; then
+          test_env+=(--env "$name")
         fi
       done
-    - docker build -f DockerfileLoad -t pepeunit-integra-test .
-    - docker run --rm --env-file $ENV_FILE pepeunit-integra-test make test-integration
+      docker run --rm --env-file "$ENV_FILE" "${test_env[@]}" pepeunit-api-e2e-test make test-api-e2e API_E2E_ARGS=--wait
     - docker container prune -f
     - docker images -f "dangling=true" -q | xargs -r docker rmi || true
 

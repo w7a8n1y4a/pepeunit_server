@@ -183,6 +183,63 @@ def test_csv_validation_rejects_out_of_order_rows(
 
 
 @pytest.mark.datapipe
+@pytest.mark.parametrize(
+    ("policy", "config_name", "topic", "payload", "state", "state_type"),
+    [
+        (
+            "NRecords",
+            "n_records",
+            Device.COUNTER_OUTPUT,
+            b"100",
+            "70.000",
+            "Number",
+        ),
+        (
+            "TimeWindow",
+            "time_window",
+            "text_output",
+            b'"live-green"',
+            '"live-green"',
+            "Text",
+        ),
+    ],
+)
+def test_mqtt_records_are_readable_through_the_data_pipe_api(
+    api: Api,
+    user: Account,
+    device: Device,
+    policy: str,
+    config_name: str,
+    topic: str,
+    payload: bytes,
+    state: str,
+    state_type: str,
+) -> None:
+    device.connect()
+    uuid = device.output_uuid(topic)
+    pipe = DataPipe(api, uuid, user.token)
+    pipe.activate(config_name)
+    assert pipe.read(policy)["count"] == 0
+
+    def publish_and_read() -> dict:
+        device.publish(topic, payload)
+        return pipe.read(policy, device.token)
+
+    result = api.wait(
+        publish_and_read,
+        lambda page: any(row["state"] == state for row in page["pipe_data"]),
+        f"MQTT message did not reach {policy} storage",
+        timeout=90,
+    )
+    assert result["count"] >= 1
+    for row in result["pipe_data"]:
+        assert row["unit_io_uuid"] == uuid
+        assert row["state"] == state
+        assert row["state_type"] == state_type
+        assert row["size"] == len(state.encode())
+
+
+@pytest.mark.datapipe
 def test_mqtt_data_pipe_aggregation_and_resource_windows(
     api: Api, user: Account, device: Device
 ) -> None:

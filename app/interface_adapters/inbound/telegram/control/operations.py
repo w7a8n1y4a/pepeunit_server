@@ -64,7 +64,7 @@ class ControlBotRouter(TelegramRouter):
             actions.insert(0, (DecreesNames.SCAN_ALL, "Scan all peers"))
         if can_run_tests:
             actions.insert(
-                0, (DecreesNames.INTEGRATION_TESTS, "Run integration tests")
+                0, (DecreesNames.INTEGRATION_TESTS, "Run API E2E tests")
             )
         builder = InlineKeyboardBuilder()
         for decree, label in actions:

@@ -2,9 +2,9 @@ import uuid as uuid_pkg
 
 from pydantic import TypeAdapter
 from sqlalchemy import func, or_, text
-from sqlalchemy.orm import Query as SqlQuery
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
+from sqlmodel.sql.expression import Select
 
 from app.entities.devices.unit import Unit
 from app.entities.devices.unit_io import UnitIO
@@ -58,18 +58,19 @@ class UnitRepository(UniqueNameMixin[Unit], BaseRepository[Unit, UnitRow]):
         viewer: Agent | None = None,
         is_include_output_unit_ios: bool = False,
     ) -> tuple[int, list[tuple[Unit, list[UnitIO]]]]:
-        query = self.db.query(UnitRow)
         if is_include_output_unit_ios:
-            query = self.include_unit_ios(query, filters, viewer)
+            query = self.select_units_with_ios(filters, viewer)
         elif viewer is not None:
-            query = query.filter(
+            query = select(UnitRow).where(
                 PermissionRepository.visibility_clause(
                     UnitRow, PermissionEntities.UNIT, viewer
                 )
             )
+        else:
+            query = select(UnitRow)
 
         if filters.uuids:
-            query = query.filter(
+            query = query.where(
                 UnitRow.uuid.in_(
                     [
                         is_valid_uuid(item, UuidEntity.UNIT)
@@ -79,12 +80,12 @@ class UnitRepository(UniqueNameMixin[Unit], BaseRepository[Unit, UnitRow]):
             )
 
         if filters.creator_uuid:
-            query = query.filter(
+            query = query.where(
                 UnitRow.creator_uuid
                 == is_valid_uuid(filters.creator_uuid, UuidEntity.USER)
             )
         if filters.repo_uuid:
-            query = query.filter(
+            query = query.where(
                 UnitRow.repo_uuid
                 == is_valid_uuid(
                     filters.repo_uuid,
@@ -92,7 +93,7 @@ class UnitRepository(UniqueNameMixin[Unit], BaseRepository[Unit, UnitRow]):
                 )
             )
         if filters.is_auto_update_unit is not None:
-            query = query.filter(
+            query = query.where(
                 UnitRow.is_auto_update_unit == filters.is_auto_update_unit
             )
 
@@ -109,20 +110,20 @@ class UnitRepository(UniqueNameMixin[Unit], BaseRepository[Unit, UnitRow]):
         }
         query = apply_orders_by(query, filters, fields)
 
-        count, query = apply_offset_and_limit(query, filters)
+        count, query = apply_offset_and_limit(self.db, query, filters)
 
         return count, (
             [
                 (self.to_entity(row), self.unit_ios.validate_python(ios or []))
-                for row, ios in query.all()
+                for row, ios in self.db.exec(query)
             ]
             if is_include_output_unit_ios
-            else [(self.to_entity(row), []) for row in query.all()]
+            else [(self.to_entity(row), []) for row in self.db.exec(query)]
         )
 
-    def include_unit_ios(
-        self, query: SqlQuery, filters: UnitQuery, viewer: Agent | None
-    ) -> SqlQuery:
+    def select_units_with_ios(
+        self, filters: UnitQuery, viewer: Agent | None
+    ) -> Select[UnitRow, list[dict[str, object]] | None]:
         unit_io = aliased(UnitIORow, name="included_unit_io")
         ios = (
             select(unit_io.uuid)
@@ -153,6 +154,7 @@ class UnitRepository(UniqueNameMixin[Unit], BaseRepository[Unit, UnitRow]):
             if requested_uuids:
                 ios = ios.where(unit_io.uuid.in_(requested_uuids))
 
+        unit_predicates = []
         if viewer is not None:
             unit_visible = PermissionRepository.visibility_clause(
                 UnitRow, PermissionEntities.UNIT, viewer
@@ -171,14 +173,15 @@ class UnitRepository(UniqueNameMixin[Unit], BaseRepository[Unit, UnitRow]):
                 unit_visible = or_(unit_visible, ios.where(linked).exists())
                 io_visible = or_(io_visible, linked)
 
-            query = query.filter(unit_visible)
+            unit_predicates.append(unit_visible)
             ios = ios.where(io_visible)
 
-        return query.filter(ios.exists()).add_columns(
-            ios.with_only_columns(
-                func.json_agg(text("included_unit_io")),
-                maintain_column_froms=True,
-            ).scalar_subquery()
+        included_ios = ios.with_only_columns(
+            func.json_agg(text("included_unit_io")),
+            maintain_column_froms=True,
+        ).scalar_subquery()
+        return select(UnitRow, included_ios).where(
+            *unit_predicates, ios.exists()
         )
 
     def list_for_group(
@@ -188,9 +191,9 @@ class UnitRepository(UniqueNameMixin[Unit], BaseRepository[Unit, UnitRow]):
         viewer: Agent,
     ) -> tuple[int, list[Unit]]:
         query = (
-            self.db.query(UnitRow)
+            select(UnitRow)
             .join(UnitGroupUnitRow, UnitGroupUnitRow.unit_uuid == UnitRow.uuid)
-            .filter(
+            .where(
                 UnitGroupUnitRow.unit_group_uuid == group_uuid,
                 PermissionRepository.visibility_clause(
                     UnitRow, PermissionEntities.UNIT, viewer
@@ -203,8 +206,8 @@ class UnitRepository(UniqueNameMixin[Unit], BaseRepository[Unit, UnitRow]):
         fields = {"order_by_unit_name": UnitRow.name}
         query = apply_orders_by(query, filters, fields)
 
-        count, query = apply_offset_and_limit(query, filters)
-        return count, [self.to_entity(row) for row in query.all()]
+        count, query = apply_offset_and_limit(self.db, query, filters)
+        return count, [self.to_entity(row) for row in self.db.exec(query)]
 
     def get_public_count(self) -> int:
         return self.db.exec(

@@ -61,7 +61,7 @@ class ApiE2ERunner:
         return AgentUser.from_user(owner)
 
     def wait_for_api(self) -> None:
-        url = f"{settings.pu_link_prefix_and_v1}/instances/current"
+        url = settings.pu_current_instance_url
         deadline = time.monotonic() + self.API_WAIT_SECONDS
         with httpx.Client(timeout=self.API_REQUEST_TIMEOUT) as client:
             while True:

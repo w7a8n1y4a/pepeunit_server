@@ -58,66 +58,61 @@ class LinkRepository(BaseRepository[Link, LinkRow]):
     def get_by_nodes(self, unit_ios: list[UnitIO]) -> list[Link]:
         uuids = [unit_io.uuid for unit_io in unit_ios]
 
-        rows = (
-            self.db.query(LinkRow)
-            .filter(
-                or_(
-                    LinkRow.input_uuid.in_(uuids),
-                    LinkRow.output_uuid.in_(uuids),
-                )
+        statement = select(LinkRow).where(
+            or_(
+                LinkRow.input_uuid.in_(uuids),
+                LinkRow.output_uuid.in_(uuids),
             )
-            .all()
         )
-        return [self.to_entity(row) for row in rows]
+        return [self.to_entity(row) for row in self.db.exec(statement)]
 
     def get_by_two_uuid(
         self, input_uuid: uuid_pkg.UUID, output_uuid: uuid_pkg.UUID
     ) -> Link | None:
-        row = (
-            self.db.query(LinkRow)
-            .filter(
+        statement = (
+            select(LinkRow)
+            .where(
                 LinkRow.input_uuid
                 == is_valid_uuid(input_uuid, UuidEntity.UNIT_IO_INPUT),
                 LinkRow.output_uuid
                 == is_valid_uuid(output_uuid, UuidEntity.UNIT_IO_OUTPUT),
             )
-            .first()
+            .limit(1)
         )
-        return self.to_entity(row)
+        return self.to_entity(self.db.exec(statement).first())
 
     def check(self, link: Link) -> bool:
-        check = (
-            self.db.query(LinkRow)
-            .filter(
+        statement = (
+            select(LinkRow.uuid)
+            .where(
                 LinkRow.input_uuid == link.input_uuid,
                 LinkRow.output_uuid == link.output_uuid,
             )
-            .first()
+            .limit(1)
         )
-
-        return bool(check)
+        return self.db.exec(statement).first() is not None
 
     def count_by_input_node(self, input_uuid: uuid_pkg.UUID) -> int:
         """Count the number of links connected to an input node"""
-        return (
-            self.db.query(LinkRow)
-            .filter(
+        return self.db.exec(
+            select(func.count())
+            .select_from(LinkRow)
+            .where(
                 LinkRow.input_uuid
                 == is_valid_uuid(input_uuid, UuidEntity.UNIT_IO_INPUT)
             )
-            .count()
-        )
+        ).one()
 
     def count_by_output_node(self, output_uuid: uuid_pkg.UUID) -> int:
         """Count the number of links connected from an output node"""
-        return (
-            self.db.query(LinkRow)
-            .filter(
+        return self.db.exec(
+            select(func.count())
+            .select_from(LinkRow)
+            .where(
                 LinkRow.output_uuid
                 == is_valid_uuid(output_uuid, UuidEntity.UNIT_IO_OUTPUT)
             )
-            .count()
-        )
+        ).one()
 
     def get_public_count(self) -> int:
         input_node = aliased(UnitIORow)

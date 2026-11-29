@@ -64,7 +64,7 @@ class RefreshRepository:
             self.refresh_front_unit_yml(repo)
             repo.finish_sync()
         except ApplicationError as error:
-            repo.finish_sync(error.message)
+            repo.finish_sync(str(error))
         return self.repo_repository.update(repo.uuid, repo)
 
     def refresh_front_unit_yml(self, repo: Repo) -> None:

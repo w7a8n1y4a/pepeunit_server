@@ -1,4 +1,4 @@
-from sqlmodel import Session, col
+from sqlmodel import Session, col, select
 
 from app.entities.operations.enums import OperationTaskType
 from app.entities.operations.task import OperationTask
@@ -24,10 +24,10 @@ class OperationTaskRepository(BaseRepository[OperationTask, OperationTaskRow]):
     def list(
         self, filters: OperationTaskQuery
     ) -> tuple[int, list[OperationTask]]:
-        query = self.db.query(OperationTaskRow)
+        query = select(OperationTaskRow)
 
         if filters.creator_uuid:
-            query = query.filter(
+            query = query.where(
                 OperationTaskRow.creator_uuid
                 == is_valid_uuid(filters.creator_uuid, UuidEntity.USER)
             )
@@ -43,8 +43,8 @@ class OperationTaskRepository(BaseRepository[OperationTask, OperationTaskRow]):
             col(OperationTaskRow.create_datetime).desc(),
         )
 
-        count, query = apply_offset_and_limit(query, filters)
-        return count, [self.to_entity(row) for row in query.all()]
+        count, query = apply_offset_and_limit(self.db, query, filters)
+        return count, [self.to_entity(row) for row in self.db.exec(query)]
 
     def get_latest_by_type(
         self, task_type: OperationTaskType

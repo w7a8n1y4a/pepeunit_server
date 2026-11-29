@@ -143,18 +143,26 @@ class Api:
     EVENT_TIMEOUT = 30
     REPO_TIMEOUT = 180
     TEST_NAME_PREFIX = "api_e2e_"
+    BULK_FIRMWARE = ("POST", "/units/bulk_update")
     INSTANCE_WIDE_OPERATIONS = frozenset(
         {
             ("POST", "/instances/reboot"),
             ("POST", "/peers/scan_all"),
             ("PATCH", "/repo/update_all"),
-            ("POST", "/units/bulk_update"),
+            BULK_FIRMWARE,
         }
     )
 
-    def __init__(self, client: httpx.Client, config: ApiE2EConfig) -> None:
+    def __init__(
+        self,
+        client: httpx.Client,
+        config: ApiE2EConfig,
+        *,
+        isolated_instance: bool = False,
+    ) -> None:
         self.client = client
         self.config = config
+        self.isolated_instance = isolated_instance
         self.run_id = uuid_pkg.uuid4().hex[:7]
         self.sequence = count()
         self.instance = self.call("GET", "/instances/current").json()
@@ -184,7 +192,10 @@ class Api:
         **kwargs,
     ) -> httpx.Response:
         route = path.removeprefix(self.config.base_url).rstrip("/")
-        if (method, route) in self.INSTANCE_WIDE_OPERATIONS:
+        operation = (method, route)
+        if operation in self.INSTANCE_WIDE_OPERATIONS and (
+            operation != self.BULK_FIRMWARE or not self.isolated_instance
+        ):
             pytest.fail(f"{method} {route} affects existing instance data")
         url = self.url(path) if path.startswith("/") else path
         try:

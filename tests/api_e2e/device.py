@@ -1,7 +1,11 @@
 import json
+import subprocess
+import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from http import HTTPStatus
+from os import environ
 from pathlib import Path
 from queue import Empty, Queue
 
@@ -12,6 +16,7 @@ from pepeunit_client.file_manager import FileManager
 from pepeunit_client.io_topics import IOTopic, IOTopics
 
 from tests.api_e2e.client import Api
+from tests.api_e2e.counter_program import CounterUnit
 
 
 class Device:
@@ -165,3 +170,99 @@ class Device:
             "output_uuid": self.output_uuid(output),
             "input_uuid": device.input_uuid(input_name),
         }
+
+
+class CounterProcess:
+    def __init__(
+        self, api: Api, creator: str, uuid: str, env_file: Path
+    ) -> None:
+        self.api = api
+        self.creator = creator
+        self.uuid = uuid
+        self.env_file = env_file
+        self.process: subprocess.Popen[bytes] | None = None
+        self.output = env_file.with_name("process.log")
+        self.log = env_file.with_name(CounterUnit.LOG_FILENAME)
+
+    @contextmanager
+    def running(self) -> Iterator[CounterProcess]:
+        environment = {
+            name: value
+            for name, value in environ.items()
+            if not name.startswith(("PU_TEST_API_E2E_", "PU_GRAFANA_"))
+        }
+        with self.output.open("wb") as log:
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "tests.api_e2e.counter_program",
+                    str(self.env_file),
+                ],
+                env=environment,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+        self.process = process
+        try:
+            yield self
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            self.process = None
+
+    def startups(self) -> set[str]:
+        assert self.process is not None
+        assert self.process.poll() is None, self.output.read_text(
+            errors="replace"
+        )
+        return {
+            row["text"]
+            for row in FileManager.iter_ndjson(self.log)
+            if row["text"].startswith(CounterUnit.STARTUP_LOG_PREFIX)
+        }
+
+    def wait_for_restart(self, earlier: set[str]) -> None:
+        self.api.wait(
+            lambda: self.startups() - earlier,
+            bool,
+            f"SDK device {self.uuid} did not restart",
+        )
+
+    def wait_for_version(
+        self, commit: str, *, installed: bool = False
+    ) -> None:
+        topics = IOTopics.from_yaml(
+            self.api.call(
+                "GET", f"/units/io_topics/{self.uuid}", self.creator
+            ).content
+        )
+        input_uuid = Device.io_uuid(topics.input[Device.COUNTER_INPUT])
+
+        def read_state() -> dict:
+            self.startups()
+            self.api.call(
+                "PATCH",
+                f"/unit_ios/set_state_input/{input_uuid}",
+                self.creator,
+                json={"state": "0"},
+            )
+            return self.api.call(
+                "GET", f"/units/{self.uuid}", self.creator
+            ).json()
+
+        self.api.wait(
+            read_state,
+            lambda unit: (
+                unit["current_commit_version"] == commit
+                and (
+                    not installed
+                    or unit["firmware_update_status"] == "Success"
+                )
+            ),
+            f"SDK device {self.uuid} did not report {commit}",
+        )

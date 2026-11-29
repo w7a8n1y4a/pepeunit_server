@@ -1,6 +1,6 @@
 import uuid as uuid_pkg
 
-from sqlmodel import Session
+from sqlmodel import Session, func, select
 
 from app.entities.dashboards.panel import DashboardPanel
 from app.entities.devices.unit_io import UnitIO
@@ -38,10 +38,10 @@ class DashboardPanelRepository(
     def list(
         self, filters: DashboardPanelQuery
     ) -> tuple[int, list[DashboardPanel]]:
-        query = self.db.query(DashboardPanelRow)
+        query = select(DashboardPanelRow)
 
         if filters.dashboard_uuid:
-            query = query.filter(
+            query = query.where(
                 DashboardPanelRow.dashboard_uuid
                 == is_valid_uuid(filters.dashboard_uuid, UuidEntity.DASHBOARD)
             )
@@ -54,24 +54,24 @@ class DashboardPanelRepository(
         }
         query = apply_orders_by(query, filters, fields)
 
-        count, query = apply_offset_and_limit(query, filters)
-        return count, [self.to_entity(row) for row in query.all()]
+        count, query = apply_offset_and_limit(self.db, query, filters)
+        return count, [self.to_entity(row) for row in self.db.exec(query)]
 
     def get_count_unit_for_panel(self, uuid: uuid_pkg.UUID) -> int:
-        return (
-            self.db.query(PanelsUnitIOsRow)
-            .filter(PanelsUnitIOsRow.dashboard_panels_uuid == uuid)
-            .count()
-        )
+        return self.db.exec(
+            select(func.count())
+            .select_from(PanelsUnitIOsRow)
+            .where(PanelsUnitIOsRow.dashboard_panels_uuid == uuid)
+        ).one()
 
     def check_unique_unit_io_for_panel(
         self, dashboard_panel: DashboardPanel, unit_io: UnitIO
     ) -> int:
-        return (
-            self.db.query(PanelsUnitIOsRow)
-            .filter(
+        return self.db.exec(
+            select(func.count())
+            .select_from(PanelsUnitIOsRow)
+            .where(
                 PanelsUnitIOsRow.dashboard_panels_uuid == dashboard_panel.uuid,
                 PanelsUnitIOsRow.unit_io_uuid == unit_io.uuid,
             )
-            .count()
-        )
+        ).one()

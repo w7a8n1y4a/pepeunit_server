@@ -127,6 +127,10 @@ class AppSettings(SettingsValidationMixin, BaseModel):
     pu_link_prefix: str = ""
     pu_link_prefix_and_v1: str = ""
 
+    @property
+    def pu_current_instance_url(self) -> str:
+        return f"{self.pu_link_prefix_and_v1}/instances/current"
+
     @field_validator("pu_domain")
     @classmethod
     def validate_domain(cls, value: str) -> str:

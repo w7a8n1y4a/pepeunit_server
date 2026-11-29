@@ -1,4 +1,4 @@
-.PHONY: help install install-all update-deps test-api-e2e test-integration test-load-rest test-load-mqtt lint migrate migrate-rollback build-data-pipe start clean
+.PHONY: help install install-all update-deps test-module test-integration test-api-e2e test-load-rest test-load-mqtt lint migrate migrate-rollback build-data-pipe start clean
 
 help:
 	@echo "Pepeunit Backend - Commands:"
@@ -12,6 +12,8 @@ help:
 	@echo "lint:             Check and fix code with Ruff"
 	@echo "migrate:          Apply all database migrations"
 	@echo "migrate-rollback: Rollback last database migration"
+	@echo "test-module:      Run unit tests without external services"
+	@echo "test-integration: Run integration tests with isolated Docker services"
 	@echo "test-api-e2e:     Run API E2E tests against the running instance from .env"
 	@echo "test-load-rest:   Run REST API load testing"
 	@echo "test-load-mqtt:   Run MQTT load testing"
@@ -28,10 +30,14 @@ update-deps:
 	@echo "Update all project dependencies with UV..."
 	uv sync --upgrade
 
+test-module:
+	uv run --locked -m pytest -q -p no:asyncio tests/unit
+
+test-integration:
+	bash tests/run-isolated.sh integration
+
 test-api-e2e:
 	uv run --locked -m scripts.run_api_e2e $(API_E2E_ARGS)
-
-test-integration: test-api-e2e
 
 test-load-rest:
 	@echo "REST load test run..."

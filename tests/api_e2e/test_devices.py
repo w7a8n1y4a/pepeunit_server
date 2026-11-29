@@ -1,9 +1,7 @@
 import json
 import re
-import subprocess
-import sys
+from contextlib import ExitStack
 from http import HTTPStatus
-from os import environ
 from pathlib import Path
 from queue import Queue
 
@@ -11,11 +9,10 @@ import pytest
 from pepeunit_client import AesGcmCipher
 from pepeunit_client.enums import BackendTopicCommand, LogLevel
 from pepeunit_client.file_manager import FileManager
-from pepeunit_client.io_topics import IOTopics
 
-from tests.api_e2e.client import Account, Api
+from tests.api_e2e.client import Account, Api, Identity
 from tests.api_e2e.contract import Error
-from tests.api_e2e.device import Device
+from tests.api_e2e.device import CounterProcess, Device
 from tests.api_e2e.resources import Repository, Resources
 
 
@@ -281,62 +278,13 @@ def test_reset_restarts_the_sdk_device(
 ) -> None:
     uuid = unit["uuid"]
     env_file = Device.install_firmware(api, user.token, uuid, tmp_path)
-    log_path = tmp_path / "process.log"
-    environment = {
-        name: value
-        for name, value in environ.items()
-        if not name.startswith(("PU_TEST_API_E2E_", "PU_GRAFANA_"))
-    }
-    with log_path.open("wb") as log:
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "tests.api_e2e.counter_program",
-                str(env_file),
-            ],
-            env=environment,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
-    sdk_log = tmp_path / "log.ndjson"
-
-    def startup_messages() -> set[str]:
-        assert process.poll() is None, log_path.read_text(errors="replace")
-        return {
-            row["text"]
-            for row in FileManager.iter_ndjson(sdk_log)
-            if row["text"].startswith("Counter unit started: ")
-        }
-
-    try:
-        started = api.wait(
-            startup_messages, bool, "counter program did not start"
-        )
-        topics = IOTopics.from_yaml(
-            api.call("GET", f"/units/io_topics/{uuid}", user.token).content
-        )
-        input_uuid = Device.io_uuid(topics.input[Device.COUNTER_INPUT])
-
-        def report_state() -> str | None:
-            api.call(
-                "PATCH",
-                f"/unit_ios/set_state_input/{input_uuid}",
-                user.token,
-                json={"state": "0"},
-            )
-            return api.call("GET", f"/units/{uuid}", user.token).json()[
-                "current_commit_version"
-            ]
-
-        api.wait(
-            report_state,
-            lambda version: version == unit["target_commit"],
-            "counter program did not send device state",
-        )
+    with CounterProcess(api, user.token, uuid, env_file).running() as process:
+        process.wait_for_version(unit["target_commit"])
+        started = process.startups()
+        assert started
 
         def reset_and_check() -> set[str]:
-            current = startup_messages() - started
+            current = process.startups() - started
             if not current:
                 api.call(
                     "POST",
@@ -350,10 +298,110 @@ def test_reset_restarts_the_sdk_device(
         api.wait(
             reset_and_check, bool, "Reset did not restart the counter program"
         )
-    finally:
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+
+
+def test_sdk_restarts_and_applies_environment_on_same_commit_update(
+    api: Api, user: Account, unit: dict, tmp_path: Path
+) -> None:
+    uuid = unit["uuid"]
+    commit = unit["target_commit"]
+    env_file = Device.install_firmware(api, user.token, uuid, tmp_path)
+    profile = {"label": "firmware-update", "limits": [5, 42]}
+    with CounterProcess(api, user.token, uuid, env_file).running() as process:
+        process.wait_for_version(commit)
+        started = process.startups()
+        assert started
+        api.call(
+            "PATCH",
+            f"/units/env/{uuid}",
+            user.token,
+            json={"env_json_string": json.dumps({"TEST_PROFILE": profile})},
+            status=HTTPStatus.NO_CONTENT,
+        )
+        api.call(
+            "PATCH",
+            f"/units/{uuid}",
+            user.token,
+            json={"target_commit": commit},
+        )
+        process.wait_for_restart(started)
+        assert FileManager.read_env(env_file)["TEST_PROFILE"] == profile
+        process.wait_for_version(commit, installed=True)
+
+
+@pytest.mark.isolated
+def test_bulk_firmware_update_is_applied_by_both_running_sdks(
+    api: Api,
+    user: Account,
+    admin: Identity,
+    resources: Resources,
+    universal_repo: Repository,
+    tmp_path: Path,
+) -> None:
+    prior = Device.PREVIOUS_MANIFEST_COMMIT
+    log_length = 128
+    with ExitStack() as stack:
+        devices = []
+        for only_tags in (False, True):
+            row = resources.unit(
+                universal_repo, user.token, target_commit=prior
+            )
+            uuid = row["uuid"]
+            env_file = Device.install_firmware(
+                api, user.token, uuid, tmp_path / uuid
+            )
+            api.call(
+                "PATCH",
+                f"/units/{uuid}",
+                user.token,
+                json={
+                    "is_auto_update_unit": True,
+                    "is_only_tag_update": only_tags,
+                },
+            )
+            selected = api.call(
+                "GET",
+                f"/units/get_selected_version/{uuid}",
+                user.token,
+            ).json()
+            expected = api.call(
+                "GET",
+                f"/repo/branch_commits/{universal_repo.uuid}",
+                user.token,
+                params={
+                    "repo_branch": universal_repo.branch,
+                    "only_tag": only_tags,
+                    "limit": 1,
+                },
+            ).json()["commits"][0]
+            assert selected["commit"] == expected["commit"]
+            assert selected["commit"] != prior
+            if only_tags:
+                assert selected["tag"] == expected["tag"]
+            process = stack.enter_context(
+                CounterProcess(api, user.token, uuid, env_file).running()
+            )
+            process.wait_for_version(prior)
+            started = process.startups()
+            assert started
+            api.call(
+                "PATCH",
+                f"/units/env/{uuid}",
+                user.token,
+                json={
+                    "env_json_string": json.dumps(
+                        {"PU_MAX_LOG_LENGTH": log_length}
+                    )
+                },
+                status=HTTPStatus.NO_CONTENT,
+            )
+            devices.append((process, selected["commit"], started))
+
+        api.call(*Api.BULK_FIRMWARE, admin.token, status=HTTPStatus.NO_CONTENT)
+
+        for process, commit, started in devices:
+            process.wait_for_restart(started)
+            installed = FileManager.read_env(process.env_file)
+            assert installed["PU_COMMIT_VERSION"] == commit
+            assert installed["PU_MAX_LOG_LENGTH"] == log_length
+            process.wait_for_version(commit, installed=True)

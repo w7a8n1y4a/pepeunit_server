@@ -5,9 +5,9 @@ from dataclasses import fields
 from typing import Any
 from weakref import WeakKeyDictionary
 
-from sqlalchemy import UniqueConstraint
+from sqlalchemy import UniqueConstraint, func
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import Session, SQLModel
+from sqlmodel import Session, SQLModel, select
 
 from app.entities.shared.error_codes import ErrorCode
 from app.use_cases.shared.errors import ApplicationError
@@ -78,7 +78,7 @@ class BaseRepository[Entity, Row: SQLModel]:
         return self.to_entity(row)
 
     def get_all_count(self) -> int:
-        return self.db.query(self.model).count()
+        return self.db.exec(select(func.count()).select_from(self.model)).one()
 
     def update(self, uuid: uuid_pkg.UUID, obj: Entity) -> Entity:
         obj.uuid = uuid
@@ -91,7 +91,9 @@ class BaseRepository[Entity, Row: SQLModel]:
         self.db.commit()
 
     def get_all(self) -> list[Entity]:
-        return [self.to_entity(row) for row in self.db.query(self.model)]
+        return [
+            self.to_entity(row) for row in self.db.exec(select(self.model))
+        ]
 
 
 class UniqueNameMixin[Entity]:

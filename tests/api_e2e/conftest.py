@@ -34,6 +34,11 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption(
         "--peer-url", help="Current instance API URL of a live peer"
     )
+    group.addoption(
+        "--isolated-instance",
+        action="store_true",
+        help="Run instance-wide firmware tests on a disposable instance",
+    )
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -46,13 +51,24 @@ def api_config() -> ApiE2EConfig:
 
 
 @pytest.fixture(scope="session")
-def api(api_config: ApiE2EConfig) -> Iterator[Api]:
+def api(
+    api_config: ApiE2EConfig, pytestconfig: pytest.Config
+) -> Iterator[Api]:
     with httpx.Client(timeout=30) as client:
-        yield Api(client, api_config)
+        yield Api(
+            client,
+            api_config,
+            isolated_instance=pytestconfig.getoption("--isolated-instance"),
+        )
 
 
 @pytest.fixture(autouse=True)
 def feature_gate(request: pytest.FixtureRequest, api: Api) -> None:
+    if (
+        request.node.get_closest_marker("isolated")
+        and not api.isolated_instance
+    ):
+        pytest.skip("requires a disposable instance with --isolated-instance")
     if request.node.get_closest_marker("launcher"):
         if not request.config.getoption("--check-launcher"):
             pytest.skip("use --check-launcher for an external launcher test")

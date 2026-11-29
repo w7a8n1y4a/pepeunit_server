@@ -232,6 +232,16 @@ def test_firmware_downloads_zip_tar_and_rejects_invalid_compression(
 ) -> None:
     uuid = unit["uuid"]
     path = f"/units/firmware/zip/{uuid}"
+    env_path = f"/units/env/{uuid}"
+    api.call(
+        "PATCH",
+        env_path,
+        user.token,
+        json={"env_json_string": "{}"},
+        status=HTTPStatus.NO_CONTENT,
+    )
+    token = api.call("GET", env_path, user.token).json()["PU_AUTH_TOKEN"]
+    expected = api.call("GET", env_path, token).content
     api.call(
         "GET",
         path,
@@ -242,14 +252,12 @@ def test_firmware_downloads_zip_tar_and_rejects_invalid_compression(
     with zipfile.ZipFile(
         io.BytesIO(api.call("GET", path, user.token).content)
     ) as archive:
-        env = FileManager.parse_env(archive.read(".env").decode())
+        assert archive.read(".env") == expected
         assert "unit.yml" in archive.namelist()
         assert "io_topics.yml" not in archive.namelist()
     with tarfile.open(
         fileobj=io.BytesIO(
-            api.call(
-                "GET", f"/units/firmware/tar/{uuid}", env["PU_AUTH_TOKEN"]
-            ).content
+            api.call("GET", f"/units/firmware/tar/{uuid}", token).content
         )
     ) as archive:
         member = archive.extractfile(
@@ -260,10 +268,7 @@ def test_firmware_downloads_zip_tar_and_rejects_invalid_compression(
             )
         )
         assert member is not None
-        assert (
-            FileManager.parse_env(member.read().decode())["PU_COMMIT_VERSION"]
-            == unit["target_commit"]
-        )
+        assert member.read() == expected
     for param, error in (
         ("wbits", Error.UNIT_WBITS_INVALID),
         ("level", Error.UNIT_LEVEL_INVALID),
@@ -308,11 +313,10 @@ def test_version_preview_detects_schema_changes_and_preserves_existing_io(
     preview = api.call("POST", preview_path, user.token, json=data).json()
     assert preview["selected_commit"] == universal_repo.head
     assert preview["target_commit"] == previous
-    assert any(
-        item["kind"] == "removed"
-        and item["path"] == ["output", "binary_output"]
-        for item in preview["warnings"]
-    )
+    assert {
+        ("removed", ("output", "binary_output")),
+        ("removed", ("env", "TEST_PROFILE")),
+    } <= {(item["kind"], tuple(item["path"])) for item in preview["warnings"]}
     for endpoint in ("get_selected_version", "get_target_version"):
         assert (
             api.call("GET", f"/units/{endpoint}/{uuid}", user.token).json()[

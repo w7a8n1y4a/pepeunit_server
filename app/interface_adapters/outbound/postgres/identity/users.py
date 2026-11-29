@@ -87,10 +87,10 @@ class UserRepository(BaseRepository[User, UserRow]):
         return self.get(user_uuid)
 
     def list(self, filters: UserQuery) -> tuple[int, list[User]]:
-        query = self.db.query(UserRow)
+        query = select(UserRow)
 
         if filters.uuids:
-            query = query.filter(
+            query = query.where(
                 UserRow.uuid.in_(
                     [
                         is_valid_uuid(item, UuidEntity.USER)
@@ -108,8 +108,8 @@ class UserRepository(BaseRepository[User, UserRow]):
         fields = {"order_by_create_date": UserRow.create_datetime}
         query = apply_orders_by(query, filters, fields)
 
-        count, query = apply_offset_and_limit(query, filters)
-        return count, [self.to_entity(row) for row in query.all()]
+        count, query = apply_offset_and_limit(self.db, query, filters)
+        return count, [self.to_entity(row) for row in self.db.exec(query)]
 
     def is_valid_telegram_chat_id(
         self, telegram_chat_id: str, uuid: uuid_pkg.UUID | None = None

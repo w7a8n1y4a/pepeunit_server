@@ -1,0 +1,78 @@
+services:
+  postgres:
+    image: postgres:18.6
+    environment:
+      POSTGRES_USER: pepeunit
+      POSTGRES_PASSWORD: pepeunit-test
+      POSTGRES_DB: pepeunit_test
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, pepeunit, -d, pepeunit_test]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:8.10.1
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  clickhouse:
+    image: clickhouse:26.8.2
+    environment:
+      CLICKHOUSE_USER: pepeunit
+      CLICKHOUSE_PASSWORD: pepeunit-test
+      CLICKHOUSE_DB: pepeunit_test
+    healthcheck:
+      test: [CMD, clickhouse-client, --user, pepeunit, --password, pepeunit-test, --query, "SELECT 1"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  python-tests:
+    build:
+      context: ..
+      dockerfile: DockerfileLoad
+    environment: &instance
+      PU_DOMAIN: backend:5000
+      PU_SECURE: "False"
+      PU_SECRET_KEY: pepeunit-isolated-test-signing-key
+      PU_ENCRYPT_KEY: dGVzdC1lbmNyeXB0LWtleQ==
+      PU_SQLALCHEMY_DATABASE_URL: postgresql://pepeunit:pepeunit-test@postgres:5432/pepeunit_test
+      PU_REDIS_URL: redis://redis:6379/0
+      PU_CLICKHOUSE_DATABASE_URL: &clickhouse clickhouse+native://pepeunit:pepeunit-test@clickhouse:9000/pepeunit_test
+      PU_MQTT_HOST: emqx
+      PU_MQTT_SECURE: "False"
+      PU_MQTT_USERNAME: admin
+      PU_MQTT_PASSWORD: public
+      PU_WORKER_COUNT: "2"
+    volumes:
+      - ./unit:/app/tests/unit:ro
+      - ./integration:/app/tests/integration:ro
+
+  go-tests:
+    image: golang:1.27.4
+    environment:
+      GODEBUG: tlsmlkem=0
+      PEPEUNIT_TEST_CLICKHOUSE_URL: *clickhouse
+    working_dir: /src
+    volumes:
+      - ../message_processor:/src:ro
+    command: [go, test, -count=1, -v, ./internal/datapipe/processing_policy]
+
+  emqx:
+    profiles: [api-e2e]
+    image: emqx/emqx:6.3.0
+    healthcheck:
+      test: [CMD, /opt/emqx/bin/emqx, ctl, status]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  backend:
+    profiles: [api-e2e]
+    build:
+      context: ..
+    environment: *instance

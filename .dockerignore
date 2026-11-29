@@ -14,3 +14,8 @@ repo_cache
 .pytest_cache
 .ruff_cache
 .ropeproject
+tests/unit
+tests/integration
+tests/compose.yaml
+tests/run-isolated.sh
+message_processor/**/*_test.go

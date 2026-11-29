@@ -1,11 +1,11 @@
 import uuid as uuid_pkg
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import Exists
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from app.entities.devices.unit import Unit
 from app.entities.devices.unit_io import UnitIO
@@ -41,9 +41,9 @@ class PermissionRepository(BaseRepository[Permission, PermissionRow]):
     def get_for_pair(
         self, agent_uuid: uuid_pkg.UUID, resource_uuid: uuid_pkg.UUID
     ) -> Permission | None:
-        row = (
-            self.db.query(PermissionRow)
-            .filter(
+        query = (
+            select(PermissionRow)
+            .where(
                 or_(
                     PermissionRow.agent_user_uuid == agent_uuid,
                     PermissionRow.agent_unit_uuid == agent_uuid,
@@ -53,9 +53,9 @@ class PermissionRepository(BaseRepository[Permission, PermissionRow]):
                     PermissionRow.resource_unit_io_uuid == resource_uuid,
                 ),
             )
-            .first()
+            .limit(1)
         )
-        return self.to_entity(row)
+        return self.to_entity(self.db.exec(query).first())
 
     def get_agent(
         self, base_permission: PermissionGrant
@@ -162,19 +162,19 @@ class PermissionRepository(BaseRepository[Permission, PermissionRow]):
     def get_resource_agents(
         self, filters: PermissionQuery
     ) -> tuple[int, list[PermissionGrant]]:
-        query = self.db.query(PermissionRow).filter(
+        query = select(PermissionRow).where(
             self.resource_field(filters.resource_type) == filters.resource_uuid
         )
 
         if filters.agent_type:
-            query = query.filter(
-                PermissionRow.agent_type == filters.agent_type
-            )
+            query = query.where(PermissionRow.agent_type == filters.agent_type)
 
         count, query = apply_offset_and_limit(
-            query.order_by(PermissionRow.uuid), filters
+            self.db, query.order_by(PermissionRow.uuid), filters
         )
-        return count, [self.to_entity(row).to_grant() for row in query.all()]
+        return count, [
+            self.to_entity(row).to_grant() for row in self.db.exec(query)
+        ]
 
     @staticmethod
     def owner_column(

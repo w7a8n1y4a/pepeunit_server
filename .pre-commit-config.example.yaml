@@ -12,3 +12,12 @@ repos:
     -   id: ruff
         args: [--fix]
     -   id: ruff-format
+-   repo: local
+    hooks:
+    -   id: test-module
+        name: Unit tests
+        entry: make test-module
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]

@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from clickhouse_driver import Client
 from dateutil.relativedelta import relativedelta
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from app.entities.shared.error_codes import ErrorCode
 from app.entities.telemetry.data_pipe_contract import ProcessingPolicyType
@@ -89,11 +89,8 @@ class DataPipeRepository:
     def list_postgres(
         self, filters: DataPipeQuery
     ) -> tuple[int, list[LastValue]]:
-        unit_io = (
-            self.db.query(UnitIORow)
-            .filter(UnitIORow.uuid == filters.uuid)
-            .first()
-        )
+        statement = select(UnitIORow).where(UnitIORow.uuid == filters.uuid)
+        unit_io = self.db.exec(statement).first()
 
         if not unit_io or unit_io.state is None:
             return 0, []

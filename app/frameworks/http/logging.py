@@ -2,13 +2,13 @@ import logging
 import re
 from logging.config import dictConfig
 
-from pythonjsonlogger import jsonlogger
+from pythonjsonlogger.json import JsonFormatter
 
 from app.entities.instances.enums import BackendLogLevel, LogFormat
 from app.frameworks.settings.environment import runtime
 
 
-class PepeunitJsonFormatter(jsonlogger.JsonFormatter):
+class PepeunitJsonFormatter(JsonFormatter):
     FIELD_MAPPING = {
         "asctime": "time",
         "levelname": "level",

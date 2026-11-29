@@ -38,10 +38,8 @@ class UnitIORepository(BaseRepository[UnitIO, UnitIORow]):
         super().__init__(UnitIORow, UnitIO, db)
 
     def list_for_unit(self, unit_uuid: uuid_pkg.UUID) -> list[UnitIO]:
-        rows = self.db.query(UnitIORow).filter(
-            UnitIORow.unit_uuid == unit_uuid
-        )
-        return [self.to_entity(row) for row in rows]
+        statement = select(UnitIORow).where(UnitIORow.unit_uuid == unit_uuid)
+        return [self.to_entity(row) for row in self.db.exec(statement)]
 
     def stage_sync(
         self,
@@ -66,16 +64,16 @@ class UnitIORepository(BaseRepository[UnitIO, UnitIORow]):
         direction: UnitIOTypeEnum,
         topic_name: str,
     ) -> UnitIO | None:
-        row = (
-            self.db.query(UnitIORow)
-            .filter(
+        statement = (
+            select(UnitIORow)
+            .where(
                 UnitIORow.unit_uuid == unit_uuid,
                 UnitIORow.topic_name == topic_name,
                 UnitIORow.type == direction,
             )
-            .first()
+            .limit(1)
         )
-        return self.to_entity(row)
+        return self.to_entity(self.db.exec(statement).first())
 
     def get_topic_uuids(
         self, unit_uuid: uuid_pkg.UUID
@@ -91,7 +89,7 @@ class UnitIORepository(BaseRepository[UnitIO, UnitIORow]):
     def list(
         self, filters: UnitIOQuery, viewer: Agent | None = None
     ) -> tuple[int, list[UnitIO]]:
-        query = self.db.query(UnitIORow)
+        query = select(UnitIORow)
 
         if filters.output_uuid:
             output = aliased(UnitIORow)
@@ -113,10 +111,10 @@ class UnitIORepository(BaseRepository[UnitIO, UnitIORow]):
                     links = links.where(
                         LinkRepository.input_allows_link(UnitIORow)
                     )
-            query = query.filter(links.correlate(UnitIORow).exists())
+            query = query.where(links.correlate(UnitIORow).exists())
 
         if filters.uuids:
-            query = query.filter(
+            query = query.where(
                 UnitIORow.uuid.in_(
                     [
                         is_valid_uuid(item, UuidEntity.UNIT_IO)
@@ -126,7 +124,7 @@ class UnitIORepository(BaseRepository[UnitIO, UnitIORow]):
             )
 
         if filters.unit_uuid:
-            query = query.filter(
+            query = query.where(
                 UnitIORow.unit_uuid
                 == is_valid_uuid(filters.unit_uuid, UuidEntity.UNIT)
             )
@@ -151,13 +149,13 @@ class UnitIORepository(BaseRepository[UnitIO, UnitIORow]):
                         UnitIORow, viewer.uuid, filters.output_uuid
                     ),
                 )
-            query = query.filter(visible)
+            query = query.where(visible)
 
         fields = {"order_by_create_date": UnitIORow.create_datetime}
         query = apply_orders_by(query, filters, fields)
 
-        count, query = apply_offset_and_limit(query, filters)
-        return count, [self.to_entity(row) for row in query.all()]
+        count, query = apply_offset_and_limit(self.db, query, filters)
+        return count, [self.to_entity(row) for row in self.db.exec(query)]
 
     def get_public_count(self) -> int:
         return self.db.exec(

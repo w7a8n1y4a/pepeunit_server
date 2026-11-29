@@ -8,6 +8,25 @@ Backend Pepeunit REST API, MQTT, Telegram Bot и [DataPipe](https://pepeunit.com
 
 Работает на `FastAPI`, `PostgreSQL`, `ClickHouse`, `Redis` и `EMQX`. Команды: `make help`.
 
+## Тестирование
+
+| Команда | Что проверяет |
+| --- | --- |
+| `make test-module` | Правила сущностей и отдельные решения use case без внешних сервисов |
+| `make test-integration` | Use case с реальными адаптерами и запись DataPipe в ClickHouse. Docker Compose поднимает отдельные PostgreSQL, Redis и ClickHouse для прогона |
+| `make test-api-e2e` | Публичные HTTP и MQTT сценарии на запущенном инстансе из `.env`. Owner может запустить этот набор из инстанса |
+
+Все три набора обязательны в CI. Для новых веток и merge request CI
+поднимает тестовый инстанс из проверяемого кода. Сценарий массового
+обновления прошивок требует одноразового инстанса. Для локального
+прогона этого сценария используйте
+`bash tests/run-isolated.sh api-e2e isolated`.
+
+Для локального pre-commit при первой настройке скопируйте
+`.pre-commit-config.example.yaml` в `.pre-commit-config.yaml` и выполните
+`uv run --locked --extra dev pre-commit install`. Перед коммитом hook
+запускает `make test-module`.
+
 ## Документация
 
 - [Развёртывание инстанса](https://pepeunit.com/library/docs?doc=deployment/docker/deploy)

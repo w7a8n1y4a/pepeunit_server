@@ -1,6 +1,6 @@
 import uuid as uuid_pkg
 
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from app.entities.identity.enums import UserStatus
 from app.entities.identity.user import User
@@ -23,12 +23,12 @@ class NotificationSettingsRepository(
     def get_by_user(
         self, user_uuid: uuid_pkg.UUID
     ) -> NotificationSettings | None:
-        row = (
-            self.db.query(NotificationSettingsRow)
-            .filter(NotificationSettingsRow.user_uuid == user_uuid)
-            .first()
+        statement = (
+            select(NotificationSettingsRow)
+            .where(NotificationSettingsRow.user_uuid == user_uuid)
+            .limit(1)
         )
-        return self.to_entity(row)
+        return self.to_entity(self.db.exec(statement).first())
 
     def get_or_create(self, user_uuid: uuid_pkg.UUID) -> NotificationSettings:
         settings_row = self.get_by_user(user_uuid)
@@ -37,18 +37,17 @@ class NotificationSettingsRepository(
         return self.create(NotificationSettings.for_user(user_uuid))
 
     def list_scheduled(self, scheduled_notification_time: str) -> list[User]:
-        rows = (
-            self.db.query(UserRow)
+        statement = (
+            select(UserRow)
             .join(
                 NotificationSettingsRow,
                 NotificationSettingsRow.user_uuid == UserRow.uuid,
             )
-            .filter(
+            .where(
                 NotificationSettingsRow.is_scheduled_alert_enable.is_(True),
                 NotificationSettingsRow.scheduled_notification_time
                 == scheduled_notification_time,
                 UserRow.status != UserStatus.BLOCKED.value,
             )
-            .all()
         )
-        return [self.read_entity(row, User) for row in rows]
+        return [self.read_entity(row, User) for row in self.db.exec(statement)]

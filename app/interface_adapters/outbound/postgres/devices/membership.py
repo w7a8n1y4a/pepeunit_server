@@ -1,6 +1,6 @@
 import uuid as uuid_pkg
 
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from app.entities.devices.groups.membership import UnitGroupUnit
 from app.interface_adapters.outbound.postgres.rows.devices.membership import (
@@ -18,12 +18,12 @@ class UnitGroupUnitRepository(BaseRepository[UnitGroupUnit, UnitGroupUnitRow]):
     def get_link(
         self, unit_group_uuid: uuid_pkg.UUID, unit_uuid: uuid_pkg.UUID
     ) -> UnitGroupUnit | None:
-        row = (
-            self.db.query(UnitGroupUnitRow)
-            .filter(
+        statement = (
+            select(UnitGroupUnitRow)
+            .where(
                 UnitGroupUnitRow.unit_group_uuid == unit_group_uuid,
                 UnitGroupUnitRow.unit_uuid == unit_uuid,
             )
-            .first()
+            .limit(1)
         )
-        return self.to_entity(row)
+        return self.to_entity(self.db.exec(statement).first())

@@ -35,15 +35,13 @@ class NotificationRepository(BaseRepository[Notification, NotificationRow]):
     def get(
         self, uuid: uuid_pkg.UUID, is_visible: bool = False
     ) -> Notification | None:
-        query = self.db.query(NotificationRow).filter(
-            NotificationRow.uuid == uuid
-        )
+        query = select(NotificationRow).where(NotificationRow.uuid == uuid)
         if is_visible:
-            query = query.filter(
+            query = query.where(
                 NotificationRow.is_processed.is_(True),
                 NotificationRow.table_text.is_not(None),
             )
-        return self.to_entity(query.first())
+        return self.to_entity(self.db.exec(query.limit(1)).first())
 
     def list(
         self,
@@ -51,23 +49,23 @@ class NotificationRepository(BaseRepository[Notification, NotificationRow]):
         filters: NotificationQuery,
         is_visible: bool = False,
     ) -> tuple[int, list[Notification]]:
-        query = self.db.query(NotificationRow).filter(
+        query = select(NotificationRow).where(
             NotificationRow.user_uuid == user_uuid
         )
         if is_visible:
-            query = query.filter(
+            query = query.where(
                 NotificationRow.is_processed.is_(True),
                 NotificationRow.table_text.is_not(None),
             )
 
         if filters.is_read is not None:
-            query = query.filter(NotificationRow.is_read == filters.is_read)
+            query = query.where(NotificationRow.is_read == filters.is_read)
 
         query = apply_enums(query, filters, {"type": NotificationRow.type})
 
         query = query.order_by(col(NotificationRow.create_datetime).desc())
-        count, query = apply_offset_and_limit(query, filters)
-        return count, [self.to_entity(row) for row in query.all()]
+        count, query = apply_offset_and_limit(self.db, query, filters)
+        return count, [self.to_entity(row) for row in self.db.exec(query)]
 
     def has_recent(self, kind: NotificationType, since: datetime) -> bool:
         statement = select(NotificationRow.uuid).where(
@@ -137,18 +135,17 @@ class NotificationRepository(BaseRepository[Notification, NotificationRow]):
         self, limit: int
     ) -> list[tuple[Notification, User, NotificationSettings]]:
         """Locks one batch. Another worker skips these rows."""
-        rows = (
-            self.db.query(NotificationRow, UserRow, NotificationSettingsRow)
+        statement = (
+            select(NotificationRow, UserRow, NotificationSettingsRow)
             .join(UserRow, UserRow.uuid == NotificationRow.user_uuid)
             .join(
                 NotificationSettingsRow,
                 NotificationSettingsRow.user_uuid == UserRow.uuid,
             )
-            .filter(NotificationRow.is_processed.is_(False))
+            .where(NotificationRow.is_processed.is_(False))
             .order_by(col(NotificationRow.create_datetime))
             .limit(limit)
             .with_for_update(skip_locked=True, of=NotificationRow)
-            .all()
         )
 
         return [
@@ -157,7 +154,7 @@ class NotificationRepository(BaseRepository[Notification, NotificationRow]):
                 self.read_entity(user, User),
                 self.read_entity(settings, NotificationSettings),
             )
-            for notification, user, settings in rows
+            for notification, user, settings in self.db.exec(statement)
         ]
 
     def mark_processed(self, notifications: list[Notification]) -> None:

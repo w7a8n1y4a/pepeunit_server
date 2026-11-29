@@ -34,10 +34,10 @@ class ImportDiscoveredResources:
         self.rollback = rollback
 
     def insert_discovered_urls(self, urls: Sequence[str]) -> None:
-        count, peers = self.peer_repository.list(PeerQuery())
+        _, peers = self.peer_repository.list(PeerQuery())
         known_urls = {peer.url for peer in peers}
         known_urls.add(
-            self.peer_addresses_policy.peer_origin(self.instance_url)
+            self.peer_addresses_policy.is_valid_url(self.instance_url)
         )
         for url in sorted(set(urls)):
             try:

@@ -158,14 +158,37 @@
   YAML adapter and `message_processor/internal/types/datapipe.go`.
   API E2E examples are in `tests/api_e2e/data/datapipe/`.
 
+## Tests
+
+- Put unit tests in `tests/unit/` and run them with `make test-module`.
+  Cover entity invariants and individual use case decisions with inputs in
+  memory and fakes for ports. Parametrize boundary values and decision
+  matrices here. Unit tests run in pre-commit and CI.
+- Put integration tests in `tests/integration/` and run them with
+  `make test-integration`. Enter through the use case's `execute()` for
+  application scenarios. Connect the real adapters that determine the
+  result. Check persisted state, SQL filters before pagination, transaction
+  boundaries, and adapter contracts. Keep Go storage integration tests near
+  the DataPipe code and run them with the same command. Use isolated test
+  services. CI runs the integration suite.
+- Put API E2E scenarios in `tests/api_e2e/` and keep them independent of
+  `app`. Exercise public HTTP and MQTT contracts with
+  `make test-api-e2e` against a running instance. PostgreSQL may be used for
+  fixture setup and restoration. Mark feature-dependent tests in
+  `tests/api_e2e/pytest.ini`. Use the `isolated` marker for scenarios that
+  affect resources across the instance and run them on the disposable
+  instance. CI runs API E2E, and the instance Owner can launch the suite
+  against the configured instance. Unit and integration tests run from the
+  repository.
+- Assert each guarantee at the lowest level that can reproduce the
+  regression. A use case can appear in all three suites with a different
+  assertion in each. When migrating historical tests, map each current
+  guarantee to an assertion and preserve uncovered behavior.
+
 ## Checks
 
 - `make lint` applies Ruff fixes. Format changed Python files with
   `uv run ruff format <files>` and Go files with `gofmt -w <files>`.
   Check the DataPipe build with `make build-data-pipe`.
-- Put API E2E scenarios in `tests/api_e2e/` and keep them independent of `app`.
-  Exercise and verify behavior through the public HTTP and MQTT interfaces.
-  PostgreSQL may be used for fixture setup and restoring that state.
-  Limit backend support for tests to Owner-triggered launch and cleanup.
-  Mark feature-dependent tests in `tests/api_e2e/pytest.ini`. Run
-  `make test-api-e2e` against the running instance configured in `.env`.
+- Limit backend support for tests to Owner-triggered API E2E launch and
+  cleanup.

@@ -1,6 +1,6 @@
 import uuid as uuid_pkg
 
-from sqlmodel import Session
+from sqlmodel import Session, func, select
 
 from app.entities.devices.groups.group import UnitGroup
 from app.entities.shared.error_codes import ErrorCode
@@ -36,7 +36,7 @@ class UnitGroupRepository(
     def list(
         self, filters: UnitGroupQuery, creator_uuid: uuid_pkg.UUID
     ) -> tuple[int, list[UnitGroup]]:
-        query = self.db.query(UnitGroupRow).filter(
+        query = select(UnitGroupRow).where(
             UnitGroupRow.creator_uuid == creator_uuid
         )
 
@@ -44,13 +44,13 @@ class UnitGroupRepository(
             query = query.join(
                 UnitGroupUnitRow,
                 UnitGroupUnitRow.unit_group_uuid == UnitGroupRow.uuid,
-            ).filter(
+            ).where(
                 UnitGroupUnitRow.unit_uuid
                 == is_valid_uuid(filters.unit_uuid, UuidEntity.UNIT)
             )
 
         if filters.uuids:
-            query = query.filter(
+            query = query.where(
                 UnitGroupRow.uuid.in_(
                     [
                         is_valid_uuid(item, UuidEntity.UNIT_GROUP)
@@ -67,12 +67,12 @@ class UnitGroupRepository(
         }
         query = apply_orders_by(query, filters, fields)
 
-        count, query = apply_offset_and_limit(query, filters)
-        return count, [self.to_entity(row) for row in query.all()]
+        count, query = apply_offset_and_limit(self.db, query, filters)
+        return count, [self.to_entity(row) for row in self.db.exec(query)]
 
     def count_by_creator(self, creator_uuid: uuid_pkg.UUID) -> int:
-        return (
-            self.db.query(UnitGroupRow)
-            .filter(UnitGroupRow.creator_uuid == creator_uuid)
-            .count()
-        )
+        return self.db.exec(
+            select(func.count())
+            .select_from(UnitGroupRow)
+            .where(UnitGroupRow.creator_uuid == creator_uuid)
+        ).one()

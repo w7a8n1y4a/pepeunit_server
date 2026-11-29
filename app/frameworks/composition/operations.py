@@ -81,7 +81,7 @@ class OperationsComposition:
             identity=self.identity,
             names=ApiE2EDataNames(
                 settings.pu_domain,
-                f"{settings.pu_link_prefix_and_v1}/instances/current",
+                settings.pu_current_instance_url,
             ),
             peers=self.peer_repository,
             test_account_cleanup=self.resolve(TestAccountCleanup),
@@ -93,7 +93,7 @@ class OperationsComposition:
             identity=self.identity,
             names=ApiE2EDataNames(
                 settings.pu_domain,
-                f"{settings.pu_link_prefix_and_v1}/instances/current",
+                settings.pu_current_instance_url,
             ),
             test_account_cleanup=self.resolve(TestAccountCleanup),
             users=self.user_repository,
@@ -106,7 +106,7 @@ class OperationsComposition:
             grafana=self.grafana_repository,
             names=ApiE2EDataNames(
                 settings.pu_domain,
-                f"{settings.pu_link_prefix_and_v1}/instances/current",
+                settings.pu_current_instance_url,
             ),
             notifier=self.notifier,
             repos=self.repo_repository,

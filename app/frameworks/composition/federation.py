@@ -156,7 +156,7 @@ class FederationComposition:
 
     def make_import_discovered_resources(self) -> ImportDiscoveredResources:
         return ImportDiscoveredResources(
-            instance_url=settings.pu_link_prefix_and_v1,
+            instance_url=settings.pu_current_instance_url,
             peer_addresses_policy=self.resolve(PeerAddressesPolicy),
             peer_repository=self.peer_repository,
             register_git_repository=self.resolve(RegisterGitRepository),

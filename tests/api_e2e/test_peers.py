@@ -47,10 +47,52 @@ def test_federation_public_pages(api: Api) -> None:
         assert empty[key] == []
 
 
+def test_owner_clears_only_the_selected_api_e2e_run(
+    api: Api, user: Account, admin: Identity, owner: str
+) -> None:
+    other_run = Api(api.client, api.config)
+    with other_run.temporary_account("cleanup") as account:
+        try:
+            peer = api.call(
+                "POST",
+                "/peers",
+                admin.token,
+                json={"url": other_run.unreachable_peer_url("crud")},
+                status=HTTPStatus.CREATED,
+            ).json()
+            for token, error in (
+                (None, Error.ACCESS_AGENT_TYPE_NOT_ALLOWED),
+                (user.token, Error.ACCESS_ROLE_NOT_ALLOWED),
+                (admin.token, Error.ACCESS_ROLE_NOT_ALLOWED),
+            ):
+                api.call(
+                    "DELETE",
+                    "/instances/api_e2e_data",
+                    token,
+                    params={"run_id": other_run.run_id},
+                    status=HTTPStatus.FORBIDDEN,
+                    code=error,
+                )
+            api.call("GET", f"/users/{account.uuid}", user.token)
+            assert PeerPages.find(api, peer["uuid"])
+            api.clear_test_data(owner, run_id=other_run.run_id)
+            api.call(
+                "GET",
+                f"/users/{account.uuid}",
+                user.token,
+                status=HTTPStatus.UNPROCESSABLE_CONTENT,
+                code=Error.USER_NOT_FOUND,
+            )
+            api.call("GET", f"/users/{user.uuid}", user.token)
+            assert PeerPages.find(api, peer["uuid"]) is None
+        finally:
+            api.clear_test_data(owner, run_id=other_run.run_id)
+
+
 def test_federation_admin_mutations(
     api: Api, user: Account, admin: Identity, resources: Resources
 ) -> None:
-    url = f"http://127.0.0.1:1/{api.run_id}/instances/current"
+    url = api.unreachable_peer_url("crud")
     payload = {"url": url}
     for token in (None, user.token):
         api.call(
@@ -153,7 +195,7 @@ def test_scan_unreachable_peer_records_error(
     peer = resources.create(
         "/peers",
         admin.token,
-        {"url": f"http://127.0.0.1:1/{api.run_id}/scan/instances/current"},
+        {"url": api.unreachable_peer_url("scan")},
     )
     uuid = peer["uuid"]
     api.call(

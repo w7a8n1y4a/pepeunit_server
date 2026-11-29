@@ -64,15 +64,28 @@ def test_grafana_ticket_and_oidc_exchange(api: Api, user: Account) -> None:
     assert replay.headers["location"] == "/grafana/login"
     assert not replay.cookies
 
+    authorization = {
+        "client_id": "grafana",
+        "redirect_uri": f"{api.instance['grafana']}login/generic_oauth",
+        "scope": "openid profile email",
+        "state": api.run_id,
+    }
+    api.call(
+        "GET",
+        "/grafana/oidc/authorize",
+        params=authorization | {"client_id": "unknown-client"},
+        status=HTTPStatus.BAD_REQUEST,
+    )
+    api.call(
+        "GET",
+        "/grafana/oidc/authorize",
+        params=authorization | {"redirect_uri": api.instance["grafana"]},
+        status=HTTPStatus.BAD_REQUEST,
+    )
     authorize = api.call(
         "GET",
         "/grafana/oidc/authorize",
-        params={
-            "client_id": "grafana",
-            "redirect_uri": f"{api.instance['grafana']}login/generic_oauth",
-            "scope": "openid profile email",
-            "state": api.run_id,
-        },
+        params=authorization,
         status=HTTPStatus.TEMPORARY_REDIRECT,
     )
     redirect = parse_qs(urlsplit(authorize.headers["location"]).query)
@@ -81,6 +94,13 @@ def test_grafana_ticket_and_oidc_exchange(api: Api, user: Account) -> None:
         "POST", "/grafana/oidc/token", data={"code": redirect["code"][0]}
     ).json()
     assert access["token_type"] == "Bearer"
+    assert access["access_token"] != redirect["code"][0]
+    api.call(
+        "POST",
+        "/grafana/oidc/token",
+        data={"code": redirect["code"][0]},
+        status=HTTPStatus.BAD_REQUEST,
+    )
     headers = {"Authorization": f"Bearer {access['access_token']}"}
     userinfo_url = api.url("/grafana/oidc/userinfo")
     row = api.client.get(userinfo_url, headers=headers)

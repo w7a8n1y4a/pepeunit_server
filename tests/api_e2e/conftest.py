@@ -36,6 +36,10 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    items.sort(key=lambda item: item.get_closest_marker("launcher") is None)
+
+
 @pytest.fixture(scope="session")
 def api_config() -> ApiE2EConfig:
     return ApiE2EConfig.load()
@@ -49,6 +53,12 @@ def api(api_config: ApiE2EConfig) -> Iterator[Api]:
 
 @pytest.fixture(autouse=True)
 def feature_gate(request: pytest.FixtureRequest, api: Api) -> None:
+    if request.node.get_closest_marker("launcher"):
+        if not request.config.getoption("--check-launcher"):
+            pytest.skip("use --check-launcher for an external launcher test")
+        return
+
+    request.getfixturevalue("api_e2e_data")
     flags = api.instance["feature_flags"]
     for marker, flag in {
         "datapipe": "pu_ff_datapipe_enable",
@@ -60,10 +70,6 @@ def feature_gate(request: pytest.FixtureRequest, api: Api) -> None:
     }.items():
         if request.node.get_closest_marker(marker) and not flags[flag]:
             pytest.skip(f"{flag} is disabled on the target instance")
-    if request.node.get_closest_marker(
-        "launcher"
-    ) and not request.config.getoption("--check-launcher"):
-        pytest.skip("use --check-launcher for an external launcher test")
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -91,8 +97,16 @@ def owner(api: Api) -> str:
 
 
 @pytest.fixture(scope="session")
-def account_stack(api: Api) -> Iterator[ExitStack]:
-    if api.config.clear_data and not api.config.backend_token:
+def api_e2e_data(api: Api, owner: str) -> Iterator[None]:
+    api.clear_test_data(owner, run_id=None)
+    yield
+    if api.config.clear_data_after_run:
+        api.clear_test_data(owner, run_id=api.run_id)
+
+
+@pytest.fixture(scope="session")
+def account_stack(api: Api, api_e2e_data: None) -> Iterator[ExitStack]:
+    if api.config.clear_data_after_run and not api.config.backend_token:
         pytest.fail(
             "Configure PU_TEST_API_E2E_BACKEND_TOKEN for test user cleanup",
             pytrace=False,
@@ -123,7 +137,7 @@ def admin(
     try:
         yield account
     finally:
-        if not api.config.clear_data:
+        if not api.config.clear_data_after_run:
             api.call("PATCH", f"/users/revoke_admin/{account.uuid}", owner)
 
 

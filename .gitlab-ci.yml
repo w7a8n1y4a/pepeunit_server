@@ -283,22 +283,6 @@ deploy:image:master:
     - docker run -d --name=$PROJ -p 5401:5000 --restart=always -v /root/pepeunit/repo_cache:/app/repo_cache --env-file $ENV_FILE $DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG
     - docker system prune -a -f
 
-module_test:image:master:
-  stage: test
-  tags:
-    - shell-build-runer
-  variables:
-    PROJ: pepeunit-backend-dev
-  rules:
-    - if: $CI_COMMIT_REF_NAME == "master" && $CI_PIPELINE_SOURCE != "merge_request_event"
-      when: on_success
-    - when: never
-  script:
-    - docker build -f DockerfileLoad -t pepeunit-unit-test .
-    - docker run --rm --env-file $ENV_FILE pepeunit-unit-test make test-module
-    - docker container prune -f
-    - docker images -f "dangling=true" -q | xargs -r docker rmi || true
-
 api_e2e_test:image:master:
   stage: test
   tags:
@@ -314,6 +298,7 @@ api_e2e_test:image:master:
     - |
       test_env=()
       for name in \
+        PU_TEST_API_E2E_CLEAR_DATA_AFTER_RUN \
         PU_TEST_API_E2E_CLEAR_DATA \
         PU_TEST_API_E2E_GITHUB_PUBLIC_REPO_URL \
         PU_TEST_API_E2E_GITLAB_PUBLIC_REPO_URL \

@@ -2,8 +2,8 @@ import random
 
 from locust import HttpUser, between, task
 
-from app import settings
-from app.dto.enum import PeerTrustStatus
+from app.entities.federation.enums import PeerTrustStatus
+from app.frameworks.settings.environment import settings
 
 REST_INSTANCES = (
     f"{settings.pu_app_prefix}{settings.pu_api_v1_prefix}/instances"

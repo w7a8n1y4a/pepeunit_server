@@ -10,7 +10,9 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
-from app.utils.utils import aes_decode, aes_gcm_encode, aes_gcm_decode, aes_encode
+from app.frameworks.settings.environment import settings
+from app.interface_adapters.outbound.security.text_cipher import AesCbcCipher
+from app.interface_adapters.outbound.security.text_cipher import AesGcmCipher
 
 # revision identifiers, used by Alembic.
 revision = "c8284720446d"
@@ -22,6 +24,8 @@ depends_on = None
 def upgrade() -> None:
     bind = op.get_bind()
     session = Session(bind=bind)
+    cbc = AesCbcCipher(settings.pu_encrypt_key)
+    gcm = AesGcmCipher(settings.pu_encrypt_key)
 
     users = session.execute(
         sa.text("SELECT uuid, cipher_dynamic_salt FROM users")
@@ -29,7 +33,7 @@ def upgrade() -> None:
 
     for uuid, cipher_dynamic_salt in users:
         if cipher_dynamic_salt:
-            new_cipher = aes_gcm_encode(aes_decode(cipher_dynamic_salt))
+            new_cipher = gcm.encrypt(cbc.decrypt(cipher_dynamic_salt))
             session.execute(
                 sa.text(
                     f"UPDATE users SET cipher_dynamic_salt = '{new_cipher}' WHERE uuid = '{uuid}'"
@@ -42,8 +46,8 @@ def upgrade() -> None:
 
     for uuid, cipher_credentials_private_repository in repos:
         if cipher_credentials_private_repository:
-            new_cipher = aes_gcm_encode(
-                aes_decode(cipher_credentials_private_repository)
+            new_cipher = gcm.encrypt(
+                cbc.decrypt(cipher_credentials_private_repository)
             )
             session.execute(
                 sa.text(
@@ -57,7 +61,7 @@ def upgrade() -> None:
 
     for uuid, cipher_env_dict in units:
         if cipher_env_dict:
-            new_cipher = aes_gcm_encode(aes_decode(cipher_env_dict))
+            new_cipher = gcm.encrypt(cbc.decrypt(cipher_env_dict))
             session.execute(
                 sa.text(
                     f"UPDATE units SET cipher_env_dict = '{new_cipher}' WHERE uuid = '{uuid}'"
@@ -70,7 +74,7 @@ def upgrade() -> None:
 
     for uuid, cipher_state_storage in units:
         if cipher_state_storage:
-            new_cipher = aes_gcm_encode(aes_decode(cipher_state_storage))
+            new_cipher = gcm.encrypt(cbc.decrypt(cipher_state_storage))
             session.execute(
                 sa.text(
                     f"UPDATE units SET cipher_state_storage = '{new_cipher}' WHERE uuid = '{uuid}'"
@@ -81,6 +85,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     bind = op.get_bind()
     session = Session(bind=bind)
+    cbc = AesCbcCipher(settings.pu_encrypt_key)
+    gcm = AesGcmCipher(settings.pu_encrypt_key)
 
     users = session.execute(
         sa.text("SELECT uuid, cipher_dynamic_salt FROM users")
@@ -88,7 +94,7 @@ def downgrade() -> None:
 
     for uuid, cipher_dynamic_salt in users:
         if cipher_dynamic_salt:
-            new_cipher = aes_encode(aes_gcm_decode(cipher_dynamic_salt))
+            new_cipher = cbc.encrypt(gcm.decrypt(cipher_dynamic_salt))
             session.execute(
                 sa.text(
                     f"UPDATE users SET cipher_dynamic_salt = '{new_cipher}' WHERE uuid = '{uuid}'"
@@ -101,8 +107,8 @@ def downgrade() -> None:
 
     for uuid, cipher_credentials_private_repository in repos:
         if cipher_credentials_private_repository:
-            new_cipher = aes_encode(
-                aes_gcm_decode(cipher_credentials_private_repository)
+            new_cipher = cbc.encrypt(
+                gcm.decrypt(cipher_credentials_private_repository)
             )
             session.execute(
                 sa.text(
@@ -116,7 +122,7 @@ def downgrade() -> None:
 
     for uuid, cipher_env_dict in units:
         if cipher_env_dict:
-            new_cipher = aes_encode(aes_gcm_decode(cipher_env_dict))
+            new_cipher = cbc.encrypt(gcm.decrypt(cipher_env_dict))
             session.execute(
                 sa.text(
                     f"UPDATE units SET cipher_env_dict = '{new_cipher}' WHERE uuid = '{uuid}'"
@@ -129,7 +135,7 @@ def downgrade() -> None:
 
     for uuid, cipher_state_storage in units:
         if cipher_state_storage:
-            new_cipher = aes_encode(aes_gcm_decode(cipher_state_storage))
+            new_cipher = cbc.encrypt(gcm.decrypt(cipher_state_storage))
             session.execute(
                 sa.text(
                     f"UPDATE units SET cipher_state_storage = '{new_cipher}' WHERE uuid = '{uuid}'"

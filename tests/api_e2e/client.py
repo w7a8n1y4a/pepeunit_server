@@ -40,7 +40,7 @@ class ApiE2EConfig:
     gitlab_repo: str
     private_repo_json: str = field(repr=False)
     grafana_auth: tuple[str, str] | None = field(repr=False)
-    clear_data: bool
+    clear_data_after_run: bool
 
     @classmethod
     def load(cls) -> ApiE2EConfig:
@@ -58,8 +58,9 @@ class ApiE2EConfig:
         default_url = f"{scheme}://{domain}{app_prefix}{api_prefix}"
         grafana_user = values.get("PU_GRAFANA_ADMIN_USER")
         grafana_password = values.get("PU_GRAFANA_ADMIN_PASSWORD")
-        cleanup = (
-            (values.get("PU_TEST_API_E2E_CLEAR_DATA") or "").strip().lower()
+        clear_data_after_run = values.get(
+            "PU_TEST_API_E2E_CLEAR_DATA_AFTER_RUN",
+            values.get("PU_TEST_API_E2E_CLEAR_DATA"),
         )
         return cls(
             base_url=(
@@ -86,7 +87,10 @@ class ApiE2EConfig:
             grafana_auth=(grafana_user, grafana_password)
             if grafana_user and grafana_password
             else None,
-            clear_data=cleanup not in {"0", "f", "false", "n", "no", "off"},
+            clear_data_after_run=(
+                (clear_data_after_run or "").strip().lower()
+                not in {"0", "f", "false", "n", "no", "off"}
+            ),
         )
 
     @staticmethod
@@ -138,6 +142,7 @@ class Api:
     POLL_INTERVAL = 0.5
     EVENT_TIMEOUT = 30
     REPO_TIMEOUT = 180
+    TEST_NAME_PREFIX = "api_e2e_"
     INSTANCE_WIDE_OPERATIONS = frozenset(
         {
             ("POST", "/instances/reboot"),
@@ -231,7 +236,25 @@ class Api:
             time.sleep(cls.POLL_INTERVAL)
 
     def name(self, label: str) -> str:
-        return f"api_e2e_{self.run_id}_{label[0]}{next(self.sequence):03x}"
+        return (
+            f"{self.TEST_NAME_PREFIX}{self.run_id}_"
+            f"{label[0]}{next(self.sequence):03x}"
+        )
+
+    def unreachable_peer_url(self, scenario: str) -> str:
+        return (
+            f"http://127.0.0.1:1/api-e2e/{self.run_id}/{scenario}"
+            "/instances/current"
+        )
+
+    def clear_test_data(self, owner_token: str, run_id: str | None) -> None:
+        self.call(
+            "DELETE",
+            "/instances/api_e2e_data",
+            owner_token,
+            params={"run_id": run_id} if run_id is not None else None,
+            status=HTTPStatus.NO_CONTENT,
+        )
 
     def challenge(self, key: UserKey) -> str:
         return self.call(
@@ -246,7 +269,7 @@ class Api:
         ).json()["token"]
 
     def remove_user(self, user_uuid: str, key: UserKey) -> None:
-        if not self.config.clear_data:
+        if not self.config.clear_data_after_run:
             return
         self.call(
             "DELETE",

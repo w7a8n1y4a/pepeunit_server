@@ -14,27 +14,27 @@ load_dotenv(os.path.join(BASE_DIR, ".env"))
 sys.path.append(BASE_DIR)
 
 MODEL_MODULES = (
-    "dashboard_model",
-    "icon_model",
-    "dashboard_panel_model",
-    "peer_model",
-    "instance_settings_model",
-    "notification_model",
-    "notification_settings_model",
-    "operation_task_model",
-    "panels_unit_ios_model",
-    "permission_model",
-    "repo_model",
-    "unit_group_model",
-    "unit_group_unit_model",
-    "unit_model",
-    "link_model",
-    "unit_io_model",
-    "user_model",
+    "app.interface_adapters.outbound.postgres.rows.dashboards.dashboard",
+    "app.interface_adapters.outbound.postgres.rows.identity.icon",
+    "app.interface_adapters.outbound.postgres.rows.dashboards.panel",
+    "app.interface_adapters.outbound.postgres.rows.federation.peer",
+    "app.interface_adapters.outbound.postgres.rows.instances.settings",
+    "app.interface_adapters.outbound.postgres.rows.notifications.notification",
+    "app.interface_adapters.outbound.postgres.rows.notifications.preferences",
+    "app.interface_adapters.outbound.postgres.rows.operations.operation",
+    "app.interface_adapters.outbound.postgres.rows.dashboards.assignment",
+    "app.interface_adapters.outbound.postgres.rows.identity.permission",
+    "app.interface_adapters.outbound.postgres.rows.repositories.repository",
+    "app.interface_adapters.outbound.postgres.rows.devices.group",
+    "app.interface_adapters.outbound.postgres.rows.devices.membership",
+    "app.interface_adapters.outbound.postgres.rows.devices.unit",
+    "app.interface_adapters.outbound.postgres.rows.devices.link",
+    "app.interface_adapters.outbound.postgres.rows.devices.unit_io",
+    "app.interface_adapters.outbound.postgres.rows.identity.user",
 )
 
 for model_module in MODEL_MODULES:
-    import_module(f"app.domain.{model_module}")
+    import_module(model_module)
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.

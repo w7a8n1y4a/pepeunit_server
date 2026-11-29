@@ -1,4 +1,4 @@
-.PHONY: help install install-all update-deps test-module test-api-e2e test-integration test-load-rest test-load-mqtt lint migrate migrate-rollback build-data-pipe start clean
+.PHONY: help install install-all update-deps test-api-e2e test-integration test-load-rest test-load-mqtt lint migrate migrate-rollback build-data-pipe start clean
 
 help:
 	@echo "Pepeunit Backend - Commands:"
@@ -12,7 +12,6 @@ help:
 	@echo "lint:             Check and fix code with Ruff"
 	@echo "migrate:          Apply all database migrations"
 	@echo "migrate-rollback: Rollback last database migration"
-	@echo "test-module:      Run module tests"
 	@echo "test-api-e2e:     Run API E2E tests against the running instance from .env"
 	@echo "test-load-rest:   Run REST API load testing"
 	@echo "test-load-mqtt:   Run MQTT load testing"
@@ -28,10 +27,6 @@ install-all:
 update-deps:
 	@echo "Update all project dependencies with UV..."
 	uv sync --upgrade
-
-test-module:
-	@echo "Module test run..."
-	uv run pytest app -v
 
 test-api-e2e:
 	uv run --locked -m scripts.run_api_e2e $(API_E2E_ARGS)
@@ -66,7 +61,7 @@ build-data-pipe:
 start: clean
 	@$(MAKE) --no-print-directory build-data-pipe
 	@echo "Run server..."
-	uv run python -m uvicorn_conf
+	uv run python -m app.frameworks.http.uvicorn_runner
 
 clean:
 	@echo "Clean lock files and stop the server and data pipe..."
@@ -78,7 +73,7 @@ clean:
 		[ "$$cwd" = "$(CURDIR)" ] || continue; \
 		cmd=$$(tr '\0' ' ' < /proc/$$pid/cmdline 2>/dev/null || true); \
 		case "$$cmd" in \
-			*uvicorn_conf*|*datapipe_process*|*app.configs.job_stop*|*bin/data_pipe*) ;; \
+			*app.frameworks.http.uvicorn_runner*|*datapipe_process*|*app.frameworks.background.watchdog*|*bin/data_pipe*) ;; \
 			*) continue ;; \
 		esac; \
 		pgid=$$(ps -o pgid= -p $$pid | tr -d ' '); \

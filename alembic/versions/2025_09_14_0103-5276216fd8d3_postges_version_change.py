@@ -9,7 +9,7 @@ Create Date: 2025-09-14 01:03:57.018638
 from urllib.parse import urlparse
 
 from alembic import op
-from app import settings
+from app.frameworks.settings.environment import settings
 
 # revision identifiers, used by Alembic.
 revision = "5276216fd8d3"

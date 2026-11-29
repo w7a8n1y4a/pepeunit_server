@@ -41,7 +41,7 @@ func loadUnitConversions(ctx context.Context, snapshot *Snapshot) (map[unitPair]
 
 	request := slices.Collect(maps.Keys(pairs))
 	var response []*[2]*big.Rat
-	if err := runPythonJSON(ctx, "app.services.ucum_conversion", request, &response); err != nil {
+	if err := runPythonJSON(ctx, "app.frameworks.cli.ucum", request, &response); err != nil {
 		return nil, err
 	}
 	if len(response) != len(request) {

@@ -1,0 +1,44 @@
+import uuid as uuid_pkg
+from datetime import datetime
+
+from sqlalchemy import Column, ForeignKey
+from sqlalchemy.dialects.postgresql import UUID
+from sqlmodel import Field, SQLModel
+
+
+class PanelsUnitIOsRow(SQLModel, table=True):
+    """
+    MtM between panels and UnitIO
+    """
+
+    __tablename__ = "mtm_panels_unit_ios"
+
+    uuid: uuid_pkg.UUID = Field(
+        primary_key=True,
+        nullable=False,
+        index=True,
+        default_factory=uuid_pkg.uuid4,
+    )
+
+    is_last_data: bool = Field(nullable=False, default=False)
+    is_forced_to_json: bool = Field(nullable=False, default=False)
+
+    create_datetime: datetime = Field(nullable=False)
+
+    creator_uuid: uuid_pkg.UUID = Field(
+        sa_column=Column(
+            UUID(as_uuid=True), ForeignKey("users.uuid", ondelete="CASCADE")
+        )
+    )
+    unit_io_uuid: uuid_pkg.UUID = Field(
+        sa_column=Column(
+            UUID(as_uuid=True),
+            ForeignKey("units_io.uuid", ondelete="CASCADE"),
+        )
+    )
+    dashboard_panels_uuid: uuid_pkg.UUID = Field(
+        sa_column=Column(
+            UUID(as_uuid=True),
+            ForeignKey("dashboard_panels.uuid", ondelete="CASCADE"),
+        )
+    )

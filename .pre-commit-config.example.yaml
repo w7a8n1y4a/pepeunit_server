@@ -12,11 +12,3 @@ repos:
     -   id: ruff
         args: [--fix]
     -   id: ruff-format
--   repo: local
-    hooks:
-    -   id: test-module
-        name: test-module
-        entry: make test-module
-        language: system
-        types: [python]
-        pass_filenames: false

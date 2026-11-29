@@ -1,0 +1,62 @@
+import uuid as uuid_pkg
+from typing import ClassVar
+
+from sqlalchemy import Column, ForeignKey, UniqueConstraint
+from sqlalchemy.dialects.postgresql import UUID
+from sqlmodel import Field, SQLModel
+
+
+class PermissionRow(SQLModel, table=True):
+    """Permissions"""
+
+    __tablename__ = "permissions"
+    PAIR_CONSTRAINT: ClassVar[str] = "uq_permissions_agent_resource"
+    __table_args__ = (
+        UniqueConstraint(
+            "agent_user_uuid",
+            "agent_unit_uuid",
+            "resource_unit_uuid",
+            "resource_unit_io_uuid",
+            name=PAIR_CONSTRAINT,
+            postgresql_nulls_not_distinct=True,
+        ),
+    )
+
+    uuid: uuid_pkg.UUID = Field(
+        primary_key=True,
+        nullable=False,
+        index=True,
+        default_factory=uuid_pkg.uuid4,
+    )
+
+    agent_type: str = Field(nullable=False)
+    agent_user_uuid: uuid_pkg.UUID = Field(
+        sa_column=Column(
+            UUID(as_uuid=True),
+            ForeignKey("users.uuid", ondelete="CASCADE"),
+            nullable=True,
+        )
+    )
+    agent_unit_uuid: uuid_pkg.UUID = Field(
+        sa_column=Column(
+            UUID(as_uuid=True),
+            ForeignKey("units.uuid", ondelete="CASCADE"),
+            nullable=True,
+        )
+    )
+
+    resource_type: str = Field(nullable=False)
+    resource_unit_uuid: uuid_pkg.UUID = Field(
+        sa_column=Column(
+            UUID(as_uuid=True),
+            ForeignKey("units.uuid", ondelete="CASCADE"),
+            nullable=True,
+        )
+    )
+    resource_unit_io_uuid: uuid_pkg.UUID = Field(
+        sa_column=Column(
+            UUID(as_uuid=True),
+            ForeignKey("units_io.uuid", ondelete="CASCADE"),
+            nullable=True,
+        )
+    )

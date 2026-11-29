@@ -13,9 +13,10 @@ import sqlmodel
 from sqlalchemy.orm import Session
 
 from alembic import op
-from app.dto.enum import JsonPayload
-from app.services.validators import is_valid_json
-from app.utils.utils import aes_gcm_decode, aes_gcm_encode
+from app.entities.shared.identifiers import JsonPayload
+from app.use_cases.shared.validation.values import is_valid_json
+from app.frameworks.settings.environment import settings
+from app.interface_adapters.outbound.security.text_cipher import AesGcmCipher
 
 # revision identifiers, used by Alembic.
 revision = "4a0d3bc6e94a"
@@ -36,6 +37,7 @@ def upgrade() -> None:
     )
     # ### end Alembic commands ###
 
+    cipher = AesGcmCipher(settings.pu_encrypt_key)
     bind = op.get_bind()
     session = Session(bind=bind)
 
@@ -54,7 +56,7 @@ def upgrade() -> None:
             repository_registry_uuid,
         ) in repos:
             current_credentials = is_valid_json(
-                aes_gcm_decode(cipher_credentials_private_repository),
+                cipher.decrypt(cipher_credentials_private_repository),
                 JsonPayload.OLD_CREDENTIALS_STRUCT,
             )
 
@@ -70,7 +72,7 @@ def upgrade() -> None:
                 ] = {"credentials": current_credentials, "status": "NotVerified"}
 
         for repository_registry_uuid, struct in registry_credentials.items():
-            new_cipher = aes_gcm_encode(json.dumps(struct))
+            new_cipher = cipher.encrypt(json.dumps(struct))
             session.execute(
                 sa.text(
                     f"UPDATE repository_registry SET cipher_credentials_private_repository = '{new_cipher}' WHERE uuid = '{str(repository_registry_uuid)}'"

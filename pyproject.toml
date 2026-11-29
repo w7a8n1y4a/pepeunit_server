@@ -36,7 +36,6 @@ dependencies = [
     "dill>=0.3.8",
     "fastapi-utilities>=0.2.0",
     "pytest>=8.2.2",
-    "pytest-asyncio>=0.23.7",
     "paho-mqtt>=2.1.0",
     "prometheus-client>=0.26.0",
     "prometheus-fastapi-instrumentator>=7.0.2",
@@ -175,6 +174,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
+"app/frameworks/background/restart.py" = ["S606"]
 "tests/**/*.py" = [
     "S101",    # assert is fine in tests
     "S311",    # random is fine in tests

@@ -1,6 +1,9 @@
 from dataclasses import dataclass
 
-from app.dto.enum import ProcessingPolicyType, TypeInputValue
+from app.entities.telemetry.data_pipe_contract import (
+    ProcessingPolicyType,
+    TypeInputValue,
+)
 
 
 @dataclass(frozen=True)

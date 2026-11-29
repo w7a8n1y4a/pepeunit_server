@@ -1,13 +1,15 @@
 import sys
 import uuid
 
-from app.configs.db import get_hand_session
-from app.configs.errors import UserError
-from app.repositories.user_repository import UserRepository
+from app.frameworks.settings.environment import postgres
+from app.interface_adapters.outbound.postgres.identity.users import (
+    UserRepository,
+)
+from app.use_cases.shared.errors import UserError
 
 
 def assign_owner(user_uuid: uuid.UUID):
-    with get_hand_session() as session:
+    with postgres.session() as session:
         return UserRepository(session).set_single_owner(user_uuid)
 
 

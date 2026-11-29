@@ -5,9 +5,12 @@ import multiprocessing
 import re
 import time
 
-from app import settings
-from app.configs.emqx import ControlEmqx
-from app.dto.enum import ProcessingPolicyType, TypeInputValue
+from app.entities.telemetry.data_pipe_contract import (
+    ProcessingPolicyType,
+    TypeInputValue,
+)
+from app.frameworks.emqx.management import ControlEmqx
+from app.frameworks.settings.environment import settings
 from tests.load.src.dto.config import LoadTestConfig
 from tests.load.src.loaders.mqtt import (
     MQTT_TIMEOUT,

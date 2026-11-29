@@ -8,8 +8,8 @@ from threading import BrokenBarrierError
 
 from paho.mqtt import client as mqtt_client
 
-from app.dto.enum import TypeInputValue
-from app.utils.utils import generate_random_string
+from app.entities.telemetry.data_pipe_contract import TypeInputValue
+from app.interface_adapters.outbound.security.random_text import RandomText
 from tests.load.src.dto.config import LoadTestConfig
 
 MQTT_TIMEOUT = 10
@@ -140,7 +140,7 @@ class MQTTLoadTest:
     async def publish(self, client: mqtt_client.Client, unit: dict) -> int:
         topic = unit["output"]["topic"]
         qos = unit["output"].get("qos", 0)
-        message = generate_random_string(self.config.message_size)
+        message = RandomText.alphanumeric(self.config.message_size)
         count = 0
         last_message = None
 
@@ -150,7 +150,7 @@ class MQTTLoadTest:
                 raise RuntimeError(msg)
             if self.config.value_type == TypeInputValue.TEXT:
                 if count % self.config.duplicate_count == 0:
-                    message = generate_random_string(self.config.message_size)
+                    message = RandomText.alphanumeric(self.config.message_size)
             else:
                 message = count // self.config.duplicate_count
 

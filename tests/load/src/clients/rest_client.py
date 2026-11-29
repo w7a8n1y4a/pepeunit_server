@@ -10,12 +10,9 @@ import httpx
 import yaml
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
-from app.dto.enum import (
-    GitPlatform,
-    ProcessingPolicyType,
-    RepoStatus,
-    VisibilityLevel,
-)
+from app.entities.repositories.enums import GitPlatform, RepoStatus
+from app.entities.shared.enums import VisibilityLevel
+from app.entities.telemetry.data_pipe_contract import ProcessingPolicyType
 from tests.load.src.dto.config import LoadTestConfig
 
 HTTP_TIMEOUT = 15.0

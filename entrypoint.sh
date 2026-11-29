@@ -59,7 +59,7 @@ stop_gunicorn() {
 trap stop_gunicorn TERM INT
 
 while [ "$stopping" -eq 0 ]; do
-  gunicorn app.main:app \
+  gunicorn app.frameworks.http.application:app \
       --bind 0.0.0.0:5000 \
       --config gunicorn_conf.py \
       --timeout 300 \

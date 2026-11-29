@@ -1,8 +1,8 @@
 import sys
 from argparse import ArgumentParser
 
-from app.configs.errors import CustomException
-from app.services.api_e2e_runner import ApiE2ERunner
+from app.frameworks.cli.api_e2e import ApiE2ERunner
+from app.use_cases.shared.errors import ApplicationError
 
 
 class ApiE2ECommand:
@@ -17,7 +17,7 @@ class ApiE2ECommand:
             if options.wait:
                 runner.wait_for_api()
             status, _ = runner.run(arguments=pytest_arguments)
-        except CustomException as error:
+        except ApplicationError as error:
             sys.stderr.write(f"{error.raw_message}\n")
             return 1
         return status

@@ -12,8 +12,8 @@ from datetime import UTC, datetime
 import sqlalchemy as sa
 from alembic import op
 
-from app import settings
-from app.services.icon_image import IconImage
+from app.frameworks.settings.environment import settings
+from app.interface_adapters.outbound.documents.images.icon import IconImage
 
 revision = "c8f0a1b24e57"
 down_revision = "7be9eda96c45"

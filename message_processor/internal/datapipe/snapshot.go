@@ -132,7 +132,7 @@ func (p *Processor) loadManifests(
 	}
 
 	var raw []json.RawMessage
-	if err := runPythonJSON(ctx, "app.services.message_processor_service", sources, &raw, "--manifests"); err != nil {
+	if err := runPythonJSON(ctx, "app.frameworks.cli.message_processor", sources, &raw, "--manifests"); err != nil {
 		return nil, fmt.Errorf("validate Unit manifests: %w", err)
 	}
 	if len(raw) != len(sources) {
@@ -168,7 +168,7 @@ func selectCommits(ctx context.Context, units []database.UnitVersionSelection) (
 		Commit string `json:"commit"`
 		Error  string `json:"error"`
 	}
-	if err := runPythonJSON(ctx, "app.services.message_processor_service", units, &results); err != nil {
+	if err := runPythonJSON(ctx, "app.frameworks.cli.message_processor", units, &results); err != nil {
 		return nil, fmt.Errorf("select Unit commits: %w", err)
 	}
 	if len(results) != len(units) {

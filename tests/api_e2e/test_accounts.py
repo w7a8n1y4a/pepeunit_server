@@ -252,7 +252,7 @@ def test_verification_link_follows_telegram_flag(
 def test_cleanup_is_backend_only_and_matches_registered_identity(
     api: Api, user: Account, admin: Identity, owner: str
 ) -> None:
-    if not api.config.clear_data:
+    if not api.config.clear_data_after_run:
         pytest.skip("test account cleanup is disabled for this run")
     with api.temporary_account("cleanup") as disposable:
         account_path = f"/users/{disposable.uuid}"
@@ -279,7 +279,9 @@ def test_cleanup_is_backend_only_and_matches_registered_identity(
             "PATCH",
             account_path,
             disposable.token,
-            json={"login": disposable.login.removeprefix("api_e2e_")},
+            json={
+                "login": disposable.login.removeprefix(Api.TEST_NAME_PREFIX)
+            },
         )
         try:
             api.remove_user(disposable.uuid, disposable.key)

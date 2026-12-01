@@ -18,6 +18,7 @@ use crate::frameworks::settings::ApiE2eEnvironment;
 
 mod cases;
 pub(crate) mod client;
+mod device_client;
 mod devices;
 mod mqtt;
 #[path = "../load/mqtt.rs"]
@@ -56,6 +57,7 @@ struct Options {
     launcher: bool,
     isolated: bool,
     require_all: bool,
+    required: Vec<String>,
     filters: Vec<String>,
 }
 
@@ -68,13 +70,16 @@ enum Case {
     Repositories,
     PrivateRepository,
     Units,
+    FirmwareClient,
     CompiledFirmware,
     Permissions,
     Groups,
     Device,
     DataPipe,
+    LastValue,
     DataPipeCsv,
     Links,
+    LinkChain,
     Federation,
     FederationExchange,
     Notifications,
@@ -103,15 +108,15 @@ impl Suite {
         }
         let cases = Case::ALL
             .into_iter()
-            .filter(|case| {
-                options.filters.is_empty()
-                    || options
-                        .filters
-                        .iter()
-                        .any(|filter| case.name().contains(filter))
-            })
+            .filter(|case| options.selects(case.name()))
             .collect::<Vec<_>>();
         ensure!(!cases.is_empty(), "No API E2E scenarios match the filter");
+        for required in &options.required {
+            ensure!(
+                cases.iter().any(|case| case.name() == required),
+                "Required API E2E scenario {required:?} is not selected"
+            );
+        }
         let api = Api::from_env()?;
         let clear = Api::enabled("PU_TEST_API_E2E_CLEAR_DATA_AFTER_RUN");
         println!("\nAPI E2E profile");
@@ -127,6 +132,9 @@ impl Suite {
         println!("  Isolated instance  {}", options.isolated);
         println!("  Check launcher     {}", options.launcher);
         println!("  Require all cases  {}", options.require_all);
+        if !options.required.is_empty() {
+            println!("  Required cases     {}", options.required.join(", "));
+        }
         println!("  Cleanup            {clear}");
         println!("collected {} items", cases.len());
         println!("[setup] Reading instance capabilities");
@@ -145,7 +153,7 @@ impl Suite {
                 .await
                 .unwrap_or_else(|_| Err(anyhow!("API E2E scenario panicked")))
                 .and_then(|outcome| match outcome {
-                    Outcome::Skipped(reason) if options.require_all => {
+                    Outcome::Skipped(reason) if options.requires(name) => {
                         Err(anyhow!("Required scenario {name} was skipped: {reason}"))
                     }
                     _ => Ok(outcome),
@@ -153,13 +161,12 @@ impl Suite {
             if let Err(error) = &outcome {
                 println!("{name} FAILED\n{error:?}");
             }
-            let outcome = match run.clean_from(checkpoint, clear).await {
-                Ok(()) => outcome,
-                Err(error) => {
-                    println!("{name} cleanup failed\n{error:?}");
-                    Err(error)
-                }
-            };
+            let cleanup = run.clean_from(checkpoint, clear).await;
+            if let Err(error) = &cleanup {
+                println!("{name} cleanup failed\n{error:?}");
+            }
+            let cleanup_failed = cleanup.is_err();
+            let outcome = outcome.and_then(|outcome| cleanup.map(|()| outcome));
             let status = match outcome {
                 Ok(Outcome::Passed) => {
                     passed += 1;
@@ -177,7 +184,7 @@ impl Suite {
                 }
             };
             results.push((name, status, started.elapsed()));
-            if failed != 0 {
+            if cleanup_failed {
                 break;
             }
         }
@@ -204,17 +211,29 @@ impl Options {
                 "--check-launcher" => options.launcher = true,
                 "--isolated-instance" => options.isolated = true,
                 "--require-all" => options.require_all = true,
-                "--case" => {
+                "--case" | "--require-case" => {
                     let name = arguments
                         .next()
                         .and_then(|arg| arg.to_str())
-                        .context("Specify the case filter")?;
-                    options.filters.push(name.to_owned());
+                        .context("Specify the API E2E case")?;
+                    if argument == "--case" {
+                        options.filters.push(name.to_owned());
+                    } else {
+                        options.required.push(name.to_owned());
+                    }
                 }
                 _ => bail!("Unknown API E2E option {argument}"),
             }
         }
         Ok(options)
+    }
+
+    fn selects(&self, name: &str) -> bool {
+        self.filters.is_empty() || self.filters.iter().any(|filter| name.contains(filter))
+    }
+
+    fn requires(&self, name: &str) -> bool {
+        (self.require_all && self.selects(name)) || self.required.iter().any(|case| case == name)
     }
 }
 
@@ -485,7 +504,7 @@ impl Run {
 }
 
 impl Case {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 27] = [
         Self::Instance,
         Self::Account,
         Self::Roles,
@@ -493,13 +512,16 @@ impl Case {
         Self::Repositories,
         Self::PrivateRepository,
         Self::Units,
+        Self::FirmwareClient,
         Self::CompiledFirmware,
         Self::Permissions,
         Self::Groups,
         Self::Device,
         Self::DataPipe,
+        Self::LastValue,
         Self::DataPipeCsv,
         Self::Links,
+        Self::LinkChain,
         Self::Federation,
         Self::FederationExchange,
         Self::Notifications,
@@ -521,13 +543,16 @@ impl Case {
             Self::Repositories => "real_git_repositories_commits_and_pagination",
             Self::PrivateRepository => "private_repository_credentials",
             Self::Units => "unit_lifecycle_and_firmware_archives",
+            Self::FirmwareClient => "firmware_installed_by_pepeunit_client",
             Self::CompiledFirmware => "compiled_firmware_release_and_mqtt_command",
             Self::Permissions => "unit_and_io_permissions",
             Self::Groups => "unit_group_membership_and_icon",
             Self::Device => "mqtt_device_workflow",
             Self::DataPipe => "mqtt_to_data_pipe_storage",
+            Self::LastValue => "mqtt_last_value_updates_unit_io",
             Self::DataPipeCsv => "data_pipe_csv_and_config_validation",
             Self::Links => "typed_links_and_mqtt_routing",
+            Self::LinkChain => "mqtt_link_chain_stops_after_unlink",
             Self::Federation => "federation_pages_and_peer_scan",
             Self::FederationExchange => "federation_exchanges_state_with_a_second_instance",
             Self::Notifications => "repository_notifications_stream_and_read_status",
@@ -550,16 +575,21 @@ impl Case {
             Self::Repositories => run.check_repositories().await?,
             Self::PrivateRepository => return run.check_private_repository().await,
             Self::Units => run.check_units().await?,
+            Self::FirmwareClient => return run.check_firmware_client().await,
             Self::CompiledFirmware => return run.check_compiled_firmware().await,
             Self::Permissions => run.check_permissions().await?,
             Self::Groups => run.check_groups().await?,
             Self::Device => run.check_device().await?,
-            Self::DataPipe | Self::DataPipeCsv if !run.feature("pu_ff_datapipe_enable") => {
+            Self::DataPipe | Self::LastValue | Self::DataPipeCsv
+                if !run.feature("pu_ff_datapipe_enable") =>
+            {
                 return Ok(Outcome::Skipped("DataPipe is disabled"));
             }
             Self::DataPipe => run.check_data_pipe().await?,
+            Self::LastValue => run.check_last_value().await?,
             Self::DataPipeCsv => run.check_csv().await?,
             Self::Links => run.check_links().await?,
+            Self::LinkChain => run.check_link_chain().await?,
             Self::Federation => run.check_federation().await?,
             Self::FederationExchange
                 if !options.isolated
@@ -607,7 +637,10 @@ impl Case {
             Self::Launcher if !options.launcher => {
                 return Ok(Outcome::Skipped("use --check-launcher from the CLI"));
             }
-            Self::Launcher => run.check_launcher().await?,
+            Self::Launcher => {
+                run.check_launcher(options.requires(Self::FirmwareClient.name()))
+                    .await?;
+            }
         }
         Ok(Outcome::Passed)
     }

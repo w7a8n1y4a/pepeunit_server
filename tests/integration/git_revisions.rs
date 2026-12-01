@@ -1,7 +1,4 @@
-use std::path::Path;
-use std::process::Command;
-
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail};
 use chrono::Utc;
 use pepeunit::entities::devices::firmware::FirmwareRevision;
 use pepeunit::entities::repositories::{GitPlatform, Repository};
@@ -13,6 +10,10 @@ use pepeunit::use_cases::errors::ApplicationError;
 use pepeunit::use_cases::repositories::{GitRuntime, RepositoryWorktrees};
 use pepeunit::use_cases::telemetry::configuration::{RepositoryDefinitions, VersionSelection};
 use uuid::Uuid;
+
+mod fixture_git;
+
+use fixture_git::git;
 
 #[tokio::test]
 async fn selects_head_tags_and_full_pins_from_the_requested_remote_branch() -> Result<()> {
@@ -169,28 +170,4 @@ impl GitRuntime for CachedRuntime {
     async fn http_timeout(&self) -> Result<f64> {
         bail!("The cached Git history must be sufficient")
     }
-}
-
-fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .current_dir(repo)
-        .args([
-            "-c",
-            "user.name=Pepeunit Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "commit.gpgSign=false",
-            "-c",
-            "tag.gpgSign=false",
-        ])
-        .args(args)
-        .output()
-        .context("Run Git")?;
-    ensure!(
-        output.status.success(),
-        "Git command failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }

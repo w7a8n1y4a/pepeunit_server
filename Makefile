@@ -112,7 +112,7 @@ lint-rust:
 	$(CARGO) clippy --locked --all-targets -- -D warnings
 
 test-module:
-	@printf '\nRust unit tests\n  Suites    DataPipe rules and writer, public contracts\n'
+	@printf '\nRust unit tests\n  Suites    DataPipe, firmware environment, MQTT processing, public contracts\n'
 	$(CARGO) test --locked --lib
 
 test-integration:

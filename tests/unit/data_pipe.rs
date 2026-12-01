@@ -3,7 +3,12 @@ use std::collections::HashSet;
 use crate::entities::devices::payload::{Codec, Declaration, Payload, Routing};
 use crate::entities::devices::routing::{AffineConversion, UnitConversions};
 use crate::entities::devices::topics::Direction;
-use crate::entities::telemetry::data_pipe::{AlertTarget, DataPipeConfig, PipeState, Sample};
+use crate::entities::shared::error_code::ErrorCode;
+use crate::entities::telemetry::data_pipe::{
+    Aggregation, AlertTarget, CsvRow, CsvState, DataPipeConfig, HistoryRows, PipeState, Sample,
+    ValueType,
+};
+use crate::entities::telemetry::samples::StoredSample;
 use crate::interface_adapters::outbound::documents::unit_manifest::UnitManifestRepository;
 use crate::interface_adapters::outbound::measurement::UcumRegistry;
 use anyhow::{Context, Result};
@@ -381,6 +386,134 @@ fn alert_streak_resets_and_uses_the_transformed_value_after_filters() -> Result<
             assert_eq!(data["threshold_min"], 6);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn history_aggregation_validates_window_boundaries_and_keeps_the_last_accepted_window() -> Result<()>
+{
+    let config: DataPipeConfig = serde_json::from_value(json!({
+        "active_period": {"type": "Permanent"},
+        "filters": {"type_input_value": "Number"},
+        "processing_policy": {
+            "policy_type": "Aggregation", "time_window_size": 120, "aggregation_functions": "Avg"
+        }
+    }))?;
+    let start = Utc
+        .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+        .single()
+        .context("Valid date")?;
+    let at = |seconds| start + Duration::seconds(seconds);
+    let unit_io = Uuid::new_v4();
+    let mut history = HistoryRows::new(&config, unit_io, 60);
+    for (created, window, expected) in [
+        (120, None, ErrorCode::DatapipeCsvDatetimeInvalid),
+        (120, Some((1, 120)), ErrorCode::DatapipeCsvWindowSeconds),
+        (120, Some((180, 120)), ErrorCode::DatapipeCsvWindowOrder),
+        (180, Some((0, 120)), ErrorCode::DatapipeCsvWindowMinDelta),
+        (
+            120,
+            Some((60, 120)),
+            ErrorCode::DatapipeCsvWindowSizeMismatch,
+        ),
+    ] {
+        let error = history
+            .append(
+                1,
+                CsvRow {
+                    created: at(created),
+                    state: CsvState::Number(12.5),
+                    window: window.map(|(left, right)| (at(left), at(right))),
+                },
+                at(300),
+            )
+            .err()
+            .context("Invalid aggregation row was accepted")?;
+        assert_eq!(error.code, expected);
+    }
+
+    let row = |created, left, right| CsvRow {
+        created: at(created),
+        state: CsvState::Number(12.5),
+        window: Some((at(left), at(right))),
+    };
+    let first = history.append(1, row(179, 0, 120), at(300))?;
+    assert!(matches!(
+        first,
+        StoredSample::Aggregation {
+            unit_io_uuid, state: 12.5, kind: Aggregation::Avg,
+            time_window_size: 120, created, start, end,
+        } if unit_io_uuid == unit_io && created == at(179).naive_utc()
+            && start == at(0).naive_utc() && end == at(120).naive_utc()
+    ));
+    let error = history
+        .append(2, row(180, 60, 180), at(300))
+        .err()
+        .context("Misaligned aggregation window was accepted")?;
+    assert_eq!(error.code, ErrorCode::DatapipeCsvPreviousWindowSize);
+    let second = history.append(2, row(240, 120, 240), at(300))?;
+    assert!(matches!(
+        second,
+        StoredSample::Aggregation { start, end, .. }
+            if start == at(120).naive_utc() && end == at(240).naive_utc()
+    ));
+    Ok(())
+}
+
+#[test]
+fn history_time_window_keeps_its_expiration_boundary_and_applies_filters() -> Result<()> {
+    let config: DataPipeConfig = serde_json::from_value(json!({
+        "active_period": {"type": "Permanent"},
+        "filters": {
+            "type_input_value": "Text", "max_rate": 5, "last_unique_check": true, "max_size": 2
+        },
+        "processing_policy": {"policy_type": "TimeWindow", "time_window_size": 60}
+    }))?;
+    let now = Utc
+        .with_ymd_and_hms(2026, 1, 1, 0, 1, 0)
+        .single()
+        .context("Valid date")?;
+    let unit_io = Uuid::new_v4();
+    let row = |seconds_ago, state: &str| CsvRow {
+        created: now - Duration::seconds(seconds_ago),
+        state: CsvState::Text(state.to_owned()),
+        window: None,
+    };
+    for seconds_ago in [61, -1] {
+        let error = HistoryRows::new(&config, unit_io, 60)
+            .append(1, row(seconds_ago, "éa"), now)
+            .err()
+            .context("Row outside the retained time window was accepted")?;
+        assert_eq!(error.code, ErrorCode::DatapipeCsvWindowDatetime);
+    }
+
+    let mut history = HistoryRows::new(&config, unit_io, 60);
+    let first = history.append(1, row(60, "éa"), now)?;
+    assert!(matches!(
+        first,
+        StoredSample::TimeWindow { record, expiration }
+            if record.unit_io_uuid == unit_io && record.state == "éa" && record.size == 2
+                && record.kind == ValueType::Text
+                && record.created == (now - Duration::seconds(60)).naive_utc()
+                && expiration == now.naive_utc()
+    ));
+    for (seconds_ago, state, expected) in [
+        (56, "xy", ErrorCode::DatapipeCsvMaxRate),
+        (55, "éa", ErrorCode::DatapipeCsvLastUnique),
+        (55, "éab", ErrorCode::DatapipeCsvMaxSize),
+    ] {
+        let error = history
+            .append(2, row(seconds_ago, state), now)
+            .err()
+            .context("Invalid history row was accepted")?;
+        assert_eq!(error.code, expected);
+    }
+    let second = history.append(2, row(55, "xy"), now)?;
+    assert!(matches!(
+        second,
+        StoredSample::TimeWindow { record, expiration } if record.state == "xy"
+            && expiration == (now + Duration::seconds(5)).naive_utc()
+    ));
     Ok(())
 }
 

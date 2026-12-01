@@ -6,7 +6,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Cleanup, Outcome, Run, UserKey, client::Api};
+use super::{Case, Cleanup, Outcome, Run, UserKey, client::Api, device_client::DeviceClient};
 
 impl Run {
     pub(super) async fn check_instance(&self) -> Result<()> {
@@ -949,8 +949,27 @@ impl Run {
         Ok(())
     }
 
-    pub(super) async fn check_launcher(&self) -> Result<()> {
+    pub(super) async fn check_launcher(&self, require_device_client: bool) -> Result<()> {
         let before = self.api.get(Api::CURRENT, None).await?["state"].clone();
+        let lists_notifications = self.feature("pu_ff_notification_enable");
+        let notifications = || {
+            Api::json(
+                self.api
+                    .request(Method::GET, "/notifications", Some(&self.owner))
+                    .query(&[("type", "IntegrationTests")]),
+                StatusCode::OK,
+            )
+        };
+        let previous_reports: HashSet<_> = if lists_notifications {
+            notifications().await?["notifications"]
+                .as_array()
+                .context("Missing Owner notification page")?
+                .iter()
+                .map(|report| Api::field(report, "uuid").map(str::to_owned))
+                .collect::<Result<_>>()?
+        } else {
+            HashSet::new()
+        };
         Api::expect(
             self.api.request(
                 Method::POST,
@@ -986,25 +1005,41 @@ impl Run {
             state["last_successful_start_datetime"] == before["last_successful_start_datetime"],
             "Running tests restarted the instance"
         );
-        if self.feature("pu_ff_notification_enable") {
+        if lists_notifications {
+            let last_value = if self.feature("pu_ff_datapipe_enable") {
+                "mqtt_last_value_updates_unit_io PASSED"
+            } else {
+                "mqtt_last_value_updates_unit_io SKIPPED (DataPipe is disabled)"
+            };
+            let firmware = Case::FirmwareClient.name();
+            let firmware_passed = format!("{firmware} PASSED");
+            let firmware_skipped = format!("{firmware} SKIPPED ({})", DeviceClient::MISSING_REASON);
             Api::wait(
                 Api::EVENT_TIMEOUT,
                 "Owner API test result log was not delivered",
-                || {
-                    Api::json(
-                        self.api
-                            .request(Method::GET, "/notifications", Some(&self.owner))
-                            .query(&[("type", "IntegrationTests")]),
-                        StatusCode::OK,
-                    )
-                },
+                notifications,
                 |row| {
                     row["notifications"].as_array().is_some_and(|items| {
-                        items.iter().any(|item| {
-                            item["big_text"]
-                                .as_str()
-                                .is_some_and(|log| log.contains("owner_controls_admin_role PASSED"))
-                        })
+                        items
+                            .iter()
+                            .filter(|item| {
+                                item["uuid"]
+                                    .as_str()
+                                    .is_some_and(|uuid| !previous_reports.contains(uuid))
+                            })
+                            .filter_map(|item| item["big_text"].as_str())
+                            .any(|log| {
+                                [
+                                    "owner_controls_admin_role PASSED",
+                                    "mqtt_link_chain_stops_after_unlink PASSED",
+                                    last_value,
+                                ]
+                                .iter()
+                                .all(|line| log.contains(line))
+                                    && (log.contains(&firmware_passed)
+                                        || (!require_device_client
+                                            && log.contains(&firmware_skipped)))
+                            })
                     })
                 },
             )

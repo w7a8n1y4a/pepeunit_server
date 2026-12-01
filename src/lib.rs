@@ -8,5 +8,13 @@ pub mod use_cases;
 mod data_pipe_unit;
 
 #[cfg(test)]
+#[path = "../tests/unit/firmware_environment.rs"]
+mod firmware_environment;
+
+#[cfg(test)]
+#[path = "../tests/unit/message_processing.rs"]
+mod message_processing;
+
+#[cfg(test)]
 #[path = "../tests/unit/public_contracts.rs"]
 mod public_contracts;

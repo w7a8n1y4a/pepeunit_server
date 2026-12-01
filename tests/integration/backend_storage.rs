@@ -1,4 +1,9 @@
-use std::{env, sync::Arc, time::Duration};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -10,7 +15,10 @@ use openssl::{
 };
 use pepeunit::entities::{
     dashboards::{PanelType, PanelUnitIoOptions},
-    devices::topics::Visibility,
+    devices::{
+        manifest::Manifest,
+        topics::{Direction, TopicLink, Visibility},
+    },
     identity::permissions::PermissionEntity,
     identity::{Agent, UserAgent, UserRole, accounts::UserProfile},
     notifications::{ActivityNotice, activity::BackendErrorGroup},
@@ -25,6 +33,7 @@ use pepeunit::interface_adapters::{
         git::GitWorktrees,
         grafana::{GrafanaApi, GrafanaEnvironment},
         postgres::PostgresStore,
+        processor_configuration::CachedGitDefinitions,
         redis::{
             RedisChallenges, RedisTelegramLinks, grafana::RedisGrafanaAccess,
             notifications::RedisNotifications,
@@ -42,7 +51,12 @@ use pepeunit::use_cases::{
             ReadDashboardPanels, UnlinkPanelUnitIo,
         },
     },
-    devices::unit_list::{IncludedIo, ListUnits, UnitListFilter},
+    devices::{
+        links::{CompareLinkContracts, CreateLink, LinkEndpoints, ReadLinkEndpoints, RemoveLink},
+        unit_io::{ChangeUnitIoSettings, ListUnitIos, UnitIoFilter, UnitIoSettings},
+        unit_list::{IncludedIo, ListUnits, UnitListFilter},
+        unit_management::{ProcessorNotifier, ReadSelectedManifest},
+    },
     errors::{ApplicationError, Fault},
     identity::{
         OwnerAccount,
@@ -65,14 +79,21 @@ use pepeunit::use_cases::{
     },
     pagination::{PageRequest, SortOrder},
     repositories::mutation::{
-        GitHosting, NewRepository, RefreshRepository, ReleaseAssets, RepositoryJob,
-        RepositoryMutations,
+        CommittedManifestReader, GitHosting, NewRepository, RefreshRepository, ReleaseAssets,
+        RepositoryJob, RepositoryMutations,
     },
 };
 use sqlx::{AssertSqlSafe, PgPool};
 use tokio::process::Command;
+use tokio::sync::Barrier;
 use url::Url;
 use uuid::Uuid;
+
+mod data_pipe_regression;
+mod firmware_regression;
+mod fixture_git;
+
+use fixture_git::git;
 
 struct TestDatabase {
     store: PostgresStore,
@@ -202,6 +223,383 @@ impl TestDatabase {
             .execute(&self.sql).await?;
         Ok(unit)
     }
+
+    async fn local_io(
+        &self,
+        unit: Uuid,
+        name: &str,
+        direction: Direction,
+        visibility: Visibility,
+        order: i64,
+    ) -> Result<Uuid> {
+        let uuid = Uuid::new_v4();
+        let at = DateTime::from_timestamp(order, 0)
+            .context("Invalid test timestamp")?
+            .naive_utc();
+        sqlx::query(
+            "INSERT INTO units_io (uuid, type, visibility_level, is_rewritable_input, topic_name,
+                                    create_datetime, creator_uuid, unit_uuid)
+             SELECT $1, $2, $3, false, $4, $5, creator_uuid, uuid FROM units WHERE uuid = $6",
+        )
+        .bind(uuid)
+        .bind(direction.as_wire())
+        .bind(visibility.as_wire())
+        .bind(name)
+        .bind(at)
+        .bind(unit)
+        .execute(&self.sql)
+        .await?;
+        Ok(uuid)
+    }
+
+    async fn local_link(&self, creator: Uuid, output: Uuid, input: Uuid) -> Result<()> {
+        sqlx::query("INSERT INTO links (uuid, output_uuid, input_uuid, creator_uuid) VALUES ($1, $2, $3, $4)")
+            .bind(Uuid::new_v4())
+            .bind(output)
+            .bind(input)
+            .bind(creator)
+            .execute(&self.sql)
+            .await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn unit_io_filters_grants_and_linked_inputs_before_paginating() -> Result<()> {
+    let database = TestDatabase::new().await?;
+    let creator = database.register(&TestDatabase::key()?).await?.uuid;
+    let viewer = database.register(&TestDatabase::key()?).await?.uuid;
+    let creator_agent = Agent::User(UserAgent {
+        uuid: creator,
+        role: UserRole::User,
+    });
+    let viewer_agent = Agent::User(UserAgent {
+        uuid: viewer,
+        role: UserRole::Owner,
+    });
+    let repo = database.local_repo(creator).await?;
+    let source = database
+        .local_unit(viewer, repo, "source", Visibility::Private)
+        .await?;
+    let sink = database
+        .local_unit(creator, repo, "sink", Visibility::Public)
+        .await?;
+    let output = database
+        .local_io(source, "counter", Direction::Output, Visibility::Private, 0)
+        .await?;
+    let mut inputs = Vec::new();
+    for (index, (name, visibility, linked)) in [
+        ("hidden_target", Visibility::Private, true),
+        ("internal_target", Visibility::Internal, true),
+        ("granted_target", Visibility::Private, true),
+        ("public_target", Visibility::Public, true),
+        ("reserved_target", Visibility::Public, true),
+        ("unlinked_target", Visibility::Public, false),
+        ("other", Visibility::Public, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = database
+            .local_io(sink, name, Direction::Input, visibility, index as i64 + 1)
+            .await?;
+        if linked {
+            database.local_link(viewer, output, input).await?;
+        }
+        inputs.push(input);
+    }
+    let [hidden, internal, granted, public, reserved, unlinked, _] =
+        inputs.try_into().expect("Seven test inputs");
+    GrantResourcePermission(database.store.clone())
+        .execute(
+            &creator_agent,
+            GrantRequest {
+                agent_uuid: viewer,
+                agent_type: PermissionEntity::User,
+                resource_uuid: granted,
+                resource_type: PermissionEntity::UnitIo,
+            },
+        )
+        .await?;
+
+    let list = ListUnitIos {
+        units: database.store.clone(),
+        reserved_inputs: Arc::from(["reserved_target".to_owned()]),
+    };
+    let filter = |output_uuid| UnitIoFilter {
+        uuids: vec![],
+        unit_uuid: Some(sink),
+        output_uuid,
+        search: "target".into(),
+        directions: vec![Direction::Input.as_wire().to_owned()],
+        visibility: Visibility::ALL
+            .map(|level| level.as_wire().to_owned())
+            .to_vec(),
+        order: SortOrder::Ascending,
+    };
+    for (agent, output_or_all, expected) in [
+        (
+            &viewer_agent,
+            Some(output),
+            vec![internal, granted, public, reserved],
+        ),
+        (
+            &viewer_agent,
+            None,
+            vec![internal, granted, public, reserved, unlinked],
+        ),
+        (
+            &Agent::Unit(source),
+            Some(output),
+            vec![hidden, internal, granted, public],
+        ),
+        (
+            &Agent::Unit(source),
+            None,
+            vec![internal, public, reserved, unlinked],
+        ),
+        (&Agent::Bot, Some(output), vec![]),
+        (&Agent::Bot, None, vec![public, reserved, unlinked]),
+    ] {
+        for (offset, limit) in [(0, 0), (0, 10), (1, 1), (10, 1)] {
+            let page = list
+                .execute(
+                    agent,
+                    filter(output_or_all),
+                    PageRequest {
+                        offset: Some(offset.into()),
+                        limit: Some(limit.into()),
+                    },
+                    10,
+                )
+                .await?;
+            assert_eq!(page.total_count, expected.len() as i64);
+            assert_eq!(
+                page.items.into_iter().map(|io| io.uuid).collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .copied()
+                    .skip(offset as usize)
+                    .take(limit as usize)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    RevokeResourcePermission(database.store.clone())
+        .execute(&creator_agent, viewer, granted)
+        .await?;
+    let result = list
+        .execute(
+            &viewer_agent,
+            filter(Some(output)),
+            PageRequest {
+                offset: Some(1.into()),
+                limit: Some(1.into()),
+            },
+            10,
+        )
+        .await?;
+    assert_eq!(result.total_count, 3);
+    assert_eq!(result.items[0].uuid, public);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct NoProcessor;
+
+impl ProcessorNotifier for NoProcessor {
+    async fn reload(&self) {}
+}
+
+struct RacingManifests {
+    reader: Arc<UnitManifestRepository>,
+    contenders: Barrier,
+}
+
+impl CommittedManifestReader for RacingManifests {
+    async fn parse(&self, bytes: Vec<u8>) -> Result<Manifest, ApplicationError> {
+        let manifest = self.reader.parse(bytes).await?;
+        self.contenders.wait().await;
+        Ok(manifest)
+    }
+}
+
+fn init_worktree(cache: &Path, repo: Uuid) -> Result<PathBuf> {
+    let path = cache.join(repo.to_string());
+    std::fs::create_dir(&path)?;
+    git(&path, &["init", "--initial-branch=main"])?;
+    Ok(path)
+}
+
+fn commit_manifest(path: &Path, message: &str, content: &str) -> Result<String> {
+    std::fs::write(path.join("unit.yml"), content)?;
+    git(path, &["add", "unit.yml"])?;
+    git(path, &["commit", "-m", message])?;
+    git(path, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    git(path, &["rev-parse", "HEAD"])
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn concurrent_links_share_the_last_input_or_output_slot_atomically() -> Result<()> {
+    let database = TestDatabase::new().await?;
+    let creator = database.register(&TestDatabase::key()?).await?.uuid;
+    let agent = Agent::User(UserAgent {
+        uuid: creator,
+        role: UserRole::User,
+    });
+    let repo = database.local_repo(creator).await?;
+    let unit = database
+        .local_unit(creator, repo, "test-unit", Visibility::Private)
+        .await?;
+    let cache = tempfile::tempdir()?;
+    let worktree = init_worktree(cache.path(), repo)?;
+    commit_manifest(
+        &worktree,
+        "Describe two inputs and outputs",
+        r#"
+contract_version: v1
+search:
+  name: link-fixture
+  description: Test link limits
+  type: sensor
+  execution_type: interpreted
+  platforms: [linux]
+input:
+  first_input: {type: int}
+  second_input: {type: int}
+output:
+  first_output: {type: int}
+  second_output: {type: int}
+"#,
+    )?;
+    let settings = ChangeUnitIoSettings {
+        store: database.store.clone(),
+        notifier: NoProcessor,
+    };
+    let mut io = Vec::new();
+    for (name, direction) in [
+        ("first_input", Direction::Input),
+        ("second_input", Direction::Input),
+        ("first_output", Direction::Output),
+        ("second_output", Direction::Output),
+    ] {
+        let uuid = database
+            .local_io(unit, name, direction, Visibility::Private, 0)
+            .await?;
+        let updated = settings
+            .execute(
+                &agent,
+                uuid,
+                UnitIoSettings {
+                    max_connections: Some(1.into()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(updated.max_connections, 1);
+        io.push(uuid);
+    }
+    let [first_input, second_input, first_output, second_output] =
+        io.try_into().expect("Four test topics");
+    let create = CreateLink {
+        endpoints: ReadLinkEndpoints {
+            store: database.store.clone(),
+            reserved_inputs: Arc::from([]),
+        },
+        compare: Arc::new(CompareLinkContracts {
+            store: database.store.clone(),
+            selected: ReadSelectedManifest {
+                worktrees: GitWorktrees::new(
+                    cache.path().to_path_buf(),
+                    database.store.clone(),
+                    EncryptedRepositoryVault::new(None),
+                ),
+                documents: RacingManifests {
+                    reader: Arc::new(UnitManifestRepository::new()?),
+                    contenders: Barrier::new(2),
+                },
+            },
+            definitions: CachedGitDefinitions::new(cache.path().to_path_buf())?,
+        }),
+        notifier: NoProcessor,
+    };
+    let remove = RemoveLink {
+        store: database.store.clone(),
+        notifier: NoProcessor,
+    };
+    let first = LinkEndpoints {
+        output_uuid: first_output,
+        input_uuid: first_input,
+    };
+    for (second, expected) in [
+        (
+            LinkEndpoints {
+                output_uuid: second_output,
+                input_uuid: first_input,
+            },
+            ErrorCode::UnitIoInputConnectionLimit,
+        ),
+        (
+            LinkEndpoints {
+                output_uuid: first_output,
+                input_uuid: second_input,
+            },
+            ErrorCode::UnitIoOutputConnectionLimit,
+        ),
+    ] {
+        let (first_result, second_result) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                create.execute(&agent, first),
+                create.execute(&agent, second)
+            )
+        })
+        .await
+        .context("Both link requests must reach the write")?;
+        let (created, rejected) = match (first_result, second_result) {
+            (Ok(link), Err(error)) | (Err(error), Ok(link)) => (link, error),
+            _ => anyhow::bail!("Expected exactly one successful link under contention"),
+        };
+        assert!(
+            matches!(&rejected, ApplicationError::Fault(error) if error.code == expected),
+            "{rejected:?}"
+        );
+        let rows: Vec<(Uuid, Uuid, Uuid, Uuid)> =
+            sqlx::query_as("SELECT uuid, output_uuid, input_uuid, creator_uuid FROM links")
+                .fetch_all(&database.sql)
+                .await?;
+        assert_eq!(
+            rows,
+            [(
+                created.uuid,
+                created.output_uuid,
+                created.input_uuid,
+                creator
+            )]
+        );
+        let TopicLink {
+            output_uuid,
+            input_uuid,
+            ..
+        } = created;
+        remove
+            .execute(
+                &agent,
+                LinkEndpoints {
+                    output_uuid,
+                    input_uuid,
+                },
+            )
+            .await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM links")
+                .fetch_one(&database.sql)
+                .await?,
+            0
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]

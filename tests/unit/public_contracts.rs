@@ -4,7 +4,7 @@ use crate::entities::devices::{
     compatibility::{CompatibilityIssue, LinkCompatibility},
     payload::Declaration,
     routing::UnitConversions,
-    topics::Visibility,
+    topics::{Direction, MqttAction, Visibility},
 };
 use crate::entities::identity::permissions::{DeviceResource, GrantHolder, ResourceOwners};
 use crate::entities::instances::monitoring::TrafficPeriod;
@@ -17,8 +17,12 @@ use crate::interface_adapters::outbound::security::{
     jwt::JwtTokens, repository_vault::EncryptedRepositoryVault, text_cipher::AesGcmTextCipher,
 };
 use crate::use_cases::{
-    devices::environment::FirmwareCredentials,
-    devices::visibility::{DeviceVisibility, VisibilityGrants},
+    devices::{
+        access::{AuthorizeMqttTopic, MqttTopics, TopicOwner},
+        environment::FirmwareCredentials,
+        links::{LinkEndpoints, LinkUsage},
+        visibility::{DeviceVisibility, VisibilityGrants},
+    },
     errors::ApplicationError,
     identity::authorization::Authorization,
     identity::login::{Challenge, LoginTokens},
@@ -339,6 +343,271 @@ fn checks_link_compatibility_for_bounded_input_values() -> Result<()> {
         );
         assert_eq!(result.depends_on_value, depends_on_value);
         assert!(result.path.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn link_limits_allow_the_last_slot_and_reject_full_or_duplicate_links() {
+    let endpoints = LinkEndpoints {
+        output_uuid: Uuid::new_v4(),
+        input_uuid: Uuid::new_v4(),
+    };
+    for (incoming, outgoing, exists, expected) in [
+        (0, 0, false, None),
+        (1, 2, false, None),
+        (2, 0, false, Some(ErrorCode::UnitIoInputConnectionLimit)),
+        (3, 0, false, Some(ErrorCode::UnitIoInputConnectionLimit)),
+        (0, 3, false, Some(ErrorCode::UnitIoOutputConnectionLimit)),
+        (0, 4, false, Some(ErrorCode::UnitIoOutputConnectionLimit)),
+        (1, 2, true, Some(ErrorCode::LinkExists)),
+        (2, 3, true, Some(ErrorCode::UnitIoInputConnectionLimit)),
+    ] {
+        let usage = LinkUsage {
+            incoming,
+            outgoing,
+            exists,
+        };
+        assert_eq!(
+            usage.check(endpoints, 2, 3).err().map(|fault| fault.code),
+            expected
+        );
+    }
+}
+
+#[test]
+fn nested_link_contracts_identify_the_incompatible_field() -> Result<()> {
+    let input = |field| json!({"type": "object", "extra": false, "fields": {"reading": field}});
+    let comparison = [
+        (
+            input(json!({"type": "int", "nullable": true})),
+            input(json!({"type": "int"})),
+            Some(("nullable", vec!["reading"])),
+        ),
+        (
+            input(json!({"type": "float", "unit": "s"})),
+            input(json!({"type": "float", "unit": "K"})),
+            Some(("unit", vec!["reading"])),
+        ),
+        (
+            input(json!({"type": "array", "items": {"type": "int"}})),
+            input(json!({"type": "array", "max_items": 3, "items": {"type": "int"}})),
+            Some(("length", vec!["reading", "max_items"])),
+        ),
+        (
+            input(json!({"type": "array", "items": {"type": "string"}})),
+            input(json!({"type": "array", "items": {"type": "int"}})),
+            Some(("type", vec!["reading", "items"])),
+        ),
+        (
+            input(json!({"type": "int", "optional": true})),
+            input(json!({"type": "int"})),
+            Some(("required_field", vec!["reading"])),
+        ),
+        (
+            json!({"type": "object", "extra": true, "fields": {}}),
+            json!({"type": "object", "extra": false, "fields": {}}),
+            Some(("extra_field", vec!["extra"])),
+        ),
+        (
+            json!({"type": "object", "routing": "selected-link", "fields": {
+                "input_uuid": {"type": "string"},
+                "data": {"type": "int", "min": 0, "max": 10}
+            }}),
+            json!({"type": "int", "min": 1}),
+            Some(("range", vec!["data"])),
+        ),
+        (
+            json!({"type": "object", "variants": {"set": {"value": {"type": "int"}}}}),
+            json!({"type": "object", "variants": {"reset": {}}}),
+            Some(("variant", vec!["variants", "set"])),
+        ),
+        (
+            input(json!({"type": "int", "min": 1, "max": 3})),
+            input(json!({"type": "int", "min": 0, "max": 3})),
+            None,
+        ),
+    ];
+    let units = UnitConversions::new([]);
+    for (mut output, mut input, failure) in comparison {
+        output["codec"] = json!("json");
+        input["codec"] = json!("json");
+        let output: Declaration = serde_json::from_value(output)?;
+        let input: Declaration = serde_json::from_value(input)?;
+        let result = LinkCompatibility::compare(&output, &input, &units);
+        assert_eq!(result.compatible, failure.is_none());
+        assert!(!result.depends_on_value);
+        let (issue, path) = failure.map_or((None, vec![]), |(issue, path)| (Some(issue), path));
+        assert_eq!(result.issue.map(CompatibilityIssue::as_wire), issue);
+        assert_eq!(result.path, path);
+    }
+    Ok(())
+}
+
+struct MqttDirectory {
+    accounts: AgentDirectory,
+    topics: [(Uuid, Uuid, Direction); 3],
+}
+
+impl AgentAccounts for MqttDirectory {
+    async fn user_status(&self, id: Uuid) -> Result<Option<AccountStatus>> {
+        self.accounts.user_status(id).await
+    }
+
+    async fn unit_exists(&self, id: Uuid) -> Result<bool> {
+        self.accounts.unit_exists(id).await
+    }
+}
+
+impl MqttTopics for MqttDirectory {
+    async fn owner(&self, uuid: Uuid) -> Result<Option<TopicOwner>> {
+        Ok(self.topics.iter().find_map(|&(id, unit_uuid, direction)| {
+            (id == uuid).then_some(TopicOwner {
+                unit_uuid,
+                direction,
+            })
+        }))
+    }
+}
+
+#[tokio::test]
+async fn mqtt_permissions_bind_tokens_to_the_instance_unit_direction_and_action() -> Result<()> {
+    let tokens = JwtTokens::new("mqtt-authorization-test-key")?;
+    let unit = Uuid::new_v4();
+    let user = Uuid::new_v4();
+    let input = Uuid::from_u128(0xabc);
+    let output = Uuid::new_v4();
+    let foreign = Uuid::new_v4();
+    let topics = || MqttDirectory {
+        accounts: AgentDirectory {
+            active_user: user,
+            blocked_user: Uuid::new_v4(),
+            unit,
+        },
+        topics: [
+            (input, unit, Direction::Input),
+            (output, unit, Direction::Output),
+            (foreign, Uuid::nil(), Direction::Input),
+        ],
+    };
+    let check = AuthorizeMqttTopic {
+        identity: ResolveAgent {
+            tokens: tokens.clone(),
+            accounts: topics(),
+        },
+        topics: topics(),
+        domain: "instance".into(),
+    };
+    let at = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).single().unwrap();
+    let expires = at.timestamp() + 60;
+    let unit_token = tokens.unit_token(unit)?;
+    let user_token = tokens.issue_session(user, expires)?;
+    let backend = tokens.issue_backend("instance")?;
+    let backend_session = tokens.issue_backend_session("instance", expires)?;
+    let wrong_backend = tokens.issue_backend("other")?;
+    let domain = |id| format!("instance/{id}");
+    for (token, topic, action, cacheable) in [
+        (&unit_token, domain(input), MqttAction::Subscribe, true),
+        (&unit_token, domain(output), MqttAction::Publish, true),
+        (&backend, domain(input), MqttAction::Publish, true),
+        (&backend, "instance/+".into(), MqttAction::Subscribe, true),
+        (
+            &backend_session,
+            "instance/+".into(),
+            MqttAction::Subscribe,
+            false,
+        ),
+    ] {
+        assert_eq!(
+            check.execute(token, &topic, action, at).await?.cacheable,
+            cacheable
+        );
+    }
+    for (token, topic, action, code) in [
+        (
+            &unit_token,
+            domain(input),
+            MqttAction::Publish,
+            ErrorCode::AccessTopicDestinationInvalid,
+        ),
+        (
+            &unit_token,
+            domain(output),
+            MqttAction::Subscribe,
+            ErrorCode::AccessTopicDestinationInvalid,
+        ),
+        (
+            &unit_token,
+            domain(foreign),
+            MqttAction::Subscribe,
+            ErrorCode::AccessDockedUnitOnly,
+        ),
+        (
+            &unit_token,
+            domain(Uuid::nil()),
+            MqttAction::Subscribe,
+            ErrorCode::UnitIoNotFound,
+        ),
+        (
+            &unit_token,
+            format!("other/{input}"),
+            MqttAction::Subscribe,
+            ErrorCode::MqttTopicDomain,
+        ),
+        (
+            &unit_token,
+            "instance/".into(),
+            MqttAction::Subscribe,
+            ErrorCode::MqttTopicStruct,
+        ),
+        (
+            &unit_token,
+            format!("instance/{input}/extra"),
+            MqttAction::Subscribe,
+            ErrorCode::MqttTopicStruct,
+        ),
+        (
+            &unit_token,
+            format!("instance/{}", input.to_string().to_uppercase()),
+            MqttAction::Subscribe,
+            ErrorCode::MqttTopicStruct,
+        ),
+        (
+            &unit_token,
+            "instance/+".into(),
+            MqttAction::Subscribe,
+            ErrorCode::UnitIoUuidInvalid,
+        ),
+        (
+            &backend,
+            domain(output),
+            MqttAction::Subscribe,
+            ErrorCode::AccessTopicDestinationInvalid,
+        ),
+        (
+            &backend,
+            domain(output),
+            MqttAction::Publish,
+            ErrorCode::AccessTopicDestinationInvalid,
+        ),
+        (
+            &wrong_backend,
+            "instance/+".into(),
+            MqttAction::Subscribe,
+            ErrorCode::MqttTopicDomain,
+        ),
+        (
+            &user_token,
+            domain(input),
+            MqttAction::Subscribe,
+            ErrorCode::AccessAgentTypeNotAllowed,
+        ),
+    ] {
+        let rejected = check.execute(token, &topic, action, at).await;
+        assert!(
+            matches!(rejected, Err(ApplicationError::Fault(ref error)) if error.code == code),
+            "Wrong decision for {topic}"
+        );
     }
     Ok(())
 }

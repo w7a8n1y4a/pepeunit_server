@@ -149,6 +149,38 @@ impl UnitConnection {
         Self::confirm(self.enqueue_tracked(topic, data).await?).await
     }
 
+    pub async fn receive_matching(
+        &mut self,
+        topic: &Topic,
+        wait: Duration,
+        accept: impl Fn(&Bytes) -> bool,
+    ) -> Result<Option<Bytes>> {
+        timeout(wait, async {
+            loop {
+                let message = self
+                    .received
+                    .recv()
+                    .await
+                    .context("MQTT device disconnected while waiting for a message")?;
+                if message.topic.as_ref() == topic.name.as_bytes() && accept(&message.payload) {
+                    return Ok(Some(message.payload));
+                }
+            }
+        })
+        .await
+        .unwrap_or(Ok(None))
+    }
+
+    pub async fn expect_message(
+        &mut self,
+        topic: &Topic,
+        accept: impl Fn(&Bytes) -> bool,
+    ) -> Result<Bytes> {
+        self.receive_matching(topic, Api::EVENT_TIMEOUT, accept)
+            .await?
+            .with_context(|| format!("No matching MQTT message on {}", topic.name))
+    }
+
     pub async fn enqueue_tracked(&self, topic: &Topic, data: Bytes) -> Result<PublishNotice> {
         Ok(self
             .client

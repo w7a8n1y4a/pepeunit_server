@@ -12,12 +12,15 @@ use flate2::read::ZlibDecoder;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout};
+use uuid::Uuid;
 
 use super::{
     Run,
     client::{Account, Api},
     mqtt::{Topic, UnitConnection},
 };
+
+pub(super) const PREVIOUS_FIRMWARE: &str = "33f1f77f31a60d108611608deb8b51f448f66aa4";
 
 pub(super) struct Device {
     pub uuid: String,
@@ -114,7 +117,7 @@ impl Device {
         Ok(dotenvy::from_read_iter(Cursor::new(environment)).collect::<Result<_, _>>()?)
     }
 
-    async fn command(&self, api: &Api, user: &str, command: &str) -> Result<()> {
+    pub(super) async fn command(&self, api: &Api, user: &str, command: &str) -> Result<()> {
         Api::expect(
             api.request(
                 Method::POST,
@@ -681,6 +684,52 @@ impl Run {
         Ok(())
     }
 
+    pub(super) async fn check_last_value(&self) -> Result<()> {
+        let user = self.account('l').await?;
+        let repo = self.universal(&user.token).await?;
+        let row = self.unit(&user, &repo, "Private").await?;
+        let device = Device::configure(&self.api, &user.token, &row).await?;
+        let output = device.topic("output", "text_output")?;
+        Self::configure_pipe(
+            &self.api,
+            &user.token,
+            &output.uuid,
+            include_bytes!("data/datapipe/data_pipe_last_value.yaml").to_vec(),
+        )
+        .await?;
+        let connection = UnitConnection::connect(&device.environment).await?;
+        let path = format!("/unit_ios/{}", output.uuid);
+        let read = || self.api.get(&path, Some(&user.token));
+        let ready = json!(format!("ready-{}", self.id)).to_string();
+        Api::wait(
+            Api::EVENT_TIMEOUT,
+            "The MessageProcessor did not load the LastValue configuration",
+            || async {
+                connection
+                    .publish(&output, Bytes::copy_from_slice(ready.as_bytes()))
+                    .await?;
+                read().await
+            },
+            |row| row["state"] == ready,
+        )
+        .await?;
+
+        for label in ["first", "second"] {
+            let expected = json!(format!("{label}-{}", self.id)).to_string();
+            connection
+                .publish(&output, Bytes::copy_from_slice(expected.as_bytes()))
+                .await?;
+            Api::wait(
+                Api::EVENT_TIMEOUT,
+                "A single MQTT publication did not update LastValue",
+                read,
+                |row| row["uuid"] == output.uuid && row["state"] == expected,
+            )
+            .await?;
+        }
+        connection.disconnect().await
+    }
+
     pub(super) async fn configure_pipe(
         api: &Api,
         token: &str,
@@ -973,6 +1022,18 @@ impl Run {
         )
         .await?;
         to.subscribe(&input).await?;
+        wait_for_route(
+            &from,
+            &publish,
+            &mut to,
+            &input,
+            Bytes::from_static(br#"{"readings":[2]}"#),
+            |message| {
+                serde_json::from_slice::<Value>(message)
+                    .is_ok_and(|value| value["readings"] == json!([275.15]))
+            },
+        )
+        .await?;
         self.receive_after(
             &mut to,
             &input,
@@ -988,8 +1049,117 @@ impl Run {
         Ok(())
     }
 
+    pub(super) async fn check_link_chain(&self) -> Result<()> {
+        let user = self.account('l').await?;
+        let repo = self.universal(&user.token).await?;
+        let source = Device::configure(
+            &self.api,
+            &user.token,
+            &self.unit(&user, &repo, "Private").await?,
+        )
+        .await?;
+        let relay = Device::configure(
+            &self.api,
+            &user.token,
+            &self.unit(&user, &repo, "Private").await?,
+        )
+        .await?;
+        let sink = Device::configure(
+            &self.api,
+            &user.token,
+            &self.unit(&user, &repo, "Private").await?,
+        )
+        .await?;
+        let source_out = source.topic("output", "binary_output")?;
+        let source_in = source.topic("input", "binary_input")?;
+        let relay_in = relay.topic("input", "binary_input")?;
+        let relay_out = relay.topic("output", "binary_output")?;
+        let sink_in = sink.topic("input", "binary_input")?;
+        let create = |output: &Topic, input: &Topic| {
+            self.api
+                .request(Method::POST, "/unit_ios/create_link", Some(&user.token))
+                .json(&json!({"output_uuid": output.uuid, "input_uuid": input.uuid}))
+        };
+        Api::json(create(&source_out, &relay_in), StatusCode::CREATED).await?;
+        Api::json(create(&relay_out, &sink_in), StatusCode::CREATED).await?;
+
+        let mut from = UnitConnection::connect(&source.environment).await?;
+        let mut middle = UnitConnection::connect(&relay.environment).await?;
+        let mut to = UnitConnection::connect(&sink.environment).await?;
+        from.subscribe(&source_in).await?;
+        middle.subscribe(&relay_in).await?;
+        to.subscribe(&sink_in).await?;
+        let probe = Bytes::copy_from_slice(Uuid::new_v4().as_bytes());
+        wait_for_route(
+            &from,
+            &source_out,
+            &mut middle,
+            &relay_in,
+            probe.clone(),
+            |data| data == &probe,
+        )
+        .await?;
+        wait_for_route(
+            &middle,
+            &relay_out,
+            &mut to,
+            &sink_in,
+            probe.clone(),
+            |data| data == &probe,
+        )
+        .await?;
+
+        let expected = Bytes::copy_from_slice(Uuid::new_v4().as_bytes());
+        from.publish(&source_out, expected.clone()).await?;
+        let received = middle
+            .expect_message(&relay_in, |data| data == &expected)
+            .await?;
+        middle.publish(&relay_out, received).await?;
+        to.expect_message(&sink_in, |data| data == &expected)
+            .await?;
+
+        Api::expect(
+            self.api
+                .request(Method::DELETE, "/unit_ios/delete_link", Some(&user.token))
+                .query(&[
+                    ("output_uuid", &relay_out.uuid),
+                    ("input_uuid", &sink_in.uuid),
+                ]),
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        Api::json(create(&relay_out, &source_in), StatusCode::CREATED).await?;
+        wait_for_route(
+            &middle,
+            &relay_out,
+            &mut from,
+            &source_in,
+            probe.clone(),
+            |data| data == &probe,
+        )
+        .await?;
+
+        let after_delete = Bytes::copy_from_slice(Uuid::new_v4().as_bytes());
+        from.publish(&source_out, after_delete.clone()).await?;
+        let received = middle
+            .expect_message(&relay_in, |data| data == &after_delete)
+            .await?;
+        middle.publish(&relay_out, received).await?;
+        from.expect_message(&source_in, |data| data == &after_delete)
+            .await?;
+        ensure!(
+            to.receive_matching(&sink_in, Duration::from_secs(1), |data| data
+                == &after_delete)
+                .await?
+                .is_none(),
+            "The MessageProcessor routed a publication through the deleted link"
+        );
+        tokio::try_join!(from.disconnect(), middle.disconnect(), to.disconnect())?;
+        Ok(())
+    }
+
     pub(super) async fn check_fleet(&self) -> Result<()> {
-        const PRIOR: &str = "33f1f77f31a60d108611608deb8b51f448f66aa4";
+        const PRIOR: &str = PREVIOUS_FIRMWARE;
         let user = self.account('f').await?;
         let admin = self.admin().await?;
         let mut repo = self.universal(&user.token).await?;
@@ -1067,31 +1237,42 @@ impl Run {
         &self,
         connection: &mut UnitConnection,
         topic: &Topic,
-        mut trigger: F,
+        trigger: F,
         accept: impl Fn(&Bytes) -> bool,
     ) -> Result<()>
     where
-        F: FnMut() -> Fut,
+        F: FnOnce() -> Fut,
         Fut: Future<Output = Result<()>>,
     {
-        let deadline = Instant::now() + Api::EVENT_TIMEOUT;
-        loop {
-            trigger().await?;
-            if let Ok(message) =
-                timeout(Duration::from_millis(500), connection.received.recv()).await
-            {
-                let message =
-                    message.context("MQTT device disconnected while waiting for a message")?;
-                if message.topic.as_ref() == topic.name.as_bytes() && accept(&message.payload) {
-                    return Ok(());
-                }
-            }
-            ensure!(
-                Instant::now() < deadline,
-                "No matching MQTT message on {}",
-                topic.name
-            );
+        trigger().await?;
+        connection.expect_message(topic, accept).await?;
+        Ok(())
+    }
+}
+
+async fn wait_for_route(
+    source: &UnitConnection,
+    output: &Topic,
+    sink: &mut UnitConnection,
+    input: &Topic,
+    probe: Bytes,
+    accept: impl Fn(&Bytes) -> bool,
+) -> Result<()> {
+    let deadline = Instant::now() + Api::EVENT_TIMEOUT;
+    loop {
+        source.publish(output, probe.clone()).await?;
+        if sink
+            .receive_matching(input, Duration::from_millis(500), &accept)
+            .await?
+            .is_some()
+        {
+            return Ok(());
         }
+        ensure!(
+            Instant::now() < deadline,
+            "MQTT route to {} did not become ready",
+            input.name
+        );
     }
 }
 

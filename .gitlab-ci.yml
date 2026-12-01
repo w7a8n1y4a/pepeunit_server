@@ -301,7 +301,13 @@ api_e2e_test:repository:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH || $CI_COMMIT_TAG
   script:
-    - env -u PU_TEST_API_E2E_PRIVATE_REPO_JSON -u PU_TEST_API_E2E_COMPILED_REPO_JSON bash tests/run-isolated.sh api-e2e --check-launcher
+    - >-
+      env -u PU_TEST_API_E2E_PRIVATE_REPO_JSON -u PU_TEST_API_E2E_COMPILED_REPO_JSON
+      bash tests/run-isolated.sh api-e2e --check-launcher
+      --require-case firmware_installed_by_pepeunit_client
+      --require-case mqtt_last_value_updates_unit_io
+      --require-case mqtt_link_chain_stops_after_unlink
+      --require-case owner_launches_rust_suite
 
 api_e2e_test:protected_fixtures:
   stage: test

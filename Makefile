@@ -1,89 +1,131 @@
-.PHONY: help install install-all update-deps test-module test-integration test-api-e2e test-load-rest test-load-mqtt lint migrate migrate-rollback build-data-pipe start clean
+ifeq ($(origin CARGO),undefined)
+CARGO := cargo
+ifeq ($(shell command -v cargo 2>/dev/null),)
+ifneq ($(wildcard $(HOME)/.cargo/bin/cargo),)
+CARGO := "$(HOME)/.cargo/bin/cargo"
+else ifneq ($(wildcard tmp/rust-tools/cargo/bin/cargo),)
+RUST_TOOLS := $(CURDIR)/tmp/rust-tools
+CARGO := env CARGO_HOME="$(RUST_TOOLS)/cargo" RUSTUP_HOME="$(RUST_TOOLS)/rustup" "$(RUST_TOOLS)/cargo/bin/cargo"
+endif
+endif
+endif
+CARGO_TARGET_DIR ?= target
+LOCAL_RELEASE_INCREMENTAL ?= true
+LOCAL_RELEASE_CODEGEN_UNITS ?= 256
+DB ?= both
+export CARGO_TARGET_DIR NAME DB
+
+BINARY := bin/pepeunit
+.DEFAULT_GOAL := help
+
+.PHONY: help install update-deps build start stop clean migration-create migration-upgrade migration-rollback \
+	fmt lint lint-rust test-module test-integration test-binary test-api-e2e test-load-rest test-load-mqtt
 
 help:
-	@echo "Pepeunit Backend - Commands:"
-	@echo ""
-	@echo "install:          Install main project dependencies"
-	@echo "install-all:      Install all dependencies including dev and load tests"
-	@echo "update-deps:      Update all project dependencies with UV"
-	@echo "build-data-pipe:  Build the data pipe binary with local Go"
-	@echo "start:            Clean, build data pipe, and run the server on port 5291"
-	@echo "clean:            Stop the server, data pipe, and remove lock files"
-	@echo "lint:             Check and fix code with Ruff"
-	@echo "migrate:          Apply all database migrations"
-	@echo "migrate-rollback: Rollback last database migration"
-	@echo "test-module:      Run unit tests without external services"
-	@echo "test-integration: Run integration tests with isolated Docker services"
-	@echo "test-api-e2e:     Run API E2E tests against the running instance from .env"
-	@echo "test-load-rest:   Run REST API load testing"
-	@echo "test-load-mqtt:   Run MQTT load testing"
+	@printf '%s\n' \
+		'install           Fetch locked Rust dependencies' \
+		'update-deps       Update the Cargo lockfile' \
+		'build             Build bin/pepeunit in release mode' \
+		'start             Build and run the server on port 5291 by default' \
+		'stop              Stop the server started from this checkout' \
+		'clean             Stop the local server and clean Cargo artifacts' \
+		'migration-create    Create SQL files with NAME=lowercase_name' \
+		'migration-upgrade   Apply pending migrations' \
+		'migration-rollback  Roll back the latest migration' \
+		'                    Optional migration target DB=postgres|clickhouse|both' \
+		'fmt               Format the Rust source' \
+		'lint              Check Rust formatting and run Clippy' \
+		'lint-rust         Check Rust formatting and run Clippy' \
+		'test-module       Run Rust unit tests' \
+		'test-integration  Run Rust integration tests with isolated services' \
+		'test-api-e2e      Run HTTP and MQTT E2E against the configured instance' \
+		'test-load-rest    Run REST load tests' \
+		'test-load-mqtt    Run MQTT load tests'
 
 install:
-	@echo "Install main dependencies..."
-	uv sync
-
-install-all:
-	@echo "Install all dependencies..."
-	uv sync --extra dev --extra load
+	$(CARGO) fetch --locked
 
 update-deps:
-	@echo "Update all project dependencies with UV..."
-	uv sync --upgrade
+	$(CARGO) update
+
+build:
+	$(CARGO) build --locked --release --bin pepeunit \
+		--config "profile.release.package.pepeunit.incremental=$(LOCAL_RELEASE_INCREMENTAL)" \
+		--config "profile.release.package.pepeunit.codegen-units=$(LOCAL_RELEASE_CODEGEN_UNITS)"
+	install -D "$(CARGO_TARGET_DIR)/release/pepeunit" "$(BINARY)"
+
+start: build
+	@$(MAKE) --no-print-directory stop
+	PU_LISTEN_ADDR=$${PU_LISTEN_ADDR:-0.0.0.0:5291} $(BINARY) serve
+
+stop:
+	@local_server_running() { \
+		[ "$$(readlink "$$1/cwd" 2>/dev/null)" = "$(CURDIR)" ] || return 1; \
+		case "$$(readlink "$$1/exe" 2>/dev/null)" in \
+			"$(CURDIR)/$(BINARY)"|"$(CURDIR)/$(BINARY) (deleted)") return 0 ;; \
+			*) return 1 ;; \
+		esac; \
+	}; \
+	for proc in /proc/[0-9]*; do \
+		local_server_running "$$proc" || continue; \
+		pid=$${proc#/proc/}; \
+		command=$$(tr '\0' '\n' 2>/dev/null < "$$proc/cmdline" | sed -n '2p'); \
+		case "$$command" in serve|'') ;; *) continue ;; esac; \
+		if ! kill -TERM "$$pid" 2>/dev/null; then \
+			local_server_running "$$proc" || continue; \
+			printf 'Cannot send SIGTERM to server PID %s\n' "$$pid" >&2; exit 1; \
+		fi; \
+		if local_server_running "$$proc"; then \
+			kill -CONT "$$pid" 2>/dev/null || true; \
+		fi; \
+		for attempt in $$(seq 1 30); do \
+			local_server_running "$$proc" || break; \
+			sleep 1; \
+		done; \
+		if local_server_running "$$proc"; then \
+			state=$$(sed -n 's/^State:[[:space:]]*//p' "$$proc/status" 2>/dev/null); \
+			printf 'Waiting for server PID %s timed out (state %s)\n' "$$pid" "$${state:-unknown}" >&2; exit 1; \
+		fi; \
+	done
+
+clean: stop
+	$(CARGO) clean
+	rm -f "$(BINARY)"
+
+migration-create: build
+	$(BINARY) migration-create "$$NAME" "$$DB"
+
+migration-upgrade: build
+	$(BINARY) migration-upgrade "$$DB"
+
+migration-rollback: build
+	$(BINARY) migration-rollback "$$DB"
+
+fmt:
+	$(CARGO) fmt --all
+
+lint: lint-rust
+
+lint-rust:
+	$(CARGO) fmt --all --check
+	$(CARGO) clippy --locked --all-targets -- -D warnings
 
 test-module:
-	uv run --locked -m pytest -q -p no:asyncio tests/unit
+	@printf '\nRust unit tests\n  Suites    data_pipe_unit, public_contracts\n'
+	$(CARGO) test --locked --lib
 
 test-integration:
 	bash tests/run-isolated.sh integration
 
-test-api-e2e:
-	uv run --locked -m scripts.run_api_e2e $(API_E2E_ARGS)
+test-binary:
+	@printf '\nPreparing the release executable for API and load tests\n'
+	@$(MAKE) --no-print-directory build
 
-test-load-rest:
-	@echo "REST load test run..."
-	uv run --extra load locust -f tests/load/locustfile.py
+test-api-e2e: test-binary
+	$(BINARY) test-api-e2e $(API_E2E_ARGS)
 
-test-load-mqtt:
-	@echo "MQTT load test run..."
-	uv run --extra load python -m tests.load.load_test_mqtt
+test-load-rest: test-binary
+	$(BINARY) test-load-rest $(LOAD_REST_ARGS)
 
-lint:
-	@echo "Ruff magic run..."
-	uv run ruff check --fix
-
-migrate:
-	@echo "Upgrade with alembic..."
-	uv run alembic upgrade head
-
-migrate-rollback:
-	@echo "Rollback one migration with alembic..."
-	uv run alembic downgrade head-1
-
-build-data-pipe:
-	@echo "Build data pipe..."
-	@mkdir -p bin
-	cd message_processor && CGO_ENABLED=0 go build -ldflags="-s -w" -o ../bin/data_pipe .
-
-start: clean
-	@$(MAKE) --no-print-directory build-data-pipe
-	@echo "Run server..."
-	uv run python -m app.frameworks.http.uvicorn_runner
-
-clean:
-	@echo "Clean lock files and stop the server and data pipe..."
-	@rm -f tmp/*.lock tmp/data_pipe.supervisor.pid
-	@ours=$$(ps -o pgid= -p $$PPID | tr -d ' '); \
-	for proc in /proc/[0-9]*; do \
-		pid=$${proc#/proc/}; \
-		cwd=$$(readlink /proc/$$pid/cwd 2>/dev/null || true); \
-		[ "$$cwd" = "$(CURDIR)" ] || continue; \
-		cmd=$$(tr '\0' ' ' < /proc/$$pid/cmdline 2>/dev/null || true); \
-		case "$$cmd" in \
-			*app.frameworks.http.uvicorn_runner*|*datapipe_process*|*app.frameworks.background.watchdog*|*bin/data_pipe*) ;; \
-			*) continue ;; \
-		esac; \
-		pgid=$$(ps -o pgid= -p $$pid | tr -d ' '); \
-		[ -n "$$pgid" ] && [ "$$pgid" != "$$ours" ] || continue; \
-		kill -KILL -$$pgid 2>/dev/null || kill -KILL $$pid 2>/dev/null || true; \
-	done
-	@kill -9 $$(lsof -t -i:5291) 2>/dev/null || true
+test-load-mqtt: test-binary
+	$(BINARY) test-load-mqtt

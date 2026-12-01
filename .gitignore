@@ -1,15 +1,10 @@
-__pycache__
 .env
-venv
-.venv
 .idea
-.pre-commit-config.yaml
-test.py
-test.ipynb
 repo_cache/*
 tmp
-.ropeproject
 connections.json
 .nvim
 prometheus_metrics
 bin/
+/target/
+/.pre-commit-config.yaml

@@ -1,0 +1,550 @@
+use std::{
+    env,
+    ffi::OsString,
+    panic::AssertUnwindSafe,
+    sync::Mutex,
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use futures_util::FutureExt;
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+use uuid::Uuid;
+
+mod cases;
+pub(crate) mod client;
+mod devices;
+mod mqtt;
+#[path = "../load/mqtt.rs"]
+mod mqtt_load;
+#[path = "../load/rest.rs"]
+mod rest_load;
+
+pub(crate) use mqtt_load::MqttLoad;
+pub(crate) use rest_load::RestLoad;
+
+use self::client::{Account, Api, Repo, UserKey};
+
+const LOAD_REPORT_INTERVAL: Duration = Duration::from_secs(5);
+
+pub(crate) struct Suite;
+
+struct Run {
+    api: Api,
+    instance: Value,
+    owner: String,
+    backend: String,
+    id: String,
+    sequence: AtomicU32,
+    cleanup: Mutex<Vec<Cleanup>>,
+}
+
+enum Cleanup {
+    Resource { path: String, token: String },
+    Account { uuid: String, hash: String },
+    Admin { uuid: String },
+}
+
+#[derive(Default)]
+struct Options {
+    launcher: bool,
+    isolated: bool,
+    filter: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Case {
+    Instance,
+    Account,
+    Roles,
+    Manifest,
+    Repositories,
+    PrivateRepository,
+    Units,
+    CompiledFirmware,
+    Permissions,
+    Groups,
+    Device,
+    DataPipe,
+    DataPipeCsv,
+    Links,
+    Federation,
+    Notifications,
+    Telegram,
+    Grafana,
+    FirmwareFleet,
+    Launcher,
+}
+
+enum Outcome {
+    Passed,
+    Skipped(&'static str),
+}
+
+impl Suite {
+    pub async fn execute(args: Vec<OsString>) -> Result<i32> {
+        let options = Options::parse(&args)?;
+        let cases = Case::ALL
+            .into_iter()
+            .filter(|case| {
+                options
+                    .filter
+                    .as_ref()
+                    .is_none_or(|filter| case.name().contains(filter))
+            })
+            .collect::<Vec<_>>();
+        ensure!(!cases.is_empty(), "No API E2E scenarios match the filter");
+        let api = Api::from_env()?;
+        let clear = Api::enabled("PU_TEST_API_E2E_CLEAR_DATA_AFTER_RUN");
+        println!("\nAPI E2E profile");
+        println!("  API                {}", api.target());
+        println!(
+            "  Case filter        {}",
+            options.filter.as_deref().unwrap_or("all")
+        );
+        println!("  Isolated instance  {}", options.isolated);
+        println!("  Check launcher     {}", options.launcher);
+        println!("  Cleanup            {clear}");
+        println!("collected {} items", cases.len());
+        println!("[setup] Reading instance capabilities");
+        let run = Run::new(api).await?;
+        let start = Instant::now();
+        let (mut passed, mut failed, mut skipped) = (0, 0, 0);
+        let mut results = Vec::with_capacity(cases.len());
+        let total = cases.len();
+        for (index, case) in cases.into_iter().enumerate() {
+            let name = case.name();
+            let started = Instant::now();
+            println!("[{}/{total}] RUNNING {name}", index + 1);
+            let checkpoint = run.cleanup.lock().expect("Test cleanup lock").len();
+            let outcome = AssertUnwindSafe(case.execute(&run, &options))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("API E2E scenario panicked")));
+            if let Err(error) = &outcome {
+                println!("{name} FAILED\n{error:?}");
+            }
+            let outcome = match run.clean_from(checkpoint, clear).await {
+                Ok(()) => outcome,
+                Err(error) => {
+                    println!("{name} cleanup failed\n{error:?}");
+                    Err(error)
+                }
+            };
+            let status = match outcome {
+                Ok(Outcome::Passed) => {
+                    passed += 1;
+                    println!("{name} PASSED");
+                    "PASSED"
+                }
+                Ok(Outcome::Skipped(reason)) => {
+                    skipped += 1;
+                    println!("{name} SKIPPED ({reason})");
+                    "SKIPPED"
+                }
+                Err(_) => {
+                    failed += 1;
+                    "FAILED"
+                }
+            };
+            results.push((name, status, started.elapsed()));
+            if failed != 0 {
+                break;
+            }
+        }
+        let not_run = total - results.len();
+        println!("\nAPI E2E results");
+        println!("{:<52} {:<9} {:>9}", "Scenario", "Result", "Time (s)");
+        for (name, status, elapsed) in results {
+            println!("{name:<52} {status:<9} {:>9.2}", elapsed.as_secs_f64());
+        }
+        println!(
+            "=== {passed} passed, {failed} failed, {skipped} skipped, {not_run} not run in {:.2}s ===",
+            start.elapsed().as_secs_f64()
+        );
+        Ok(i32::from(failed != 0))
+    }
+}
+
+impl Options {
+    fn parse(args: &[OsString]) -> Result<Self> {
+        let mut options = Self::default();
+        let mut arguments = args.iter();
+        while let Some(argument) = arguments.next().and_then(|arg| arg.to_str()) {
+            match argument {
+                "--check-launcher" => options.launcher = true,
+                "--isolated-instance" => options.isolated = true,
+                "--case" => {
+                    let name = arguments
+                        .next()
+                        .and_then(|arg| arg.to_str())
+                        .context("Specify the case filter")?;
+                    options.filter = Some(name.to_owned());
+                }
+                _ => bail!("Unknown API E2E option {argument}"),
+            }
+        }
+        Ok(options)
+    }
+}
+
+impl Run {
+    async fn new(api: Api) -> Result<Self> {
+        Self::with_tokens(
+            api,
+            env::var("PU_TEST_API_E2E_OWNER_TOKEN").context("Missing test Owner token")?,
+            env::var("PU_TEST_API_E2E_BACKEND_TOKEN").context("Missing test Backend token")?,
+        )
+        .await
+    }
+
+    async fn with_tokens(api: Api, owner: String, backend: String) -> Result<Self> {
+        let instance = api.get(Api::CURRENT, None).await?;
+        Ok(Self {
+            api,
+            instance,
+            owner,
+            backend,
+            id: Uuid::new_v4().simple().to_string()[..7].to_owned(),
+            sequence: AtomicU32::new(0),
+            cleanup: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn feature(&self, name: &str) -> bool {
+        self.instance["feature_flags"][name] == true
+    }
+
+    fn name(&self, label: char) -> String {
+        let counter = self.sequence.fetch_add(1, Ordering::Relaxed);
+        format!("api_e2e_{}_{label}{counter:03x}", self.id)
+    }
+
+    async fn account(&self, label: char) -> Result<Account> {
+        let key = UserKey::generate()?;
+        let user = self.api.register(&key).await?;
+        let uuid = Api::field(&user, "uuid")?.to_owned();
+        self.track(Cleanup::Account {
+            uuid: uuid.clone(),
+            hash: key.hash.clone(),
+        });
+        ensure!(
+            user["login"].is_null()
+                && user["hash_public_key"] == key.hash
+                && user["role"] == "User"
+                && user["status"] == "Active",
+            "Registration returned unexpected identity fields"
+        );
+        let signed = self
+            .api
+            .authenticate(&key, &self.api.challenge(&key).await?)?;
+        let reply = Api::json(signed, StatusCode::OK).await?;
+        let token = Api::field(&reply, "token")?.to_owned();
+        let login = self.name(label);
+        let request = self
+            .api
+            .request(Method::PATCH, &format!("/users/{uuid}"), Some(&token))
+            .json(&json!({"login": login}));
+        let changed = Api::json(request, StatusCode::OK).await?;
+        ensure!(changed["login"] == login, "The account login was not saved");
+        Ok(Account {
+            uuid,
+            token,
+            login,
+            key,
+        })
+    }
+
+    async fn admin(&self) -> Result<Account> {
+        let account = self.account('a').await?;
+        let path = format!("/users/grant_admin/{}", account.uuid);
+        let promoted = Api::json(
+            self.api.request(Method::PATCH, &path, Some(&self.owner)),
+            StatusCode::OK,
+        )
+        .await?;
+        self.track(Cleanup::Admin {
+            uuid: account.uuid.clone(),
+        });
+        ensure!(promoted["role"] == "Admin", "Owner could not grant Admin");
+        Ok(account)
+    }
+
+    async fn create(&self, path: &str, token: &str, body: &Value) -> Result<Value> {
+        let result = Api::json(
+            self.api.request(Method::POST, path, Some(token)).json(body),
+            StatusCode::CREATED,
+        )
+        .await?;
+        self.track(Cleanup::Resource {
+            path: format!("{path}/{}", Api::field(&result, "uuid")?),
+            token: token.to_owned(),
+        });
+        Ok(result)
+    }
+
+    async fn repo(
+        &self,
+        token: &str,
+        url: &str,
+        platform: &str,
+        credentials: Option<&Value>,
+    ) -> Result<Repo> {
+        let parsed = reqwest::Url::parse(url).context("Read test firmware repository URL")?;
+        let host = parsed
+            .host_str()
+            .context("Missing test firmware repository host")?;
+        let tld = host.trim_end_matches('.').rsplit('.').next();
+        ensure!(
+            !matches!(tld, Some("invalid" | "test" | "example")),
+            "Use a real firmware repository for API E2E tests"
+        );
+        let entries = Api::json(
+            self.api
+                .request(Method::GET, "/repo", Some(token))
+                .query(&[("search_string", url)]),
+            StatusCode::OK,
+        )
+        .await?;
+        let existing = entries["repos"]
+            .as_array()
+            .context("Missing repository page")?
+            .iter()
+            .find(|row| row["repository_url"] == url);
+        let created = existing.is_none();
+        let row = match existing {
+            Some(row) => row.clone(),
+            None => {
+                self.create(
+                    "/repo",
+                    token,
+                    &json!({
+                        "repository_url": url, "is_public_repository": credentials.is_none(),
+                        "platform": platform, "credentials": credentials,
+                    }),
+                )
+                .await?
+            }
+        };
+        let uuid = Api::field(&row, "uuid")?.to_owned();
+        let path = format!("/repo/{uuid}");
+        let synced = Api::wait(
+            Duration::from_secs(180),
+            "Repository synchronization did not finish",
+            || self.api.get(&path, Some(token)),
+            |row| matches!(row["sync_status"].as_str(), Some("Updated" | "Error")),
+        )
+        .await?;
+        ensure!(
+            synced["sync_status"] == "Updated",
+            "Synchronization failed for the configured {platform} test repository"
+        );
+        let branch = synced["branches"][0]
+            .as_str()
+            .context("Missing repository branch")?
+            .to_owned();
+        let commits = Api::json(
+            self.api
+                .request(
+                    Method::GET,
+                    &format!("/repo/branch_commits/{uuid}"),
+                    Some(token),
+                )
+                .query(&[("repo_branch", branch.as_str()), ("limit", "1")]),
+            StatusCode::OK,
+        )
+        .await?;
+        let commit = Api::field(&commits["commits"][0], "commit")?.to_owned();
+        ensure!(
+            commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "Invalid commit hash"
+        );
+        Ok(Repo {
+            uuid,
+            branch,
+            commit,
+            created,
+        })
+    }
+
+    async fn universal(&self, token: &str) -> Result<Repo> {
+        let url = Self::repository_url(
+            "PU_TEST_API_E2E_UNIVERSAL_REPO_URL",
+            "https://git.pepemoss.com/pepe/pepeunit/units/universal_test_unit.git",
+        );
+        self.repo(token, &url, "Gitlab", None).await
+    }
+
+    fn repository_url(setting: &str, default: &str) -> String {
+        env::var(setting)
+            .ok()
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| default.into())
+    }
+
+    fn unit_body(repo: &Repo, name: &str, visibility: &str) -> Value {
+        json!({
+            "name": name, "repo_uuid": repo.uuid, "target_branch": repo.branch,
+            "target_commit": repo.commit, "visibility_level": visibility,
+            "is_auto_update_unit": false, "is_only_tag_update": false,
+        })
+    }
+
+    async fn unit(&self, user: &Account, repo: &Repo, visibility: &str) -> Result<Value> {
+        self.create(
+            "/units",
+            &user.token,
+            &Self::unit_body(repo, &self.name('u'), visibility),
+        )
+        .await
+    }
+
+    fn track(&self, resource: Cleanup) {
+        self.cleanup
+            .lock()
+            .expect("Test cleanup lock")
+            .push(resource);
+    }
+
+    async fn clean_from(&self, checkpoint: usize, clear: bool) -> Result<()> {
+        let requests = self
+            .cleanup
+            .lock()
+            .expect("Test cleanup lock")
+            .split_off(checkpoint);
+        let mut failures = Vec::new();
+        for record in requests.into_iter().rev() {
+            let (request, status) = match record {
+                Cleanup::Resource { path, token } if clear => (
+                    self.api.request(Method::DELETE, &path, Some(&token)),
+                    StatusCode::NO_CONTENT,
+                ),
+                Cleanup::Account { uuid, hash } if clear => (
+                    self.api
+                        .request(
+                            Method::DELETE,
+                            &format!("/users/api_e2e/{uuid}"),
+                            Some(&self.backend),
+                        )
+                        .query(&[("hash_public_key", hash)]),
+                    StatusCode::NO_CONTENT,
+                ),
+                Cleanup::Admin { uuid } => (
+                    self.api.request(
+                        Method::PATCH,
+                        &format!("/users/revoke_admin/{uuid}"),
+                        Some(&self.owner),
+                    ),
+                    StatusCode::OK,
+                ),
+                _ => continue,
+            };
+            if let Err(error) = Api::expect(request, status).await {
+                failures.push(format!("{error:#}"));
+            }
+        }
+        ensure!(
+            failures.is_empty(),
+            "API E2E cleanup failed: {}",
+            failures.join(", ")
+        );
+        Ok(())
+    }
+}
+
+impl Case {
+    const ALL: [Self; 20] = [
+        Self::Instance,
+        Self::Account,
+        Self::Roles,
+        Self::Manifest,
+        Self::Repositories,
+        Self::PrivateRepository,
+        Self::Units,
+        Self::CompiledFirmware,
+        Self::Permissions,
+        Self::Groups,
+        Self::Device,
+        Self::DataPipe,
+        Self::DataPipeCsv,
+        Self::Links,
+        Self::Federation,
+        Self::Notifications,
+        Self::Telegram,
+        Self::Grafana,
+        Self::FirmwareFleet,
+        Self::Launcher,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Instance => "instance_portrait_openapi_and_error_catalog",
+            Self::Account => "accounts_keys_challenges_and_pagination",
+            Self::Roles => "owner_controls_admin_role",
+            Self::Manifest => "manifest_validation_and_readme",
+            Self::Repositories => "real_git_repositories_commits_and_pagination",
+            Self::PrivateRepository => "private_repository_credentials",
+            Self::Units => "unit_lifecycle_and_firmware_archives",
+            Self::CompiledFirmware => "compiled_firmware_release_and_mqtt_command",
+            Self::Permissions => "unit_and_io_permissions",
+            Self::Groups => "unit_group_membership_and_icon",
+            Self::Device => "mqtt_device_workflow",
+            Self::DataPipe => "mqtt_to_data_pipe_storage",
+            Self::DataPipeCsv => "data_pipe_csv_and_config_validation",
+            Self::Links => "typed_links_and_mqtt_routing",
+            Self::Federation => "federation_pages_and_peer_scan",
+            Self::Notifications => "repository_notifications_stream_and_read_status",
+            Self::Telegram => "telegram_webhook_authentication",
+            Self::Grafana => "grafana_ticket_lifecycle",
+            Self::FirmwareFleet => "bulk_firmware",
+            Self::Launcher => "owner_launches_rust_suite",
+        }
+    }
+
+    async fn execute(self, run: &Run, options: &Options) -> Result<Outcome> {
+        match self {
+            Self::Instance => run.check_instance().await?,
+            Self::Account => run.check_accounts().await?,
+            Self::Roles => run.check_roles().await?,
+            Self::Manifest => run.check_manifest().await?,
+            Self::Repositories => run.check_repositories().await?,
+            Self::PrivateRepository => return run.check_private_repository().await,
+            Self::Units => run.check_units().await?,
+            Self::CompiledFirmware => return run.check_compiled_firmware().await,
+            Self::Permissions => run.check_permissions().await?,
+            Self::Groups => run.check_groups().await?,
+            Self::Device => run.check_device().await?,
+            Self::DataPipe | Self::DataPipeCsv if !run.feature("pu_ff_datapipe_enable") => {
+                return Ok(Outcome::Skipped("DataPipe is disabled"));
+            }
+            Self::DataPipe => run.check_data_pipe().await?,
+            Self::DataPipeCsv => run.check_csv().await?,
+            Self::Links => run.check_links().await?,
+            Self::Federation => run.check_federation().await?,
+            Self::Notifications if !run.feature("pu_ff_notification_enable") => {
+                return Ok(Outcome::Skipped("notifications are disabled"));
+            }
+            Self::Notifications => run.check_notifications().await?,
+            Self::Telegram if !run.feature("pu_ff_telegram_bot_enable") => {
+                return Ok(Outcome::Skipped("Telegram is disabled"));
+            }
+            Self::Telegram => run.check_telegram().await?,
+            Self::Grafana if !run.feature("pu_ff_grafana_integration_enable") => {
+                return Ok(Outcome::Skipped("Grafana is disabled"));
+            }
+            Self::Grafana => run.check_grafana().await?,
+            Self::FirmwareFleet if !options.isolated => {
+                return Ok(Outcome::Skipped("requires a disposable instance"));
+            }
+            Self::FirmwareFleet => run.check_fleet().await?,
+            Self::Launcher if !options.launcher => {
+                return Ok(Outcome::Skipped("use --check-launcher from the CLI"));
+            }
+            Self::Launcher => run.check_launcher().await?,
+        }
+        Ok(Outcome::Passed)
+    }
+}

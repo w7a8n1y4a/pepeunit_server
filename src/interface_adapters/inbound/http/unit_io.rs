@@ -1,0 +1,199 @@
+use std::sync::{Arc, atomic::Ordering};
+
+use axum::{
+    Json, Router,
+    extract::{Path, RawQuery, State},
+    http::HeaderMap,
+    routing::get,
+};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use uuid::Uuid;
+
+use super::validation::legacy_timestamp;
+use super::{
+    ApiError, PublishedView, Query, ValidationIssue, ValidationResponse, get_only, session,
+};
+use crate::entities::devices::topics::{Direction, UnitIo, Visibility};
+use crate::use_cases::devices::unit_io::{ListUnitIos, UnitIoFilter, UnitIoStore};
+use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
+use crate::use_cases::pagination::{PageRequest, SortOrder};
+use crate::use_cases::telemetry::resources::{ReadUnitIoTraffic, TrafficHistory, UnitIoTraffic};
+
+pub struct UnitIoApi<R, T, H> {
+    pub identity: ResolveAgent<T, R>,
+    pub traffic: ReadUnitIoTraffic<R, H>,
+    pub list: ListUnitIos<R>,
+    pub instance: Arc<PublishedView>,
+}
+
+#[derive(Serialize)]
+struct UnitIoListResponse {
+    count: i64,
+    unit_ios: Vec<UnitIoResponse>,
+}
+
+#[derive(Serialize)]
+pub(super) struct UnitIoResponse {
+    uuid: Uuid,
+    #[serde(rename = "type")]
+    direction: Direction,
+    visibility_level: Visibility,
+    is_rewritable_input: bool,
+    max_connections: i32,
+    topic_name: String,
+    last_update_datetime: String,
+    is_data_pipe_active: bool,
+    data_pipe_yml: Option<String>,
+    data_pipe_status: Option<String>,
+    data_pipe_error: Option<String>,
+    create_datetime: String,
+    state: Option<String>,
+    last_message_error: Option<String>,
+    unit_uuid: Uuid,
+    creator_uuid: Uuid,
+}
+
+impl From<UnitIo> for UnitIoResponse {
+    fn from(unit_io: UnitIo) -> Self {
+        Self {
+            uuid: unit_io.uuid,
+            direction: unit_io.direction,
+            visibility_level: unit_io.visibility_level,
+            is_rewritable_input: unit_io.is_rewritable_input,
+            max_connections: unit_io.max_connections,
+            topic_name: unit_io.topic_name,
+            last_update_datetime: legacy_timestamp(unit_io.last_update_datetime),
+            is_data_pipe_active: unit_io.is_data_pipe_active,
+            data_pipe_yml: unit_io.data_pipe_yml,
+            data_pipe_status: unit_io.data_pipe_status,
+            data_pipe_error: unit_io.data_pipe_error,
+            create_datetime: legacy_timestamp(unit_io.create_datetime),
+            state: unit_io.state,
+            last_message_error: unit_io.last_message_error,
+            unit_uuid: unit_io.unit_uuid,
+            creator_uuid: unit_io.creator_uuid,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct TrafficResponse {
+    start_window_datetime: DateTime<Utc>,
+    end_window_datetime: DateTime<Utc>,
+    requests_per_second: f64,
+    bytes_per_second: f64,
+    total_datapipe_bytes_increment: u64,
+}
+
+impl From<UnitIoTraffic> for TrafficResponse {
+    fn from(window: UnitIoTraffic) -> Self {
+        Self {
+            start_window_datetime: window.start,
+            end_window_datetime: window.end,
+            requests_per_second: window.requests_per_second,
+            bytes_per_second: window.bytes_per_second,
+            total_datapipe_bytes_increment: window.data_pipe_bytes,
+        }
+    }
+}
+
+impl<R, T, H> UnitIoApi<R, T, H>
+where
+    R: UnitIoStore + AgentAccounts + 'static,
+    T: AgentTokens + 'static,
+    H: TrafficHistory + 'static,
+{
+    pub fn router(self, prefix: &str) -> Router {
+        let base = format!("{prefix}/unit_ios/{{uuid}}");
+        Router::new()
+            .route(
+                &format!("{prefix}/unit_ios"),
+                get(Self::list).head(get_only),
+            )
+            .route(&base, get(Self::read).head(get_only))
+            .route(
+                &format!("{base}/resources"),
+                get(Self::resources).head(get_only),
+            )
+            .method_not_allowed_fallback(get_only)
+            .with_state(Arc::new(self))
+    }
+
+    async fn list(
+        State(api): State<Arc<Self>>,
+        headers: HeaderMap,
+        RawQuery(query): RawQuery,
+    ) -> Result<Json<UnitIoListResponse>, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let (filters, page) = UnitIoQuery::parse(query.as_deref())?;
+        let maximum = api.instance.page_limit.load(Ordering::Relaxed);
+        let listing = api
+            .list
+            .execute(&identity.agent, filters, page, maximum)
+            .await?;
+        Ok(Json(UnitIoListResponse {
+            count: listing.total_count,
+            unit_ios: listing
+                .items
+                .into_iter()
+                .map(UnitIoResponse::from)
+                .collect(),
+        }))
+    }
+
+    async fn read(
+        State(api): State<Arc<Self>>,
+        headers: HeaderMap,
+        Path(uuid): Path<String>,
+    ) -> Result<Json<UnitIoResponse>, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        Ok(Json(
+            api.traffic
+                .unit_io
+                .execute(&identity.agent, uuid)
+                .await?
+                .into(),
+        ))
+    }
+
+    async fn resources(
+        State(api): State<Arc<Self>>,
+        headers: HeaderMap,
+        Path(uuid): Path<String>,
+    ) -> Result<Json<Vec<TrafficResponse>>, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        let windows = api.traffic.execute(&identity.agent, uuid).await?;
+        Ok(Json(
+            windows.into_iter().map(TrafficResponse::from).collect(),
+        ))
+    }
+}
+
+struct UnitIoQuery;
+
+impl UnitIoQuery {
+    fn parse(query: Option<&str>) -> Result<(UnitIoFilter, PageRequest), ApiError> {
+        let query = Query::new(query);
+        let mut detail = Vec::new();
+        let page = query.page(&mut detail);
+        let filter = UnitIoFilter {
+            uuids: query.uuids("uuids", &mut detail),
+            unit_uuid: query.uuid("unit_uuid", &mut detail),
+            output_uuid: query.uuid("output_uuid", &mut detail),
+            search: query.one("search_string").unwrap_or_default().to_owned(),
+            directions: query.values_or("type", Direction::ALL.map(Direction::as_wire)),
+            visibility: query
+                .values_or("visibility_level", Visibility::ALL.map(Visibility::as_wire)),
+            order: query
+                .order("order_by_create_date", &mut detail)
+                .unwrap_or(SortOrder::Descending),
+        };
+        if !detail.is_empty() {
+            return Err(ApiError::Request(ValidationResponse { detail }));
+        }
+        Ok((filter, page))
+    }
+}

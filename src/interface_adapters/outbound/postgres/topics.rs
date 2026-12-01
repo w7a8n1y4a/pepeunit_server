@@ -1,0 +1,306 @@
+use anyhow::{Context, Result};
+use chrono::NaiveDateTime;
+use num_traits::ToPrimitive;
+use sqlx::{Executor, FromRow, Postgres, QueryBuilder, Row};
+use uuid::Uuid;
+
+use super::PostgresStore;
+use super::device_visibility::{DeviceTable, input_allows_link, linked_to_owned_output};
+use crate::entities::devices::topics::{Direction, UnitIo, Visibility};
+use crate::entities::identity::Agent;
+use crate::use_cases::devices::access::{MqttTopics, TopicOwner};
+use crate::use_cases::devices::messages::{InputStateStore, MqttPayloadLimit};
+use crate::use_cases::devices::unit_io::{
+    UnitIoFilter, UnitIoSettings, UnitIoSettingsStore, UnitIoStore,
+};
+use crate::use_cases::pagination::{Page, Paged, SortOrder};
+use crate::use_cases::telemetry::pipe_documents::PipeSettingsStore;
+
+#[derive(sqlx::FromRow)]
+pub(super) struct UnitIoDetailsRow {
+    uuid: Uuid,
+    direction: String,
+    visibility_level: String,
+    is_rewritable_input: bool,
+    max_connections: i32,
+    topic_name: String,
+    last_update_datetime: NaiveDateTime,
+    is_data_pipe_active: bool,
+    data_pipe_yml: Option<String>,
+    data_pipe_status: Option<String>,
+    data_pipe_error: Option<String>,
+    create_datetime: NaiveDateTime,
+    state: Option<String>,
+    last_message_error: Option<String>,
+    unit_uuid: Uuid,
+    creator_uuid: Uuid,
+}
+
+impl UnitIoDetailsRow {
+    pub const DETAIL_SELECT: &str = "SELECT io.uuid, io.type AS direction, io.visibility_level,
+        io.is_rewritable_input, io.max_connections, io.topic_name, io.last_update_datetime,
+        io.is_data_pipe_active, io.data_pipe_yml, io.data_pipe_status, io.data_pipe_error,
+        io.create_datetime, io.state, io.last_message_error, io.unit_uuid, io.creator_uuid
+        FROM units_io AS io";
+
+    async fn for_uuid<'e>(
+        executor: impl Executor<'e, Database = Postgres>,
+        uuid: Uuid,
+    ) -> Result<Option<UnitIo>> {
+        let mut query = QueryBuilder::new(Self::DETAIL_SELECT);
+        query.push(" WHERE io.uuid = ").push_bind(uuid);
+        let row = query
+            .build_query_as::<Self>()
+            .fetch_optional(executor)
+            .await
+            .context("Read UnitIO")?;
+        row.map(UnitIo::try_from).transpose()
+    }
+
+    fn apply_filter(
+        query: &mut QueryBuilder<Postgres>,
+        filter: &UnitIoFilter,
+        viewer: &Agent,
+        search: &[String],
+        reserved_inputs: &[String],
+    ) {
+        query
+            .push(" WHERE io.visibility_level = ANY(")
+            .push_bind(&filter.visibility)
+            .push(") AND io.type = ANY(")
+            .push_bind(&filter.directions)
+            .push(")");
+        if !search.is_empty() {
+            query
+                .push(" AND io.topic_name ILIKE ALL(")
+                .push_bind(search)
+                .push(")");
+        }
+        if !filter.uuids.is_empty() {
+            query
+                .push(" AND io.uuid = ANY(")
+                .push_bind(&filter.uuids)
+                .push(")");
+        }
+        if let Some(unit) = filter.unit_uuid {
+            query.push(" AND io.unit_uuid = ").push_bind(unit);
+        }
+        let Some(output) = filter.output_uuid else {
+            query.push(" AND ");
+            DeviceTable::Io.visible(query, viewer);
+            return;
+        };
+        query
+            .push(
+                " AND EXISTS (SELECT 1 FROM links
+             JOIN units_io AS linked_output ON linked_output.uuid = links.output_uuid
+             WHERE links.input_uuid = io.uuid AND links.output_uuid = ",
+            )
+            .push_bind(output)
+            .push(" AND ");
+        DeviceTable::LinkedOutput.visible(query, viewer);
+        if let Agent::Unit(owner) = viewer {
+            query.push(" AND ");
+            input_allows_link(query, reserved_inputs);
+            query.push(" AND (");
+            DeviceTable::Io.visible(query, viewer);
+            query.push(" OR ");
+            linked_to_owned_output(query, *owner);
+            query.push(")");
+        } else {
+            query.push(" AND ");
+            DeviceTable::Io.visible(query, viewer);
+        }
+        query.push(")");
+    }
+}
+
+impl TryFrom<UnitIoDetailsRow> for UnitIo {
+    type Error = anyhow::Error;
+
+    fn try_from(row: UnitIoDetailsRow) -> Result<Self> {
+        let visibility_level =
+            Visibility::from_wire(&row.visibility_level).context("Invalid UnitIO visibility")?;
+        Ok(Self {
+            uuid: row.uuid,
+            direction: Direction::from_wire(&row.direction).context("Invalid UnitIO direction")?,
+            visibility_level,
+            is_rewritable_input: row.is_rewritable_input,
+            max_connections: row.max_connections,
+            topic_name: row.topic_name,
+            last_update_datetime: row.last_update_datetime,
+            is_data_pipe_active: row.is_data_pipe_active,
+            data_pipe_yml: row.data_pipe_yml,
+            data_pipe_status: row.data_pipe_status,
+            data_pipe_error: row.data_pipe_error,
+            create_datetime: row.create_datetime,
+            state: row.state,
+            last_message_error: row.last_message_error,
+            unit_uuid: row.unit_uuid,
+            creator_uuid: row.creator_uuid,
+        })
+    }
+}
+
+impl MqttTopics for PostgresStore {
+    async fn owner(&self, uuid: Uuid) -> Result<Option<TopicOwner>> {
+        let row: Option<(Uuid, String)> =
+            sqlx::query_as("SELECT unit_uuid, type::text FROM units_io WHERE uuid = $1")
+                .bind(uuid)
+                .fetch_optional(&self.pool)
+                .await
+                .context("Read UnitIO for MQTT authorization")?;
+        row.map(|(unit_uuid, direction)| {
+            Ok(TopicOwner {
+                unit_uuid,
+                direction: Direction::from_wire(&direction).context("Invalid UnitIO direction")?,
+            })
+        })
+        .transpose()
+    }
+}
+
+impl UnitIoStore for PostgresStore {
+    async fn unit_io(&self, uuid: Uuid) -> Result<Option<UnitIo>> {
+        UnitIoDetailsRow::for_uuid(&self.pool, uuid).await
+    }
+
+    async fn list_unit_ios(
+        &self,
+        filter: &UnitIoFilter,
+        viewer: &Agent,
+        reserved_inputs: &[String],
+        page: Page,
+    ) -> Result<Paged<UnitIo>> {
+        let search = filter
+            .search
+            .split_whitespace()
+            .map(|term| format!("%{term}%"))
+            .collect::<Vec<_>>();
+        let direction = match filter.order {
+            SortOrder::Ascending => " ASC",
+            SortOrder::Descending => " DESC",
+        };
+        let mut query = QueryBuilder::new(
+            "WITH matching AS NOT MATERIALIZED (SELECT io.uuid, io.create_datetime FROM units_io AS io",
+        );
+        UnitIoDetailsRow::apply_filter(&mut query, filter, viewer, &search, reserved_inputs);
+        query.push(") SELECT totals.total_count, page.*
+            FROM (SELECT count(*) AS total_count FROM matching) AS totals LEFT JOIN (")
+            .push(UnitIoDetailsRow::DETAIL_SELECT)
+            .push(" JOIN (SELECT uuid FROM matching ORDER BY create_datetime")
+            .push(direction)
+            .push(" OFFSET ")
+            .push_bind(page.offset)
+            .push(" LIMIT ")
+            .push_bind(page.limit)
+            .push(") AS selected ON io.uuid = selected.uuid) AS page ON TRUE ORDER BY page.create_datetime")
+            .push(direction);
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .context("List matching UnitIOs")?;
+        let total_count = rows
+            .first()
+            .context("Missing UnitIO count")?
+            .try_get("total_count")?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.try_get::<Option<Uuid>, _>("uuid")?.is_some() {
+                items.push(UnitIo::try_from(UnitIoDetailsRow::from_row(&row)?)?);
+            }
+        }
+        Ok(Paged { total_count, items })
+    }
+}
+
+impl PipeSettingsStore for PostgresStore {
+    async fn store_pipe_config(&self, uuid: Uuid, text: &str) -> Result<bool> {
+        let result = sqlx::query("UPDATE units_io SET data_pipe_yml = $2 WHERE uuid = $1")
+            .bind(uuid)
+            .bind(text)
+            .execute(&self.pool)
+            .await
+            .context("Store DataPipe configuration")?;
+        Ok(result.rows_affected() != 0)
+    }
+}
+
+impl UnitIoSettingsStore for PostgresStore {
+    async fn update_unit_io_settings(
+        &self,
+        uuid: Uuid,
+        settings: &UnitIoSettings,
+        updated_at: NaiveDateTime,
+    ) -> Result<Option<UnitIo>> {
+        let maximum = settings
+            .max_connections
+            .as_ref()
+            .map(|limit| {
+                limit
+                    .to_i32()
+                    .context("UnitIO max_connections exceeds PostgreSQL integer range")
+            })
+            .transpose()?;
+        let mut transaction = self.pool.begin().await?;
+        let changed = sqlx::query(
+            "UPDATE units_io SET visibility_level = COALESCE($2, visibility_level),
+             is_rewritable_input = COALESCE($3, is_rewritable_input),
+             is_data_pipe_active = COALESCE($4, is_data_pipe_active),
+             max_connections = COALESCE($5, max_connections), last_update_datetime = $6
+             WHERE uuid = $1",
+        )
+        .bind(uuid)
+        .bind(settings.visibility_level.map(Visibility::as_wire))
+        .bind(settings.is_rewritable_input)
+        .bind(settings.is_data_pipe_active)
+        .bind(maximum)
+        .bind(updated_at)
+        .execute(&mut *transaction)
+        .await
+        .context("Update UnitIO settings")?;
+        if changed.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let row = UnitIoDetailsRow::for_uuid(&mut *transaction, uuid).await?;
+        transaction.commit().await?;
+        Ok(row)
+    }
+}
+
+impl MqttPayloadLimit for PostgresStore {
+    async fn mqtt_payload_kib(&self) -> Result<i32> {
+        sqlx::query_scalar("SELECT pu_mqtt_max_payload_size FROM instance_settings WHERE uuid = $1")
+            .bind(Self::SETTINGS_UUID)
+            .fetch_one(&self.pool)
+            .await
+            .context("Read MQTT payload size limit")
+    }
+}
+
+impl InputStateStore for PostgresStore {
+    async fn store_input_state(
+        &self,
+        uuid: Uuid,
+        state: &str,
+        updated: NaiveDateTime,
+    ) -> Result<Option<UnitIo>> {
+        let mut transaction = self.pool.begin().await?;
+        let changed = sqlx::query(
+            "UPDATE units_io SET state = $2, last_update_datetime = $3 WHERE uuid = $1",
+        )
+        .bind(uuid)
+        .bind(state)
+        .bind(updated)
+        .execute(&mut *transaction)
+        .await
+        .context("Store input state")?;
+        if changed.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let row = UnitIoDetailsRow::for_uuid(&mut *transaction, uuid).await?;
+        transaction.commit().await?;
+        Ok(row)
+    }
+}

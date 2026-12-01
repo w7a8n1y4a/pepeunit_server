@@ -1,0 +1,160 @@
+use std::{future::Future, time::Duration};
+
+use anyhow::Result;
+use chrono::Utc;
+use uuid::Uuid;
+
+use crate::entities::{
+    federation::{Peer, PeerAddress, PeerAddressError, PeerTrust},
+    identity::{Agent, UserRole},
+    operations::OperationKind,
+    shared::error_code::ErrorCode,
+};
+use crate::use_cases::{
+    errors::{ApplicationError, Fault},
+    identity::authorization::Authorization,
+};
+
+use super::collection::{FederationRuntime, FederationSettings};
+
+pub trait PeerManagement: Send + Sync {
+    fn find_peer(&self, uuid: Uuid) -> impl Future<Output = Result<Option<Peer>>> + Send;
+    fn insert_peer(&self, peer: &Peer) -> impl Future<Output = Result<bool>> + Send;
+    fn update_peer_trust(
+        &self,
+        uuid: Uuid,
+        trust: PeerTrust,
+    ) -> impl Future<Output = Result<Option<Peer>>> + Send;
+    fn remove_peer(&self, uuid: Uuid) -> impl Future<Output = Result<bool>> + Send;
+}
+
+#[derive(Clone, Copy)]
+pub enum PeerScan {
+    One(Uuid),
+    All,
+}
+
+impl PeerScan {
+    pub fn operation(self) -> OperationKind {
+        match self {
+            Self::One(_) => OperationKind::ScanPeer,
+            Self::All => OperationKind::ScanAllPeers,
+        }
+    }
+}
+
+pub trait FederationScheduler: Send + Sync {
+    fn schedule_scan(
+        &self,
+        creator: Uuid,
+        scan: PeerScan,
+        cooldown: Option<Duration>,
+    ) -> impl Future<Output = Result<Uuid, ApplicationError>> + Send;
+}
+
+pub struct RegisterPeer<R>(pub R);
+pub struct ReadPeer<R>(pub R);
+pub struct ChangePeerTrust<R>(pub R);
+pub struct RemovePeer<R>(pub R);
+pub struct SchedulePeerScan<R, S> {
+    pub store: R,
+    pub scheduler: S,
+}
+
+impl<R: PeerManagement> RegisterPeer<R> {
+    pub async fn execute(&self, agent: &Agent, url: &str) -> Result<Peer, ApplicationError> {
+        Authorization(agent).user(UserRole::Admin)?;
+        let url = normalize_peer_address(url)?;
+        let peer = Peer::new(url, PeerTrust::Trust, Utc::now());
+        if !self.0.insert_peer(&peer).await? {
+            return Err(Fault::peer_invalid(
+                ErrorCode::PeerUrlExists,
+                format!("Url \"{}\" is exist", peer.url),
+            )
+            .into());
+        }
+        Ok(peer)
+    }
+}
+
+impl<R: PeerManagement> ReadPeer<R> {
+    pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<Peer, ApplicationError> {
+        Authorization(agent).user(UserRole::User)?;
+        Ok(require_peer(self.0.find_peer(uuid).await?)?)
+    }
+}
+
+impl<R: PeerManagement> ChangePeerTrust<R> {
+    pub async fn execute(
+        &self,
+        agent: &Agent,
+        uuid: Uuid,
+        trust: PeerTrust,
+    ) -> Result<Peer, ApplicationError> {
+        Authorization(agent).user(UserRole::Admin)?;
+        if trust == PeerTrust::Pending {
+            require_peer(self.0.find_peer(uuid).await?)?;
+            return Err(Fault::peer_invalid(
+                ErrorCode::PeerTrustStatusInvalid,
+                format!(
+                    "Trust status can only be {} or {}",
+                    PeerTrust::Trust.as_wire(),
+                    PeerTrust::Blocking.as_wire()
+                ),
+            )
+            .into());
+        }
+        Ok(require_peer(self.0.update_peer_trust(uuid, trust).await?)?)
+    }
+}
+
+impl<R: PeerManagement> RemovePeer<R> {
+    pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<(), ApplicationError> {
+        Authorization(agent).user(UserRole::Admin)?;
+        self.0
+            .remove_peer(uuid)
+            .await?
+            .then_some(())
+            .ok_or_else(missing_peer)?;
+        Ok(())
+    }
+}
+
+impl<R: PeerManagement + FederationRuntime, S: FederationScheduler> SchedulePeerScan<R, S> {
+    const SCAN_ALL_COOLDOWN: Duration = Duration::from_secs(600);
+
+    pub async fn execute(&self, agent: &Agent, scan: PeerScan) -> Result<Uuid, ApplicationError> {
+        let creator = Authorization(agent).user(UserRole::Admin)?.uuid;
+        FederationSettings::enabled(self.store.federation_settings().await?)?;
+        let cooldown = match scan {
+            PeerScan::One(uuid) => {
+                require_peer(self.store.find_peer(uuid).await?)?;
+                None
+            }
+            PeerScan::All => Some(Self::SCAN_ALL_COOLDOWN),
+        };
+        self.scheduler.schedule_scan(creator, scan, cooldown).await
+    }
+}
+
+pub(super) fn require_peer(peer: Option<Peer>) -> Result<Peer, Fault> {
+    peer.ok_or_else(missing_peer)
+}
+
+fn missing_peer() -> Fault {
+    Fault::invalid(ErrorCode::PeerNotFound, "Peer does not exist")
+}
+
+pub fn normalize_peer_address(url: &str) -> Result<String, ApplicationError> {
+    PeerAddress::normalize(url).map_err(|error| {
+        let code = match error {
+            PeerAddressError::Scheme => ErrorCode::PeerUrlScheme,
+            PeerAddressError::Host => ErrorCode::PeerUrlHost,
+            PeerAddressError::Query => ErrorCode::PeerUrlQuery,
+            PeerAddressError::Credentials => ErrorCode::PeerUrlCredentials,
+            PeerAddressError::Endpoint => ErrorCode::PeerUrlEndpoint,
+            PeerAddressError::Syntax(error) => return anyhow::Error::new(error).into(),
+        };
+        Fault::peer_invalid(code, error.to_string()).into()
+    })
+}

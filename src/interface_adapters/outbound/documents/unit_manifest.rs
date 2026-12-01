@@ -1,0 +1,220 @@
+mod presentation;
+mod structure;
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use serde_path_to_error::Segment;
+
+use crate::entities::devices::manifest::{
+    Manifest, ManifestContract, ManifestDocs, ManifestKey as Key, ManifestPath, ManifestRuleError,
+    ManifestVersion, UnitDefinition,
+};
+use crate::entities::shared::error_code::ErrorCode;
+use crate::use_cases::devices::manifest::{
+    InvalidManifest, ManifestDocumentation, ManifestDocuments, ManifestIssue, ManifestUpload,
+};
+use crate::use_cases::errors::ApplicationError;
+use crate::use_cases::repositories::mutation::CommittedManifestReader;
+
+use self::presentation::DocumentationFields;
+use self::structure::StructureErrors;
+use super::yaml::YamlDocument;
+
+pub struct UnitManifestRepository {
+    yaml: YamlDocument,
+    version_format: Regex,
+    v1: ManifestContract,
+    v1_declarations: DocumentationFields,
+}
+
+struct ParsedManifest {
+    version: ManifestVersion,
+    source: Map<String, Value>,
+    docs: ManifestDocs,
+    manifest: Manifest,
+}
+
+impl UnitManifestRepository {
+    const VERSION_PATTERN: &str = r"^v[0-9]+(?:\.[0-9]+)?$";
+    const V1_DICTIONARY: &[u8] = include_bytes!("unit_manifest/v1/dictionary.yml");
+
+    pub fn new() -> Result<Self> {
+        let yaml = YamlDocument::new()?;
+        let document = yaml
+            .read(Self::V1_DICTIONARY)
+            .context("Read the v1 manifest dictionary")?;
+        let dictionary =
+            Deserialize::deserialize(&document).context("Decode the v1 manifest dictionary")?;
+        Ok(Self {
+            yaml,
+            version_format: Regex::new(Self::VERSION_PATTERN)?,
+            v1: ManifestContract::new(ManifestVersion::V1, dictionary)?,
+            v1_declarations: DocumentationFields::from_document(document)?,
+        })
+    }
+
+    pub fn reserved_inputs(&self) -> impl Iterator<Item = &str> {
+        self.v1.reserved_inputs()
+    }
+
+    pub fn read(&self, content: &[u8]) -> Result<Manifest> {
+        Ok(self.read_validated(content)?.manifest)
+    }
+
+    fn read_validated(&self, content: &[u8]) -> Result<ParsedManifest, InvalidManifest> {
+        let document = self.yaml.read(content).map_err(|error| {
+            let message = YamlDocument::validation_error(&error);
+            Self::invalid(
+                Vec::new(),
+                format!("Value error, {message}"),
+                format!("UnitManifestDocument: {message}"),
+            )
+        })?;
+        let version = self.read_version(&document)?;
+        let contract = match version {
+            ManifestVersion::V1 => &self.v1,
+        };
+        StructureErrors::validate_unit(&document)?;
+        let mut definition: UnitDefinition =
+            serde_path_to_error::deserialize(&document).map_err(|error| {
+                let path = error
+                    .path()
+                    .iter()
+                    .filter_map(|segment| match segment {
+                        Segment::Map { key } => Some(ManifestPath::Key(key.clone())),
+                        Segment::Seq { index } => Some(ManifestPath::Index(*index)),
+                        Segment::Enum { variant } => Some(ManifestPath::Key(variant.clone())),
+                        Segment::Unknown => None,
+                    })
+                    .collect();
+                let message = error.into_inner().to_string();
+                Self::invalid(path, message.clone(), message)
+            })?;
+        let docs = std::mem::take(&mut definition.docs);
+        let manifest = contract.resolve(definition).map_err(|error| {
+            match error.downcast::<ManifestRuleError>() {
+                Ok(rule) => Self::invalid(rule.path, rule.message.clone(), rule.message),
+                Err(error) => Self::invalid(Vec::new(), error.to_string(), error.to_string()),
+            }
+        })?;
+        let Value::Object(source) = document else {
+            unreachable!("The Unit manifest schema requires a mapping");
+        };
+        Ok(ParsedManifest {
+            version,
+            source,
+            docs,
+            manifest,
+        })
+    }
+
+    fn read_version(&self, document: &Value) -> Result<ManifestVersion, InvalidManifest> {
+        const HEADER: &str = "ManifestContractHeader";
+        let mut errors = StructureErrors::default();
+        let Some(source) = document.as_object() else {
+            errors.record(
+                "model_type",
+                "Input should be a valid dictionary or instance of ManifestContractHeader",
+            );
+            return Err(errors.finish(HEADER));
+        };
+        let key = Key::ContractVersion;
+        let value = source.get(key.as_wire());
+        match value.and_then(Value::as_str) {
+            Some(value) if self.version_format.is_match(value) => {
+                return ManifestVersion::ALL
+                    .into_iter()
+                    .find(|version| version.as_wire() == value)
+                    .ok_or_else(|| {
+                        let allowed = ManifestVersion::ALL
+                            .map(ManifestVersion::as_wire)
+                            .join(", ");
+                        let message = format!("Input should be {allowed}");
+                        Self::invalid(vec![key.into()], message.clone(), message)
+                    });
+            }
+            version => errors.at(key.into(), |errors| match (value, version) {
+                (None, _) => errors.record("missing", "Field required"),
+                (_, None) => errors.record("string_type", "Input should be a valid string"),
+                (_, Some(_)) => errors.record(
+                    "string_pattern_mismatch",
+                    format!("String should match pattern '{}'", Self::VERSION_PATTERN),
+                ),
+            }),
+        }
+        Err(errors.finish(HEADER))
+    }
+
+    fn invalid(path: Vec<ManifestPath>, message: String, summary: String) -> InvalidManifest {
+        InvalidManifest {
+            summary,
+            issues: vec![ManifestIssue::new(
+                path,
+                message,
+                ErrorCode::GitRepoUnitManifestInvalid,
+            )],
+        }
+    }
+}
+
+impl ManifestDocuments for Arc<UnitManifestRepository> {
+    async fn validate_manifest(&self, bytes: Vec<u8>) -> Result<Vec<ManifestIssue>> {
+        let repository = self.clone();
+        tokio::task::spawn_blocking(move || {
+            repository
+                .read_validated(&bytes)
+                .err()
+                .map_or_else(Vec::new, |error| error.issues)
+        })
+        .await
+        .context("Join Unit manifest validation")
+    }
+
+    async fn read_documentation(
+        &self,
+        bytes: Vec<u8>,
+    ) -> Result<Result<ManifestDocumentation, InvalidManifest>> {
+        let repository = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let parsed = match repository.read_validated(&bytes) {
+                Ok(parsed) => parsed,
+                Err(error) => return Ok(Err(error)),
+            };
+            let search = parsed
+                .manifest
+                .search()
+                .cloned()
+                .context("Missing validated manifest search")?;
+            let reserved = match parsed.version {
+                ManifestVersion::V1 => &repository.v1_declarations,
+            };
+            let fields = DocumentationFields::from_document(Value::Object(parsed.source))?
+                .resolve(reserved, &parsed.manifest)?;
+            Ok(Ok(ManifestDocumentation {
+                version: parsed.version,
+                search,
+                docs: parsed.docs,
+                env: fields.env,
+                input: fields.input,
+                output: fields.output,
+            }))
+        })
+        .await
+        .context("Join Unit manifest documentation parser")?
+    }
+}
+
+impl CommittedManifestReader for Arc<UnitManifestRepository> {
+    async fn parse(&self, bytes: Vec<u8>) -> Result<Manifest, ApplicationError> {
+        ManifestUpload::validate_size(bytes.len())?;
+        let repository = self.clone();
+        let manifest = tokio::task::spawn_blocking(move || repository.read_validated(&bytes))
+            .await
+            .context("Join Unit manifest parser")?;
+        Ok(manifest.map_err(InvalidManifest::fault)?.manifest)
+    }
+}

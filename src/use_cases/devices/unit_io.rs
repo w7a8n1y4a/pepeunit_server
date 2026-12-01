@@ -1,0 +1,166 @@
+use std::future::Future;
+use std::sync::Arc;
+
+use anyhow::Result;
+use chrono::{NaiveDateTime, Utc};
+use num_bigint::{BigInt, Sign};
+use uuid::Uuid;
+
+use super::unit::{UnitCatalog, unit_not_found};
+use super::unit_management::ProcessorNotifier;
+use super::visibility::VisibilityGrants;
+use crate::entities::devices::topics::{Direction, UnitIo, Visibility};
+use crate::entities::identity::{Agent, AgentType};
+use crate::entities::shared::error_code::ErrorCode;
+use crate::use_cases::errors::{ApplicationError, Fault};
+use crate::use_cases::identity::authorization::Authorization;
+use crate::use_cases::pagination::{Page, PageRequest, Paged, SortOrder};
+use crate::use_cases::telemetry::samples::SampleUnits;
+
+pub struct UnitIoFilter {
+    pub uuids: Vec<Uuid>,
+    pub unit_uuid: Option<Uuid>,
+    pub output_uuid: Option<Uuid>,
+    pub search: String,
+    pub directions: Vec<String>,
+    pub visibility: Vec<String>,
+    pub order: SortOrder,
+}
+
+pub trait UnitIoStore: VisibilityGrants {
+    fn unit_io(&self, uuid: Uuid) -> impl Future<Output = Result<Option<UnitIo>>> + Send;
+    fn list_unit_ios(
+        &self,
+        filter: &UnitIoFilter,
+        viewer: &Agent,
+        reserved_inputs: &[String],
+        page: Page,
+    ) -> impl Future<Output = Result<Paged<UnitIo>>> + Send;
+}
+
+#[derive(Default)]
+pub struct UnitIoSettings {
+    pub visibility_level: Option<Visibility>,
+    pub is_rewritable_input: Option<bool>,
+    pub is_data_pipe_active: Option<bool>,
+    pub max_connections: Option<BigInt>,
+}
+
+pub trait UnitIoSettingsStore: SampleUnits + UnitCatalog {
+    fn update_unit_io_settings(
+        &self,
+        uuid: Uuid,
+        settings: &UnitIoSettings,
+        updated_at: NaiveDateTime,
+    ) -> impl Future<Output = Result<Option<UnitIo>>> + Send;
+}
+
+pub struct ReadUnitIo<R>(pub R);
+pub struct ListUnitIos<R> {
+    pub units: R,
+    pub reserved_inputs: Arc<[String]>,
+}
+
+pub struct ChangeUnitIoSettings<R, P> {
+    pub store: R,
+    pub notifier: P,
+}
+
+impl<R: UnitIoStore> ReadUnitIo<R> {
+    pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<UnitIo, ApplicationError> {
+        Authorization(agent).require(&[AgentType::Bot, AgentType::User, AgentType::Unit])?;
+        let unit_io = self.0.unit_io(uuid).await?.ok_or_else(unit_io_not_found)?;
+        Authorization(agent)
+            .view_device((&unit_io).into(), &self.0)
+            .await?;
+        Ok(unit_io)
+    }
+}
+
+impl<R: UnitIoSettingsStore, P: ProcessorNotifier> ChangeUnitIoSettings<R, P> {
+    pub async fn execute(
+        &self,
+        agent: &Agent,
+        uuid: Uuid,
+        settings: UnitIoSettings,
+    ) -> Result<UnitIo, ApplicationError> {
+        let authorization = Authorization(agent);
+        authorization.require(&[AgentType::User])?;
+        let io = self
+            .store
+            .unit_io(uuid)
+            .await?
+            .ok_or_else(unit_io_not_found)?;
+        authorization.check_creator(Some(io.creator_uuid), "UnitIO")?;
+        if settings.is_rewritable_input.is_some() {
+            require_direction(&io, Direction::Input)?;
+        }
+        if settings
+            .max_connections
+            .as_ref()
+            .is_some_and(|limit| limit.sign() != Sign::Plus)
+        {
+            return Err(Fault::unit_io_invalid(
+                ErrorCode::UnitIoMaxConnections,
+                "max_connections must be at least 1",
+            )
+            .into());
+        }
+        let unit = self
+            .store
+            .unit(io.unit_uuid)
+            .await?
+            .ok_or_else(unit_not_found)?;
+        if unit.visibility_level > settings.visibility_level.unwrap_or(io.visibility_level) {
+            return Err(Fault::invalid(
+                ErrorCode::UnitVisibilityParentBelowChild,
+                "The visibility level of the parent object Unit is lower than that of the child object UnitIO",
+            )
+            .into());
+        }
+        let updated = self
+            .store
+            .update_unit_io_settings(uuid, &settings, Utc::now().naive_utc())
+            .await?
+            .ok_or_else(unit_io_not_found)?;
+        if settings.is_data_pipe_active.is_some() && self.store.data_pipe_enabled().await? {
+            self.notifier.reload().await;
+        }
+        Ok(updated)
+    }
+}
+
+pub(crate) fn unit_io_not_found() -> Fault {
+    Fault::invalid(ErrorCode::UnitIoNotFound, "UnitIO does not exist")
+}
+
+pub(super) fn require_direction(io: &UnitIo, direction: Direction) -> Result<(), Fault> {
+    if io.direction == direction {
+        return Ok(());
+    }
+    let code = match direction {
+        Direction::Input => ErrorCode::UnitIoNotInput,
+        Direction::Output => ErrorCode::UnitIoNotOutput,
+    };
+    Err(Fault::unit_io_invalid(
+        code,
+        format!("This Node {} is not {}", io.uuid, direction.as_wire()),
+    ))
+}
+
+impl<R: UnitIoStore> ListUnitIos<R> {
+    pub async fn execute(
+        &self,
+        agent: &Agent,
+        filter: UnitIoFilter,
+        pagination: PageRequest,
+        maximum: i32,
+    ) -> Result<Paged<UnitIo>, ApplicationError> {
+        let page = pagination.validate(maximum)?;
+        Authorization(agent).require(&[AgentType::Bot, AgentType::User, AgentType::Unit])?;
+        Ok(self
+            .units
+            .list_unit_ios(&filter, agent, &self.reserved_inputs, page)
+            .await?)
+    }
+}

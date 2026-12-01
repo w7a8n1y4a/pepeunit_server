@@ -65,31 +65,12 @@ variables:
           "$OSV_IMAGE" "$@"
       }
 
-.govulncheck:
-  variables:
-    GO_IMAGE: golang:1.27.4
-    GOVULNCHECK_VERSION: v1.9.0
-  tags:
-    - shell-build-runer
-  before_script:
-    - |
-      govulncheck() {
-        docker run --rm --user "$(id -u):$(id -g)" \
-          -e HOME=/tmp -e GOPATH=/tmp/go -e GOCACHE=/tmp/gocache \
-          -e GODEBUG=tlsmlkem=0 \
-          -e GOVULNCHECK_VERSION="$GOVULNCHECK_VERSION" \
-          -v "$CI_PROJECT_DIR:/src" -w /src/message_processor \
-          "$GO_IMAGE" sh -c 'go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION" >&2 && /tmp/go/bin/govulncheck "$@"' govulncheck "$@"
-      }
-
 .semgrep:
   variables:
     SEMGREP_IMAGE: semgrep/semgrep:1.184.0
     SEMGREP_SEVERITY_GATE: ERROR
     SEMGREP_EXCLUDES: >-
-      --exclude .venv --exclude repo_cache --exclude tmp --exclude .git
-      --exclude __pycache__ --exclude .ruff_cache --exclude .pytest_cache
-      --exclude alembic/versions
+      --exclude repo_cache --exclude tmp --exclude .git --exclude target
   tags:
     - shell-build-runer
   before_script:
@@ -125,7 +106,7 @@ security:trivy_repo:
       trivy fs
       --scanners vuln,secret,misconfig
       --detection-priority comprehensive
-      --skip-dirs .venv,repo_cache,tmp,.git
+      --skip-dirs repo_cache,tmp,target,.git
       --format json --output trivy-repo.json
       --exit-code 0 .
     - >
@@ -133,7 +114,7 @@ security:trivy_repo:
       --scanners vuln,secret,misconfig
       --detection-priority comprehensive
       --dependency-tree
-      --skip-dirs .venv,repo_cache,tmp,.git
+      --skip-dirs repo_cache,tmp,target,.git
       --severity "$TRIVY_SEVERITY_GATE"
       --exit-code 1 .
   artifacts:
@@ -152,31 +133,31 @@ security:osv_repo:
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_COMMIT_REF_NAME == "master"
   script:
-    - osv_scanner scan source -L uv.lock --format json --output-file osv-repo.json || true
-    - osv_scanner scan source -L uv.lock
+    - osv_scanner scan source -L Cargo.lock --format json --output-file osv-repo.json || true
+    - osv_scanner scan source -L Cargo.lock
   artifacts:
     when: always
     expire_in: 30 days
     paths:
       - osv-repo.json
 
-security:govulncheck_repo:
-  extends: .govulncheck
+security:rust_advisories:
   stage: security
   needs: []
-  allow_failure: true
+  tags:
+    - shell-build-runer
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_COMMIT_REF_NAME == "master"
   script:
-    - govulncheck -format json ./... > govulncheck-repo.json || true
-    - govulncheck ./...
+    - docker build --target rust-security -t "pepeunit-rust-security:$CI_COMMIT_SHA" .
+    - docker run --rm "pepeunit-rust-security:$CI_COMMIT_SHA" --locked --format json check --warn unmaintained advisories 2> rust-advisories.json
   artifacts:
     when: always
     expire_in: 30 days
     paths:
-      - govulncheck-repo.json
+      - rust-advisories.json
 
 security:semgrep_repo:
   extends: .semgrep
@@ -191,13 +172,13 @@ security:semgrep_repo:
     - >
       semgrep scan
       --config p/security-audit --config p/secrets
-      --config p/python --config p/golang
+      --config p/rust
       --metrics=off --no-git-ignore $SEMGREP_EXCLUDES
       --json-output semgrep-repo.json --quiet . || true
     - >
       semgrep scan
       --config p/security-audit --config p/secrets
-      --config p/python --config p/golang
+      --config p/rust
       --metrics=off --no-git-ignore $SEMGREP_EXCLUDES
       --severity "$SEMGREP_SEVERITY_GATE" --error .
   artifacts:
@@ -206,7 +187,6 @@ security:semgrep_repo:
     paths:
       - semgrep-repo.json
 
-# Final image: OS packages of python:slim + Python/Go deps + data_pipe binary.
 security:trivy_image:
   extends: .trivy
   stage: security
@@ -314,12 +294,7 @@ api_e2e_test:repository:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH || $CI_COMMIT_TAG
   script:
-    - |
-      if [[ "$CI_COMMIT_REF_NAME" == master && "$CI_PIPELINE_SOURCE" != merge_request_event ]]; then
-        bash tests/run-isolated.sh api-e2e isolated
-      else
-        bash tests/run-isolated.sh api-e2e
-      fi
+    - bash tests/run-isolated.sh api-e2e --check-launcher
 
 api_e2e_test:image:master:
   stage: test
@@ -333,7 +308,7 @@ api_e2e_test:image:master:
       when: on_success
     - when: never
   script:
-    - docker build -f DockerfileLoad -t pepeunit-api-e2e-test .
+    - docker build --target runtime -t pepeunit-api-e2e-test .
     - |
       test_env=()
       for name in \
@@ -342,12 +317,13 @@ api_e2e_test:image:master:
         PU_TEST_API_E2E_GITHUB_PUBLIC_REPO_URL \
         PU_TEST_API_E2E_GITLAB_PUBLIC_REPO_URL \
         PU_TEST_API_E2E_UNIVERSAL_REPO_URL \
-        PU_TEST_API_E2E_PRIVATE_REPO_JSON; do
+        PU_TEST_API_E2E_PRIVATE_REPO_JSON \
+        PU_TEST_API_E2E_COMPILED_REPO_JSON; do
         if [[ -v "$name" ]]; then
           test_env+=(--env "$name")
         fi
       done
-      docker run --rm --env-file "$ENV_FILE" "${test_env[@]}" pepeunit-api-e2e-test make test-api-e2e API_E2E_ARGS=--wait
+      docker run --rm --env-file "$ENV_FILE" "${test_env[@]}" pepeunit-api-e2e-test /app/bin/pepeunit test-api-e2e --wait
     - docker container prune -f
     - docker images -f "dangling=true" -q | xargs -r docker rmi || true
 
@@ -375,8 +351,8 @@ load_test_api:image:master:
           sleep 1
         fi
       done
-    - docker build -f DockerfileLoad -t pepeunit-load-test .
-    - docker run --rm --env-file $ENV_FILE pepeunit-load-test make test-load-rest
+    - docker build --target runtime -t pepeunit-load-test .
+    - docker run --rm --env-file $ENV_FILE pepeunit-load-test /app/bin/pepeunit test-load-rest
     - docker container prune -f
     - docker images -f "dangling=true" -q | xargs -r docker rmi || true
 
@@ -404,8 +380,8 @@ load_test_mqtt:image:master:
           sleep 1
         fi
       done
-    - docker build -f DockerfileLoad -t pepeunit-load-test .
-    - docker run --rm --env-file $ENV_FILE pepeunit-load-test make test-load-mqtt
+    - docker build --target runtime -t pepeunit-load-test .
+    - docker run --rm --env-file $ENV_FILE pepeunit-load-test /app/bin/pepeunit test-load-mqtt
     - docker container prune -f
     - docker images -f "dangling=true" -q | xargs -r docker rmi || true
 

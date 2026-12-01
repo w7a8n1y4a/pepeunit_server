@@ -1,0 +1,82 @@
+[package]
+name = "pepeunit"
+version = "1.6.0"
+edition = "2024"
+rust-version = "1.100"
+build = "src/frameworks/build.rs"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+anyhow = "1"
+arc-swap = "1"
+axum = { version = "0.8", features = ["multipart"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+crc32fast = "1"
+csv = "1"
+dotenvy = "0.15"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+flate2 = "1"
+hmac = "0.12"
+http-body = "1"
+ignore = "0.4"
+indexmap = { version = "2", features = ["serde"] }
+klickhouse = { version = "0.16", default-features = false, features = ["derive", "compression"] }
+libz-sys = { version = "1.1", features = ["static"] }
+moka = { version = "0.12", features = ["sync"] }
+num-bigint = "0.4"
+num-rational = "0.4"
+num-traits = "0.2"
+openssl = "0.10"
+percent-encoding = "2"
+png = "0.18"
+redis = { version = "1", features = ["tokio-native-tls-comp", "streams"] }
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "query", "gzip", "multipart", "stream", "socks"] }
+rumqttc = { package = "rumqttc-v5-next", version = "0.34", default-features = false, features = ["use-native-tls"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip", "preserve_order"] }
+serde_path_to_error = "0.1"
+sha2 = "0.10"
+speedate = "0.18"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "derive", "uuid", "chrono", "json"] }
+strum = "0.28"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "signal", "sync", "time", "fs"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tower-http = { version = "0.6", features = ["fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2"
+uuid = { version = "1", features = ["serde", "v4"] }
+walkdir = "2"
+yaml-rust2 = { version = "0.13", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+chrono = { version = "0.4", default-features = false }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+strip = "debuginfo"
+
+[profile.test]
+debug = "line-tables-only"
+
+[[test]]
+name = "data_pipe_storage"
+path = "tests/integration/data_pipe_storage.rs"
+
+[[test]]
+name = "git_revisions"
+path = "tests/integration/git_revisions.rs"
+
+[[test]]
+name = "backend_storage"
+path = "tests/integration/backend_storage.rs"

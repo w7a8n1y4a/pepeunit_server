@@ -1,0 +1,323 @@
+use std::ffi::{OsStr, OsString};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use tokio::{net::TcpListener, sync::Notify};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::frameworks::{
+    api_e2e::{RestLoad, Suite},
+    api_e2e_jobs::ApiE2eJobs,
+    data_pipe::DataPipe,
+    http::HttpServer,
+    lifecycle,
+    logging::Logging,
+    migrations::{Migrations, Target as MigrationTarget},
+    settings::{DataPipeEnvironment, DatabaseEnvironment, HttpEnvironment},
+};
+use crate::interface_adapters::outbound::{
+    emqx::EmqxProvisioning, postgres::PostgresStore, security::jwt::JwtTokens,
+};
+use crate::use_cases::instances::{InstanceHttpRuntime, PublicationStore};
+use crate::use_cases::{errors::ApplicationError, identity::accounts::AssignInstanceOwner};
+
+pub struct Application;
+
+enum Command {
+    Serve,
+    MigrationCreate(String, MigrationTarget),
+    MigrationUpgrade(MigrationTarget),
+    MigrationRollback(MigrationTarget),
+    SetOwner(Vec<OsString>),
+    ApiE2e(Vec<OsString>),
+    ApiE2eChild(Vec<OsString>),
+    RestLoad(Vec<OsString>),
+    MqttLoad,
+    Help,
+    Version,
+}
+
+enum StopReason {
+    Signal(Result<()>),
+    Restart,
+    Http(Result<()>),
+    Processor,
+}
+
+impl Application {
+    const MIN_CONNECTIONS: u32 = 4;
+    const MAX_CONNECTIONS: u32 = 32;
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(12);
+    const TEMPORARY_ROOT: &str = "tmp/rust";
+
+    pub fn run() -> Result<()> {
+        let command = Command::parse()?;
+        match command {
+            Command::Help => {
+                println!(concat!(
+                    "Usage: pepeunit [command]\n\n",
+                    "  serve                               Start the instance\n",
+                    "  migration-create <name> [target]     Create upgrade and rollback SQL\n",
+                    "  migration-upgrade [target]           Apply pending migrations\n",
+                    "  migration-rollback [target]          Roll back the latest migration\n",
+                    "  set-owner <uuid>                    Assign the instance Owner\n",
+                    "  test-api-e2e                        Exercise the configured instance\n",
+                    "  test-load-rest                      Run HTTP load\n",
+                    "  test-load-mqtt                      Run MQTT load\n\n",
+                    "Migration targets: both (default), postgres, clickhouse"
+                ));
+                return Ok(());
+            }
+            Command::Version => {
+                println!("pepeunit {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            Command::MigrationCreate(name, target) => return Migrations::create(&name, target),
+            _ => {}
+        }
+        if !matches!(command, Command::ApiE2eChild(_)) {
+            let _ = dotenvy::dotenv();
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        match command {
+            Command::MigrationUpgrade(target) => {
+                return runtime.block_on(Migrations::upgrade(target));
+            }
+            Command::MigrationRollback(target) => {
+                return runtime.block_on(Migrations::rollback(target));
+            }
+            Command::SetOwner(args) => {
+                let status = runtime.block_on(Self::assign_owner(&args))?;
+                if status != 0 {
+                    std::process::exit(status);
+                }
+                return Ok(());
+            }
+            Command::ApiE2e(args) => {
+                return Self::finish_test(runtime.block_on(ApiE2eJobs::run_cli(args))?);
+            }
+            Command::ApiE2eChild(args) => {
+                return Self::finish_test(runtime.block_on(Suite::execute(args))?);
+            }
+            Command::RestLoad(args) => return runtime.block_on(RestLoad::execute(&args)),
+            Command::MqttLoad => return runtime.block_on(ApiE2eJobs::run_mqtt_load()),
+            _ => {}
+        }
+        let network = DataPipeEnvironment::load()?;
+        let http = HttpEnvironment::load(&network)?;
+        let result = runtime.block_on(Self::serve(network, http));
+        runtime.shutdown_timeout(Self::SHUTDOWN_TIMEOUT);
+        result
+    }
+
+    fn finish_test(status: i32) -> Result<()> {
+        if status != 0 {
+            std::process::exit(status);
+        }
+        Ok(())
+    }
+
+    async fn serve(network: DataPipeEnvironment, http: HttpEnvironment) -> Result<()> {
+        let signal = lifecycle::termination()?;
+        tokio::pin!(signal);
+        let init = async {
+            let connections = std::thread::available_parallelism()
+                .map_or(Self::MIN_CONNECTIONS, |n| {
+                    (n.get() as u32).clamp(Self::MIN_CONNECTIONS, Self::MAX_CONNECTIONS)
+                });
+            let postgres =
+                PostgresStore::wait_until_ready(&network.postgres_dsn, connections).await?;
+            let migrations = Migrations::upgrade_postgres(&postgres, Some(&network.domain)).await?;
+            let logger = Logging::install(&postgres).await?;
+            if !migrations.is_empty() {
+                tracing::info!(?migrations, "Applied PostgreSQL migrations");
+            }
+            let tokens = JwtTokens::new(&network.secret)?;
+            Ok::<_, anyhow::Error>((postgres, logger, tokens))
+        };
+        let (postgres, logger, tokens) = tokio::select! {
+            result = &mut signal => return result,
+            result = init => result?,
+        };
+        let logging_lifetime = CancellationToken::new();
+        let _stop_logging = logging_lifetime.clone().drop_guard();
+        drop(tokio::spawn(
+            logger.watch(postgres.clone(), logging_lifetime),
+        ));
+        let prepare_storage = async {
+            let applied =
+                Migrations::upgrade_clickhouse(&postgres, &network.clickhouse_dsn).await?;
+            if !applied.is_empty() {
+                tracing::info!(?applied, "Applied ClickHouse migrations");
+            }
+            tokio::fs::create_dir_all(&network.repo_cache)
+                .await
+                .context("Prepare the Git cache directory")?;
+            tokio::fs::create_dir_all(Self::TEMPORARY_ROOT)
+                .await
+                .context("Prepare the temporary file root")?;
+            tokio::task::spawn_blocking(|| tempfile::tempdir_in(Self::TEMPORARY_ROOT))
+                .await
+                .context("Join temporary directory setup")?
+                .context("Create the instance temporary directory")
+        };
+        let temporary = tokio::select! {
+            result = &mut signal => return result,
+            result = prepare_storage => result?,
+        };
+
+        loop {
+            let listener = TcpListener::bind(http.bind)
+                .await
+                .context("Bind the HTTP server")?;
+            let prepare_broker = async {
+                let settings = postgres.instance_settings().await?.settings;
+                let backend_token = tokens.issue_backend(&network.domain)?;
+                EmqxProvisioning {
+                    environment: &http.emqx,
+                    domain: &network.domain,
+                    redis: &network.redis_dsn,
+                    backend_token: &backend_token,
+                    settings: &settings,
+                    timeouts: postgres.http_timeouts().await?,
+                }
+                .execute()
+                .await
+            };
+            tokio::select! {
+                result = &mut signal => return result,
+                result = prepare_broker => result?,
+            }
+            let shutdown = CancellationToken::new();
+            let started = Arc::new(Notify::new());
+            let restart = lifecycle::RestartRequest::default();
+            let pipe = DataPipe {
+                environment: network.clone(),
+                postgres: postgres.clone(),
+                tokens: tokens.clone(),
+            };
+            let data_pipe = async {
+                tokio::select! {
+                    () = started.notified() => {}
+                    () = shutdown.cancelled() => return,
+                }
+                pipe.serve(shutdown.clone()).await;
+            };
+            let server = HttpServer {
+                postgres: postgres.clone(),
+                clickhouse_dsn: network.clickhouse_dsn.clone(),
+                redis_dsn: network.redis_dsn.clone(),
+                temporary: temporary.path().to_path_buf(),
+                environment: http.clone(),
+                tokens: tokens.clone(),
+                restart: restart.clone(),
+                started: started.clone(),
+                listener,
+            }
+            .serve(shutdown.clone());
+            tokio::pin!(data_pipe, server);
+            let reason = tokio::select! {
+                result = &mut signal => StopReason::Signal(result),
+                () = restart.requested() => StopReason::Restart,
+                result = &mut server => StopReason::Http(result),
+                () = &mut data_pipe => StopReason::Processor,
+            };
+            shutdown.cancel();
+            match reason {
+                StopReason::Http(result) => {
+                    (&mut data_pipe).await;
+                    return result;
+                }
+                StopReason::Processor => return (&mut server).await,
+                StopReason::Signal(_) | StopReason::Restart => {
+                    let drained = tokio::time::timeout(Self::SHUTDOWN_TIMEOUT, async {
+                        tokio::join!(&mut data_pipe, &mut server)
+                    })
+                    .await;
+                    match drained {
+                        Ok(((), request_result)) => request_result?,
+                        Err(error) => tracing::warn!(%error, "Backend shutdown timed out"),
+                    }
+                }
+            }
+            if let StopReason::Signal(result) = reason {
+                return result;
+            }
+            tracing::info!("Restarting the instance");
+        }
+    }
+
+    async fn assign_owner(args: &[OsString]) -> Result<i32> {
+        let [argument] = args else {
+            eprintln!("Usage: pepeunit set-owner <user-uuid>");
+            return Ok(2);
+        };
+        let Some(uuid) = argument
+            .to_str()
+            .and_then(|value| Uuid::try_parse(value).ok())
+        else {
+            eprintln!("User uuid is not valid");
+            return Ok(2);
+        };
+        let store = PostgresStore::connect(&DatabaseEnvironment::postgres_dsn()?, 1).await?;
+        match AssignInstanceOwner(store).execute(uuid).await {
+            Ok(user) => {
+                println!(
+                    "Owner set: {} {}",
+                    user.login.as_deref().unwrap_or("None"),
+                    user.uuid
+                );
+                Ok(0)
+            }
+            Err(ApplicationError::Fault(error)) => {
+                eprintln!("{}", error.message);
+                Ok(1)
+            }
+            Err(ApplicationError::Internal(error)) => Err(error),
+        }
+    }
+}
+
+impl Command {
+    fn parse() -> Result<Self> {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        match args.as_slice() {
+            [] => Ok(Self::Serve),
+            [arg] if arg == OsStr::new("serve") => Ok(Self::Serve),
+            [command, name, target @ ..] if command == "migration-create" && target.len() <= 1 => {
+                let name = name.to_str().context("Migration name must be UTF-8")?;
+                Ok(Self::MigrationCreate(
+                    name.to_owned(),
+                    MigrationTarget::parse(target.first().map(OsString::as_os_str))?,
+                ))
+            }
+            [command, target @ ..] if command == "migration-upgrade" && target.len() <= 1 => {
+                Ok(Self::MigrationUpgrade(MigrationTarget::parse(
+                    target.first().map(OsString::as_os_str),
+                )?))
+            }
+            [command, target @ ..] if command == "migration-rollback" && target.len() <= 1 => {
+                Ok(Self::MigrationRollback(MigrationTarget::parse(
+                    target.first().map(OsString::as_os_str),
+                )?))
+            }
+            [command] if command == "migration-create" => {
+                bail!("Usage: pepeunit migration-create <name> [target]")
+            }
+            [arg, args @ ..] if arg == OsStr::new("set-owner") => Ok(Self::SetOwner(args.to_vec())),
+            [arg, args @ ..] if arg == OsStr::new("test-api-e2e") => {
+                Ok(Self::ApiE2e(args.to_vec()))
+            }
+            [arg, args @ ..] if arg == "test-api-e2e-run" => Ok(Self::ApiE2eChild(args.to_vec())),
+            [arg, args @ ..] if arg == "test-load-rest" => Ok(Self::RestLoad(args.to_vec())),
+            [arg] if arg == "test-load-mqtt" => Ok(Self::MqttLoad),
+            [arg] if arg == OsStr::new("--version") => Ok(Self::Version),
+            [arg] if arg == OsStr::new("--help") || arg == OsStr::new("-h") => Ok(Self::Help),
+            _ => bail!("Unknown command. Run pepeunit --help."),
+        }
+    }
+}

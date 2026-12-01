@@ -1,0 +1,395 @@
+use std::collections::HashSet;
+
+use crate::entities::devices::payload::{Codec, Declaration, Payload, Routing};
+use crate::entities::devices::routing::{AffineConversion, UnitConversions};
+use crate::entities::devices::topics::Direction;
+use crate::entities::telemetry::data_pipe::{AlertTarget, DataPipeConfig, PipeState, Sample};
+use crate::interface_adapters::outbound::documents::unit_manifest::UnitManifestRepository;
+use crate::interface_adapters::outbound::measurement::UcumRegistry;
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use chrono::{Duration, TimeZone, Utc};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+#[test]
+fn applies_exact_affine_ucum_coefficients_from_the_legacy_registry() -> Result<()> {
+    let registry = UcumRegistry::new()?;
+    for (source, target, scale, offset) in [
+        ("s", "ms", "1000", "0"),
+        ("Cel", "K", "1", "5463/20"),
+        ("[degF]", "Cel", "5/9", "-160/9"),
+        ("[in_i]", "cm", "127/50", "0"),
+    ] {
+        let conversion = registry
+            .conversion(source, target)
+            .context("Missing affine conversion")?;
+        assert_eq!(conversion.scale.to_string(), scale);
+        assert_eq!(conversion.offset.to_string(), offset);
+    }
+    assert!(registry.conversion("m", "ms").is_none());
+    assert!(registry.conversion("[IU]", "K").is_none());
+    Ok(())
+}
+
+#[test]
+fn converts_products_quotients_powers_and_groups_with_exact_ucum_coefficients() -> Result<()> {
+    let registry = UcumRegistry::new()?;
+    for (source, target, scale) in [
+        ("km/h", "m/s", "5/18"),
+        ("kg/m3", "g/cm3", "1/1000"),
+        ("cm3", "mL", "1"),
+        ("N.m", "J", "1"),
+        ("m/(s.s)", "cm/s2", "100"),
+        ("2.m", "m", "2"),
+        ("1/2", "%", "50"),
+        ("m{sensor.name}", "cm", "100"),
+        ("m/(2.s){period}", "cm/s", "50"),
+        ("{items}/1", "1", "1"),
+        ("/m/s", "s/m", "1"),
+        ("[pH]", "[pH]", "1"),
+        ("m1025", "m1025", "1"),
+    ] {
+        let conversion = registry
+            .conversion(source, target)
+            .with_context(|| format!("Missing conversion from {source} to {target}"))?;
+        assert_eq!(conversion.scale.to_string(), scale);
+        assert_eq!(conversion.offset.to_string(), "0");
+    }
+    for (source, target) in [
+        ("m.s-1", "m/s"),
+        ("Cel/s", "K/s"),
+        ("m.0", "m"),
+        ("m.0", "m.0"),
+        ("m{with space}", "m{with space}"),
+        ("m1025", "cm1025"),
+    ] {
+        assert!(
+            registry.conversion(source, target).is_none(),
+            "{source} to {target}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn reads_versioned_manifest_defaults_and_nested_declarations() -> Result<()> {
+    let repository = UnitManifestRepository::new()?;
+    let manifest = repository.read(include_bytes!(
+        "../api_e2e/data/unit_manifest/nested_fields.yml"
+    ))?;
+    let inputs = manifest.topics(Direction::Input);
+    let outputs = manifest.topics(Direction::Output);
+    let relay = &inputs["relay"];
+    assert_eq!(relay.qos, Some(1));
+    assert_eq!(relay.codec, Codec::Json);
+    assert!(manifest.is_reserved_input("reset"));
+    assert!(!manifest.is_reserved_input("relay"));
+    assert_eq!(outputs["samples"].routing, Some(Routing::Broadcast));
+    assert!(outputs.contains_key("log"));
+    assert!(outputs.contains_key("state"));
+    let valid =
+        Bytes::from_static(br#"{"action":"sequence","steps":[{"action":"wait","duration":500}]}"#);
+    assert!(relay.decode(&valid).is_ok());
+    let invalid =
+        Bytes::from_static(br#"{"action":"sequence","steps":[{"action":"wait","duration":0}]}"#);
+    assert!(relay.decode(&invalid).is_err());
+    Ok(())
+}
+
+#[test]
+fn refuses_unsupported_contracts_and_invalid_field_declarations() -> Result<()> {
+    let repository = UnitManifestRepository::new()?;
+    let valid = std::str::from_utf8(include_bytes!("../api_e2e/data/unit_manifest/unit.yml"))?;
+    assert!(repository.read(valid.as_bytes()).is_ok());
+    for changed in [
+        valid.replace("contract_version: v1", "contract_version: v2"),
+        valid.replace("name: room-thermometer", "name: yes"),
+        valid.replace("name: room-thermometer", "name: test\n  name: repeated"),
+        valid.replace("min: 0, max: 39", "min: 4, max: 3"),
+        valid.replace("output:\n  temperature", "output:\n  reset"),
+        valid.replace("unit: Cel", "unit: null"),
+        valid.replace("unit: Cel", "unit: Cel, codec: raw"),
+    ] {
+        assert!(repository.read(changed.as_bytes()).is_err(), "{changed}");
+    }
+    Ok(())
+}
+
+#[test]
+fn resolves_yaml_aliases_and_preserves_explicit_scalar_types() -> Result<()> {
+    let repository = UnitManifestRepository::new()?;
+    let original = std::str::from_utf8(include_bytes!("../api_e2e/data/unit_manifest/unit.yml"))?;
+    let manifest = original.replace("temperature: {type: float, unit: Cel}",
+        "temperature: &measurement {type: float, unit: Cel, max: 0x10}\n  sample: {<<: *measurement, description: !!str true, qos: 1}");
+    let mut utf16 = vec![0xff, 0xfe];
+    utf16.extend(manifest.encode_utf16().flat_map(u16::to_le_bytes));
+    let resolved = repository.read(&utf16)?;
+    let sample = &resolved.topics(Direction::Output)["sample"];
+    assert_eq!(sample.qos, Some(1));
+    assert_eq!(sample.field.unit.as_deref(), Some("Cel"));
+    assert!(sample.decode(&Bytes::from_static(b"16")).is_ok());
+    assert!(sample.decode(&Bytes::from_static(b"17")).is_err());
+    let duplicate = manifest.replace(
+        "<<: *measurement, description",
+        "<<: *measurement, max: 10, description",
+    );
+    assert!(repository.read(duplicate.as_bytes()).is_err());
+    Ok(())
+}
+
+#[test]
+fn json_numbers_preserve_i64_and_reject_an_integral_float_for_int() -> Result<()> {
+    let declaration: Declaration = serde_json::from_value(json!({
+        "codec": "json",
+        "type": "int",
+        "min": i64::MIN,
+        "max": i64::MAX
+    }))?;
+    let max_int = Bytes::from_static(b"9223372036854775807");
+    let value = declaration.decode(&max_int)?;
+    assert_eq!(declaration.encode(value)?, max_int);
+    for wire in [
+        "9223372036854775808",
+        "-9223372036854775809",
+        "42.0",
+        "1e-10",
+    ] {
+        let error = declaration
+            .decode(&Bytes::from_static(wire.as_bytes()))
+            .unwrap_err();
+        assert_eq!(error.0, "value must be a representable int");
+    }
+    Ok(())
+}
+
+#[test]
+fn float_limits_keep_integers_distinct_past_exact_f64_range() -> Result<()> {
+    let declaration: Declaration = serde_json::from_value(json!({
+        "codec": "json", "type": "float",
+        "min": 0.0, "max": 9007199254740992_u64
+    }))?;
+    assert!(
+        declaration
+            .decode(&Bytes::from_static(b"9007199254740992"))
+            .is_ok()
+    );
+    assert_eq!(
+        declaration
+            .decode(&Bytes::from_static(b"9007199254740993"))
+            .unwrap_err()
+            .0,
+        "value is outside numeric limits"
+    );
+    assert_eq!(
+        declaration
+            .decode(&Bytes::from_static(b"1e10000"))
+            .unwrap_err()
+            .0,
+        "JSON numbers must be finite"
+    );
+    Ok(())
+}
+
+#[test]
+fn validates_variant_array_and_utf8_byte_limit() -> Result<()> {
+    let declaration: Declaration = serde_json::from_value(json!({
+        "codec": "json",
+        "type": "object",
+        "variants": {
+            "push": {
+                "data": {
+                    "type": "array", "min_items": 1, "max_items": 2,
+                    "items": { "type": "string", "max_bytes": 2 }
+                },
+                "request": { "type": "string", "format": "uuid", "optional": true }
+            }
+        }
+    }))?;
+    let wire = |text: &'static str| Bytes::from_static(text.as_bytes());
+    assert!(
+        declaration
+            .decode(&wire(r#"{"action":"push","data":["é"]}"#))
+            .is_ok()
+    );
+    assert_eq!(
+        declaration
+            .decode(&wire(r#"{"action":"push","data":["éa"]}"#))
+            .unwrap_err()
+            .0,
+        "field \"data\": item 0: value exceeds max_bytes"
+    );
+    assert_eq!(
+        declaration
+            .decode(&wire(r#"{"action":"other","data":["ok"]}"#))
+            .unwrap_err()
+            .0,
+        "field \"action\" must select a declared variant"
+    );
+    assert_eq!(
+        declaration
+            .decode(&wire(r#"{"action":"push","data":["ok"],"extra":true}"#))
+            .unwrap_err()
+            .0,
+        "unexpected field \"extra\""
+    );
+    Ok(())
+}
+
+#[test]
+fn nested_units_are_converted_before_rounding_at_integer_targets() -> Result<()> {
+    let source: Declaration = serde_json::from_value(json!({
+        "codec": "json", "type": "array",
+        "items": { "type": "float", "min": -100.0, "max": 100.0, "unit": "m" }
+    }))?;
+    let target: Declaration = serde_json::from_value(json!({
+        "codec": "json", "type": "array",
+        "items": { "type": "int", "min": -10000, "max": 10000, "unit": "cm" }
+    }))?;
+    let pair = ("m".to_string(), "cm".to_string());
+    let mut pairs = HashSet::new();
+    UnitConversions::collect_pairs(Some(&source.field), &target.field, &mut pairs);
+    assert_eq!(pairs, HashSet::from([pair.clone()]));
+    let conversions = UnitConversions::new([(
+        pair,
+        AffineConversion {
+            scale: "100".parse()?,
+            offset: "0".parse()?,
+        },
+    )]);
+    let values = source.decode(&Bytes::from_static(b"[1.005,-1.005,0.0049]"))?;
+    let result = conversions.convert(&values, &source.field, &target.field)?;
+    assert!(matches!(&result, Payload::Json(value) if value == &json!([101, -101, 0])));
+    assert_eq!(target.encode(result)?, Bytes::from_static(b"[101,-101,0]"));
+    Ok(())
+}
+
+#[test]
+fn raw_data_pipe_uses_base64_and_text_transformations_use_byte_indices() -> Result<()> {
+    let declaration: Declaration = serde_json::from_value(json!({
+        "codec": "raw", "type": "bytes", "max_bytes": 4
+    }))?;
+    let data = Bytes::from_static(&[0, 0xff, 1]);
+    let decoded = declaration.decode(&data)?;
+    assert_eq!(declaration.encode(decoded)?, data);
+
+    let config: DataPipeConfig = serde_json::from_value(json!({
+        "active_period": { "type": "Permanent" },
+        "filters": { "type_input_value": "Text" },
+        "transformations": { "slice_start": -3 },
+        "processing_policy": { "policy_type": "NRecords", "n_records_count": 18 }
+    }))?;
+    let mut state = PipeState::default();
+    let now = Utc::now();
+    let target = alert_target();
+    let result = config
+        .process(&target, &mut state, &data, true, now, false)?
+        .context("Raw message accepted")?;
+    assert!(
+        matches!(result.sample, Sample::Records { point, max_count: 18 } if point.value == b"P8B"[..])
+    );
+
+    let result = config
+        .process(
+            &target,
+            &mut state,
+            &Bytes::from_static("éé".as_bytes()),
+            false,
+            now,
+            false,
+        )?
+        .context("Text message accepted")?;
+    assert!(
+        matches!(result.sample, Sample::Records { point, .. } if point.value == [0xa9, 0xc3, 0xa9][..])
+    );
+    Ok(())
+}
+
+#[test]
+fn active_period_is_open_and_rate_limit_accepts_its_boundary() -> Result<()> {
+    let start = Utc
+        .with_ymd_and_hms(2026, 11, 1, 0, 0, 0)
+        .single()
+        .context("Valid date")?;
+    let end = start + Duration::seconds(5);
+    let config: DataPipeConfig = serde_json::from_value(json!({
+        "active_period": { "type": "DateRange", "start": start, "end": end },
+        "filters": { "type_input_value": "Text", "max_rate": 2 },
+        "processing_policy": { "policy_type": "LastValue" },
+    }))?;
+    let mut state = PipeState::default();
+    let target = alert_target();
+    let wire = Bytes::from_static(b"test");
+    for (seconds, accepted) in [(0, false), (1, true), (2, false), (3, true), (5, false)] {
+        let result = config.process(
+            &target,
+            &mut state,
+            &wire,
+            false,
+            start + Duration::seconds(seconds),
+            false,
+        )?;
+        assert_eq!(result.is_some(), accepted, "offset {seconds}");
+    }
+    Ok(())
+}
+
+#[test]
+fn alert_streak_resets_and_uses_the_transformed_value_after_filters() -> Result<()> {
+    let config: DataPipeConfig = serde_json::from_value(json!({
+        "active_period": { "type": "Permanent" },
+        "filters": {
+            "type_input_value": "Number", "type_value_filtering": "BlackList",
+            "filtering_values": [99], "max_rate": 0, "max_size": 10
+        },
+        "transformations": {"multiplication_ratio": 2, "round_decimal_point": 1},
+        "processing_policy": { "policy_type": "LastValue" },
+        "alerts": {
+            "is_enabled": true, "consecutive_count": 2, "max_frequency": 1,
+            "type_value_filtering": "WhiteList", "filtering_values": [6],
+            "type_value_threshold": "Min", "threshold_min": 6
+        }
+    }))?;
+    let start = Utc::now();
+    let target = alert_target();
+    let mut state = PipeState::default();
+    for (offset, wire, accepted, alert) in [
+        (0, "3", true, false),
+        (1, "1", true, false),
+        (2, "3", true, false),
+        (3, "99", false, false),
+        (4, "3", true, true),
+        (13, "3", true, false),
+        (14, "3", true, true),
+    ] {
+        let result = config.process(
+            &target,
+            &mut state,
+            &Bytes::from_static(wire.as_bytes()),
+            false,
+            start + Duration::seconds(offset),
+            true,
+        )?;
+        assert_eq!(result.is_some(), accepted);
+        let alert_data = result.and_then(|result| result.alert);
+        assert_eq!(alert_data.is_some(), alert);
+        if let Some(alert) = alert_data {
+            let data = serde_json::to_value(alert.details)?;
+            assert_eq!(data["value"], Value::String("6.0".to_owned()));
+            assert_eq!(data["type_value_filtering"], "WhiteList");
+            assert_eq!(data["type_value_threshold"], "Min");
+            assert_eq!(data["threshold_min"], 6);
+        }
+    }
+    Ok(())
+}
+
+fn alert_target() -> AlertTarget {
+    AlertTarget {
+        unit_io_uuid: Uuid::new_v4(),
+        unit_uuid: Uuid::new_v4(),
+        creator_uuid: Uuid::new_v4(),
+        unit_name: "test".to_string(),
+        topic_name: "output".to_string(),
+    }
+}

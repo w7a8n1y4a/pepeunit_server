@@ -1,20 +1,18 @@
 repos:
--   repo: https://github.com/pre-commit/pre-commit-hooks
+  - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v3.2.0
     hooks:
-#    -   id: check-yaml
-#    -   id: end-of-file-fixer
-#    -   id: trailing-whitespace
-    - id: check-merge-conflict
--   repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.16.6
+      - id: check-merge-conflict
+  - repo: local
     hooks:
-    -   id: ruff
-        args: [--fix]
-    -   id: ruff-format
--   repo: local
-    hooks:
-    -   id: test-module
+      - id: rust-lint
+        name: Rustfmt and Clippy
+        entry: make lint
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
+      - id: test-module
         name: Unit tests
         entry: make test-module
         language: system

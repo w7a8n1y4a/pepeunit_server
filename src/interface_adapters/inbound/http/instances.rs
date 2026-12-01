@@ -1,0 +1,200 @@
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, RawQuery, State},
+    http::HeaderMap,
+    routing::get,
+};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::{Map, Number, Value};
+
+use super::{ApiError, Query, ValidationIssue, ValidationResponse, get_only, session};
+use crate::entities::instances::monitoring::{InstanceNetworkTraffic, InstanceResourceSample};
+use crate::entities::instances::settings::InstanceSettings;
+use crate::interface_adapters::instance_settings::{SettingField, SettingKind, SettingsDocuments};
+use crate::use_cases::errors::ApplicationError;
+use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
+use crate::use_cases::instances::manage::{
+    ChangeInstanceSettings, InstanceSettingsChanges, InstanceSettingsPatch, InstanceSettingsWrites,
+};
+use crate::use_cases::instances::monitoring::{
+    InstanceResourceHistory, InstanceSettingsStore, ReadInstanceResources, ReadInstanceSettings,
+    ReadInstanceTraffic,
+};
+
+pub struct InstanceOwnerApi<S, T, H, P> {
+    pub identity: ResolveAgent<T, S>,
+    pub settings: ReadInstanceSettings<S>,
+    pub history: ReadInstanceResources<H>,
+    pub traffic: ReadInstanceTraffic<S, H>,
+    pub change: ChangeInstanceSettings<S, P>,
+}
+
+#[derive(Serialize)]
+struct NetworkTrafficResponse {
+    period_start: DateTime<Utc>,
+    period_end: DateTime<Utc>,
+    sampled_minutes: u64,
+    elapsed_minutes: i64,
+    estimated_bytes: Number,
+    limit_bytes: i64,
+    limit_percent: f64,
+}
+
+impl TryFrom<InstanceNetworkTraffic> for NetworkTrafficResponse {
+    type Error = ApplicationError;
+
+    fn try_from(value: InstanceNetworkTraffic) -> Result<Self, Self::Error> {
+        let estimated_bytes = value
+            .estimated_bytes
+            .to_string()
+            .parse()
+            .map_err(anyhow::Error::new)?;
+        Ok(Self {
+            period_start: value.period.start,
+            period_end: value.period.end,
+            sampled_minutes: value.sampled_minutes,
+            elapsed_minutes: value.elapsed_minutes,
+            estimated_bytes,
+            limit_bytes: value.limit_bytes,
+            limit_percent: value.limit_percent,
+        })
+    }
+}
+
+impl<S, T, H, P> InstanceOwnerApi<S, T, H, P>
+where
+    S: InstanceSettingsStore + InstanceSettingsWrites + AgentAccounts + 'static,
+    T: AgentTokens + 'static,
+    H: InstanceResourceHistory + 'static,
+    P: InstanceSettingsPatch + 'static,
+{
+    pub fn router(self, prefix: &str) -> Router {
+        Router::new()
+            .route(
+                &format!("{prefix}/instances/settings"),
+                get(Self::settings).patch(Self::change).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/instances/resources"),
+                get(Self::history).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/instances/resources/network_traffic"),
+                get(Self::traffic).head(get_only),
+            )
+            .method_not_allowed_fallback(get_only)
+            .layer(DefaultBodyLimit::disable())
+            .with_state(Arc::new(self))
+    }
+
+    async fn settings(
+        State(api): State<Arc<Self>>,
+        headers: HeaderMap,
+    ) -> Result<Json<InstanceSettings>, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        Ok(Json(api.settings.execute(&identity.agent).await?))
+    }
+
+    async fn change(
+        State(api): State<Arc<Self>>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Result<Json<InstanceSettings>, ApiError> {
+        let body = ValidationIssue::body(&headers, &body)?;
+        let identity = session(&api.identity, &headers).await?;
+        let mut changes = Map::new();
+        let fields = ValidationIssue::object(body).map_err(ValidationIssue::into_request)?;
+        let mut detail = Vec::new();
+        for field in SettingField::ALL {
+            let name = field.name;
+            let Some(value) = fields.get(name) else {
+                continue;
+            };
+            let parsed = match (field.kind, value) {
+                (_, Value::Null) => Ok(Value::Null),
+                (SettingKind::Boolean, _) => ValidationIssue::optional_boolean(&fields, name)
+                    .map(|flag| flag.map_or(Value::Null, Value::Bool)),
+                (SettingKind::Text(_, _), _) => {
+                    ValidationIssue::text(&fields, name).map(Value::String)
+                }
+                (SettingKind::Integer(_, _), _) => match ValidationIssue::integer(value, name) {
+                    Ok(integer) => Ok(Value::Number(
+                        integer
+                            .to_string()
+                            .parse()
+                            .map_err(anyhow::Error::from)
+                            .map_err(ApplicationError::from)?,
+                    )),
+                    Err(issue) => Err(issue),
+                },
+                (SettingKind::Decimal(_, _), _) => {
+                    ValidationIssue::decimal(value, name).map(Value::Number)
+                }
+                (SettingKind::Choice(allowed), value) => {
+                    if value
+                        .as_str()
+                        .is_some_and(|candidate| allowed.contains(&candidate))
+                    {
+                        Ok(value.clone())
+                    } else {
+                        Err(ValidationIssue::enum_value(
+                            ["body", name],
+                            value.clone(),
+                            SettingsDocuments::choices(allowed),
+                        ))
+                    }
+                }
+            };
+            match parsed {
+                Ok(value) => {
+                    changes.insert(name.to_owned(), value);
+                }
+                Err(issue) => detail.push(issue),
+            }
+        }
+        if !detail.is_empty() {
+            return Err(ApiError::Request(ValidationResponse { detail }));
+        }
+        Ok(Json(
+            api.change
+                .execute(&identity.agent, InstanceSettingsChanges(changes))
+                .await?,
+        ))
+    }
+
+    async fn history(
+        State(api): State<Arc<Self>>,
+        headers: HeaderMap,
+        RawQuery(raw): RawQuery,
+    ) -> Result<Json<Vec<InstanceResourceSample>>, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let query = Query::new(raw.as_deref());
+        let start = query.datetime("start_datetime");
+        let end = query.datetime("end_datetime");
+        let (start, end) = match (start, end) {
+            (Ok(start), Ok(end)) => (start, end),
+            (start, end) => {
+                let detail = [start.err(), end.err()].into_iter().flatten().collect();
+                return Err(ApiError::Request(ValidationResponse { detail }));
+            }
+        };
+        Ok(Json(
+            api.history
+                .execute(&identity.agent, start, end, Utc::now())
+                .await?,
+        ))
+    }
+
+    async fn traffic(
+        State(api): State<Arc<Self>>,
+        headers: HeaderMap,
+    ) -> Result<Json<NetworkTrafficResponse>, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let traffic = api.traffic.execute(&identity.agent, Utc::now()).await?;
+        Ok(Json(traffic.try_into()?))
+    }
+}

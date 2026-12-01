@@ -12,7 +12,7 @@ services:
       retries: 30
 
   redis:
-    image: redis:8.10.1
+    image: redis:8.10.3
     healthcheck:
       test: [CMD, redis-cli, ping]
       interval: 1s
@@ -20,7 +20,7 @@ services:
       retries: 30
 
   clickhouse:
-    image: clickhouse:26.8.2
+    image: clickhouse:26.10.3
     environment:
       CLICKHOUSE_USER: pepeunit
       CLICKHOUSE_PASSWORD: pepeunit-test
@@ -31,48 +31,70 @@ services:
       timeout: 3s
       retries: 30
 
-  python-tests:
+  rust-tests:
     build:
       context: ..
-      dockerfile: DockerfileLoad
-    environment: &instance
-      PU_DOMAIN: backend:5000
-      PU_SECURE: "False"
-      PU_SECRET_KEY: pepeunit-isolated-test-signing-key
-      PU_ENCRYPT_KEY: dGVzdC1lbmNyeXB0LWtleQ==
-      PU_SQLALCHEMY_DATABASE_URL: postgresql://pepeunit:pepeunit-test@postgres:5432/pepeunit_test
-      PU_REDIS_URL: redis://redis:6379/0
-      PU_CLICKHOUSE_DATABASE_URL: &clickhouse clickhouse+native://pepeunit:pepeunit-test@clickhouse:9000/pepeunit_test
-      PU_MQTT_HOST: emqx
-      PU_MQTT_SECURE: "False"
-      PU_MQTT_USERNAME: admin
-      PU_MQTT_PASSWORD: public
-      PU_WORKER_COUNT: "2"
-    volumes:
-      - ./unit:/app/tests/unit:ro
-      - ./integration:/app/tests/integration:ro
-
-  go-tests:
-    image: golang:1.27.4
+      target: rust-tests
     environment:
-      GODEBUG: tlsmlkem=0
-      PEPEUNIT_TEST_CLICKHOUSE_URL: *clickhouse
-    working_dir: /src
-    volumes:
-      - ../message_processor:/src:ro
-    command: [go, test, -count=1, -v, ./internal/datapipe/processing_policy]
+      PEPEUNIT_TEST_CLICKHOUSE_URL: clickhouse://pepeunit:pepeunit-test@clickhouse:9000/pepeunit_test
+      PEPEUNIT_TEST_POSTGRES_URL: postgresql://pepeunit:pepeunit-test@postgres:5432/pepeunit_test
+      PEPEUNIT_TEST_REDIS_URL: redis://redis:6379/0
 
   emqx:
     profiles: [api-e2e]
-    image: emqx/emqx:6.3.0
+    image: emqx/emqx:6.3.2
     healthcheck:
       test: [CMD, /opt/emqx/bin/emqx, ctl, status]
       interval: 2s
       timeout: 5s
       retries: 30
 
+  grafana:
+    profiles: [api-e2e]
+    image: grafana/grafana:13.3.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: pepeunit-test
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_ROOT_URL: http://grafana:3000/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_PLUGINS_PREINSTALL_SYNC: yesoreyeram-infinity-datasource
+    volumes:
+      - ./data/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/pepeunit-test.yml:ro
+      - ./data/grafana/dashboards:/var/lib/grafana/pepeunit-dashboards:ro
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:3000/grafana/api/health]
+      interval: 2s
+      timeout: 5s
+      retries: 40
+
   backend:
     profiles: [api-e2e]
     build:
       context: ..
-    environment: *instance
+    environment:
+      PU_DOMAIN: backend:5000
+      PU_SECURE: "False"
+      PU_SECRET_KEY: pepeunit-isolated-test-signing-key
+      PU_ENCRYPT_KEY: dGVzdC1lbmNyeXB0LWtleQ==
+      PU_POSTGRES_DATABASE_URL: postgresql://pepeunit:pepeunit-test@postgres:5432/pepeunit_test
+      PU_REDIS_URL: redis://redis:6379/0
+      PU_CLICKHOUSE_DATABASE_URL: clickhouse://pepeunit:pepeunit-test@clickhouse:9000/pepeunit_test
+      PU_MQTT_HOST: emqx
+      PU_MQTT_SECURE: "False"
+      PU_MQTT_USERNAME: admin
+      PU_MQTT_PASSWORD: public
+      PU_GRAFANA_ADMIN_USER: admin
+      PU_GRAFANA_ADMIN_PASSWORD: pepeunit-test
+      PU_GRAFANA_MANAGEMENT_URL: http://grafana:3000/grafana
+      PU_TEST_API_E2E_UNIVERSAL_REPO_URL: ${PU_TEST_API_E2E_UNIVERSAL_REPO_URL:-}
+      PU_TEST_API_E2E_GITHUB_PUBLIC_REPO_URL: ${PU_TEST_API_E2E_GITHUB_PUBLIC_REPO_URL:-}
+      PU_TEST_API_E2E_GITLAB_PUBLIC_REPO_URL: ${PU_TEST_API_E2E_GITLAB_PUBLIC_REPO_URL:-}
+      PU_TEST_API_E2E_PRIVATE_REPO_JSON: ${PU_TEST_API_E2E_PRIVATE_REPO_JSON:-}
+      PU_TEST_API_E2E_COMPILED_REPO_JSON: ${PU_TEST_API_E2E_COMPILED_REPO_JSON:-}
+      PU_TEST_API_E2E_CLEAR_DATA_AFTER_RUN: "true"
+    volumes:
+      - repo-cache:/app/repo_cache
+
+volumes:
+  repo-cache:

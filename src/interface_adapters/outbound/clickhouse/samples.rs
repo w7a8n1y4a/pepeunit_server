@@ -1,0 +1,493 @@
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{NaiveDateTime, Timelike};
+use klickhouse::{Bytes, Client, QueryBuilder, Row, ToSql, Value};
+use num_traits::ToPrimitive;
+use uuid::Uuid;
+
+use super::{AggregationRow, ClickHouseStore, NLastRow, WindowRow};
+use crate::entities::telemetry::data_pipe::{Aggregation, Policy, ValueType};
+use crate::entities::telemetry::samples::{SampleTime, StoredSample, StoredState};
+use crate::use_cases::devices::unit_logs::UnitLogHistory;
+use crate::use_cases::devices::unit_management::UnitHistory;
+use crate::use_cases::pagination::{Page, Paged, SortOrder};
+use crate::use_cases::telemetry::sample_archives::SampleArchiveStore;
+use crate::use_cases::telemetry::samples::{SampleFilter, SampleHistory};
+
+const RECORDS_TABLE: &str = "n_last_entry";
+const WINDOW_TABLE: &str = "window_entry";
+const AGGREGATION_TABLE: &str = "aggregation_entry";
+const DATE_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
+const DATE_TIME_FRACTION_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.6f";
+
+#[derive(Row)]
+struct StateRow {
+    unit_io_uuid: Uuid,
+    state: String,
+    kind: String,
+    created: String,
+    size: u32,
+}
+
+#[derive(Row)]
+struct RecordsRow {
+    #[klickhouse(flatten)]
+    state: StateRow,
+    max_count: u32,
+}
+
+#[derive(Row)]
+struct TimeWindowRow {
+    #[klickhouse(flatten)]
+    state: StateRow,
+    expiration: String,
+}
+
+#[derive(Row)]
+struct AggregateRow {
+    unit_io_uuid: Uuid,
+    state: f64,
+    kind: String,
+    time_window_size: u32,
+    created: String,
+    start: String,
+    end: String,
+}
+
+#[derive(Row)]
+struct SampleCount {
+    count: u64,
+}
+
+struct SampleConditions {
+    clause: String,
+    arguments: Vec<Value>,
+}
+
+impl StateRow {
+    const COLUMNS: &str = "unit_io_uuid, state, toString(state_type) AS kind,
+        toString(create_datetime) AS created, size";
+
+    fn into_state(self) -> Result<StoredState> {
+        Ok(StoredState {
+            unit_io_uuid: self.unit_io_uuid,
+            state: self.state,
+            kind: ValueType::from_wire(&self.kind).context("Decode DataPipe state type")?,
+            created: sample_datetime(&self.created)?,
+            size: self.size,
+        })
+    }
+}
+
+impl TryFrom<RecordsRow> for StoredSample {
+    type Error = anyhow::Error;
+
+    fn try_from(row: RecordsRow) -> Result<Self> {
+        Ok(Self::NRecords {
+            record: row.state.into_state()?,
+            max_count: row.max_count,
+        })
+    }
+}
+
+impl TryFrom<TimeWindowRow> for StoredSample {
+    type Error = anyhow::Error;
+
+    fn try_from(row: TimeWindowRow) -> Result<Self> {
+        Ok(Self::TimeWindow {
+            record: row.state.into_state()?,
+            expiration: sample_datetime(&row.expiration)?,
+        })
+    }
+}
+
+impl TryFrom<AggregateRow> for StoredSample {
+    type Error = anyhow::Error;
+
+    fn try_from(row: AggregateRow) -> Result<Self> {
+        ensure!(row.state.is_finite(), "Invalid DataPipe aggregate value");
+        Ok(Self::Aggregation {
+            unit_io_uuid: row.unit_io_uuid,
+            state: row.state,
+            kind: Aggregation::from_wire(&row.kind).context("Decode DataPipe aggregation type")?,
+            time_window_size: row.time_window_size,
+            created: sample_datetime(&row.created)?,
+            start: sample_datetime(&row.start)?,
+            end: sample_datetime(&row.end)?,
+        })
+    }
+}
+
+impl SampleHistory for ClickHouseStore {
+    async fn list_samples(
+        &self,
+        filter: SampleFilter,
+        cutoff: Option<NaiveDateTime>,
+        page: Page,
+    ) -> Result<Paged<StoredSample>> {
+        self.stored_samples(filter, cutoff, Some(page)).await
+    }
+
+    async fn clear_samples(&self, uuid: Uuid) -> Result<()> {
+        self.connection
+            .request(Self::REQUEST_TIMEOUT, move |client| async move {
+                Self::clear_unit_samples(&client, uuid).await
+            })
+            .await
+            .context("Clear DataPipe history")
+    }
+}
+
+impl SampleArchiveStore for ClickHouseStore {
+    async fn export_samples(&self, uuid: Uuid, policy: Policy) -> Result<Vec<StoredSample>> {
+        let filter = SampleFilter {
+            uuid,
+            policy,
+            search: None,
+            aggregation_types: Aggregation::ALL
+                .map(|kind| kind.as_wire().to_owned())
+                .to_vec(),
+            time_window_size: None,
+            start_aggregation: None,
+            end_aggregation: None,
+            created_from: None,
+            created_until: None,
+            relative_time: None,
+            order: SortOrder::Ascending,
+        };
+        Ok(self.stored_samples(filter, None, None).await?.items)
+    }
+
+    async fn replace_samples(
+        &self,
+        uuid: Uuid,
+        policy: Policy,
+        items: Vec<StoredSample>,
+    ) -> Result<()> {
+        let prepared = ImportedSamples::prepare(uuid, policy, items)?;
+        self.connection
+            .request(Self::REQUEST_TIMEOUT, move |client| async move {
+                Self::clear_unit_samples(&client, uuid).await?;
+                prepared.insert(&client).await
+            })
+            .await
+            .context("Replace DataPipe history")
+    }
+}
+
+impl ClickHouseStore {
+    async fn stored_samples(
+        &self,
+        filter: SampleFilter,
+        cutoff: Option<NaiveDateTime>,
+        page: Option<Page>,
+    ) -> Result<Paged<StoredSample>> {
+        let conditions = SampleConditions::new(&filter, cutoff)?;
+        let order = match filter.order {
+            SortOrder::Ascending => "ASC",
+            SortOrder::Descending => "DESC",
+        };
+        match filter.policy {
+            Policy::NRecords => {
+                let select = format!(
+                    "SELECT {}, max_count FROM (
+                        SELECT *, row_number() OVER (ORDER BY create_datetime ASC) AS entry_order
+                        FROM {RECORDS_TABLE} WHERE unit_io_uuid = $1
+                     ) {} ORDER BY entry_order {order}",
+                    StateRow::COLUMNS,
+                    conditions.clause,
+                );
+                self.read_samples::<RecordsRow>(RECORDS_TABLE, conditions, &select, page)
+                    .await
+            }
+            Policy::TimeWindow => {
+                let select = format!(
+                    "SELECT {}, toString(expiration_datetime) AS expiration FROM {WINDOW_TABLE}
+                     {} ORDER BY create_datetime {order}",
+                    StateRow::COLUMNS,
+                    conditions.clause,
+                );
+                self.read_samples::<TimeWindowRow>(WINDOW_TABLE, conditions, &select, page)
+                    .await
+            }
+            Policy::Aggregation => {
+                let select = format!(
+                    "SELECT unit_io_uuid, state, toString(aggregation_type) AS kind, time_window_size,
+                        toString(create_datetime) AS created, toString(start_window_datetime) AS start,
+                        toString(end_window_datetime) AS end FROM {AGGREGATION_TABLE}
+                     {} ORDER BY create_datetime {order}",
+                    conditions.clause,
+                );
+                self.read_samples::<AggregateRow>(AGGREGATION_TABLE, conditions, &select, page)
+                    .await
+            }
+            Policy::LastValue => bail!("LastValue is stored with the UnitIO"),
+        }
+    }
+
+    async fn clear_unit_samples(client: &Client, uuid: Uuid) -> klickhouse::Result<()> {
+        for table in [RECORDS_TABLE, WINDOW_TABLE, AGGREGATION_TABLE] {
+            let query = format!("ALTER TABLE {table} DELETE WHERE unit_io_uuid IN ($1)");
+            client.execute(QueryBuilder::new(&query).arg(uuid)).await?;
+        }
+        Ok(())
+    }
+}
+
+impl UnitHistory for ClickHouseStore {
+    async fn clear(&self, unit: Uuid, topics: Vec<Uuid>) -> Result<()> {
+        if !topics.is_empty() {
+            self.connection
+                .request(Self::REQUEST_TIMEOUT, move |client| async move {
+                    let ids = Value::Tuple(topics.into_iter().map(Value::Uuid).collect());
+                    for table in [
+                        RECORDS_TABLE,
+                        WINDOW_TABLE,
+                        AGGREGATION_TABLE,
+                        "unit_io_resources_aggregation",
+                    ] {
+                        let query = format!("ALTER TABLE {table} DELETE WHERE unit_io_uuid IN $1");
+                        client
+                            .execute(QueryBuilder::new(&query).arg(ids.clone()))
+                            .await?;
+                    }
+                    Ok(())
+                })
+                .await
+                .context("Remove UnitIO history from ClickHouse")?;
+        }
+        self.clear_logs(unit).await
+    }
+}
+
+impl ClickHouseStore {
+    async fn read_samples<R>(
+        &self,
+        table: &str,
+        conditions: SampleConditions,
+        select: &str,
+        page: Option<Page>,
+    ) -> Result<Paged<StoredSample>>
+    where
+        R: Row + TryInto<StoredSample, Error = anyhow::Error> + Send + 'static,
+    {
+        let select = page.as_ref().map_or_else(
+            || select.to_owned(),
+            |page| format!("{select} LIMIT {} OFFSET {}", page.limit, page.offset),
+        );
+        let count = page
+            .as_ref()
+            .map(|_| format!("SELECT count() AS count FROM {table} {}", conditions.clause));
+        let (count, rows) = self
+            .connection
+            .request(Self::REQUEST_TIMEOUT, move |client| async move {
+                let total = if let (Some(page), Some(count)) = (page, count) {
+                    let total: SampleCount = client
+                        .query_one(QueryBuilder::new(&count).args(conditions.arguments.clone()))
+                        .await?;
+                    if page.limit == 0 || page.offset as u64 >= total.count {
+                        return Ok((total.count, Vec::new()));
+                    }
+                    Some(total.count)
+                } else {
+                    None
+                };
+                let rows = client
+                    .query_collect::<R>(QueryBuilder::new(&select).args(conditions.arguments))
+                    .await?;
+                Ok((total.unwrap_or(rows.len() as u64), rows))
+            })
+            .await
+            .context("Read DataPipe history")?;
+        let items = rows
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<_>>()?;
+        Ok(Paged {
+            total_count: count
+                .try_into()
+                .context("DataPipe sample count exceeds i64")?,
+            items,
+        })
+    }
+}
+
+enum ImportedSamples {
+    Records(Vec<NLastRow>),
+    Windows(Vec<WindowRow>),
+    Aggregates(Vec<AggregationRow>),
+}
+
+impl ImportedSamples {
+    const BATCH_SIZE: usize = 5000;
+
+    fn prepare(uuid: Uuid, policy: Policy, samples: Vec<StoredSample>) -> Result<Self> {
+        match policy {
+            Policy::NRecords => samples
+                .into_iter()
+                .map(|sample| match sample {
+                    StoredSample::NRecords { record, max_count } if record.unit_io_uuid == uuid => {
+                        Ok(NLastRow {
+                            unit_io_uuid: uuid,
+                            state: Bytes(record.state.into_bytes()),
+                            state_type: ClickHouseStore::state_type(record.kind),
+                            create_datetime: ClickHouseStore::milliseconds(
+                                record.created.and_utc(),
+                            ),
+                            max_count,
+                            size: record.size,
+                        })
+                    }
+                    _ => bail!("Invalid NRecords CSV sample"),
+                })
+                .collect::<Result<_>>()
+                .map(Self::Records),
+            Policy::TimeWindow => samples
+                .into_iter()
+                .map(|sample| match sample {
+                    StoredSample::TimeWindow { record, expiration }
+                        if record.unit_io_uuid == uuid =>
+                    {
+                        Ok(WindowRow {
+                            unit_io_uuid: uuid,
+                            state: Bytes(record.state.into_bytes()),
+                            state_type: ClickHouseStore::state_type(record.kind),
+                            create_datetime: ClickHouseStore::milliseconds(
+                                record.created.and_utc(),
+                            ),
+                            expiration_datetime: expiration.and_utc().try_into()?,
+                            size: record.size,
+                        })
+                    }
+                    _ => bail!("Invalid TimeWindow CSV sample"),
+                })
+                .collect::<Result<_>>()
+                .map(Self::Windows),
+            Policy::Aggregation => samples
+                .into_iter()
+                .map(|sample| match sample {
+                    StoredSample::Aggregation {
+                        unit_io_uuid,
+                        state,
+                        kind,
+                        time_window_size,
+                        created,
+                        start,
+                        end,
+                    } if unit_io_uuid == uuid => Ok(AggregationRow {
+                        unit_io_uuid: uuid,
+                        state,
+                        aggregation_type: ClickHouseStore::aggregation_type(kind),
+                        time_window_size,
+                        create_datetime: ClickHouseStore::milliseconds(created.and_utc()),
+                        start_window_datetime: ClickHouseStore::milliseconds(start.and_utc()),
+                        end_window_datetime: ClickHouseStore::milliseconds(end.and_utc()),
+                    }),
+                    _ => bail!("Invalid Aggregation CSV sample"),
+                })
+                .collect::<Result<_>>()
+                .map(Self::Aggregates),
+            Policy::LastValue => bail!("LastValue import is unavailable"),
+        }
+    }
+
+    async fn insert(self, client: &Client) -> klickhouse::Result<()> {
+        match self {
+            Self::Records(rows) => Self::send(client, RECORDS_TABLE, rows).await,
+            Self::Windows(rows) => Self::send(client, WINDOW_TABLE, rows).await,
+            Self::Aggregates(rows) => Self::send(client, AGGREGATION_TABLE, rows).await,
+        }
+    }
+
+    async fn send<R: Row + Send + Sync + 'static>(
+        client: &Client,
+        table: &str,
+        rows: Vec<R>,
+    ) -> klickhouse::Result<()> {
+        let query = format!("INSERT INTO {table} FORMAT Native");
+        let mut rows = rows.into_iter();
+        while rows.len() != 0 {
+            let batch = rows.by_ref().take(Self::BATCH_SIZE).collect::<Vec<_>>();
+            client.insert_native_block(&query, batch).await?;
+        }
+        Ok(())
+    }
+}
+
+impl SampleConditions {
+    fn new(filter: &SampleFilter, cutoff: Option<NaiveDateTime>) -> Result<Self> {
+        let mut conditions = Self {
+            clause: "WHERE unit_io_uuid = $1".into(),
+            arguments: vec![filter.uuid.to_sql(None)?],
+        };
+        if filter.policy == Policy::Aggregation {
+            if filter.aggregation_types.is_empty() {
+                conditions.clause.push_str(" AND 0");
+            } else {
+                let values = filter
+                    .aggregation_types
+                    .iter()
+                    .map(|kind| kind.clone().to_sql(None))
+                    .collect::<klickhouse::Result<_>>()?;
+                conditions.add("aggregation_type IN", Value::Tuple(values))?;
+            }
+            if let Some(size) = &filter.time_window_size {
+                match size.to_u32() {
+                    Some(value) => conditions.add("time_window_size =", value)?,
+                    None => conditions.clause.push_str(" AND 0"),
+                }
+            }
+            conditions.time("end_window_datetime >=", filter.start_aggregation.as_ref())?;
+            conditions.time("end_window_datetime <=", filter.end_aggregation.as_ref())?;
+        } else if let Some(search) = filter.search.as_ref().filter(|search| !search.is_empty()) {
+            conditions.add("state ILIKE", format!("%{search}%"))?;
+        }
+        conditions.time("create_datetime >=", filter.created_from.as_ref())?;
+        conditions.time("create_datetime <=", filter.created_until.as_ref())?;
+        if let Some(local) = cutoff {
+            conditions.time(
+                "create_datetime >=",
+                Some(&SampleTime {
+                    local,
+                    offset: None,
+                }),
+            )?;
+        }
+        Ok(conditions)
+    }
+
+    fn time(&mut self, predicate: &'static str, value: Option<&SampleTime>) -> Result<()> {
+        if let Some(value) = value {
+            let utc = match value.offset {
+                Some(offset) => value
+                    .local
+                    .checked_sub_offset(offset)
+                    .context("DataPipe timestamp is outside the supported range")?,
+                None => value.local,
+            };
+            let pattern = if utc.nanosecond() == 0 {
+                DATE_TIME_FORMAT
+            } else {
+                DATE_TIME_FRACTION_FORMAT
+            };
+            self.arguments
+                .push(utc.format(pattern).to_string().to_sql(None)?);
+            self.clause.push_str(&format!(
+                " AND {predicate} toDateTime64(${}, 6, 'UTC')",
+                self.arguments.len()
+            ));
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, predicate: &'static str, value: impl ToSql) -> Result<()> {
+        self.arguments.push(value.to_sql(None)?);
+        self.clause
+            .push_str(&format!(" AND {predicate} ${}", self.arguments.len()));
+        Ok(())
+    }
+}
+
+fn sample_datetime(text: &str) -> Result<NaiveDateTime> {
+    NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f")
+        .context("Decode DataPipe sample timestamp")
+}

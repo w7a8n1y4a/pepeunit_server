@@ -1,0 +1,168 @@
+pub mod monitoring;
+
+use std::future::Future;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use chrono::Utc;
+use uuid::Uuid;
+
+use crate::entities::instances::{
+    CurrentInstance, FeatureFlags, InstanceState, IntegrationTestsStatus, OperationStatus,
+    OperationType, PublicContacts, PublicMetrics, PublicRepository, PublicSettings,
+    PublishedOperation, RuntimePublicSettings, SchemaVersion,
+};
+use crate::entities::operations::integration_tests::IntegrationTestsStats;
+
+pub struct PublicationSettings {
+    pub telegram_bot: String,
+    pub flags: FeatureFlags,
+    pub settings: RuntimePublicSettings,
+    pub contacts: PublicContacts,
+    pub icon_uuid: Uuid,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+}
+
+#[derive(Clone)]
+pub struct InstanceDescriptor {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub description: &'static str,
+    pub license: &'static str,
+    pub swagger: String,
+    pub grafana: String,
+    pub mqtt_host: String,
+    pub mqtt_port: u16,
+    pub mqtt_secure: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HttpTimeouts {
+    pub connect: Duration,
+    pub request: Duration,
+}
+
+pub trait InstanceHttpRuntime: Send + Sync {
+    fn http_timeouts(&self) -> impl Future<Output = Result<HttpTimeouts>> + Send;
+}
+
+pub trait PublicationStore: Send + Sync {
+    fn instance_settings(&self) -> impl Future<Output = Result<PublicationSettings>> + Send;
+    fn public_repositories(&self) -> impl Future<Output = Result<Vec<PublicRepository>>> + Send;
+    fn public_metrics(&self) -> impl Future<Output = Result<PublicMetrics>> + Send;
+    fn latest_operation(
+        &self,
+        kind: OperationType,
+    ) -> impl Future<Output = Result<Option<PublishedOperation>>> + Send;
+}
+
+pub struct PublishedSnapshot {
+    pub instance: CurrentInstance,
+    pub repositories: Vec<PublicRepository>,
+}
+
+pub struct PublishInstance<R> {
+    repository: R,
+    descriptor: InstanceDescriptor,
+    metrics: Option<(Instant, PublicMetrics)>,
+}
+
+impl<R: PublicationStore> PublishInstance<R> {
+    const METRICS_CACHE_TTL: Duration = Duration::from_secs(600);
+
+    pub fn new(repository: R, descriptor: InstanceDescriptor) -> Self {
+        Self {
+            repository,
+            descriptor,
+            metrics: None,
+        }
+    }
+
+    pub async fn execute(&mut self) -> Result<PublishedSnapshot> {
+        let repositories = self.repository.public_repositories().await?;
+        let metrics = self.metrics().await?;
+        let state = self.state().await?;
+        let data = self.repository.instance_settings().await?;
+        let descriptor = &self.descriptor;
+        let instance = CurrentInstance {
+            schema_version: SchemaVersion::V1,
+            name: descriptor.name.to_owned(),
+            version: descriptor.version.to_owned(),
+            description: descriptor.description.to_owned(),
+            license: descriptor.license.to_owned(),
+            swagger: descriptor.swagger.clone(),
+            grafana: descriptor.grafana.clone(),
+            telegram_bot: data.telegram_bot,
+            feature_flags: data.flags,
+            settings: PublicSettings {
+                instance: data.settings,
+                pu_mqtt_host: descriptor.mqtt_host.clone(),
+                pu_mqtt_port: descriptor.mqtt_port.into(),
+                pu_mqtt_secure: descriptor.mqtt_secure,
+                pu_time_window_sizes: PublicSettings::TIME_WINDOW_SIZES
+                    .iter()
+                    .copied()
+                    .map(i64::from)
+                    .collect(),
+            },
+            state,
+            metrics,
+            contacts: data.contacts,
+            icon_uuid: data.icon_uuid,
+            latitude: data.latitude,
+            longitude: data.longitude,
+        };
+        Ok(PublishedSnapshot {
+            instance,
+            repositories,
+        })
+    }
+
+    async fn metrics(&mut self) -> Result<PublicMetrics> {
+        if let Some((at, metrics)) = self.metrics
+            && at.elapsed() < Self::METRICS_CACHE_TTL
+        {
+            return Ok(metrics);
+        }
+        let metrics = self.repository.public_metrics().await?;
+        self.metrics = Some((Instant::now(), metrics));
+        Ok(metrics)
+    }
+
+    async fn state(&self) -> Result<InstanceState> {
+        let instance_datetime = Utc::now();
+        let tests = self
+            .repository
+            .latest_operation(OperationType::ApiE2e)
+            .await?;
+        let reboot = self
+            .repository
+            .latest_operation(OperationType::Reboot)
+            .await?;
+        let percentage = tests
+            .as_ref()
+            .and_then(|operation| IntegrationTestsStats::parse(operation.result.as_deref()?))
+            .and_then(|summary| summary.success_percentage());
+        let status = tests.as_ref().map(|operation| match operation.status {
+            OperationStatus::Running => IntegrationTestsStatus::Running,
+            OperationStatus::Success => IntegrationTestsStatus::Success,
+            OperationStatus::Error if percentage.is_some_and(|percentage| percentage > 0.0) => {
+                IntegrationTestsStatus::Warning
+            }
+            OperationStatus::Error => IntegrationTestsStatus::Error,
+        });
+        Ok(InstanceState {
+            instance_datetime,
+            last_successful_start_datetime: reboot
+                .filter(|reboot| reboot.status == OperationStatus::Success)
+                .and_then(|reboot| reboot.finished_at),
+            integration_tests_datetime: tests
+                .map(|operation| operation.started_at.unwrap_or(operation.created_at)),
+            integration_tests_status: status,
+            integration_tests_success_percentage: percentage,
+        })
+    }
+}
+
+pub mod manage;

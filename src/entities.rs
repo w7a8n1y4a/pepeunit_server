@@ -1,0 +1,10 @@
+pub mod dashboards;
+pub mod devices;
+pub mod federation;
+pub mod identity;
+pub mod instances;
+pub mod notifications;
+pub mod operations;
+pub mod repositories;
+pub mod shared;
+pub mod telemetry;

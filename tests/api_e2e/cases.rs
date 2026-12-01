@@ -1,0 +1,1078 @@
+use std::{collections::HashSet, time::Duration};
+
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, TimeDelta, Utc};
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{Cleanup, Outcome, Run, UserKey, client::Api};
+
+impl Run {
+    pub(super) async fn check_instance(&self) -> Result<()> {
+        ensure!(
+            self.instance["schema_version"] == "v1",
+            "Unexpected instance schema version"
+        );
+        Api::field(&self.instance, "name")?;
+        Api::field(&self.instance, "version")?;
+        DateTime::parse_from_rfc3339(Api::field(&self.instance["state"], "instance_datetime")?)?;
+        let metrics = self.instance["metrics"]
+            .as_object()
+            .context("Missing instance metrics")?;
+        ensure!(
+            metrics.values().all(|count| count.as_u64().is_some()),
+            "Invalid metric count"
+        );
+        let catalog = self.api.get("/error_codes", None).await?;
+        for (name, number) in Api::error_codes()
+            .as_object()
+            .context("Read expected error catalog")?
+        {
+            ensure!(catalog[name] == *number, "Error code {name} changed");
+        }
+        let entries = catalog
+            .as_object()
+            .context("Expected a flat error catalog")?;
+        ensure!(
+            entries
+                .values()
+                .filter_map(Value::as_u64)
+                .collect::<HashSet<_>>()
+                .len()
+                == entries.len(),
+            "Error codes overlap"
+        );
+        let openapi = self.api.get("/openapi.json", None).await?;
+        ensure!(
+            Api::field(&openapi, "openapi")?.starts_with("3."),
+            "Missing OpenAPI document"
+        );
+        for (verb, route) in [
+            ("post", "/instances/reboot"),
+            ("post", "/peers/scan_all"),
+            ("patch", "/repo/update_all"),
+            ("post", "/units/bulk_update"),
+        ] {
+            ensure!(openapi["paths"].as_object().context("OpenAPI paths")?.iter()
+                .any(|(path, operations)| path.ends_with(route) && operations[verb].is_object()),
+                "Missing {verb} {route} in OpenAPI");
+        }
+        let settings = "/instances/settings";
+        Api::expect(
+            self.api.request(Method::GET, settings, None),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        let current = self.api.get(settings, Some(&self.owner)).await?;
+        ensure!(
+            current["pu_instance_max_pagination_size"]
+                .as_u64()
+                .is_some_and(|limit| limit > 0),
+            "Invalid maximum page size"
+        );
+        for field in [
+            "pu_instance_max_pagination_size",
+            "pu_instance_user_max_count",
+            "pu_instance_user_max_group",
+        ] {
+            Api::expect_error(
+                self.api
+                    .request(Method::PATCH, settings, Some(&self.owner))
+                    .json(&json!({field: 0})),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INSTANCE_SETTINGS_INVALID",
+            )
+            .await?;
+        }
+        let now = Utc::now();
+        let history = Api::json(
+            self.api
+                .request(Method::GET, "/instances/resources", Some(&self.owner))
+                .query(&[
+                    ("start_datetime", (now - TimeDelta::minutes(5)).to_rfc3339()),
+                    ("end_datetime", now.to_rfc3339()),
+                ]),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            history.is_array(),
+            "Resource history response is not an array"
+        );
+        self.api
+            .get("/instances/resources/network_traffic", Some(&self.owner))
+            .await?;
+        let icon = Api::expect(
+            self.api.request(
+                Method::GET,
+                &format!("/icons/{}", Api::field(&current, "icon_uuid")?),
+                None,
+            ),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            icon.headers()
+                .get("content-type")
+                .is_some_and(|value| value == "image/png"),
+            "Default instance icon has the wrong format"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn check_accounts(&self) -> Result<()> {
+        let user = self.account('a').await?;
+        let other = self.account('b').await?;
+        for (public_key, code) in [
+            (user.key.public_key.as_str(), "USER_PUBLIC_KEY_NOT_UNIQUE"),
+            ("invalid key", "USER_PUBLIC_KEY_INVALID"),
+        ] {
+            Api::expect_error(
+                self.api
+                    .request(Method::POST, "/users", None)
+                    .json(&json!({"public_key": public_key})),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+            )
+            .await?;
+        }
+        let member = format!("/users/{}", user.uuid);
+        for login in ["a", "invalid login", "aaaaaaaaaaaaaaaaaaaaa"] {
+            Api::expect_error(
+                self.api
+                    .request(Method::PATCH, &member, Some(&user.token))
+                    .json(&json!({"login": login})),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "USER_LOGIN_INVALID",
+            )
+            .await?;
+        }
+        let profile = self.api.get(&member, Some(&user.token)).await?;
+        ensure!(
+            profile["login"] == user.login,
+            "An invalid change replaced the login"
+        );
+        let malformed = "0".repeat(64);
+        for (digest, code) in [
+            ("bad digest", "USER_PUBLIC_KEY_HASH_INVALID"),
+            (malformed.as_str(), "USER_NOT_FOUND"),
+        ] {
+            Api::expect_error(
+                self.api
+                    .request(Method::POST, "/users/auth/challenge", None)
+                    .json(&json!({"hash_public_key": digest})),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+            )
+            .await?;
+        }
+        let challenge = self.api.challenge(&user.key).await?;
+        let wrong_key = UserKey::generate()?;
+        Api::expect_error(
+            self.api.authenticate(&wrong_key, &challenge)?,
+            StatusCode::FORBIDDEN,
+            "ACCESS_SIGNATURE_MISMATCH",
+        )
+        .await?;
+        Api::json(
+            self.api.authenticate(&user.key, &challenge)?,
+            StatusCode::OK,
+        )
+        .await?;
+        Api::expect_error(
+            self.api.authenticate(&user.key, &challenge)?,
+            StatusCode::FORBIDDEN,
+            "ACCESS_CHALLENGE_USED_OR_EXPIRED",
+        )
+        .await?;
+        let challenge = self.api.challenge(&user.key).await?;
+        let (first, second) = tokio::join!(
+            self.api.authenticate(&user.key, &challenge)?.send(),
+            self.api.authenticate(&user.key, &challenge)?.send(),
+        );
+        let (first, second) = (first?, second?);
+        let (accepted, rejected) = if first.status().is_success() {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        ensure!(
+            accepted.status() == StatusCode::OK && rejected.status() == StatusCode::FORBIDDEN,
+            "Parallel sign-in did not consume the challenge exactly once"
+        );
+        ensure!(
+            rejected.json::<Value>().await?["error_code"]
+                == Api::error_codes()["ACCESS_CHALLENGE_USED_OR_EXPIRED"],
+            "Wrong replay error"
+        );
+        let session = accepted.json::<Value>().await?;
+        ensure!(
+            self.api
+                .get(&member, Some(Api::field(&session, "token")?))
+                .await?["uuid"]
+                == user.uuid,
+            "Signed session belongs to a different account"
+        );
+        for path in ["/users", &member] {
+            Api::expect_error(
+                self.api.request(Method::GET, path, None),
+                StatusCode::FORBIDDEN,
+                "ACCESS_AGENT_TYPE_NOT_ALLOWED",
+            )
+            .await?;
+        }
+        Api::expect_error(
+            self.api
+                .request(Method::GET, "/users", Some("invalid-token")),
+            StatusCode::FORBIDDEN,
+            "ACCESS_TOKEN_INVALID",
+        )
+        .await?;
+        let mut seen = HashSet::new();
+        for offset in ["0", "1", "2"] {
+            let page = Api::json(
+                self.api
+                    .request(Method::GET, "/users", Some(&user.token))
+                    .query(&[
+                        ("uuids", user.uuid.as_str()),
+                        ("uuids", other.uuid.as_str()),
+                        ("limit", "1"),
+                        ("offset", offset),
+                    ]),
+                StatusCode::OK,
+            )
+            .await?;
+            let users = page["users"].as_array().context("Missing user page")?;
+            ensure!(
+                page["count"] == 2 && users.len() == usize::from(offset != "2"),
+                "Invalid user pagination"
+            );
+            for user in users {
+                seen.insert(Api::field(user, "uuid")?.to_owned());
+            }
+        }
+        ensure!(
+            seen == HashSet::from([user.uuid, other.uuid]),
+            "Pagination returned the wrong accounts"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn check_roles(&self) -> Result<()> {
+        let user = self.account('u').await?;
+        let admin = self.admin().await?;
+        let other = self.account('o').await?;
+        let grant = format!("/users/grant_admin/{}", other.uuid);
+        let revoke = format!("/users/revoke_admin/{}", other.uuid);
+        for token in [&user.token, &admin.token] {
+            for path in [&grant, &revoke] {
+                Api::expect_error(
+                    self.api.request(Method::PATCH, path, Some(token)),
+                    StatusCode::FORBIDDEN,
+                    "ACCESS_ROLE_NOT_ALLOWED",
+                )
+                .await?;
+            }
+        }
+        Api::json(
+            self.api.request(Method::PATCH, &grant, Some(&self.owner)),
+            StatusCode::OK,
+        )
+        .await?;
+        self.track(Cleanup::Admin {
+            uuid: other.uuid.clone(),
+        });
+        let invalid_user = format!("/users/block/{}", Uuid::new_v4());
+        Api::expect_error(
+            self.api
+                .request(Method::PATCH, &invalid_user, Some(&other.token)),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "USER_NOT_FOUND",
+        )
+        .await?;
+        let revoked = Api::json(
+            self.api.request(Method::PATCH, &revoke, Some(&self.owner)),
+            StatusCode::OK,
+        )
+        .await?;
+        self.cleanup
+            .lock()
+            .expect("Test cleanup lock")
+            .retain(|entry| !matches!(entry, Cleanup::Admin { uuid } if *uuid == other.uuid));
+        ensure!(revoked["role"] == "User", "Owner could not revoke Admin");
+        Api::expect_error(
+            self.api
+                .request(Method::PATCH, &invalid_user, Some(&other.token)),
+            StatusCode::FORBIDDEN,
+            "ACCESS_ROLE_NOT_ALLOWED",
+        )
+        .await?;
+        let block = format!("/users/block/{}", other.uuid);
+        let unblock = format!("/users/unblock/{}", other.uuid);
+        Api::expect(
+            self.api.request(Method::PATCH, &block, Some(&admin.token)),
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        let blocked = Api::expect_error(
+            self.api.request(Method::GET, "/users", Some(&other.token)),
+            StatusCode::FORBIDDEN,
+            "ACCESS_AGENT_BLOCKED_OR_NOT_FOUND",
+        )
+        .await;
+        let unblocked = Api::expect(
+            self.api
+                .request(Method::PATCH, &unblock, Some(&admin.token)),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+        blocked?;
+        unblocked?;
+        ensure!(
+            self.api
+                .get(&format!("/users/{}", other.uuid), Some(&other.token))
+                .await?["status"]
+                == "Active",
+            "Unblocking did not restore the active session"
+        );
+        let launch = "/instances/integration_tests";
+        for (token, code) in [
+            (None, "ACCESS_AGENT_TYPE_NOT_ALLOWED"),
+            (Some(user.token.as_str()), "ACCESS_ROLE_NOT_ALLOWED"),
+            (Some(admin.token.as_str()), "ACCESS_ROLE_NOT_ALLOWED"),
+        ] {
+            Api::expect_error(
+                self.api.request(Method::POST, launch, token),
+                StatusCode::FORBIDDEN,
+                code,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn check_manifest(&self) -> Result<()> {
+        let user = self.account('m').await?;
+        const UNIT: &[u8] = include_bytes!("data/unit_manifest/unit.yml");
+        let path = "/unit_manifests/validate";
+        for (name, document) in [
+            ("unit.yml", UNIT),
+            (
+                "base_io.yml",
+                include_bytes!("data/unit_manifest/base_io.yml").as_slice(),
+            ),
+            (
+                "field_declarations.yml",
+                include_bytes!("data/unit_manifest/field_declarations.yml").as_slice(),
+            ),
+            (
+                "nested_fields.yml",
+                include_bytes!("data/unit_manifest/nested_fields.yml").as_slice(),
+            ),
+        ] {
+            for token in [None, Some(user.token.as_str())] {
+                let errors = Api::json(
+                    self.api
+                        .upload(path, token, "file", name, document.to_vec()),
+                    StatusCode::OK,
+                )
+                .await?;
+                ensure!(
+                    errors == json!([]),
+                    "Valid document {name} failed manifest validation"
+                );
+            }
+        }
+        for (document, code) in [
+            (
+                b"contract_version: [".to_vec(),
+                "GIT_REPO_UNIT_MANIFEST_INVALID",
+            ),
+            (
+                b"contract_version: v1\ncontract_version: v1\n".to_vec(),
+                "GIT_REPO_UNIT_MANIFEST_INVALID",
+            ),
+            (
+                b"contract_version: future".to_vec(),
+                "GIT_REPO_UNIT_MANIFEST_INVALID",
+            ),
+            (
+                vec![b' '; 1024 * 1024 + 1],
+                "GIT_REPO_UNIT_MANIFEST_TOO_LARGE",
+            ),
+        ] {
+            let errors = Api::json(
+                self.api
+                    .upload(path, Some(&user.token), "file", "unit.yml", document),
+                StatusCode::OK,
+            )
+            .await?;
+            ensure!(
+                errors.as_array().is_some_and(|items| items.len() == 1)
+                    && errors[0]["error_code"] == Api::error_codes()[code],
+                "Unexpected manifest error for {code}"
+            );
+        }
+        let readme = "/unit_manifests/readme";
+        let doc = Api::expect(
+            self.api
+                .upload(readme, Some(&user.token), "file", "unit.yml", UNIT.to_vec()),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            doc.headers()
+                .get("content-type")
+                .is_some_and(|value| value.as_bytes().starts_with(b"text/markdown")),
+            "README is not Markdown"
+        );
+        let text = doc.text().await?;
+        for part in [
+            "# room-thermometer",
+            "## Installation",
+            "## Work algorithm",
+            "## Environment",
+            "## Output",
+            "Cel",
+        ] {
+            ensure!(text.contains(part), "Generated README is missing {part}");
+        }
+        Api::expect_error(
+            self.api
+                .upload(readme, None, "file", "unit.yml", UNIT.to_vec()),
+            StatusCode::FORBIDDEN,
+            "ACCESS_AGENT_TYPE_NOT_ALLOWED",
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn check_repositories(&self) -> Result<()> {
+        let user = self.account('r').await?;
+        for (setting, fallback, platform) in [
+            (
+                "PU_TEST_API_E2E_GITHUB_PUBLIC_REPO_URL",
+                "https://github.com/w7a8n1y4a/github_unit_pub_test.git",
+                "Github",
+            ),
+            (
+                "PU_TEST_API_E2E_GITLAB_PUBLIC_REPO_URL",
+                "https://git.pepemoss.com/pepe/pepeunit/units/gitlab_unit_pub_test.git",
+                "Gitlab",
+            ),
+        ] {
+            let url = Self::repository_url(setting, fallback);
+            let repo = self.repo(&user.token, &url, platform, None).await?;
+            let row = self.api.get(&format!("/repo/{}", repo.uuid), None).await?;
+            ensure!(
+                row["platform"] == platform
+                    && row["repository_url"] == url
+                    && row["sync_error"].is_null()
+                    && row["local_repository_size"]
+                        .as_u64()
+                        .is_some_and(|size| size > 0),
+                "Invalid {platform} repository sync result"
+            );
+        }
+        let repo = self.universal(&user.token).await?;
+        let id = repo.uuid.as_str();
+        let branch = repo.branch.as_str();
+        let path = format!("/repo/branch_commits/{id}");
+        let read = |offset| {
+            self.api
+                .request(Method::GET, &path, Some(&user.token))
+                .query(&[("repo_branch", branch), ("limit", "1"), ("offset", offset)])
+        };
+        let first = Api::json(read("0"), StatusCode::OK).await?;
+        let second = Api::json(read("1"), StatusCode::OK).await?;
+        ensure!(
+            first["count"] == second["count"]
+                && first["commits"][0]["commit"] == repo.commit
+                && second["commits"][0]["commit"]
+                    .as_str()
+                    .is_some_and(|commit| commit != repo.commit),
+            "Repository branch history or pagination is invalid"
+        );
+        let filtered = Api::json(
+            read("0").query(&[("search_string", format!(" {} ", repo.commit.to_uppercase()))]),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            filtered["count"] == 1 && filtered["commits"] == first["commits"],
+            "Commit search did not match"
+        );
+        let page = Api::json(
+            self.api.request(Method::GET, "/repo", None).query(&[
+                ("uuids", id),
+                ("limit", "1"),
+                ("offset", "1"),
+            ]),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            page["count"] == 1 && page["repos"] == json!([]),
+            "Repository filter ran after pagination"
+        );
+        Api::expect_error(
+            self.api
+                .request(Method::GET, &path, None)
+                .query(&[("repo_branch", branch)]),
+            StatusCode::FORBIDDEN,
+            "ACCESS_AGENT_TYPE_NOT_ALLOWED",
+        )
+        .await?;
+        Api::expect_error(
+            self.api
+                .request(Method::GET, &path, Some(&user.token))
+                .query(&[("repo_branch", "missing-e2e")]),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "GIT_REPO_BRANCH_NOT_FOUND",
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn check_private_repository(&self) -> Result<Outcome> {
+        let Ok(specs) = std::env::var("PU_TEST_API_E2E_PRIVATE_REPO_JSON") else {
+            return Ok(Outcome::Skipped(
+                "private repository credentials are not configured",
+            ));
+        };
+        if specs.trim().is_empty() {
+            return Ok(Outcome::Skipped(
+                "private repository credentials are not configured",
+            ));
+        }
+        let mut specs: Value =
+            serde_json::from_str(&specs).context("Read private repository fixture")?;
+        if let Some(encoded) = specs.as_str() {
+            specs = serde_json::from_str(encoded).context("Read private repository fixture")?;
+        }
+        let repositories = specs["data"]
+            .as_array()
+            .filter(|list| !list.is_empty())
+            .context("Provide private Git fixtures")?;
+        let user = self.account('p').await?;
+        let other = self.account('o').await?;
+        for spec in repositories {
+            let platform = Api::field(spec, "platform")?;
+            ensure!(
+                matches!(platform, "Github" | "Gitlab"),
+                "Unsupported private repository platform"
+            );
+            let url = Api::field(spec, "link")?;
+            let credentials = json!({"username": Api::field(spec, "username")?, "pat_token": Api::field(spec, "pat_token")?});
+            let repo = self
+                .repo(&user.token, url, platform, Some(&credentials))
+                .await
+                .with_context(|| {
+                    format!("Register and synchronize the private {platform} fixture")
+                })?;
+            Api::expect_error(
+                self.api
+                    .request(Method::GET, &format!("/repo/{}", repo.uuid), None),
+                StatusCode::FORBIDDEN,
+                "ACCESS_PRIVATE_REPO",
+            )
+            .await?;
+            let set = format!("/repo/set_credentials/{}", repo.uuid);
+            Api::expect(
+                self.api
+                    .request(Method::PATCH, &set, Some(&user.token))
+                    .json(&credentials),
+                StatusCode::NO_CONTENT,
+            )
+            .await?;
+            let read = format!("/repo/get_credentials/{}", repo.uuid);
+            let saved = self.api.get(&read, Some(&user.token)).await?;
+            ensure!(
+                saved["status"] == "Valid",
+                "Expected status Valid for the configured {platform} credentials"
+            );
+            ensure!(
+                saved["credentials"] == credentials,
+                "Stored {platform} credentials differ from the submitted credentials"
+            );
+            let foreign = self.api.get(&read, Some(&other.token)).await?;
+            ensure!(
+                foreign.is_null(),
+                "Repository credentials are visible to another user"
+            );
+            let sync = format!("/repo/update_local_repository/{}", repo.uuid);
+            Api::expect_error(
+                self.api.request(Method::PATCH, &sync, Some(&other.token)),
+                StatusCode::FORBIDDEN,
+                "ACCESS_NO_PLATFORM_CREDENTIALS",
+            )
+            .await?;
+            if repo.created {
+                Api::expect(
+                    self.api
+                        .request(Method::PATCH, &set, Some(&user.token))
+                        .json(&json!({
+                            "username": credentials["username"],
+                            "pat_token": "invalid-api-e2e",
+                        })),
+                    StatusCode::NO_CONTENT,
+                )
+                .await?;
+                let rejected = self.api.get(&read, Some(&user.token)).await?;
+                ensure!(
+                    rejected["status"] == "Error",
+                    "Expected status Error for invalid {platform} credentials"
+                );
+                Api::expect_error(
+                    self.api.request(Method::PATCH, &sync, Some(&user.token)),
+                    StatusCode::FORBIDDEN,
+                    "ACCESS_PLATFORM_CREDENTIALS_STATUS",
+                )
+                .await?;
+            }
+        }
+        Ok(Outcome::Passed)
+    }
+
+    pub(super) async fn check_groups(&self) -> Result<()> {
+        let user = self.account('u').await?;
+        let other = self.account('o').await?;
+        let repo = self.universal(&user.token).await?;
+        let unit = self.unit(&user, &repo, "Public").await?;
+        let name = self.name('g');
+        let group = self
+            .create("/unit_groups", &user.token, &json!({"name": name}))
+            .await?;
+        self.create("/unit_groups", &other.token, &json!({"name": name}))
+            .await?;
+        let path = format!("/unit_groups/{}", Api::field(&group, "uuid")?);
+        for token in [&other.token, &self.owner] {
+            Api::expect_error(
+                self.api.request(Method::GET, &path, Some(token)),
+                StatusCode::FORBIDDEN,
+                "ACCESS_NOT_CREATOR",
+            )
+            .await?;
+        }
+        for (name, code) in [
+            (name.as_str(), "UNIT_GROUP_NAME_NOT_UNIQUE"),
+            ("bad name", "UNIT_GROUP_NAME_INVALID"),
+        ] {
+            Api::expect_error(
+                self.api
+                    .request(Method::POST, "/unit_groups", Some(&user.token))
+                    .json(&json!({"name": name})),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+            )
+            .await?;
+        }
+        let member = format!("{path}/units/{}", Api::field(&unit, "uuid")?);
+        Api::expect(
+            self.api.request(Method::POST, &member, Some(&user.token)),
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        Api::expect_error(
+            self.api.request(Method::POST, &member, Some(&user.token)),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "UNIT_GROUP_UNIT_ALREADY_IN_GROUP",
+        )
+        .await?;
+        let listing = format!("{path}/units");
+        for (offset, count) in [(0, 1), (1, 0)] {
+            let page = Api::json(
+                self.api
+                    .request(Method::GET, &listing, Some(&user.token))
+                    .query(&[("limit", 1), ("offset", offset)]),
+                StatusCode::OK,
+            )
+            .await?;
+            ensure!(
+                page["count"] == 1
+                    && page["units"]
+                        .as_array()
+                        .is_some_and(|units| units.len() == count),
+                "Unexpected group members page"
+            );
+        }
+        let icon = Api::expect(
+            self.api.request(
+                Method::GET,
+                &format!("/icons/{}", Api::field(&group, "icon_uuid")?),
+                None,
+            ),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            icon.headers()
+                .get("content-type")
+                .is_some_and(|value| value == "image/png"),
+            "Group icon format changed"
+        );
+        Api::expect(
+            self.api.request(Method::DELETE, &member, Some(&user.token)),
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        Api::expect_error(
+            self.api.request(Method::DELETE, &member, Some(&user.token)),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "UNIT_GROUP_LINK_NOT_FOUND",
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn check_federation(&self) -> Result<()> {
+        let user = self.account('f').await?;
+        let maximum = self.instance["settings"]["pu_instance_max_pagination_size"]
+            .as_i64()
+            .context("Missing page size")?;
+        for (path, key) in [
+            ("/peers", "peers"),
+            ("/peers/urls", "urls"),
+            ("/peers/repos", "repos"),
+        ] {
+            let page = Api::json(
+                self.api
+                    .request(Method::GET, path, None)
+                    .query(&[("limit", 0)]),
+                StatusCode::OK,
+            )
+            .await?;
+            ensure!(
+                page[key] == json!([]) && page["total_count"].as_u64().is_some(),
+                "Invalid federation listing"
+            );
+            for (filter, value, code) in [
+                ("offset", -1, "PAGINATION_OFFSET"),
+                ("limit", -1, "PAGINATION_LIMIT_NEGATIVE"),
+                ("limit", maximum + 1, "PAGINATION_LIMIT_TOO_LARGE"),
+            ] {
+                Api::expect_error(
+                    self.api
+                        .request(Method::GET, path, Some(&user.token))
+                        .query(&[(filter, value)]),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    code,
+                )
+                .await?;
+            }
+        }
+        let scan = format!("/peers/scan/{}", Uuid::new_v4());
+        Api::expect_error(
+            self.api.request(Method::POST, &scan, Some(&user.token)),
+            StatusCode::FORBIDDEN,
+            "ACCESS_ROLE_NOT_ALLOWED",
+        )
+        .await?;
+        let admin = self.admin().await?;
+        if !self.feature("pu_ff_federation_enable") {
+            return Api::expect_error(
+                self.api.request(Method::POST, &scan, Some(&admin.token)),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "FEATURE_DISABLED",
+            )
+            .await;
+        }
+        let peer = self
+            .create(
+                "/peers",
+                &admin.token,
+                &json!({
+                    "url": format!("http://127.0.0.1:1/api-e2e/{}/instances/current", self.id),
+                }),
+            )
+            .await?;
+        let id = Api::field(&peer, "uuid")?;
+        Api::expect(
+            self.api.request(
+                Method::POST,
+                &format!("/peers/scan/{id}"),
+                Some(&admin.token),
+            ),
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        let page = Api::wait(
+            Duration::from_secs(95),
+            "Peer scan did not publish its result",
+            || self.api.get("/peers", None),
+            |page| {
+                page["peers"].as_array().is_some_and(|peers| {
+                    peers.iter().any(|peer| {
+                        peer["uuid"] == id
+                            && matches!(
+                                peer["last_collection_status"].as_str(),
+                                Some("Error" | "Timeout")
+                            )
+                            && peer["last_collection_error"]
+                                .as_str()
+                                .is_some_and(|error| !error.is_empty())
+                    })
+                })
+            },
+        )
+        .await?;
+        ensure!(
+            page["total_count"].as_u64().is_some_and(|count| count > 0),
+            "Peer scan did not reach the public list"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn check_telegram(&self) -> Result<()> {
+        Api::expect(
+            self.api
+                .request(Method::POST, "/bot", None)
+                .json(&json!({"update_id": 1})),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn check_grafana(&self) -> Result<()> {
+        let user = self.account('g').await?;
+        let profile = self
+            .api
+            .get(&format!("/users/{}", user.uuid), Some(&user.token))
+            .await?;
+        let organization: u64 = Api::field(&profile, "grafana_org_id")?
+            .parse()
+            .context("Read the Grafana organization ID")?;
+        ensure!(
+            organization > 1,
+            "Grafana did not create an organization for the test account"
+        );
+        let path = "/grafana/login_ticket";
+        Api::expect_error(
+            self.api.request(Method::POST, path, None).json(&json!({})),
+            StatusCode::FORBIDDEN,
+            "ACCESS_AGENT_TYPE_NOT_ALLOWED",
+        )
+        .await?;
+        Api::expect(
+            self.api
+                .request(Method::POST, path, Some(&user.token))
+                .json(&json!({"path": "https://example.invalid/"})),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await?;
+        let ticket = Api::json(
+            self.api
+                .request(Method::POST, path, Some(&user.token))
+                .json(&json!({"path": "/grafana/dashboards"})),
+            StatusCode::CREATED,
+        )
+        .await?;
+        let ticket = Api::field(&ticket, "ticket")?;
+        let exchange = || {
+            self.api
+                .request(Method::GET, "/grafana/enter", None)
+                .query(&[("ticket", ticket)])
+        };
+        let enter = Api::expect(exchange(), StatusCode::SEE_OTHER).await?;
+        ensure!(
+            enter
+                .headers()
+                .get("set-cookie")
+                .is_some_and(|cookie| cookie.as_bytes().starts_with(b"PepeunitGrafana=")),
+            "Missing Grafana session cookie"
+        );
+        let replay = Api::expect(exchange(), StatusCode::SEE_OTHER).await?;
+        ensure!(
+            replay
+                .headers()
+                .get("location")
+                .is_some_and(|value| value == "/grafana/login")
+                && !replay.headers().contains_key("set-cookie"),
+            "Grafana accepted a ticket twice"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn check_launcher(&self) -> Result<()> {
+        let before = self.api.get(Api::CURRENT, None).await?["state"].clone();
+        Api::expect(
+            self.api.request(
+                Method::POST,
+                "/instances/integration_tests",
+                Some(&self.owner),
+            ),
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        let result = Api::wait(
+            Duration::from_secs(900),
+            "Owner API test run did not finish",
+            || self.api.get(Api::CURRENT, None),
+            |row| {
+                let state = &row["state"];
+                state["integration_tests_datetime"] != before["integration_tests_datetime"]
+                    && matches!(
+                        state["integration_tests_status"].as_str(),
+                        Some("Success" | "Warning" | "Error")
+                    )
+            },
+        )
+        .await?;
+        let state = &result["state"];
+        ensure!(
+            matches!(
+                state["integration_tests_status"].as_str(),
+                Some("Success" | "Warning")
+            ) && state["integration_tests_success_percentage"].as_f64() == Some(100.0),
+            "Owner API test run failed"
+        );
+        ensure!(
+            state["last_successful_start_datetime"] == before["last_successful_start_datetime"],
+            "Running tests restarted the instance"
+        );
+        if self.feature("pu_ff_notification_enable") {
+            Api::wait(
+                Api::EVENT_TIMEOUT,
+                "Owner API test result log was not delivered",
+                || {
+                    Api::json(
+                        self.api
+                            .request(Method::GET, "/notifications", Some(&self.owner))
+                            .query(&[("type", "IntegrationTests")]),
+                        StatusCode::OK,
+                    )
+                },
+                |row| {
+                    row["notifications"].as_array().is_some_and(|items| {
+                        items.iter().any(|item| {
+                            item["big_text"]
+                                .as_str()
+                                .is_some_and(|log| log.contains("owner_controls_admin_role PASSED"))
+                        })
+                    })
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+impl Run {
+    pub(super) async fn check_notifications(&self) -> Result<()> {
+        let user = self.account('n').await?;
+        let outsider = self.account('o').await?;
+        let repo = self.universal(&outsider.token).await?;
+        let list = |limit| {
+            self.api
+                .request(Method::GET, "/notifications", Some(&user.token))
+                .query(&[
+                    ("type", "UpdateRepo"),
+                    ("is_read", "false"),
+                    ("limit", limit),
+                ])
+        };
+        ensure!(
+            Api::json(list("1"), StatusCode::OK).await?["count"] == 0,
+            "New account has unrelated notifications"
+        );
+        Api::expect(
+            self.api.request(Method::GET, "/notifications/stream", None),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        let mut stream = Api::expect(
+            self.api
+                .request(Method::GET, "/notifications/stream", Some(&user.token)),
+            StatusCode::OK,
+        )
+        .await?;
+        let sync = format!("/repo/update_local_repository/{}", repo.uuid);
+        Api::expect(
+            self.api.request(Method::PATCH, &sync, Some(&user.token)),
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        let mut notices = Vec::new();
+        let mut buffered = Vec::new();
+        tokio::time::timeout(Api::EVENT_TIMEOUT, async {
+            while notices.len() < 2 {
+                let chunk = stream
+                    .chunk()
+                    .await?
+                    .context("Notification stream ended early")?;
+                buffered.extend_from_slice(&chunk);
+                while let Some(newline) = buffered.iter().position(|&byte| byte == b'\n') {
+                    let line = buffered.drain(..=newline).collect::<Vec<_>>();
+                    if let Some(payload) = std::str::from_utf8(&line)?.strip_prefix("data:") {
+                        let row: Value = serde_json::from_str(payload.trim())?;
+                        if row["type"] == "UpdateRepo" {
+                            notices.push(row);
+                        }
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("Did not receive both repository operation events")??;
+        ensure!(
+            notices.iter().all(|notice| notice["user_uuid"] == user.uuid
+                && notice["small_text"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())),
+            "SSE published an incorrect activity notice"
+        );
+        let last = notices.last().context("Missing terminal notice")?;
+        ensure!(
+            Api::field(last, "table_text")?.contains("Success"),
+            "Repository notification has no successful terminal result"
+        );
+        let page = Api::json(list("1"), StatusCode::OK).await?;
+        ensure!(
+            page["count"] == 2
+                && page["notifications"]
+                    .as_array()
+                    .is_some_and(|rows| rows.len() == 1),
+            "Incorrect unread notice pagination"
+        );
+        let detail = format!("/notifications/{}", Api::field(last, "uuid")?);
+        let read_path = format!("{detail}/read");
+        Api::expect_error(
+            self.api
+                .request(Method::GET, &detail, Some(&outsider.token)),
+            StatusCode::FORBIDDEN,
+            "ACCESS_NOT_CREATOR",
+        )
+        .await?;
+        let read = || {
+            self.api
+                .request(Method::PATCH, &read_path, Some(&user.token))
+        };
+        let marked = Api::json(read(), StatusCode::OK).await?;
+        ensure!(
+            marked["is_read"] == true && marked["read_datetime"].is_string(),
+            "Mark as read did not persist"
+        );
+        ensure!(
+            Api::json(read(), StatusCode::OK).await? == marked,
+            "Mark as read is not idempotent"
+        );
+        let all = || {
+            self.api
+                .request(Method::PATCH, "/notifications/read", Some(&user.token))
+        };
+        ensure!(
+            Api::json(all(), StatusCode::OK).await? == 1
+                && Api::json(all(), StatusCode::OK).await? == 0,
+            "Mark all did not clear only unread notices"
+        );
+        ensure!(
+            Api::json(list("1"), StatusCode::OK).await?["count"] == 0,
+            "Read notifications remain in the unread list"
+        );
+        Ok(())
+    }
+}

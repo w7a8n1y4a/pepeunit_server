@@ -23,6 +23,7 @@ use crate::use_cases::instances::{HttpTimeouts, InstanceHttpRuntime};
 #[derive(Clone)]
 pub struct TelegramApi<R> {
     runtime: R,
+    origin: Arc<str>,
     client: Arc<RwLock<Option<TelegramConnection>>>,
 }
 
@@ -67,8 +68,13 @@ impl TelegramFailure {
 
 impl<R: InstanceHttpRuntime> TelegramApi<R> {
     pub fn new(runtime: R) -> Self {
+        Self::with_origin(runtime, "https://api.telegram.org")
+    }
+
+    pub fn with_origin(runtime: R, origin: &str) -> Self {
         Self {
             runtime,
+            origin: Arc::from(origin.trim_end_matches('/')),
             client: Arc::new(RwLock::new(None)),
         }
     }
@@ -111,7 +117,7 @@ impl<R: InstanceHttpRuntime> TelegramApi<R> {
         deadline: Option<Duration>,
     ) -> Result<T> {
         let client = self.connection(&settings.proxy).await?;
-        let url = format!("https://api.telegram.org/bot{}/{method}", settings.token);
+        let url = self.method_url(settings, method);
         let mut request = client.request(Method::POST, url).json(payload);
         if let Some(deadline) = deadline {
             request = request.timeout(deadline);
@@ -129,6 +135,10 @@ impl<R: InstanceHttpRuntime> TelegramApi<R> {
                 format!("Call Telegram Bot API {method} via {route}")
             })?;
         Self::decode(response).await
+    }
+
+    fn method_url(&self, settings: &TelegramSettings, method: &str) -> String {
+        format!("{}/bot{}/{method}", self.origin, settings.token)
     }
 
     async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
@@ -231,10 +241,7 @@ impl<R: InstanceHttpRuntime> BotDocuments for TelegramApi<R> {
             form = form.text("caption", caption);
         }
         let client = self.connection(&settings.proxy).await?;
-        let url = format!(
-            "https://api.telegram.org/bot{}/sendDocument",
-            settings.token
-        );
+        let url = self.method_url(settings, "sendDocument");
         let response = client
             .post(url)
             .multipart(form)

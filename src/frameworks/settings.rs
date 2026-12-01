@@ -239,6 +239,7 @@ impl ApiE2eEnvironment {
     pub const OWNER_TOKEN: &str = "PU_TEST_API_E2E_OWNER_TOKEN";
     pub const BACKEND_TOKEN: &str = "PU_TEST_API_E2E_BACKEND_TOKEN";
     pub const CLEAR_DATA: &str = "PU_TEST_API_E2E_CLEAR_DATA_AFTER_RUN";
+    pub(crate) const ISOLATED_DOMAIN: &str = "nginx";
     const LEGACY_CLEAR_DATA: &str = "PU_TEST_API_E2E_CLEAR_DATA";
     const REPOSITORIES: [&str; 5] = [
         "PU_TEST_API_E2E_UNIVERSAL_REPO_URL",
@@ -308,7 +309,6 @@ impl HttpEnvironment {
     const ENCRYPT_KEY: &str = "PU_ENCRYPT_KEY";
     const GRAFANA_USER: &str = "PU_GRAFANA_ADMIN_USER";
     const GRAFANA_PASSWORD: &str = "PU_GRAFANA_ADMIN_PASSWORD";
-    const GRAFANA_MANAGEMENT_URL: &str = "PU_GRAFANA_MANAGEMENT_URL";
 
     pub fn load(network: &DataPipeEnvironment) -> Result<Self> {
         let bind = env::var(Self::BIND)
@@ -354,10 +354,7 @@ impl HttpEnvironment {
                     .unwrap_or_else(|| network.redis_dsn.clone()),
             },
             grafana: GrafanaEnvironment {
-                url: MonitoringEnvironment::endpoint(
-                    Self::GRAFANA_MANAGEMENT_URL,
-                    &format!("{origin}/grafana"),
-                )?,
+                url: format!("{origin}/grafana"),
                 datasource: format!("{origin}{app}{api}/grafana/datasource/"),
                 health: format!("{origin}{app}"),
                 admin: env::var(Self::GRAFANA_USER).unwrap_or_default(),

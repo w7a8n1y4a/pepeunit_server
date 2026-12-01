@@ -19,7 +19,7 @@ BINARY := bin/pepeunit
 .DEFAULT_GOAL := help
 
 .PHONY: help install update-deps build start stop clean migration-create migration-upgrade migration-rollback \
-	fmt lint lint-rust test-module test-integration test-binary test-api-e2e test-load-rest test-load-mqtt
+	fmt lint lint-rust test-module test-integration test-coverage test-binary test-api-e2e test-load-rest test-load-mqtt
 
 help:
 	@printf '%s\n' \
@@ -38,6 +38,7 @@ help:
 		'lint-rust         Check Rust formatting and run Clippy' \
 		'test-module       Run Rust unit tests' \
 		'test-integration  Run Rust integration tests with isolated services' \
+		'test-coverage     Measure unit and integration test coverage' \
 		'test-api-e2e      Run HTTP and MQTT E2E against the configured instance' \
 		'test-load-rest    Run REST load tests' \
 		'test-load-mqtt    Run MQTT load tests'
@@ -111,11 +112,14 @@ lint-rust:
 	$(CARGO) clippy --locked --all-targets -- -D warnings
 
 test-module:
-	@printf '\nRust unit tests\n  Suites    data_pipe_unit, public_contracts\n'
+	@printf '\nRust unit tests\n  Suites    DataPipe rules and writer, public contracts\n'
 	$(CARGO) test --locked --lib
 
 test-integration:
 	bash tests/run-isolated.sh integration
+
+test-coverage:
+	bash tests/run-isolated.sh coverage
 
 test-binary:
 	@printf '\nPreparing the release executable for API and load tests\n'

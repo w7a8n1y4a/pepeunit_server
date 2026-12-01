@@ -403,7 +403,8 @@ impl ImportedSamples {
         table: &str,
         rows: Vec<R>,
     ) -> klickhouse::Result<()> {
-        let query = format!("INSERT INTO {table} FORMAT Native");
+        let query =
+            format!("INSERT INTO {table} SETTINGS deduplicate_insert = 'disable' FORMAT Native");
         let mut rows = rows.into_iter();
         while rows.len() != 0 {
             let batch = rows.by_ref().take(Self::BATCH_SIZE).collect::<Vec<_>>();

@@ -283,7 +283,14 @@ integration_test:repository:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH || $CI_COMMIT_TAG
   script:
-    - make test-integration
+    - make test-coverage
+  artifacts:
+    paths:
+      - target/coverage/summary.json
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: target/coverage/cobertura.xml
 
 api_e2e_test:repository:
   stage: test
@@ -294,7 +301,26 @@ api_e2e_test:repository:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH || $CI_COMMIT_TAG
   script:
-    - bash tests/run-isolated.sh api-e2e --check-launcher
+    - env -u PU_TEST_API_E2E_PRIVATE_REPO_JSON -u PU_TEST_API_E2E_COMPILED_REPO_JSON bash tests/run-isolated.sh api-e2e --check-launcher
+
+api_e2e_test:protected_fixtures:
+  stage: test
+  tags:
+    - shell-build-runer
+  rules:
+    - if: '$CI_COMMIT_REF_PROTECTED != "true" || $CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: never
+    - if: '$PU_TEST_API_E2E_PRIVATE_REPO_JSON || $PU_TEST_API_E2E_COMPILED_REPO_JSON'
+  script:
+    - |
+      fixture_args=()
+      if [[ -n "${PU_TEST_API_E2E_PRIVATE_REPO_JSON:-}" ]]; then
+        fixture_args+=(--case private_repository_credentials)
+      fi
+      if [[ -n "${PU_TEST_API_E2E_COMPILED_REPO_JSON:-}" ]]; then
+        fixture_args+=(--case compiled_firmware_release_and_mqtt_command)
+      fi
+      bash tests/run-isolated.sh api-e2e --require-all "${fixture_args[@]}"
 
 api_e2e_test:image:master:
   stage: test

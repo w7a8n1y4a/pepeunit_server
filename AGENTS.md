@@ -1,5 +1,7 @@
 # Pepeunit backend development rules
 
+Do not add new blocks to `README.md`.
+
 ## Architecture
 
 - Organize `src/` into four layers grouped by business area or external

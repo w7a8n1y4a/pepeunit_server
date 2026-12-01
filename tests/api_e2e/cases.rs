@@ -824,6 +824,60 @@ impl Run {
         Ok(())
     }
 
+    pub(super) async fn check_federation_exchange(&self) -> Result<()> {
+        const PEER: &str = "http://peer:5000/pepeunit/api/v1";
+        let remote_api = Api::new(PEER.to_owned())?;
+        let remote = Api::wait(
+            Api::EVENT_TIMEOUT,
+            "The second Pepeunit instance did not publish its state",
+            || async { Ok(remote_api.get(Api::CURRENT, None).await.unwrap_or_default()) },
+            |state| state["schema_version"] == "v1",
+        )
+        .await?;
+        ensure!(
+            remote["swagger"] != self.instance["swagger"],
+            "Use a separate instance for federation"
+        );
+        let admin = self.admin().await?;
+        let peer = self
+            .create(
+                "/peers",
+                &admin.token,
+                &json!({"url": format!("{PEER}{}", Api::CURRENT)}),
+            )
+            .await?;
+        let id = Api::field(&peer, "uuid")?;
+        let scan = format!("/peers/scan/{id}");
+        Api::expect(
+            self.api.request(Method::POST, &scan, Some(&admin.token)),
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        let collected = Api::wait(
+            Api::EVENT_TIMEOUT,
+            "Federation did not collect state from the second instance",
+            || async {
+                let peers = self.api.get("/peers", None).await?;
+                Ok(peers["peers"]
+                    .as_array()
+                    .context("Peer list is missing")?
+                    .iter()
+                    .find(|peer| peer["uuid"] == id)
+                    .cloned()
+                    .unwrap_or_default())
+            },
+            |peer| peer["last_collection_status"] == "Success",
+        )
+        .await?;
+        ensure!(
+            collected["state"]["schema_version"] == remote["schema_version"]
+                && collected["state"]["swagger"] == remote["swagger"]
+                && collected["last_collection_error"].is_null(),
+            "Collected state does not belong to the second instance"
+        );
+        Ok(())
+    }
+
     pub(super) async fn check_telegram(&self) -> Result<()> {
         Api::expect(
             self.api

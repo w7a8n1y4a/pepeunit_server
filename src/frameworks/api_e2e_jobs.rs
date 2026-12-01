@@ -162,7 +162,7 @@ impl ApiE2eJobs {
     async fn bootstrap_owner(environment: &ApiE2eEnvironment, dsn: &str) -> Result<i32> {
         let database = url::Url::parse(dsn)?;
         ensure!(
-            environment.domain == "backend:5000"
+            environment.domain == ApiE2eEnvironment::ISOLATED_DOMAIN
                 && database.host_str() == Some("postgres")
                 && database.path() == "/pepeunit_test",
             "Owner fixture setup requires the isolated test instance"

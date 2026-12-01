@@ -15,7 +15,7 @@ use crate::use_cases::{
     instances::InstanceHttpRuntime,
 };
 
-pub(super) struct TelegramBotJob<R, D> {
+pub struct TelegramBotJob<R, D> {
     pub runtime: R,
     pub api: TelegramApi<R>,
     pub dispatcher: Arc<D>,

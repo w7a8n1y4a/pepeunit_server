@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::frameworks::settings::ApiE2eEnvironment;
+
 mod cases;
 pub(crate) mod client;
 mod devices;
@@ -22,6 +24,7 @@ mod mqtt;
 mod mqtt_load;
 #[path = "../load/rest.rs"]
 mod rest_load;
+mod telemetry;
 
 pub(crate) use mqtt_load::MqttLoad;
 pub(crate) use rest_load::RestLoad;
@@ -52,7 +55,8 @@ enum Cleanup {
 struct Options {
     launcher: bool,
     isolated: bool,
-    filter: Option<String>,
+    require_all: bool,
+    filters: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -72,9 +76,13 @@ enum Case {
     DataPipeCsv,
     Links,
     Federation,
+    FederationExchange,
     Notifications,
     Telegram,
     Grafana,
+    GrafanaDashboard,
+    DataPipeAlert,
+    Prometheus,
     FirmwareFleet,
     Launcher,
 }
@@ -87,13 +95,20 @@ enum Outcome {
 impl Suite {
     pub async fn execute(args: Vec<OsString>) -> Result<i32> {
         let options = Options::parse(&args)?;
+        for filter in &options.filters {
+            ensure!(
+                !filter.is_empty() && Case::ALL.iter().any(|case| case.name().contains(filter)),
+                "No API E2E scenario matches {filter:?}"
+            );
+        }
         let cases = Case::ALL
             .into_iter()
             .filter(|case| {
-                options
-                    .filter
-                    .as_ref()
-                    .is_none_or(|filter| case.name().contains(filter))
+                options.filters.is_empty()
+                    || options
+                        .filters
+                        .iter()
+                        .any(|filter| case.name().contains(filter))
             })
             .collect::<Vec<_>>();
         ensure!(!cases.is_empty(), "No API E2E scenarios match the filter");
@@ -103,10 +118,15 @@ impl Suite {
         println!("  API                {}", api.target());
         println!(
             "  Case filter        {}",
-            options.filter.as_deref().unwrap_or("all")
+            if options.filters.is_empty() {
+                "all".to_owned()
+            } else {
+                options.filters.join(", ")
+            }
         );
         println!("  Isolated instance  {}", options.isolated);
         println!("  Check launcher     {}", options.launcher);
+        println!("  Require all cases  {}", options.require_all);
         println!("  Cleanup            {clear}");
         println!("collected {} items", cases.len());
         println!("[setup] Reading instance capabilities");
@@ -123,7 +143,13 @@ impl Suite {
             let outcome = AssertUnwindSafe(case.execute(&run, &options))
                 .catch_unwind()
                 .await
-                .unwrap_or_else(|_| Err(anyhow!("API E2E scenario panicked")));
+                .unwrap_or_else(|_| Err(anyhow!("API E2E scenario panicked")))
+                .and_then(|outcome| match outcome {
+                    Outcome::Skipped(reason) if options.require_all => {
+                        Err(anyhow!("Required scenario {name} was skipped: {reason}"))
+                    }
+                    _ => Ok(outcome),
+                });
             if let Err(error) = &outcome {
                 println!("{name} FAILED\n{error:?}");
             }
@@ -177,12 +203,13 @@ impl Options {
             match argument {
                 "--check-launcher" => options.launcher = true,
                 "--isolated-instance" => options.isolated = true,
+                "--require-all" => options.require_all = true,
                 "--case" => {
                     let name = arguments
                         .next()
                         .and_then(|arg| arg.to_str())
                         .context("Specify the case filter")?;
-                    options.filter = Some(name.to_owned());
+                    options.filters.push(name.to_owned());
                 }
                 _ => bail!("Unknown API E2E option {argument}"),
             }
@@ -192,6 +219,8 @@ impl Options {
 }
 
 impl Run {
+    const CLEANUP_TIMEOUT: Duration = Duration::from_secs(130);
+
     async fn new(api: Api) -> Result<Self> {
         Self::with_tokens(
             api,
@@ -442,7 +471,7 @@ impl Run {
                 ),
                 _ => continue,
             };
-            if let Err(error) = Api::expect(request, status).await {
+            if let Err(error) = Api::expect(request.timeout(Self::CLEANUP_TIMEOUT), status).await {
                 failures.push(format!("{error:#}"));
             }
         }
@@ -456,7 +485,7 @@ impl Run {
 }
 
 impl Case {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 24] = [
         Self::Instance,
         Self::Account,
         Self::Roles,
@@ -472,9 +501,13 @@ impl Case {
         Self::DataPipeCsv,
         Self::Links,
         Self::Federation,
+        Self::FederationExchange,
         Self::Notifications,
         Self::Telegram,
         Self::Grafana,
+        Self::GrafanaDashboard,
+        Self::DataPipeAlert,
+        Self::Prometheus,
         Self::FirmwareFleet,
         Self::Launcher,
     ];
@@ -496,9 +529,13 @@ impl Case {
             Self::DataPipeCsv => "data_pipe_csv_and_config_validation",
             Self::Links => "typed_links_and_mqtt_routing",
             Self::Federation => "federation_pages_and_peer_scan",
+            Self::FederationExchange => "federation_exchanges_state_with_a_second_instance",
             Self::Notifications => "repository_notifications_stream_and_read_status",
             Self::Telegram => "telegram_webhook_authentication",
             Self::Grafana => "grafana_ticket_lifecycle",
+            Self::GrafanaDashboard => "grafana_dashboard_publication_and_datasource",
+            Self::DataPipeAlert => "mqtt_data_pipe_alert_reaches_its_recipient",
+            Self::Prometheus => "prometheus_dashboard_metrics",
             Self::FirmwareFleet => "bulk_firmware",
             Self::Launcher => "owner_launches_rust_suite",
         }
@@ -524,6 +561,15 @@ impl Case {
             Self::DataPipeCsv => run.check_csv().await?,
             Self::Links => run.check_links().await?,
             Self::Federation => run.check_federation().await?,
+            Self::FederationExchange
+                if !options.isolated
+                    || run.api.base()?.host_str() != Some(ApiE2eEnvironment::ISOLATED_DOMAIN) =>
+            {
+                return Ok(Outcome::Skipped(
+                    "requires the second disposable Compose instance",
+                ));
+            }
+            Self::FederationExchange => run.check_federation_exchange().await?,
             Self::Notifications if !run.feature("pu_ff_notification_enable") => {
                 return Ok(Outcome::Skipped("notifications are disabled"));
             }
@@ -536,6 +582,24 @@ impl Case {
                 return Ok(Outcome::Skipped("Grafana is disabled"));
             }
             Self::Grafana => run.check_grafana().await?,
+            Self::GrafanaDashboard
+                if !run.feature("pu_ff_grafana_integration_enable")
+                    || !run.feature("pu_ff_datapipe_enable") =>
+            {
+                return Ok(Outcome::Skipped("requires Grafana and DataPipe"));
+            }
+            Self::GrafanaDashboard => run.check_grafana_dashboard(options.isolated).await?,
+            Self::DataPipeAlert
+                if !run.feature("pu_ff_datapipe_enable")
+                    || !run.feature("pu_ff_notification_enable") =>
+            {
+                return Ok(Outcome::Skipped("requires DataPipe and notifications"));
+            }
+            Self::DataPipeAlert => run.check_data_pipe_alert().await?,
+            Self::Prometheus if !run.feature("pu_ff_prometheus_enable") => {
+                return Ok(Outcome::Skipped("Prometheus is disabled"));
+            }
+            Self::Prometheus => run.check_prometheus().await?,
             Self::FirmwareFleet if !options.isolated => {
                 return Ok(Outcome::Skipped("requires a disposable instance"));
             }

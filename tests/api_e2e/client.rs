@@ -76,6 +76,10 @@ impl Api {
         Self::display_url(&self.base_url)
     }
 
+    pub(super) fn base(&self) -> Result<reqwest::Url> {
+        Ok(reqwest::Url::parse(&self.base_url)?)
+    }
+
     pub(crate) fn display_url(value: &str) -> String {
         let Ok(mut url) = reqwest::Url::parse(value) else {
             return "[invalid URL]".into();

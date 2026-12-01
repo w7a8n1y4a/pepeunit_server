@@ -1,20 +1,25 @@
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use klickhouse::{Client, QueryBuilder, Row};
 use pepeunit::entities::instances::monitoring::InstanceResourceSample;
 use pepeunit::entities::telemetry::data_pipe::{
-    AggregatedPoint, Aggregation, StatePoint, ValueType,
+    AggregatedPoint, Aggregation, Alert, Policy, Sample, StatePoint, ValueType,
 };
 use pepeunit::entities::telemetry::logs::{LogLevel, UnitLog};
+use pepeunit::entities::telemetry::samples::{StoredSample, StoredState};
 use pepeunit::interface_adapters::outbound::clickhouse::ClickHouseStore;
 use pepeunit::use_cases::instances::monitoring::{
     InstanceResourceHistory, collection::WriteResourceHistory,
 };
-use pepeunit::use_cases::telemetry::buffers::{AggregationRecord, Record, WindowRecord};
-use pepeunit::use_cases::telemetry::resources::ResourceWindow;
+use pepeunit::use_cases::telemetry::buffers::{
+    AggregationRecord, FlushTelemetry, LastValue, Record, TelemetryStorage, WindowRecord,
+};
+use pepeunit::use_cases::telemetry::process_message::TelemetryWrite;
+use pepeunit::use_cases::telemetry::resources::{RecordTraffic, ResourceIncrement, ResourceWindow};
+use pepeunit::use_cases::telemetry::sample_archives::SampleArchiveStore;
 use tokio::sync::OnceCell;
 use url::Url;
 use uuid::Uuid;
@@ -62,6 +67,118 @@ struct Resources {
 #[derive(Row)]
 struct AppliedMigration {
     id: String,
+}
+
+struct WindowStorage {
+    clickhouse: ClickHouseStore,
+    lose_first_ack: std::sync::atomic::AtomicBool,
+}
+
+impl TelemetryStorage for WindowStorage {
+    async fn last_values(&self, _: &std::collections::HashMap<Uuid, LastValue>) -> Result<()> {
+        bail!("Unexpected LastValue write")
+    }
+
+    async fn records(&self, _: Uuid, _: &[Record]) -> Result<()> {
+        bail!("Unexpected NRecords write")
+    }
+
+    async fn window(&self, token: Uuid, rows: &[WindowRecord]) -> Result<()> {
+        self.clickhouse.insert_window(token, rows).await?;
+        if self
+            .lose_first_ack
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            bail!("Acknowledgement lost after ClickHouse committed the batch");
+        }
+        Ok(())
+    }
+
+    async fn aggregation(&self, _: Uuid, _: &[AggregationRecord]) -> Result<()> {
+        bail!("Unexpected aggregation write")
+    }
+
+    async fn alerts(&self, _: &[Alert]) -> Result<()> {
+        bail!("Unexpected alert write")
+    }
+}
+
+struct NoTraffic;
+
+impl RecordTraffic for NoTraffic {
+    fn record(&self, _: ResourceIncrement) {}
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable ClickHouse from make test-integration"]
+async fn recovers_a_data_pipe_batch_after_storage_failure_and_a_lost_acknowledgement() -> Result<()>
+{
+    let (_, admin) = connect().await?;
+    let database = format!("pepeunit_retry_{}", Uuid::new_v4().simple());
+    let mut url = test_url()?;
+    url.set_path(&database);
+    let result = async {
+        let store = ClickHouseStore::new(url.as_str())?;
+        store.upgrade_schema().await?;
+        let reader = store.open_native_client().await?;
+        reader.execute("RENAME TABLE window_entry TO paused_window_entry").await?;
+
+        let mut flush = FlushTelemetry::new(WindowStorage {
+            clickhouse: store,
+            lose_first_ack: true.into(),
+        }, NoTraffic);
+        let io = Uuid::new_v4();
+        let at = Utc::now();
+        for (index, value) in [b"42", b"43"].into_iter().enumerate() {
+            flush.buffers.add(TelemetryWrite::Sample(io, Sample::Window {
+                point: StatePoint {
+                    value: Bytes::from_static(value),
+                    kind: ValueType::Number,
+                    at: at + TimeDelta::milliseconds(index as i64),
+                },
+                expires_at: at + TimeDelta::hours(1),
+            }));
+        }
+        let unavailable = flush.execute(2).await;
+        reader.execute("RENAME TABLE paused_window_entry TO window_entry").await?;
+        assert!(unavailable.is_err());
+        let committed = flush.execute(2).await.expect_err("The first acknowledgement is lost");
+        assert!(format!("{committed:#}").contains("Acknowledgement lost"));
+        flush.flush_periodic().await?;
+        let rows = reader.query_collect::<WindowRow>(
+            "SELECT state, toString(state_type) AS kind, create_datetime AS at, expiration_datetime AS expires_at, size
+             FROM window_entry ORDER BY create_datetime",
+        ).await?;
+        let values = rows.into_iter().map(|row| row.state.0).collect::<Vec<_>>();
+        assert_eq!(values, [b"42".to_vec(), b"43".to_vec()]);
+
+        let archive_io = Uuid::new_v4();
+        let archive = || vec![StoredSample::TimeWindow { record: StoredState {
+            unit_io_uuid: archive_io,
+            state: "9".to_owned(),
+            kind: ValueType::Number,
+            created: at.naive_utc(),
+            size: 1,
+        }, expiration: (at + TimeDelta::hours(1)).naive_utc() }];
+        let archives = ClickHouseStore::new(url.as_str())?;
+        archives.replace_samples(archive_io, Policy::TimeWindow, archive()).await?;
+        let delete = format!("ALTER TABLE window_entry DELETE WHERE unit_io_uuid = '{archive_io}' SETTINGS mutations_sync = 2");
+        reader.execute(delete).await?;
+        archives.replace_samples(archive_io, Policy::TimeWindow, archive()).await?;
+        let repeated = archives.export_samples(archive_io, Policy::TimeWindow).await?;
+        assert!(
+            matches!(repeated.as_slice(), [StoredSample::TimeWindow { record, .. }] if record.state == "9"),
+            "Import of the same archive after deletion returned {} samples",
+            repeated.len(),
+        );
+        Ok::<_, anyhow::Error>(())
+    }.await;
+    let cleanup = admin
+        .execute(format!("DROP DATABASE IF EXISTS {database} SYNC"))
+        .await;
+    result?;
+    cleanup?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -166,7 +283,7 @@ async fn writes_records_and_windows_in_the_existing_schema() -> Result<()> {
         let record_io = Uuid::new_v4();
         let window_io = Uuid::new_v4();
         let now = Utc::now().with_nanosecond(0).context("Second precision")?;
-        store.insert_records(&[Record {
+        store.insert_records(Uuid::new_v4(), &[Record {
             unit_io_uuid: record_io,
             point: StatePoint { value: Bytes::from_static(b"42"), kind: ValueType::Number, at: now },
             max_count: 10,
@@ -184,7 +301,7 @@ async fn writes_records_and_windows_in_the_existing_schema() -> Result<()> {
 
         let wire = Bytes::from_static(b"test\xff");
         let expiration = now + TimeDelta::hours(1);
-        store.insert_window(&[WindowRecord {
+        store.insert_window(Uuid::new_v4(), &[WindowRecord {
             unit_io_uuid: window_io,
             point: StatePoint { value: wire.clone(), kind: ValueType::Text, at: now },
             expires_at: expiration,
@@ -212,7 +329,7 @@ async fn stores_aggregation_logs_and_idempotent_resource_writes() -> Result<()> 
         let io = Uuid::new_v4();
         let now = Utc::now().with_nanosecond(0).context("Second precision")?;
         let start = now - TimeDelta::minutes(1);
-        store.insert_aggregation(&[AggregationRecord {
+        store.insert_aggregation(Uuid::new_v4(), &[AggregationRecord {
             unit_io_uuid: io,
             point: AggregatedPoint {
                 start, end: now, calculated_at: now, value: 61.5, seconds: 60, function: Aggregation::Avg,

@@ -1,0 +1,120 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::bail;
+use bytes::Bytes;
+use chrono::TimeDelta;
+use tokio::sync::Notify;
+
+use super::*;
+use crate::entities::telemetry::data_pipe::{Sample, StatePoint, ValueType};
+use crate::use_cases::telemetry::resources::ResourceIncrement;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Attempt {
+    token: Uuid,
+    values: Vec<Bytes>,
+}
+
+#[derive(Default)]
+struct InterruptedWindowStorage {
+    attempts: Mutex<Vec<Attempt>>,
+    interrupted: Notify,
+}
+
+impl TelemetryStorage for Arc<InterruptedWindowStorage> {
+    async fn last_values(&self, _: &HashMap<Uuid, LastValue>) -> Result<()> {
+        bail!("Unexpected LastValue write")
+    }
+
+    async fn records(&self, _: Uuid, _: &[Record]) -> Result<()> {
+        bail!("Unexpected NRecords write")
+    }
+
+    async fn window(&self, token: Uuid, records: &[WindowRecord]) -> Result<()> {
+        let mut attempts = self.attempts.lock().unwrap();
+        attempts.push(Attempt {
+            token,
+            values: records
+                .iter()
+                .map(|record| record.point.value.clone())
+                .collect(),
+        });
+        if attempts.len() == 1 {
+            self.interrupted.notify_one();
+            bail!("Window write interrupted");
+        }
+        Ok(())
+    }
+
+    async fn aggregation(&self, _: Uuid, _: &[AggregationRecord]) -> Result<()> {
+        bail!("Unexpected aggregation write")
+    }
+
+    async fn alerts(&self, _: &[Alert]) -> Result<()> {
+        bail!("Unexpected alert write")
+    }
+}
+
+#[derive(Clone, Default)]
+struct StoredBytes(Arc<AtomicU64>);
+
+impl RecordTraffic for StoredBytes {
+    fn record(&self, increment: ResourceIncrement) {
+        self.0
+            .fetch_add(increment.data_pipe_bytes, Ordering::Relaxed);
+    }
+}
+
+#[tokio::test]
+async fn retries_the_same_batch_and_drains_accepted_samples_in_order_on_close() -> Result<()> {
+    let storage = Arc::new(InterruptedWindowStorage::default());
+    let traffic = StoredBytes::default();
+    let (tx, rx) = mpsc::channel(2);
+    let writer = tokio::spawn(DataPipe::write_effects(
+        rx,
+        storage.clone(),
+        traffic.clone(),
+        2,
+        Duration::from_secs(60),
+    ));
+    let io = Uuid::new_v4();
+    let at = Utc::now();
+    let sample = |value| {
+        TelemetryWrite::Sample(
+            io,
+            Sample::Window {
+                point: StatePoint {
+                    value: Bytes::from_static(value),
+                    kind: ValueType::Number,
+                    at,
+                },
+                expires_at: at + TimeDelta::hours(1),
+            },
+        )
+    };
+    tx.send(sample(b"1")).await?;
+    tx.send(sample(b"2")).await?;
+    timeout(Duration::from_secs(3), storage.interrupted.notified()).await?;
+    assert_eq!(traffic.0.load(Ordering::Relaxed), 0);
+
+    tx.send(sample(b"3")).await?;
+    drop(tx);
+    timeout(Duration::from_secs(5), writer).await???;
+
+    let attempts = storage.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 3);
+    assert_eq!(attempts[0], attempts[1]);
+    assert_eq!(
+        attempts[1].values,
+        [Bytes::from_static(b"1"), Bytes::from_static(b"2")]
+    );
+    assert_eq!(attempts[2].values, [Bytes::from_static(b"3")]);
+    assert_ne!(attempts[1].token, attempts[2].token);
+    assert_eq!(
+        traffic.0.load(Ordering::Relaxed),
+        3 * ResourceIncrement::DATA_PIPE_SAMPLE_BYTES
+    );
+    Ok(())
+}

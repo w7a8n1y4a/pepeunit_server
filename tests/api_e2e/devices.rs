@@ -647,7 +647,7 @@ impl Run {
             Self::configure_pipe(&self.api, &user.token, &output.uuid, config.to_vec()).await?;
             let page = Api::wait(
                 Duration::from_secs(95),
-                "MQTT data did not reach DataPipe storage",
+                &format!("MQTT data did not reach the DataPipe {policy} storage"),
                 || async {
                     connection
                         .publish(&output, Bytes::from_static(message))

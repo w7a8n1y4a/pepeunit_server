@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 use std::future::Future;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -40,10 +40,17 @@ pub trait TelemetryStorage: Send + Sync {
         &self,
         values: &HashMap<Uuid, LastValue>,
     ) -> impl Future<Output = Result<()>> + Send;
-    fn records(&self, records: &[Record]) -> impl Future<Output = Result<()>> + Send;
-    fn window(&self, records: &[WindowRecord]) -> impl Future<Output = Result<()>> + Send;
-    fn aggregation(&self, records: &[AggregationRecord])
-    -> impl Future<Output = Result<()>> + Send;
+    fn records(&self, token: Uuid, records: &[Record]) -> impl Future<Output = Result<()>> + Send;
+    fn window(
+        &self,
+        token: Uuid,
+        records: &[WindowRecord],
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn aggregation(
+        &self,
+        token: Uuid,
+        records: &[AggregationRecord],
+    ) -> impl Future<Output = Result<()>> + Send;
     fn alerts(&self, alerts: &[Alert]) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -51,7 +58,33 @@ pub struct FlushTelemetry<S, M> {
     storage: S,
     traffic: M,
     pub buffers: Buffers,
+    aggregation: PendingBatch<AggregationRecord>,
     committed: ClickHouseWrites,
+}
+
+struct PendingBatch<T> {
+    rows: Vec<T>,
+    token: Option<Uuid>,
+}
+
+impl<T> Default for PendingBatch<T> {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            token: None,
+        }
+    }
+}
+
+impl<T> PendingBatch<T> {
+    fn token(&mut self) -> Uuid {
+        *self.token.get_or_insert_with(Uuid::new_v4)
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.token = None;
+    }
 }
 
 #[derive(Default)]
@@ -65,8 +98,8 @@ struct ClickHouseWrites {
 #[derive(Default)]
 pub struct Buffers {
     values: HashMap<Uuid, LastValue>,
-    records: Vec<Record>,
-    window: Vec<WindowRecord>,
+    records: PendingBatch<Record>,
+    window: PendingBatch<WindowRecord>,
     aggregates: BTreeMap<(DateTime<Utc>, Uuid), Aggregate>,
     alerts: Vec<Alert>,
 }
@@ -79,12 +112,12 @@ impl Buffers {
                 Sample::LastValue { value, at } => {
                     self.values.insert(unit_io_uuid, LastValue { value, at });
                 }
-                Sample::Records { point, max_count } => self.records.push(Record {
+                Sample::Records { point, max_count } => self.records.rows.push(Record {
                     unit_io_uuid,
                     point,
                     max_count,
                 }),
-                Sample::Window { point, expires_at } => self.window.push(WindowRecord {
+                Sample::Window { point, expires_at } => self.window.rows.push(WindowRecord {
                     unit_io_uuid,
                     point,
                     expires_at,
@@ -130,114 +163,103 @@ impl<S: TelemetryStorage, M: RecordTraffic> FlushTelemetry<S, M> {
             storage,
             traffic,
             buffers: Buffers::default(),
+            aggregation: PendingBatch::default(),
             committed: ClickHouseWrites::default(),
         }
     }
 
-    pub async fn execute(&mut self, limit: usize) {
+    pub async fn execute(&mut self, limit: usize) -> Result<()> {
         let buffers = &mut self.buffers;
 
         if buffers.values.len() >= limit {
-            match self.storage.last_values(&buffers.values).await {
-                Ok(()) => {
-                    tracing::debug!(
-                        buffer = "LastValue",
-                        rows = buffers.values.len(),
-                        "Flushed DataPipe buffer"
-                    );
-                    buffers.values.clear();
-                }
-                Err(error) => tracing::error!(%error, "Cannot store DataPipe LastValue records"),
-            }
+            self.storage
+                .last_values(&buffers.values)
+                .await
+                .context("Store DataPipe LastValue records")?;
+            tracing::debug!(
+                buffer = "LastValue",
+                rows = buffers.values.len(),
+                "Flushed DataPipe buffer"
+            );
+            buffers.values.clear();
         }
 
-        if buffers.records.len() >= limit {
-            let records = &mut buffers.records;
-            match self.storage.records(records).await {
-                Ok(()) => {
-                    self.committed.n_last_entry += records.len();
-                    self.committed.batches += 1;
-                    Self::record_writes(
-                        &self.traffic,
-                        records.iter().map(|record| record.unit_io_uuid),
-                        ResourceIncrement::DATA_PIPE_SAMPLE_BYTES,
-                    );
-                    tracing::debug!(
-                        buffer = "NRecords",
-                        rows = records.len(),
-                        "Flushed DataPipe buffer"
-                    );
-                }
-                Err(error) => {
-                    tracing::error!(%error, rows = records.len(), "Cannot store DataPipe NRecords records")
-                }
-            }
-            records.clear();
+        if buffers.records.rows.len() >= limit {
+            let batch = &mut buffers.records;
+            let token = batch.token();
+            self.storage
+                .records(token, &batch.rows)
+                .await
+                .context("Store DataPipe NRecords records")?;
+            let rows = batch.rows.len();
+            self.committed.n_last_entry += rows;
+            self.committed.batches += 1;
+            Self::record_writes(
+                &self.traffic,
+                batch.rows.iter().map(|record| record.unit_io_uuid),
+                ResourceIncrement::DATA_PIPE_SAMPLE_BYTES,
+            );
+            tracing::debug!(buffer = "NRecords", rows, "Flushed DataPipe buffer");
+            batch.clear();
         }
 
-        if buffers.window.len() >= limit {
-            let records = &mut buffers.window;
-            match self.storage.window(records).await {
-                Ok(()) => {
-                    self.committed.window_entry += records.len();
-                    self.committed.batches += 1;
-                    Self::record_writes(
-                        &self.traffic,
-                        records.iter().map(|record| record.unit_io_uuid),
-                        ResourceIncrement::DATA_PIPE_SAMPLE_BYTES,
-                    );
-                    tracing::debug!(
-                        buffer = "TimeWindow",
-                        rows = records.len(),
-                        "Flushed DataPipe buffer"
-                    );
-                }
-                Err(error) => {
-                    tracing::error!(%error, rows = records.len(), "Cannot store DataPipe TimeWindow records")
-                }
-            }
-            records.clear();
+        if buffers.window.rows.len() >= limit {
+            let batch = &mut buffers.window;
+            let token = batch.token();
+            self.storage
+                .window(token, &batch.rows)
+                .await
+                .context("Store DataPipe TimeWindow records")?;
+            let rows = batch.rows.len();
+            self.committed.window_entry += rows;
+            self.committed.batches += 1;
+            Self::record_writes(
+                &self.traffic,
+                batch.rows.iter().map(|record| record.unit_io_uuid),
+                ResourceIncrement::DATA_PIPE_SAMPLE_BYTES,
+            );
+            tracing::debug!(buffer = "TimeWindow", rows, "Flushed DataPipe buffer");
+            batch.clear();
         }
 
         if buffers.alerts.len() >= limit {
-            match self.storage.alerts(&buffers.alerts).await {
-                Ok(()) => {
-                    tracing::debug!(
-                        buffer = "Alerts",
-                        rows = buffers.alerts.len(),
-                        "Flushed DataPipe buffer"
-                    );
-                    buffers.alerts.clear();
-                }
-                Err(error) => tracing::error!(%error, "Cannot store DataPipe alerts"),
-            }
+            self.storage
+                .alerts(&buffers.alerts)
+                .await
+                .context("Store DataPipe alerts")?;
+            tracing::debug!(
+                buffer = "Alerts",
+                rows = buffers.alerts.len(),
+                "Flushed DataPipe buffer"
+            );
+            buffers.alerts.clear();
         }
+        Ok(())
     }
 
-    pub async fn flush_periodic(&mut self) {
-        let aggregation = self.buffers.ready_aggregates(Utc::now());
-        if !aggregation.is_empty() {
-            match self.storage.aggregation(&aggregation).await {
-                Ok(()) => {
-                    self.committed.aggregation_entry += aggregation.len();
-                    self.committed.batches += 1;
-                    Self::record_writes(
-                        &self.traffic,
-                        aggregation.iter().map(|record| record.unit_io_uuid),
-                        Self::AGGREGATION_RECORD_BYTES,
-                    );
-                    tracing::debug!(
-                        buffer = "Aggregation",
-                        rows = aggregation.len(),
-                        "Flushed DataPipe buffer"
-                    );
-                }
-                Err(error) => {
-                    tracing::error!(%error, rows = aggregation.len(), "Cannot store DataPipe aggregation")
-                }
-            }
+    pub async fn flush_periodic(&mut self) -> Result<()> {
+        let batch = &mut self.aggregation;
+        if batch.rows.is_empty() {
+            batch.rows = self.buffers.ready_aggregates(Utc::now());
         }
-        self.execute(1).await;
+        if !batch.rows.is_empty() {
+            let token = batch.token();
+            self.storage
+                .aggregation(token, &batch.rows)
+                .await
+                .context("Store DataPipe aggregation")?;
+            let rows = batch.rows.len();
+            self.committed.aggregation_entry += rows;
+            self.committed.batches += 1;
+            Self::record_writes(
+                &self.traffic,
+                batch.rows.iter().map(|record| record.unit_io_uuid),
+                Self::AGGREGATION_RECORD_BYTES,
+            );
+            tracing::debug!(buffer = "Aggregation", rows, "Flushed DataPipe buffer");
+            batch.clear();
+        }
+        self.execute(1).await?;
         let committed = std::mem::take(&mut self.committed);
         if committed.batches != 0 {
             tracing::info!(
@@ -249,6 +271,7 @@ impl<S: TelemetryStorage, M: RecordTraffic> FlushTelemetry<S, M> {
                 "Stored DataPipe rows in ClickHouse"
             );
         }
+        Ok(())
     }
 
     fn record_writes(traffic: &M, unit_io_ids: impl IntoIterator<Item = Uuid>, row_size: u64) {

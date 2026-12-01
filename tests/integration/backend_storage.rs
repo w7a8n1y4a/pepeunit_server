@@ -2,7 +2,7 @@ use std::{env, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use openssl::{
     pkey::{KeyType, PKey, Private},
     rand::rand_bytes,
@@ -10,8 +10,10 @@ use openssl::{
 };
 use pepeunit::entities::{
     dashboards::{PanelType, PanelUnitIoOptions},
+    devices::topics::Visibility,
+    identity::permissions::PermissionEntity,
     identity::{Agent, UserAgent, UserRole, accounts::UserProfile},
-    notifications::ActivityNotice,
+    notifications::{ActivityNotice, activity::BackendErrorGroup},
     operations::{OperationKind, OperationStatus},
     repositories::{GitCredentials, GitPlatform, RepoStatus, Repository},
     shared::error_code::ErrorCode,
@@ -40,6 +42,7 @@ use pepeunit::use_cases::{
             ReadDashboardPanels, UnlinkPanelUnitIo,
         },
     },
+    devices::unit_list::{IncludedIo, ListUnits, UnitListFilter},
     errors::{ApplicationError, Fault},
     identity::{
         OwnerAccount,
@@ -47,16 +50,20 @@ use pepeunit::use_cases::{
         grafana::{IssueGrafanaTicket, RedeemGrafanaTicket},
         icons::IconImages,
         login::{AuthenticateUser, IssueLoginChallenge},
+        permissions::{GrantRequest, GrantResourcePermission, RevokeResourcePermission},
         registration::RegisterUser,
         telegram::{OfferTelegramVerification, TelegramAccounts, VerifyTelegramAccount},
     },
+    instances::PublicationStore,
     notifications::{
         NotificationCursor, NotificationStream,
         delivery::{DeleteExpiredDataPipeAlerts, DeliverPendingNotifications, TelegramAlerts},
+        reports::{BackendErrorLogs, GenerateScheduledNotifications, UnitErrorLogs},
     },
     operations::{
         CreateOperation, FinishOperation, OperationJournal, restart::RecordInstanceStarted,
     },
+    pagination::{PageRequest, SortOrder},
     repositories::mutation::{
         GitHosting, NewRepository, RefreshRepository, ReleaseAssets, RepositoryJob,
         RepositoryMutations,
@@ -167,6 +174,223 @@ impl TestDatabase {
             .execute(&Agent::Bot, &STANDARD.encode(public))
             .await
     }
+
+    async fn local_repo(&self, creator: Uuid) -> Result<Uuid> {
+        let repo = Uuid::new_v4();
+        sqlx::query("INSERT INTO repo (uuid, icon_uuid, platform, repository_url, is_public_repository,
+                     local_repository_size, is_have_front_unit_yml, create_datetime, last_update_datetime, creator_uuid)
+                     VALUES ($1, (SELECT icon_uuid FROM users WHERE uuid = $2), 'Github', $3,
+                     true, 0, false, now(), now(), $2)")
+            .bind(repo).bind(creator).bind("https://github.com/w7a8n1y4a/github_unit_pub_test.git")
+            .execute(&self.sql).await?;
+        Ok(repo)
+    }
+
+    async fn local_unit(
+        &self,
+        creator: Uuid,
+        repo: Uuid,
+        name: &str,
+        visibility: Visibility,
+    ) -> Result<Uuid> {
+        let unit = Uuid::new_v4();
+        sqlx::query("INSERT INTO units (uuid, icon_uuid, visibility_level, name, create_datetime,
+                     is_auto_update_unit, is_compilable_unit, is_only_tag_update, target_branch, last_update_datetime, creator_uuid, repo_uuid)
+                     VALUES ($1, (SELECT icon_uuid FROM users WHERE uuid = $2), $3, $4, now(),
+                     true, false, false, 'main', now(), $2, $5)")
+            .bind(unit).bind(creator).bind(visibility.as_wire()).bind(name).bind(repo)
+            .execute(&self.sql).await?;
+        Ok(unit)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination() -> Result<()> {
+    let database = TestDatabase::new().await?;
+    let creator = database.register(&TestDatabase::key()?).await?.uuid;
+    let viewer = database.register(&TestDatabase::key()?).await?.uuid;
+    let creator_agent = Agent::User(UserAgent {
+        uuid: creator,
+        role: UserRole::User,
+    });
+    let owner = Agent::User(UserAgent {
+        uuid: viewer,
+        role: UserRole::Owner,
+    });
+    let repo = database.local_repo(creator).await?;
+    let hidden = database
+        .local_unit(creator, repo, "hidden", Visibility::Private)
+        .await?;
+    let visible = database
+        .local_unit(creator, repo, "public", Visibility::Public)
+        .await?;
+    let internal = database
+        .local_unit(creator, repo, "internal", Visibility::Internal)
+        .await?;
+    let granted = database
+        .local_unit(creator, repo, "granted", Visibility::Private)
+        .await?;
+
+    let grant = |agent_uuid| GrantRequest {
+        agent_uuid,
+        agent_type: PermissionEntity::User,
+        resource_uuid: granted,
+        resource_type: PermissionEntity::Unit,
+    };
+    let permissions = GrantResourcePermission(database.store.clone());
+    assert!(matches!(permissions.execute(&owner, grant(viewer)).await,
+        Err(ApplicationError::Fault(error)) if error.code == ErrorCode::AccessNotCreator));
+    assert!(
+        matches!(permissions.execute(&creator_agent, grant(creator)).await,
+        Err(ApplicationError::Fault(error)) if error.code == ErrorCode::PermissionExists)
+    );
+    let revoke = RevokeResourcePermission(database.store.clone());
+    assert!(
+        matches!(revoke.execute(&creator_agent, creator, granted).await,
+        Err(ApplicationError::Fault(error)) if error.code == ErrorCode::PermissionNotFound)
+    );
+    permissions.execute(&creator_agent, grant(viewer)).await?;
+
+    let list = ListUnits {
+        units: database.store.clone(),
+        reserved_inputs: Arc::from([]),
+    };
+    let filter = || UnitListFilter {
+        uuids: vec![hidden, visible, internal, granted],
+        creator: None,
+        repo: Some(repo),
+        auto_update: None,
+        visibility: [
+            Visibility::Public,
+            Visibility::Internal,
+            Visibility::Private,
+        ]
+        .into_iter()
+        .map(|visibility| visibility.as_wire().to_owned())
+        .collect(),
+        search: String::new(),
+        create_order: SortOrder::Ascending,
+        update_order: SortOrder::Ascending,
+        name_order: SortOrder::Ascending,
+        included_io: IncludedIo::Omit,
+    };
+    for (agent, expected) in [
+        (&Agent::Bot, vec![visible]),
+        (&owner, vec![visible, internal, granted]),
+        (&creator_agent, vec![hidden, visible, internal, granted]),
+    ] {
+        for offset in 0..=expected.len() {
+            let result = list
+                .execute(
+                    agent,
+                    filter(),
+                    PageRequest {
+                        offset: Some(offset.into()),
+                        limit: Some(1.into()),
+                    },
+                    100,
+                )
+                .await?;
+            assert_eq!(result.total_count, expected.len() as i64);
+            assert_eq!(
+                result.items.first().map(|row| row.unit.uuid),
+                expected.get(offset).copied()
+            );
+        }
+    }
+    revoke.execute(&owner, viewer, granted).await?;
+    let page = list
+        .execute(
+            &owner,
+            filter(),
+            PageRequest {
+                offset: Some(0.into()),
+                limit: Some(100.into()),
+            },
+            100,
+        )
+        .await?;
+    assert_eq!(page.total_count, 2);
+    let metrics = database.store.public_metrics().await?;
+    assert_eq!(
+        (metrics.user_count, metrics.repo_count, metrics.unit_count),
+        (2, 1, 1)
+    );
+    Ok(())
+}
+
+struct ReportLogs;
+
+impl BackendErrorLogs for ReportLogs {
+    async fn error_groups(&self, _: usize) -> Result<Vec<BackendErrorGroup>> {
+        Ok(vec![])
+    }
+}
+
+impl UnitErrorLogs for ReportLogs {
+    async fn unit_error_counts(
+        &self,
+        units: &[Uuid],
+        _: DateTime<Utc>,
+        _: DateTime<Utc>,
+    ) -> Result<std::collections::HashMap<Uuid, i64>> {
+        Ok(units.iter().map(|unit| (*unit, 3)).collect())
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn scheduled_reports_are_delivered_once_per_recipient_and_slot() -> Result<()> {
+    let database = TestDatabase::new().await?;
+    let admin = database.register(&TestDatabase::key()?).await?.uuid;
+    let user = database.register(&TestDatabase::key()?).await?.uuid;
+    let blocked = database.register(&TestDatabase::key()?).await?.uuid;
+    sqlx::query("UPDATE users SET role = 'Admin' WHERE uuid = $1")
+        .bind(admin)
+        .execute(&database.sql)
+        .await?;
+    sqlx::query("UPDATE users SET status = 'Blocked' WHERE uuid = $1")
+        .bind(blocked)
+        .execute(&database.sql)
+        .await?;
+    sqlx::query("UPDATE notification_settings SET is_scheduled_alert_enable = true, scheduled_notification_time = '10:15'")
+        .execute(&database.sql).await?;
+    let repo = database.local_repo(user).await?;
+    database
+        .local_unit(user, repo, "sensor", Visibility::Private)
+        .await?;
+
+    let reports = GenerateScheduledNotifications {
+        store: database.store.clone(),
+        backend_logs: ReportLogs,
+        unit_logs: ReportLogs,
+    };
+    let slot = Utc
+        .with_ymd_and_hms(2026, 12, 1, 10, 15, 0)
+        .single()
+        .context("Scheduled UTC minute")?;
+    reports.execute(slot - TimeDelta::minutes(1)).await?;
+    tokio::try_join!(
+        reports.execute(slot),
+        reports.execute(slot + TimeDelta::seconds(1))
+    )?;
+    let rows: Vec<(Uuid, String, serde_json::Value)> =
+        sqlx::query_as("SELECT user_uuid, type, data FROM notifications ORDER BY type")
+            .fetch_all(&database.sql)
+            .await?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].0, rows[0].1.as_str()),
+        (admin, ActivityNotice::InstanceDailyState.as_wire())
+    );
+    assert_eq!(
+        (rows[1].0, rows[1].1.as_str()),
+        (user, ActivityNotice::UnitDailySummary.as_wire())
+    );
+    assert_eq!(rows[1].2["units"][0]["unit_name"], "sensor");
+    assert_eq!(rows[1].2["units"][0]["error_count"], 3);
+    Ok(())
 }
 
 #[tokio::test]

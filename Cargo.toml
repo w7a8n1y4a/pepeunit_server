@@ -52,7 +52,7 @@ tower-http = { version = "0.6", features = ["fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
-uuid = { version = "1", features = ["serde", "v4"] }
+uuid = { version = "1", features = ["serde", "v4", "v5"] }
 walkdir = "2"
 yaml-rust2 = { version = "0.13", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate"] }
@@ -80,3 +80,7 @@ path = "tests/integration/git_revisions.rs"
 [[test]]
 name = "backend_storage"
 path = "tests/integration/backend_storage.rs"
+
+[[test]]
+name = "telegram_transport"
+path = "tests/integration/telegram_transport.rs"

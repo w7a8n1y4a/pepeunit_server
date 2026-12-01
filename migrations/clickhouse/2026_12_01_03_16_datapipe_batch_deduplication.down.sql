@@ -1,0 +1,3 @@
+ALTER TABLE aggregation_entry RESET SETTING non_replicated_deduplication_window;
+ALTER TABLE window_entry RESET SETTING non_replicated_deduplication_window;
+ALTER TABLE n_last_entry RESET SETTING non_replicated_deduplication_window;

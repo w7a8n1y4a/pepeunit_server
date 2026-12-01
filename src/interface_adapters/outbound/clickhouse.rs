@@ -194,7 +194,7 @@ impl ClickHouseStore {
             .context("Verify ClickHouse connection")
     }
 
-    pub async fn insert_records(&self, records: &[Record]) -> Result<()> {
+    pub async fn insert_records(&self, token: Uuid, records: &[Record]) -> Result<()> {
         let rows = records
             .iter()
             .map(|record| {
@@ -209,15 +209,10 @@ impl ClickHouseStore {
                 })
             })
             .collect::<Result<_>>()?;
-        self.insert(
-            "INSERT INTO n_last_entry FORMAT Native",
-            rows,
-            Self::REQUEST_TIMEOUT,
-        )
-        .await
+        self.insert_telemetry("n_last_entry", token, rows).await
     }
 
-    pub async fn insert_window(&self, records: &[WindowRecord]) -> Result<()> {
+    pub async fn insert_window(&self, token: Uuid, records: &[WindowRecord]) -> Result<()> {
         let rows = records
             .iter()
             .map(|record| {
@@ -232,15 +227,14 @@ impl ClickHouseStore {
                 })
             })
             .collect::<Result<_>>()?;
-        self.insert(
-            "INSERT INTO window_entry FORMAT Native",
-            rows,
-            Self::REQUEST_TIMEOUT,
-        )
-        .await
+        self.insert_telemetry("window_entry", token, rows).await
     }
 
-    pub async fn insert_aggregation(&self, records: &[AggregationRecord]) -> Result<()> {
+    pub async fn insert_aggregation(
+        &self,
+        token: Uuid,
+        records: &[AggregationRecord],
+    ) -> Result<()> {
         let rows = records
             .iter()
             .map(|record| {
@@ -256,12 +250,8 @@ impl ClickHouseStore {
                 }
             })
             .collect();
-        self.insert(
-            "INSERT INTO aggregation_entry FORMAT Native",
-            rows,
-            Self::REQUEST_TIMEOUT,
-        )
-        .await
+        self.insert_telemetry("aggregation_entry", token, rows)
+            .await
     }
 
     pub async fn insert_logs(&self, logs: &[UnitLog]) -> Result<()> {
@@ -326,6 +316,19 @@ impl ClickHouseStore {
                  )",
             ).await
         }).await.context("Clean DataPipe NRecords")
+    }
+
+    async fn insert_telemetry<T: Row + Send + Sync + 'static>(
+        &self,
+        table: &'static str,
+        token: Uuid,
+        rows: Vec<T>,
+    ) -> Result<()> {
+        let query = format!(
+            "INSERT INTO {table} SETTINGS deduplicate_insert = 'enable', \
+             insert_deduplication_token = '{token}' FORMAT Native"
+        );
+        self.insert(&query, rows, Self::REQUEST_TIMEOUT).await
     }
 
     async fn insert<T: Row + Send + Sync + 'static>(

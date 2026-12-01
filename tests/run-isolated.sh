@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-suite="${1:?Specify module, integration, api-e2e, or load}"
+suite="${1:?Specify module, integration, coverage, api-e2e, or load}"
 project="pepeunit-tests-$$-$RANDOM"
 compose=(docker compose --project-name "$project" --env-file /dev/null --file tests/compose.yaml)
 if [[ "$suite" = api-e2e || "$suite" = load ]]; then
     compose+=(--profile api-e2e)
+elif [[ "$suite" = coverage ]]; then
+    compose+=(--profile coverage)
 fi
 trap '"${compose[@]}" down --volumes --rmi local --remove-orphans' EXIT
+integration_targets=(--test data_pipe_storage --test git_revisions --test backend_storage --test telegram_transport)
 
 printf '\nPreparing %s tests in isolated Compose project %s\n' "$suite" "$project"
 
@@ -16,11 +19,20 @@ case "$suite" in
         "${compose[@]}" run --build --rm --no-deps rust-tests sh -ec \
             'cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked --lib'
         ;;
-    integration)
+    integration|coverage)
         printf '  Services  PostgreSQL, Redis, ClickHouse\n  Threads   1\n'
         "${compose[@]}" up -d --wait --wait-timeout 60 postgres redis clickhouse
-        "${compose[@]}" run --build --rm --no-deps rust-tests \
-            cargo test --locked --test data_pipe_storage --test git_revisions --test backend_storage -- --include-ignored --test-threads=1
+        if [[ "$suite" = coverage ]]; then
+            mkdir -p target/coverage
+            "${compose[@]}" run --build --rm --no-deps --volume "$PWD/target/coverage:/coverage" rust-coverage \
+                sh -ec 'cargo llvm-cov --locked --lib --no-report "$@" -- --include-ignored --test-threads=1
+                    cargo llvm-cov report --cobertura --output-path /coverage/cobertura.xml
+                    cargo llvm-cov report --json --summary-only --output-path /coverage/summary.json
+                    cargo llvm-cov report' coverage "${integration_targets[@]}"
+        else
+            "${compose[@]}" run --build --rm --no-deps rust-tests \
+                cargo test --locked "${integration_targets[@]}" -- --include-ignored --test-threads=1
+        fi
         ;;
     api-e2e|load)
         "${compose[@]}" up -d --wait --wait-timeout 60 postgres redis clickhouse emqx
@@ -29,11 +41,17 @@ case "$suite" in
             "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_test --set ON_ERROR_STOP=1 \
                 --command "UPDATE instance_settings SET pu_ff_grafana_integration_enable = false, pu_mqtt_client_max_messages_rate = 'infinity', pu_mqtt_client_max_bytes_rate = 'infinity', pu_mqtt_max_client_connection_rate = '1000/s'"
         else
-            "${compose[@]}" up -d --wait --wait-timeout 120 grafana
+            "${compose[@]}" up -d --wait --wait-timeout 120 grafana peer-emqx peer-redis
+            "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_test --set ON_ERROR_STOP=1 \
+                --command 'CREATE DATABASE pepeunit_peer'
+            "${compose[@]}" run --rm --no-deps peer /app/bin/pepeunit migration-upgrade
+            "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_peer --set ON_ERROR_STOP=1 \
+                --command 'UPDATE instance_settings SET pu_ff_grafana_integration_enable = false'
+            "${compose[@]}" up -d --no-deps peer
         fi
-        "${compose[@]}" up -d --no-deps backend
+        "${compose[@]}" up -d --no-deps backend nginx
         if ! "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit test-api-e2e --wait --bootstrap-owner; then
-            "${compose[@]}" logs --tail 100 backend emqx
+            "${compose[@]}" logs --tail 100 backend nginx emqx
             exit 1
         fi
         if [[ "$suite" = load ]]; then
@@ -46,7 +64,7 @@ case "$suite" in
             "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit test-load-rest --users 40 --spawn-rate 10 --duration 15
             if ! "${compose[@]}" run --rm --no-deps --env PEPEUNIT_LOAD_ISOLATED_STORAGE=1 \
                 "${load_env[@]}" backend /app/bin/pepeunit test-load-mqtt; then
-                "${compose[@]}" logs --tail 100 backend emqx
+                "${compose[@]}" logs --tail 100 backend nginx emqx
                 exit 1
             fi
             exit
@@ -58,7 +76,7 @@ case "$suite" in
         fi
         api_args+=("${@:2}")
         if ! "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit test-api-e2e "${api_args[@]}"; then
-            "${compose[@]}" logs --tail 150 backend emqx
+            "${compose[@]}" logs --tail 150 backend nginx emqx grafana peer peer-emqx
             exit 1
         fi
         ;;

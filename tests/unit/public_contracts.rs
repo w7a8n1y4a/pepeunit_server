@@ -10,18 +10,19 @@ use crate::entities::identity::permissions::{DeviceResource, GrantHolder, Resour
 use crate::entities::instances::monitoring::TrafficPeriod;
 use crate::entities::operations::integration_tests::IntegrationTestsStats;
 use crate::entities::{
-    identity::{Agent, AgentType, UserAgent, UserRole},
+    identity::{Agent, AgentType, UserAgent, UserRole, UserStatus},
     shared::error_code::ErrorCode,
 };
 use crate::interface_adapters::outbound::security::{
     jwt::JwtTokens, repository_vault::EncryptedRepositoryVault, text_cipher::AesGcmTextCipher,
 };
 use crate::use_cases::{
+    devices::environment::FirmwareCredentials,
     devices::visibility::{DeviceVisibility, VisibilityGrants},
     errors::ApplicationError,
-    identity::AgentTokens,
     identity::authorization::Authorization,
     identity::login::{Challenge, LoginTokens},
+    identity::{AccountStatus, AgentAccounts, AgentTokens, ResolveAgent},
     operations::api_e2e_launch::{ApiE2eScheduler, ScheduleApiE2eTests},
     pagination::{PageRequest, Paged},
     repositories::RepositoryCredentialVault,
@@ -57,55 +58,254 @@ impl ApiE2eScheduler for ScheduledTests {
     }
 }
 
-struct NoVisibilityGrants;
+struct VisibilityGrant(Option<(GrantHolder, DeviceResource)>);
 
-impl VisibilityGrants for NoVisibilityGrants {
-    async fn has_grant(&self, _: GrantHolder, _: DeviceResource) -> Result<bool> {
-        Ok(false)
+impl VisibilityGrants for VisibilityGrant {
+    async fn has_grant(&self, holder: GrantHolder, resource: DeviceResource) -> Result<bool> {
+        Ok(self.0.is_some_and(|(granted_holder, granted_resource)| {
+            granted_holder.kind() == holder.kind()
+                && granted_holder.uuid() == holder.uuid()
+                && granted_resource.kind() == resource.kind()
+                && granted_resource.uuid() == resource.uuid()
+        }))
+    }
+}
+
+struct AgentDirectory {
+    active_user: Uuid,
+    blocked_user: Uuid,
+    unit: Uuid,
+}
+
+impl AgentAccounts for AgentDirectory {
+    async fn user_status(&self, id: Uuid) -> Result<Option<AccountStatus>> {
+        Ok(if id == self.active_user {
+            Some(AccountStatus {
+                role: UserRole::Admin,
+                status: UserStatus::Active,
+            })
+        } else if id == self.blocked_user {
+            Some(AccountStatus {
+                role: UserRole::User,
+                status: UserStatus::Blocked,
+            })
+        } else {
+            None
+        })
+    }
+
+    async fn unit_exists(&self, id: Uuid) -> Result<bool> {
+        Ok(id == self.unit)
     }
 }
 
 #[tokio::test]
-async fn unit_visibility_without_an_explicit_grant() -> Result<()> {
+async fn signed_sessions_use_the_current_account_and_expiration() -> Result<()> {
+    let tokens = JwtTokens::new("session-test-key")?;
+    let active_user = Uuid::new_v4();
+    let blocked_user = Uuid::new_v4();
     let unit = Uuid::new_v4();
+    let resolver = ResolveAgent {
+        tokens: tokens.clone(),
+        accounts: AgentDirectory {
+            active_user,
+            blocked_user,
+            unit,
+        },
+    };
+    let now = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).single().unwrap();
+    let expiry = now.timestamp() + 60;
+    let user = tokens.issue_session(active_user, expiry)?;
+    let session = resolver.execute(Some(&user), now).await?;
+    assert!(
+        matches!(session.agent, Agent::User(user) if user.uuid == active_user && user.role == UserRole::Admin)
+    );
+    assert!(session.has_expiration);
+    let device = tokens.unit_token(unit)?;
+    assert!(
+        matches!(resolver.execute(Some(&device), now).await?.agent, Agent::Unit(id) if id == unit)
+    );
+    for token in [None, Some("")] {
+        assert!(matches!(
+            resolver.execute(token, now).await?.agent,
+            Agent::Bot
+        ));
+    }
+
+    for (token, code) in [
+        (
+            tokens.issue_session(active_user, now.timestamp())?,
+            ErrorCode::AccessTokenExpired,
+        ),
+        (
+            tokens.issue_session(blocked_user, expiry)?,
+            ErrorCode::AccessAgentBlockedOrNotFound,
+        ),
+        (
+            tokens.issue_session(Uuid::new_v4(), expiry)?,
+            ErrorCode::AccessUserNotFound,
+        ),
+        (
+            tokens.unit_token(Uuid::new_v4())?,
+            ErrorCode::AccessUnitNotFound,
+        ),
+        ("malformed-token".to_owned(), ErrorCode::AccessTokenInvalid),
+    ] {
+        assert!(matches!(resolver.execute(Some(&token), now).await,
+            Err(ApplicationError::Fault(error)) if error.code == code));
+    }
+    Ok(())
+}
+
+#[test]
+fn user_role_requirements_distinguish_all_agents_and_roles() {
+    let uuid = Uuid::new_v4();
+    let roles = [UserRole::User, UserRole::Admin, UserRole::Owner];
+    for (role, allowed) in roles.into_iter().zip([
+        [true, false, false],
+        [true, true, false],
+        [true, true, true],
+    ]) {
+        let agent = Agent::User(UserAgent { uuid, role });
+        for (minimum, allowed) in roles.into_iter().zip(allowed) {
+            let result = Authorization(&agent).user(minimum);
+            if allowed {
+                assert!(matches!(result, Ok(user) if user.uuid == uuid && user.role == role));
+            } else {
+                assert!(
+                    matches!(result, Err(error) if error.code == ErrorCode::AccessRoleNotAllowed)
+                );
+            }
+        }
+    }
+    for agent in [
+        Agent::Bot,
+        Agent::Unit(uuid),
+        Agent::Backend("instance".into()),
+        Agent::Grafana(uuid),
+        Agent::GrafanaUnitIo {
+            uuid,
+            panel_uuid: uuid,
+        },
+    ] {
+        for required in roles {
+            assert!(matches!(Authorization(&agent).user(required),
+                Err(error) if error.code == ErrorCode::AccessAgentTypeNotAllowed));
+        }
+        assert!(Authorization(&agent).require(&[agent.kind()]).is_ok());
+        assert!(matches!(Authorization(&agent).require(&[AgentType::User]),
+            Err(error) if error.code == ErrorCode::AccessAgentTypeNotAllowed));
+    }
+}
+
+#[test]
+fn owner_and_admin_roles_do_not_confer_resource_ownership() {
     let creator = Uuid::new_v4();
-    let owner = Agent::User(UserAgent {
+    let other = Uuid::new_v4();
+    for role in [UserRole::User, UserRole::Admin, UserRole::Owner] {
+        assert!(
+            Authorization(&Agent::User(UserAgent {
+                uuid: creator,
+                role
+            }))
+            .check_creator(Some(creator), "Unit")
+            .is_ok()
+        );
+        let agent = Agent::User(UserAgent { uuid: other, role });
+        for owner in [Some(creator), None] {
+            assert!(matches!(Authorization(&agent).check_creator(owner, "Unit"),
+                Err(error) if error.code == ErrorCode::AccessNotCreator));
+        }
+    }
+}
+
+#[tokio::test]
+async fn unit_and_io_visibility_respect_ownership_and_scoped_grants() -> Result<()> {
+    let unit = Uuid::new_v4();
+    let io = Uuid::new_v4();
+    let creator = Uuid::new_v4();
+    let author = Agent::User(UserAgent {
         uuid: creator,
         role: UserRole::User,
     });
-    let other = Agent::User(UserAgent {
-        uuid: Uuid::new_v4(),
+    let visitor = Uuid::new_v4();
+    let owner = Agent::User(UserAgent {
+        uuid: visitor,
         role: UserRole::Owner,
     });
-    for (level, anonymous_allowed, other_allowed) in [
-        (Visibility::Public, true, true),
-        (Visibility::Internal, false, true),
-        (Visibility::Private, false, false),
-    ] {
-        for (agent, allowed, error_code) in [
-            (
-                &Agent::Bot,
-                anonymous_allowed,
-                ErrorCode::AccessVisibilityLevelNotAllowed,
-            ),
-            (&other, other_allowed, ErrorCode::AccessPrivateVisibility),
-            (&owner, true, ErrorCode::AccessPrivateVisibility),
+    let other_unit = Uuid::new_v4();
+    let unit_resource = DeviceResource::Unit(unit);
+    let io_resource = DeviceResource::UnitIo(io);
+    for (resource, unrelated) in [(unit_resource, io_resource), (io_resource, unit_resource)] {
+        for (level, guest_allowed, authenticated_allowed) in [
+            (Visibility::Public, true, true),
+            (Visibility::Internal, false, true),
+            (Visibility::Private, false, false),
         ] {
-            let resource = DeviceVisibility {
-                resource: DeviceResource::Unit(unit),
-                level,
+            for (agent, allowed, error_code) in [
+                (
+                    Agent::Bot,
+                    guest_allowed,
+                    ErrorCode::AccessVisibilityLevelNotAllowed,
+                ),
+                (
+                    Agent::Backend("instance".into()),
+                    guest_allowed,
+                    ErrorCode::AccessVisibilityLevelNotAllowed,
+                ),
+                (
+                    Agent::Grafana(visitor),
+                    guest_allowed,
+                    ErrorCode::AccessVisibilityLevelNotAllowed,
+                ),
+                (
+                    owner.clone(),
+                    authenticated_allowed,
+                    ErrorCode::AccessPrivateVisibility,
+                ),
+                (
+                    Agent::Unit(other_unit),
+                    authenticated_allowed,
+                    ErrorCode::AccessPrivateVisibility,
+                ),
+                (author.clone(), true, ErrorCode::AccessPrivateVisibility),
+                (Agent::Unit(unit), true, ErrorCode::AccessPrivateVisibility),
+            ] {
+                let device = DeviceVisibility {
+                    resource,
+                    level,
+                    owners: ResourceOwners { creator, unit },
+                };
+                let outcome = Authorization(&agent)
+                    .view_device(device, &VisibilityGrant(None))
+                    .await;
+                if allowed {
+                    outcome?;
+                } else {
+                    assert!(
+                        matches!(outcome, Err(ApplicationError::Fault(error)) if error.code == error_code)
+                    );
+                }
+            }
+        }
+        for (agent, holder) in [
+            (&owner, GrantHolder::User(visitor)),
+            (&Agent::Unit(other_unit), GrantHolder::Unit(other_unit)),
+        ] {
+            let private = || DeviceVisibility {
+                resource,
+                level: Visibility::Private,
                 owners: ResourceOwners { creator, unit },
             };
+            Authorization(agent)
+                .view_device(private(), &VisibilityGrant(Some((holder, resource))))
+                .await?;
             let outcome = Authorization(agent)
-                .view_device(resource, &NoVisibilityGrants)
+                .view_device(private(), &VisibilityGrant(Some((holder, unrelated))))
                 .await;
-            if allowed {
-                outcome?;
-            } else {
-                assert!(
-                    matches!(outcome, Err(ApplicationError::Fault(error)) if error.code == error_code)
-                );
-            }
+            assert!(
+                matches!(outcome, Err(ApplicationError::Fault(error)) if error.code == ErrorCode::AccessPrivateVisibility)
+            );
         }
     }
     Ok(())

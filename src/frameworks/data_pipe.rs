@@ -142,7 +142,8 @@ impl DataPipe {
                 clickhouse,
             },
             resources.clone(),
-            Arc::clone(&runtime),
+            runtime.batch_size,
+            runtime.flush_interval,
         ));
         let mut meter = tokio::spawn(resources.serve(
             metrics_storage,
@@ -303,28 +304,41 @@ impl DataPipe {
         Ok(())
     }
 
-    async fn write_effects(
+    async fn write_effects<S: TelemetryStorage, M: RecordTraffic>(
         mut inbox: mpsc::Receiver<TelemetryWrite>,
-        storage: Storage,
-        traffic: ResourceMeter,
-        settings: Arc<PipeRuntimeSettings>,
+        storage: S,
+        traffic: M,
+        batch_size: usize,
+        flush_interval: Duration,
     ) -> Result<()> {
-        let mut ticker = lifecycle::interval(settings.flush_interval);
+        let mut ticker = lifecycle::interval(flush_interval);
         let mut flush = FlushTelemetry::new(storage, traffic);
         let mut queue = Vec::with_capacity(Self::EFFECT_CAPACITY);
         loop {
-            tokio::select! {
-                _ = ticker.tick() => flush.flush_periodic().await,
+            let (limit, closed) = tokio::select! {
+                _ = ticker.tick() => (None, false),
                 count = inbox.recv_many(&mut queue, Self::EFFECT_CAPACITY) => {
-                    if count == 0 {
-                        flush.flush_periodic().await;
-                        return Ok(());
-                    }
                     for effect in queue.drain(..) {
                         flush.buffers.add(effect);
                     }
-                    flush.execute(settings.batch_size).await;
+                    ((count > 0).then_some(batch_size), count == 0)
                 }
+            };
+            loop {
+                let result = match limit {
+                    Some(limit) => flush.execute(limit).await,
+                    None => flush.flush_periodic().await,
+                };
+                match result {
+                    Ok(()) => break,
+                    Err(error) => {
+                        tracing::warn!(error = %format_args!("{error:#}"), "Retrying DataPipe flush");
+                        sleep(Self::RECONNECT_DELAY).await;
+                    }
+                }
+            }
+            if closed {
+                return Ok(());
             }
         }
     }
@@ -530,19 +544,23 @@ impl TelemetryStorage for Storage {
         self.postgres.store_last_values(values).await
     }
 
-    async fn records(&self, records: &[Record]) -> Result<()> {
-        self.clickhouse.insert_records(records).await
+    async fn records(&self, token: Uuid, records: &[Record]) -> Result<()> {
+        self.clickhouse.insert_records(token, records).await
     }
 
-    async fn window(&self, records: &[WindowRecord]) -> Result<()> {
-        self.clickhouse.insert_window(records).await
+    async fn window(&self, token: Uuid, records: &[WindowRecord]) -> Result<()> {
+        self.clickhouse.insert_window(token, records).await
     }
 
-    async fn aggregation(&self, records: &[AggregationRecord]) -> Result<()> {
-        self.clickhouse.insert_aggregation(records).await
+    async fn aggregation(&self, token: Uuid, records: &[AggregationRecord]) -> Result<()> {
+        self.clickhouse.insert_aggregation(token, records).await
     }
 
     async fn alerts(&self, alerts: &[Alert]) -> Result<()> {
         self.postgres.store_alerts(alerts).await
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/datapipe_writer.rs"]
+mod writer_tests;

@@ -23,13 +23,14 @@ impl ActivityReports for PostgresStore {
             );
             query.push_values(batch, |mut values, report| {
                 values
-                    .push_bind(Uuid::new_v4())
+                    .push_bind(report.uuid)
                     .push_bind(report.at)
                     .push_bind(report.kind.as_wire())
                     .push_bind(Json(&report.data))
                     .push_bind(report.recipient);
             });
-            query.push(") AS report(uuid, at, kind, data, recipient) JOIN users ON users.uuid = report.recipient");
+            query.push(") AS report(uuid, at, kind, data, recipient) JOIN users ON users.uuid = report.recipient
+                        ORDER BY report.uuid ON CONFLICT (uuid) DO NOTHING");
             query
                 .build()
                 .execute(&self.pool)

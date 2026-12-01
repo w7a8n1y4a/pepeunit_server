@@ -15,4 +15,4 @@ mod notification_jobs;
 mod repository_jobs;
 mod resource_meter;
 mod settings;
-mod telegram_jobs;
+pub mod telegram_jobs;

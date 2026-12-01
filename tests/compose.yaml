@@ -11,7 +11,7 @@ services:
       timeout: 3s
       retries: 30
 
-  redis:
+  redis: &redis-service
     image: redis:8.10.3
     healthcheck:
       test: [CMD, redis-cli, ping]
@@ -35,12 +35,20 @@ services:
     build:
       context: ..
       target: rust-tests
-    environment:
+    environment: &integration-environment
       PEPEUNIT_TEST_CLICKHOUSE_URL: clickhouse://pepeunit:pepeunit-test@clickhouse:9000/pepeunit_test
       PEPEUNIT_TEST_POSTGRES_URL: postgresql://pepeunit:pepeunit-test@postgres:5432/pepeunit_test
       PEPEUNIT_TEST_REDIS_URL: redis://redis:6379/0
 
-  emqx:
+  rust-coverage:
+    profiles: [coverage]
+    build:
+      context: ..
+      target: rust-coverage
+    environment:
+      <<: *integration-environment
+
+  emqx: &emqx-service
     profiles: [api-e2e]
     image: emqx/emqx:6.3.2
     healthcheck:
@@ -56,7 +64,7 @@ services:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: pepeunit-test
       GF_USERS_ALLOW_SIGN_UP: "false"
-      GF_SERVER_ROOT_URL: http://grafana:3000/grafana/
+      GF_SERVER_ROOT_URL: http://nginx/grafana/
       GF_SERVER_SERVE_FROM_SUB_PATH: "true"
       GF_PLUGINS_PREINSTALL_SYNC: yesoreyeram-infinity-datasource
     volumes:
@@ -68,12 +76,19 @@ services:
       timeout: 5s
       retries: 40
 
+  nginx:
+    profiles: [api-e2e]
+    image: nginx:1.31.8
+    volumes:
+      - ./data/nginx.conf:/etc/nginx/nginx.conf:ro
+
   backend:
     profiles: [api-e2e]
     build:
       context: ..
-    environment:
-      PU_DOMAIN: backend:5000
+    depends_on: [postgres, redis, clickhouse, emqx]
+    environment: &backend-environment
+      PU_DOMAIN: nginx
       PU_SECURE: "False"
       PU_SECRET_KEY: pepeunit-isolated-test-signing-key
       PU_ENCRYPT_KEY: dGVzdC1lbmNyeXB0LWtleQ==
@@ -86,7 +101,6 @@ services:
       PU_MQTT_PASSWORD: public
       PU_GRAFANA_ADMIN_USER: admin
       PU_GRAFANA_ADMIN_PASSWORD: pepeunit-test
-      PU_GRAFANA_MANAGEMENT_URL: http://grafana:3000/grafana
       PU_TEST_API_E2E_UNIVERSAL_REPO_URL: ${PU_TEST_API_E2E_UNIVERSAL_REPO_URL:-}
       PU_TEST_API_E2E_GITHUB_PUBLIC_REPO_URL: ${PU_TEST_API_E2E_GITHUB_PUBLIC_REPO_URL:-}
       PU_TEST_API_E2E_GITLAB_PUBLIC_REPO_URL: ${PU_TEST_API_E2E_GITLAB_PUBLIC_REPO_URL:-}
@@ -95,6 +109,25 @@ services:
       PU_TEST_API_E2E_CLEAR_DATA_AFTER_RUN: "true"
     volumes:
       - repo-cache:/app/repo_cache
+
+  peer-redis:
+    <<: *redis-service
+    profiles: [api-e2e]
+
+  peer-emqx: *emqx-service
+
+  peer:
+    profiles: [api-e2e]
+    image: ${COMPOSE_PROJECT_NAME}-backend
+    pull_policy: never
+    depends_on: [postgres, clickhouse, peer-emqx, peer-redis]
+    environment:
+      <<: *backend-environment
+      PU_DOMAIN: peer:5000
+      PU_POSTGRES_DATABASE_URL: postgresql://pepeunit:pepeunit-test@postgres:5432/pepeunit_peer
+      PU_CLICKHOUSE_DATABASE_URL: clickhouse://pepeunit:pepeunit-test@clickhouse:9000/pepeunit_peer
+      PU_REDIS_URL: redis://peer-redis:6379/0
+      PU_MQTT_HOST: peer-emqx
 
 volumes:
   repo-cache:

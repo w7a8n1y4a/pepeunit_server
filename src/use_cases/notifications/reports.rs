@@ -29,6 +29,7 @@ pub struct ScheduledRecipient {
 }
 
 pub struct ActivityReport {
+    pub uuid: Uuid,
     pub recipient: Uuid,
     pub kind: ActivityNotice,
     pub at: NaiveDateTime,
@@ -89,6 +90,15 @@ impl<R: ScheduledReports, B: BackendErrorLogs, U: UnitErrorLogs>
     const TOP_UNITS: usize = 10;
     const LOG_WINDOW: TimeDelta = TimeDelta::days(1);
 
+    fn report_uuid(recipient: Uuid, kind: ActivityNotice, moment: DateTime<Utc>) -> Uuid {
+        let slot = moment.format("%Y-%m-%dT%H:%M");
+        let key = format!(
+            "pepeunit/scheduled-report/{recipient}/{}/{slot}",
+            kind.as_wire()
+        );
+        Uuid::new_v5(&Uuid::NAMESPACE_OID, key.as_bytes())
+    }
+
     pub async fn execute(&self, moment: DateTime<Utc>) -> Result<()> {
         if !self.store.notifications_enabled().await? {
             return Ok(());
@@ -128,6 +138,7 @@ impl<R: ScheduledReports, B: BackendErrorLogs, U: UnitErrorLogs>
         let data = serde_json::to_value(InstanceDailySummary { errors })?;
         Ok(admins
             .map(|user| ActivityReport {
+                uuid: Self::report_uuid(user.uuid, ActivityNotice::InstanceDailyState, moment),
                 recipient: user.uuid,
                 kind: ActivityNotice::InstanceDailyState,
                 at: moment.naive_utc(),
@@ -161,6 +172,7 @@ impl<R: ScheduledReports, B: BackendErrorLogs, U: UnitErrorLogs>
         units.truncate(Self::TOP_UNITS);
         let data = serde_json::to_value(UnitDailySummary { units })?;
         Ok(Some(ActivityReport {
+            uuid: Self::report_uuid(recipient, ActivityNotice::UnitDailySummary, moment),
             recipient,
             kind: ActivityNotice::UnitDailySummary,
             at: moment.naive_utc(),
@@ -199,6 +211,7 @@ impl<R: ActivityReports + NotificationInbox + OwnerAccount> NotifyResourceLimits
             serde_json::to_value(ResourceLimitReport { metrics }).map_err(anyhow::Error::new)?;
         self.0
             .record_reports(vec![ActivityReport {
+                uuid: Uuid::new_v4(),
                 recipient,
                 kind,
                 at: then.naive_utc(),

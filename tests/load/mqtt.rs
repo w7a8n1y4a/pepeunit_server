@@ -28,7 +28,7 @@ use super::{
     mqtt::{Topic, UnitConnection},
 };
 use crate::frameworks::lifecycle;
-use crate::frameworks::settings::MqttLoadEnvironment;
+use crate::frameworks::settings::{ApiE2eEnvironment, MqttLoadEnvironment};
 use crate::interface_adapters::outbound::clickhouse::ClickHouseStore;
 use crate::interface_adapters::outbound::emqx::{BrokerCounters, Management};
 use crate::use_cases::telemetry::resources::ResourceIncrement;
@@ -659,7 +659,7 @@ impl MqttLoad {
     async fn buffer_on_disposable_broker() -> Result<()> {
         ensure!(
             env::var("PU_MQTT_HOST").as_deref() == Ok("emqx")
-                && env::var("PU_DOMAIN").as_deref() == Ok("backend:5000"),
+                && env::var("PU_DOMAIN").as_deref() == Ok(ApiE2eEnvironment::ISOLATED_DOMAIN),
             "MQTT queue tuning requires the disposable broker"
         );
         let client = reqwest::Client::builder()

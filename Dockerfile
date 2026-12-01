@@ -1,4 +1,4 @@
-FROM rust:1.100.0-slim-trixie AS rust-source
+FROM rust:1.100.0-slim-trixie AS rust-toolchain
 
 WORKDIR /src
 
@@ -8,6 +8,8 @@ RUN apt-get update --error-on=any \
 
 COPY rust-toolchain.toml ./
 RUN rustup show
+
+FROM rust-toolchain AS rust-source
 COPY Cargo.toml Cargo.lock ./
 COPY migrations/ ./migrations/
 COPY src/ ./src/
@@ -22,16 +24,27 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=pepeunit-rust-${TARGETARCH},target=/src/target,sharing=locked \
     cargo build --release --locked --bin pepeunit && install -D target/release/pepeunit /out/pepeunit
 
-FROM rust-source AS rust-tests
+FROM rust-source AS rust-test-source
+
+COPY tests/unit/*.rs ./tests/unit/
+COPY tests/integration/*.rs ./tests/integration/
+
+FROM rust-toolchain AS rust-test-tools
 
 ENV CARGO_INCREMENTAL=0
 
 RUN apt-get update --error-on=any \
  && apt-get install -y --no-install-recommends git \
  && rm -rf /var/lib/apt/lists/*
-COPY tests/unit/*.rs ./tests/unit/
-COPY tests/integration/*.rs ./tests/integration/
+
+FROM rust-test-tools AS rust-tests
+COPY --from=rust-test-source /src/ ./
 RUN cargo test --locked --lib --no-run
+
+FROM rust-test-tools AS rust-coverage
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    rustup component add llvm-tools-preview && cargo install cargo-llvm-cov --version 0.9.2 --locked
+COPY --from=rust-test-source /src/ ./
 
 FROM rust-source AS rust-security
 

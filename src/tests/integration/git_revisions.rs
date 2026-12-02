@@ -1,21 +1,18 @@
+use crate::entities::devices::firmware::FirmwareRevision;
+use crate::entities::repositories::{GitPlatform, Repository};
+use crate::entities::shared::error_code::ErrorCode;
+use crate::interface_adapters::outbound::git::GitWorktrees;
+use crate::interface_adapters::outbound::processor_configuration::CachedGitDefinitions;
+use crate::interface_adapters::outbound::security::repository_vault::EncryptedRepositoryVault;
+use crate::use_cases::errors::ApplicationError;
+use crate::use_cases::repositories::{GitRuntime, RepositoryWorktrees};
+use crate::use_cases::telemetry::configuration::{RepositoryDefinitions, VersionSelection};
 use anyhow::{Result, bail};
 use chrono::Utc;
-use pepeunit::entities::devices::firmware::FirmwareRevision;
-use pepeunit::entities::repositories::{GitPlatform, Repository};
-use pepeunit::entities::shared::error_code::ErrorCode;
-use pepeunit::interface_adapters::outbound::git::GitWorktrees;
-use pepeunit::interface_adapters::outbound::processor_configuration::CachedGitDefinitions;
-use pepeunit::interface_adapters::outbound::security::repository_vault::EncryptedRepositoryVault;
-use pepeunit::use_cases::errors::ApplicationError;
-use pepeunit::use_cases::repositories::{GitRuntime, RepositoryWorktrees};
-use pepeunit::use_cases::telemetry::configuration::{RepositoryDefinitions, VersionSelection};
 use uuid::Uuid;
 
-mod fixture_git;
+use super::fixture_git::git;
 
-use fixture_git::git;
-
-#[tokio::test]
 async fn selects_head_tags_and_full_pins_from_the_requested_remote_branch() -> Result<()> {
     let cache = tempfile::tempdir()?;
     let uuid = Uuid::new_v4();
@@ -149,7 +146,6 @@ async fn selects_head_tags_and_full_pins_from_the_requested_remote_branch() -> R
 
 struct CachedRuntime;
 
-#[tokio::test]
 async fn evicts_cached_repository_without_leaving_lock_files() -> Result<()> {
     let cache = tempfile::tempdir()?;
     let uuid = Uuid::new_v4();
@@ -170,4 +166,9 @@ impl GitRuntime for CachedRuntime {
     async fn http_timeout(&self) -> Result<f64> {
         bail!("The cached Git history must be sufficient")
     }
+}
+
+cases! {
+    async selects_head_tags_and_full_pins_from_the_requested_remote_branch,
+    async evicts_cached_repository_without_leaving_lock_files,
 }

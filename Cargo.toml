@@ -64,24 +64,9 @@ chrono = { version = "0.4", default-features = false }
 [lints.rust]
 unsafe_code = "deny"
 
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
 [profile.release]
 strip = "debuginfo"
-
-[profile.test]
-debug = "line-tables-only"
-
-[[test]]
-name = "data_pipe_storage"
-path = "tests/integration/data_pipe_storage.rs"
-
-[[test]]
-name = "git_revisions"
-path = "tests/integration/git_revisions.rs"
-
-[[test]]
-name = "backend_storage"
-path = "tests/integration/backend_storage.rs"
-
-[[test]]
-name = "telegram_transport"
-path = "tests/integration/telegram_transport.rs"

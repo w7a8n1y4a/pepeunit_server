@@ -5,15 +5,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{DateTime, TimeDelta, TimeZone, Utc};
-use openssl::{
-    pkey::{KeyType, PKey, Private},
-    rand::rand_bytes,
-    sign::Signer,
-};
-use pepeunit::entities::{
+use crate::entities::{
     dashboards::{PanelType, PanelUnitIoOptions},
     devices::{
         manifest::Manifest,
@@ -26,7 +18,7 @@ use pepeunit::entities::{
     repositories::{GitCredentials, GitPlatform, RepoStatus, Repository},
     shared::error_code::ErrorCode,
 };
-use pepeunit::interface_adapters::{
+use crate::interface_adapters::{
     inbound::presentation::notifications::RenderNotification,
     outbound::{
         documents::{images::PngIcons, unit_manifest::UnitManifestRepository},
@@ -43,7 +35,7 @@ use pepeunit::interface_adapters::{
         },
     },
 };
-use pepeunit::use_cases::{
+use crate::use_cases::{
     dashboards::{
         AttachPanelUnitIo,
         management::{
@@ -83,17 +75,26 @@ use pepeunit::use_cases::{
         RepositoryJob, RepositoryMutations,
     },
 };
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use chrono::{DateTime, TimeDelta, TimeZone, Utc};
+use openssl::{
+    pkey::{KeyType, PKey, Private},
+    rand::rand_bytes,
+    sign::Signer,
+};
 use sqlx::{AssertSqlSafe, PgPool};
 use tokio::process::Command;
 use tokio::sync::Barrier;
 use url::Url;
 use uuid::Uuid;
 
-mod data_pipe_regression;
-mod firmware_regression;
-mod fixture_git;
+#[path = "data_pipe_regression.rs"]
+pub(super) mod data_pipe_regression;
+#[path = "firmware_regression.rs"]
+pub(super) mod firmware_regression;
 
-use fixture_git::git;
+use super::fixture_git::git;
 
 struct TestDatabase {
     store: PostgresStore,
@@ -141,7 +142,7 @@ impl TestDatabase {
     }
 
     async fn migrate(&self, command: &str) -> Result<String> {
-        let migrated = Command::new(env!("CARGO_BIN_EXE_pepeunit"))
+        let migrated = Command::new(env::current_exe()?)
             .args([command, "postgres"])
             .env("PU_POSTGRES_DATABASE_URL", self.postgres.as_str())
             .env("PU_DOMAIN", Self::DOMAIN)
@@ -264,8 +265,6 @@ impl TestDatabase {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
 async fn unit_io_filters_grants_and_linked_inputs_before_paginating() -> Result<()> {
     let database = TestDatabase::new().await?;
     let creator = database.register(&TestDatabase::key()?).await?.uuid;
@@ -440,8 +439,6 @@ fn commit_manifest(path: &Path, message: &str, content: &str) -> Result<String> 
     git(path, &["rev-parse", "HEAD"])
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
 async fn concurrent_links_share_the_last_input_or_output_slot_atomically() -> Result<()> {
     let database = TestDatabase::new().await?;
     let creator = database.register(&TestDatabase::key()?).await?.uuid;
@@ -602,8 +599,6 @@ output:
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
 async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination() -> Result<()> {
     let database = TestDatabase::new().await?;
     let creator = database.register(&TestDatabase::key()?).await?.uuid;
@@ -737,8 +732,6 @@ impl UnitErrorLogs for ReportLogs {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
 async fn scheduled_reports_are_delivered_once_per_recipient_and_slot() -> Result<()> {
     let database = TestDatabase::new().await?;
     let admin = database.register(&TestDatabase::key()?).await?.uuid;
@@ -791,8 +784,6 @@ async fn scheduled_reports_are_delivered_once_per_recipient_and_slot() -> Result
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
 async fn postgres_migrations_initialize_roll_back_and_recreate_the_schema() -> Result<()> {
     let database = TestDatabase::empty().await?;
     let output = database.migrate("migration-upgrade").await?;
@@ -859,8 +850,6 @@ async fn postgres_migrations_initialize_roll_back_and_recreate_the_schema() -> R
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL and ClickHouse"]
 async fn dashboards_apply_creator_uniqueness_and_the_persisted_panel_limit() -> Result<()> {
     let database = TestDatabase::new().await?;
     let alice = database.register(&TestDatabase::key()?).await?;
@@ -974,8 +963,6 @@ async fn dashboards_apply_creator_uniqueness_and_the_persisted_panel_limit() -> 
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL, Redis and ClickHouse"]
 async fn registration_quota_serializes_writes_and_owner_assignment_is_atomic() -> Result<()> {
     let database = TestDatabase::new().await?;
     let previous = database.register(&TestDatabase::key()?).await?;
@@ -1010,8 +997,6 @@ async fn registration_quota_serializes_writes_and_owner_assignment_is_atomic() -
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL, Redis and ClickHouse"]
 async fn auth_challenges_grafana_tickets_and_telegram_codes_are_consumed_once() -> Result<()> {
     let database = TestDatabase::new().await?;
     let key = TestDatabase::key()?;
@@ -1137,8 +1122,6 @@ impl GitHosting for UnavailableGitHost {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL"]
 async fn repository_sync_failure_persists_the_error_and_terminal_notice() -> Result<()> {
     const URL: &str = "https://git.pepemoss.com/pepe/pepeunit/units/gitlab_unit_pub_test.git";
     let database = TestDatabase::new().await?;
@@ -1214,8 +1197,6 @@ impl TelegramAlerts for NoTelegram {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL, Redis and ClickHouse"]
 async fn pending_notifications_skip_locked_rows_and_keep_terminal_reports() -> Result<()> {
     let database = TestDatabase::new().await?;
     let user = database.register(&TestDatabase::key()?).await?;
@@ -1302,4 +1283,17 @@ async fn pending_notifications_skip_locked_rows_and_keep_terminal_reports() -> R
             .await?;
     assert_eq!(count, 1);
     Ok(())
+}
+
+cases! {
+    async unit_io_filters_grants_and_linked_inputs_before_paginating,
+    async concurrent_links_share_the_last_input_or_output_slot_atomically,
+    async unit_visibility_and_explicit_grants_filter_the_count_before_pagination,
+    async scheduled_reports_are_delivered_once_per_recipient_and_slot,
+    async postgres_migrations_initialize_roll_back_and_recreate_the_schema,
+    async dashboards_apply_creator_uniqueness_and_the_persisted_panel_limit,
+    async registration_quota_serializes_writes_and_owner_assignment_is_atomic,
+    async auth_challenges_grafana_tickets_and_telegram_codes_are_consumed_once,
+    async repository_sync_failure_persists_the_error_and_terminal_notice,
+    async pending_notifications_skip_locked_rows_and_keep_terminal_reports,
 }

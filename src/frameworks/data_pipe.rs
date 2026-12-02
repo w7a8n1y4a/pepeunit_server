@@ -304,7 +304,7 @@ impl DataPipe {
         Ok(())
     }
 
-    async fn write_effects<S: TelemetryStorage, M: RecordTraffic>(
+    pub(crate) async fn write_effects<S: TelemetryStorage, M: RecordTraffic>(
         mut inbox: mpsc::Receiver<TelemetryWrite>,
         storage: S,
         traffic: M,
@@ -560,7 +560,3 @@ impl TelemetryStorage for Storage {
         self.postgres.store_alerts(alerts).await
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/datapipe_writer.rs"]
-mod writer_tests;

@@ -36,7 +36,6 @@ use chrono::{TimeZone, Utc};
 use serde_json::json;
 use uuid::Uuid;
 
-#[test]
 fn aborted_api_e2e_runs_count_only_executed_scenarios_in_pass_rate() -> Result<()> {
     let stats = IntegrationTestsStats::parse(
         "collected 6 items\n=== 2 passed, 1 failed, 1 skipped, 2 not run in 0.13s ===",
@@ -103,7 +102,6 @@ impl AgentAccounts for AgentDirectory {
     }
 }
 
-#[tokio::test]
 async fn signed_sessions_use_the_current_account_and_expiration() -> Result<()> {
     let tokens = JwtTokens::new("session-test-key")?;
     let active_user = Uuid::new_v4();
@@ -161,7 +159,6 @@ async fn signed_sessions_use_the_current_account_and_expiration() -> Result<()> 
     Ok(())
 }
 
-#[test]
 fn user_role_requirements_distinguish_all_agents_and_roles() {
     let uuid = Uuid::new_v4();
     let roles = [UserRole::User, UserRole::Admin, UserRole::Owner];
@@ -202,7 +199,6 @@ fn user_role_requirements_distinguish_all_agents_and_roles() {
     }
 }
 
-#[test]
 fn owner_and_admin_roles_do_not_confer_resource_ownership() {
     let creator = Uuid::new_v4();
     let other = Uuid::new_v4();
@@ -223,7 +219,6 @@ fn owner_and_admin_roles_do_not_confer_resource_ownership() {
     }
 }
 
-#[tokio::test]
 async fn unit_and_io_visibility_respect_ownership_and_scoped_grants() -> Result<()> {
     let unit = Uuid::new_v4();
     let io = Uuid::new_v4();
@@ -315,7 +310,6 @@ async fn unit_and_io_visibility_respect_ownership_and_scoped_grants() -> Result<
     Ok(())
 }
 
-#[test]
 fn checks_link_compatibility_for_bounded_input_values() -> Result<()> {
     let bounds = json!({"type": "int", "min": 0, "max": 10, "codec": "json"});
     let input: Declaration = serde_json::from_value(bounds.clone())?;
@@ -347,7 +341,6 @@ fn checks_link_compatibility_for_bounded_input_values() -> Result<()> {
     Ok(())
 }
 
-#[test]
 fn link_limits_allow_the_last_slot_and_reject_full_or_duplicate_links() {
     let endpoints = LinkEndpoints {
         output_uuid: Uuid::new_v4(),
@@ -375,7 +368,6 @@ fn link_limits_allow_the_last_slot_and_reject_full_or_duplicate_links() {
     }
 }
 
-#[test]
 fn nested_link_contracts_identify_the_incompatible_field() -> Result<()> {
     let input = |field| json!({"type": "object", "extra": false, "fields": {"reading": field}});
     let comparison = [
@@ -470,7 +462,6 @@ impl MqttTopics for MqttDirectory {
     }
 }
 
-#[tokio::test]
 async fn mqtt_permissions_bind_tokens_to_the_instance_unit_direction_and_action() -> Result<()> {
     let tokens = JwtTokens::new("mqtt-authorization-test-key")?;
     let unit = Uuid::new_v4();
@@ -612,7 +603,6 @@ async fn mqtt_permissions_bind_tokens_to_the_instance_unit_direction_and_action(
     Ok(())
 }
 
-#[tokio::test]
 async fn only_the_owner_can_schedule_an_api_e2e_run() -> Result<()> {
     let case = ScheduleApiE2eTests(ScheduledTests {
         id: Uuid::new_v4(),
@@ -643,7 +633,6 @@ async fn only_the_owner_can_schedule_an_api_e2e_run() -> Result<()> {
     Ok(())
 }
 
-#[test]
 fn reads_the_legacy_aes_gcm_credentials_in_insertion_order() -> Result<()> {
     let cipher = AesGcmTextCipher::new("AAECAwQFBgcICQoLDA0ODw==")?;
     let vault = EncryptedRepositoryVault::new(Some(cipher));
@@ -669,7 +658,6 @@ fn reads_the_legacy_aes_gcm_credentials_in_insertion_order() -> Result<()> {
     Ok(())
 }
 
-#[test]
 fn network_traffic_period_clamps_to_the_last_day_of_short_months() -> Result<()> {
     let moment = |year, month, day, hour, minute| {
         Utc.with_ymd_and_hms(year, month, day, hour, minute, 0)
@@ -698,7 +686,6 @@ fn network_traffic_period_clamps_to_the_last_day_of_short_months() -> Result<()>
     Ok(())
 }
 
-#[test]
 fn applies_the_legacy_offset_and_limit_errors() -> Result<()> {
     let invalid = [
         (Some(-1), Some(-1), ErrorCode::PaginationOffset),
@@ -731,7 +718,6 @@ fn applies_the_legacy_offset_and_limit_errors() -> Result<()> {
     Ok(())
 }
 
-#[test]
 fn login_token_binds_the_challenge_to_its_instance_and_expiration() -> Result<()> {
     let tokens = JwtTokens::new("test-instance-secret")?;
     let now = Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap();
@@ -764,7 +750,6 @@ fn login_token_binds_the_challenge_to_its_instance_and_expiration() -> Result<()
     Ok(())
 }
 
-#[test]
 fn backend_tokens_preserve_claims_and_reject_another_signing_key() -> Result<()> {
     let token = JwtTokens::new("test-instance-secret")?.issue_backend("pepeunit.example")?;
     let now = Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap();
@@ -775,4 +760,22 @@ fn backend_tokens_preserve_claims_and_reject_another_signing_key() -> Result<()>
     let result = JwtTokens::new("another-instance-secret")?.verify(&token, now);
     assert!(matches!(result, Err(fault) if fault.code == ErrorCode::AccessTokenInvalid));
     Ok(())
+}
+
+cases! {
+    sync aborted_api_e2e_runs_count_only_executed_scenarios_in_pass_rate,
+    async signed_sessions_use_the_current_account_and_expiration,
+    sync user_role_requirements_distinguish_all_agents_and_roles,
+    sync owner_and_admin_roles_do_not_confer_resource_ownership,
+    async unit_and_io_visibility_respect_ownership_and_scoped_grants,
+    sync checks_link_compatibility_for_bounded_input_values,
+    sync link_limits_allow_the_last_slot_and_reject_full_or_duplicate_links,
+    sync nested_link_contracts_identify_the_incompatible_field,
+    async mqtt_permissions_bind_tokens_to_the_instance_unit_direction_and_action,
+    async only_the_owner_can_schedule_an_api_e2e_run,
+    sync reads_the_legacy_aes_gcm_credentials_in_insertion_order,
+    sync network_traffic_period_clamps_to_the_last_day_of_short_months,
+    sync applies_the_legacy_offset_and_limit_errors,
+    sync login_token_binds_the_challenge_to_its_instance_and_expiration,
+    sync backend_tokens_preserve_claims_and_reject_another_signing_key,
 }

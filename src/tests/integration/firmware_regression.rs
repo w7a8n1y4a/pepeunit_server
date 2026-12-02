@@ -3,10 +3,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::{Context, Result};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use bytes::Bytes;
-use pepeunit::entities::{
+use crate::entities::{
     devices::{
         topics::{Direction, MqttQos, Visibility},
         unit::UnitRevision,
@@ -14,7 +11,7 @@ use pepeunit::entities::{
     identity::{Agent, UserAgent, UserRole},
     shared::error_code::ErrorCode,
 };
-use pepeunit::interface_adapters::outbound::{
+use crate::interface_adapters::outbound::{
     clickhouse::ClickHouseStore,
     documents::{images::PngIcons, unit_manifest::UnitManifestRepository},
     git::GitWorktrees,
@@ -22,7 +19,7 @@ use pepeunit::interface_adapters::outbound::{
         jwt::JwtTokens, repository_vault::EncryptedRepositoryVault, text_cipher::AesGcmTextCipher,
     },
 };
-use pepeunit::use_cases::{
+use crate::use_cases::{
     devices::{
         environment::{
             FirmwareEnvironment, ReadUnitEnvironment, ResetUnitEnvironment, SaveUnitEnvironment,
@@ -38,6 +35,9 @@ use pepeunit::use_cases::{
     },
     errors::{ApplicationError, Fault},
 };
+use anyhow::{Context, Result};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::Bytes;
 use serde_json::{Value, json};
 
 use super::{NoProcessor, TestDatabase, commit_manifest, init_worktree};
@@ -55,8 +55,6 @@ impl SendDeviceMessage for FirmwareMessages {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL and ClickHouse"]
 async fn firmware_revision_commits_the_environment_and_topics_before_publishing() -> Result<()> {
     const MANIFEST: &str = r#"
 contract_version: v1
@@ -248,4 +246,8 @@ output:
     assert_ne!(reset["PU_SECRET_KEY"], saved["PU_SECRET_KEY"]);
     assert_eq!(reset["PU_COMMIT_VERSION"], target);
     Ok(())
+}
+
+cases! {
+    async firmware_revision_commits_the_environment_and_topics_before_publishing,
 }

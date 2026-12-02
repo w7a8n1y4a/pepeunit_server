@@ -1,12 +1,6 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, ensure};
-use axum::{
-    Json, Router,
-    extract::{Path, State},
-    routing::post,
-};
-use pepeunit::{
+use crate::{
     frameworks::telegram_jobs::TelegramBotJob,
     interface_adapters::{
         inbound::{
@@ -19,6 +13,12 @@ use pepeunit::{
         identity::telegram::{TelegramMode, TelegramRuntime, TelegramSettings},
         instances::{HttpTimeouts, InstanceHttpRuntime},
     },
+};
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    routing::post,
 };
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -157,7 +157,6 @@ fn start(
     (stop, task)
 }
 
-#[tokio::test]
 async fn registers_the_webhook_and_dispatches_only_authenticated_updates() -> Result<()> {
     let (bot_api, mut requests) = api_fixture().await?;
     let runtime = Runtime::new(TelegramMode::Webhook, String::new());
@@ -214,12 +213,10 @@ async fn registers_the_webhook_and_dispatches_only_authenticated_updates() -> Re
     Ok(())
 }
 
-#[tokio::test]
 async fn polling_deletes_the_webhook_and_advances_the_offset() -> Result<()> {
     verify_polling(false).await
 }
 
-#[tokio::test]
 async fn polling_uses_the_configured_socks_proxy_with_remote_dns() -> Result<()> {
     verify_polling(true).await
 }
@@ -286,4 +283,10 @@ async fn socks_route(mut connection: TcpStream, target: SocketAddr) -> Result<()
         .await?;
     tokio::io::copy_bidirectional(&mut connection, &mut upstream).await?;
     Ok(())
+}
+
+cases! {
+    async registers_the_webhook_and_dispatches_only_authenticated_updates,
+    async polling_deletes_the_webhook_and_advances_the_offset,
+    async polling_uses_the_configured_socks_proxy_with_remote_dns,
 }

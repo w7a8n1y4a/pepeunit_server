@@ -34,11 +34,11 @@ The comparison uses tag `1.5.0`. Its 55 unit test functions and 216 service test
 
 ## Running and reviewing tests
 
-`make test-module` runs in-memory checks. `make test-integration` uses disposable services. `bash tests/run-isolated.sh api-e2e --check-launcher` starts the two instances, Grafana and their dependencies with deployment image versions. It uses the real Git fixtures. The protected CI job requires each private repository or compiled release scenario with a configured JSON fixture to execute.
+`make test-module` runs the in-memory checks in `pepeunit`. `make test-integration` runs `pepeunit test-integration --isolated-instance` with disposable services. `bash tests/run-isolated.sh api-e2e --check-launcher` starts the two instances, Grafana and their dependencies with deployment image versions. It uses the real Git fixtures. On `master`, CI runs API E2E in the container started by deploy. On a protected ref, the CI job requires each private repository or compiled release scenario with a configured JSON fixture to execute.
 
 The instance Owner launches API E2E through `POST /instances/integration_tests`. The suite reports failed cases and skip reasons. It continues checking independent scenarios after a failure when cleanup succeeds. Instance-wide scenarios require the disposable profile. The firmware scenario runs the Rust device client in the `pepeunit` executable.
 
-`make test-coverage` instruments the unit and integration suites and writes `target/coverage/cobertura.xml` and `target/coverage/summary.json`. The report measures the Rust code executed by those suites. Use the individual `entities`, `use_cases`, `interface_adapters` and `frameworks` files to choose additional checks. Report the full API E2E outcomes alongside the line coverage report.
+`make test-coverage` runs the unit and integration suites using one instrumented `pepeunit` binary. It reports the application code they execute and writes `target/coverage/cobertura.xml` and `target/coverage/summary.json`. Use the individual `entities`, `use_cases`, `interface_adapters` and `frameworks` files to choose additional checks. Report the full API E2E outcomes alongside the line coverage report.
 
 Run `bash tests/run-isolated.sh load` to test the default 120-second window with 100 Units at 200 publications/s each. Link probes run during that same window and use a separate direct route. The runner reads the `PU_TEST_LOAD_MQTT_*` overrides exported for the test. The result distinguishes the publishing, drain, verification and cleanup phases.
 

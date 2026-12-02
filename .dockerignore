@@ -7,6 +7,5 @@ prometheus_metrics
 bin
 tmp
 repo_cache
-tests/compose.yaml
-tests/run-isolated.sh
+tests
 target

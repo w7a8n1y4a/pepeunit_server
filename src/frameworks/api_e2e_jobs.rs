@@ -10,14 +10,14 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
-use super::api_e2e::{
-    MqttLoad,
-    client::{Api, UserKey},
-};
 use crate::entities::operations::OperationKind;
 use crate::entities::shared::error_code::ErrorCode;
 use crate::frameworks::settings::{ApiE2eEnvironment, DatabaseEnvironment};
 use crate::interface_adapters::outbound::{postgres::PostgresStore, security::jwt::JwtTokens};
+use crate::tests::api_e2e::{
+    MqttLoad,
+    client::{Api, UserKey},
+};
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::login::LoginTokens;
 use crate::use_cases::identity::{OwnerAccount, accounts::AssignInstanceOwner};

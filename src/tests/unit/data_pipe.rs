@@ -17,7 +17,6 @@ use chrono::{Duration, TimeZone, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-#[test]
 fn applies_exact_affine_ucum_coefficients_from_the_legacy_registry() -> Result<()> {
     let registry = UcumRegistry::new()?;
     for (source, target, scale, offset) in [
@@ -37,7 +36,6 @@ fn applies_exact_affine_ucum_coefficients_from_the_legacy_registry() -> Result<(
     Ok(())
 }
 
-#[test]
 fn converts_products_quotients_powers_and_groups_with_exact_ucum_coefficients() -> Result<()> {
     let registry = UcumRegistry::new()?;
     for (source, target, scale) in [
@@ -77,7 +75,6 @@ fn converts_products_quotients_powers_and_groups_with_exact_ucum_coefficients() 
     Ok(())
 }
 
-#[test]
 fn reads_versioned_manifest_defaults_and_nested_declarations() -> Result<()> {
     let repository = UnitManifestRepository::new()?;
     let manifest = repository.read(include_bytes!(
@@ -102,7 +99,6 @@ fn reads_versioned_manifest_defaults_and_nested_declarations() -> Result<()> {
     Ok(())
 }
 
-#[test]
 fn refuses_unsupported_contracts_and_invalid_field_declarations() -> Result<()> {
     let repository = UnitManifestRepository::new()?;
     let valid = std::str::from_utf8(include_bytes!("../api_e2e/data/unit_manifest/unit.yml"))?;
@@ -121,7 +117,6 @@ fn refuses_unsupported_contracts_and_invalid_field_declarations() -> Result<()> 
     Ok(())
 }
 
-#[test]
 fn resolves_yaml_aliases_and_preserves_explicit_scalar_types() -> Result<()> {
     let repository = UnitManifestRepository::new()?;
     let original = std::str::from_utf8(include_bytes!("../api_e2e/data/unit_manifest/unit.yml"))?;
@@ -143,7 +138,6 @@ fn resolves_yaml_aliases_and_preserves_explicit_scalar_types() -> Result<()> {
     Ok(())
 }
 
-#[test]
 fn json_numbers_preserve_i64_and_reject_an_integral_float_for_int() -> Result<()> {
     let declaration: Declaration = serde_json::from_value(json!({
         "codec": "json",
@@ -168,7 +162,6 @@ fn json_numbers_preserve_i64_and_reject_an_integral_float_for_int() -> Result<()
     Ok(())
 }
 
-#[test]
 fn float_limits_keep_integers_distinct_past_exact_f64_range() -> Result<()> {
     let declaration: Declaration = serde_json::from_value(json!({
         "codec": "json", "type": "float",
@@ -196,7 +189,6 @@ fn float_limits_keep_integers_distinct_past_exact_f64_range() -> Result<()> {
     Ok(())
 }
 
-#[test]
 fn validates_variant_array_and_utf8_byte_limit() -> Result<()> {
     let declaration: Declaration = serde_json::from_value(json!({
         "codec": "json",
@@ -241,7 +233,6 @@ fn validates_variant_array_and_utf8_byte_limit() -> Result<()> {
     Ok(())
 }
 
-#[test]
 fn nested_units_are_converted_before_rounding_at_integer_targets() -> Result<()> {
     let source: Declaration = serde_json::from_value(json!({
         "codec": "json", "type": "array",
@@ -269,7 +260,6 @@ fn nested_units_are_converted_before_rounding_at_integer_targets() -> Result<()>
     Ok(())
 }
 
-#[test]
 fn raw_data_pipe_uses_base64_and_text_transformations_use_byte_indices() -> Result<()> {
     let declaration: Declaration = serde_json::from_value(json!({
         "codec": "raw", "type": "bytes", "max_bytes": 4
@@ -310,7 +300,6 @@ fn raw_data_pipe_uses_base64_and_text_transformations_use_byte_indices() -> Resu
     Ok(())
 }
 
-#[test]
 fn active_period_is_open_and_rate_limit_accepts_its_boundary() -> Result<()> {
     let start = Utc
         .with_ymd_and_hms(2026, 11, 1, 0, 0, 0)
@@ -339,7 +328,6 @@ fn active_period_is_open_and_rate_limit_accepts_its_boundary() -> Result<()> {
     Ok(())
 }
 
-#[test]
 fn alert_streak_resets_and_uses_the_transformed_value_after_filters() -> Result<()> {
     let config: DataPipeConfig = serde_json::from_value(json!({
         "active_period": { "type": "Permanent" },
@@ -389,7 +377,6 @@ fn alert_streak_resets_and_uses_the_transformed_value_after_filters() -> Result<
     Ok(())
 }
 
-#[test]
 fn history_aggregation_validates_window_boundaries_and_keeps_the_last_accepted_window() -> Result<()>
 {
     let config: DataPipeConfig = serde_json::from_value(json!({
@@ -460,7 +447,6 @@ fn history_aggregation_validates_window_boundaries_and_keeps_the_last_accepted_w
     Ok(())
 }
 
-#[test]
 fn history_time_window_keeps_its_expiration_boundary_and_applies_filters() -> Result<()> {
     let config: DataPipeConfig = serde_json::from_value(json!({
         "active_period": {"type": "Permanent"},
@@ -525,4 +511,21 @@ fn alert_target() -> AlertTarget {
         unit_name: "test".to_string(),
         topic_name: "output".to_string(),
     }
+}
+
+cases! {
+    sync applies_exact_affine_ucum_coefficients_from_the_legacy_registry,
+    sync converts_products_quotients_powers_and_groups_with_exact_ucum_coefficients,
+    sync reads_versioned_manifest_defaults_and_nested_declarations,
+    sync refuses_unsupported_contracts_and_invalid_field_declarations,
+    sync resolves_yaml_aliases_and_preserves_explicit_scalar_types,
+    sync json_numbers_preserve_i64_and_reject_an_integral_float_for_int,
+    sync float_limits_keep_integers_distinct_past_exact_f64_range,
+    sync validates_variant_array_and_utf8_byte_limit,
+    sync nested_units_are_converted_before_rounding_at_integer_targets,
+    sync raw_data_pipe_uses_base64_and_text_transformations_use_byte_indices,
+    sync active_period_is_open_and_rate_limit_accepts_its_boundary,
+    sync alert_streak_resets_and_uses_the_transformed_value_after_filters,
+    sync history_aggregation_validates_window_boundaries_and_keeps_the_last_accepted_window,
+    sync history_time_window_keeps_its_expiration_boundary_and_applies_filters,
 }

@@ -1,15 +1,13 @@
 use std::{env, fs::File, sync::Arc};
 
-use anyhow::{Context, Result};
-use chrono::{TimeDelta, Timelike, Utc};
-use pepeunit::entities::{
+use crate::entities::{
     devices::topics::{Direction, Visibility},
     identity::{Agent, UserAgent, UserRole},
     instances::PublicSettings,
     shared::error_code::ErrorCode,
     telemetry::{data_pipe::Policy, samples::StoredSample},
 };
-use pepeunit::interface_adapters::outbound::{
+use crate::interface_adapters::outbound::{
     clickhouse::ClickHouseStore,
     documents::{
         data_pipe_config::YamlDataPipe, sample_csv::DataPipeCsv,
@@ -18,7 +16,7 @@ use pepeunit::interface_adapters::outbound::{
     git::GitWorktrees,
     security::repository_vault::EncryptedRepositoryVault,
 };
-use pepeunit::use_cases::{
+use crate::use_cases::{
     devices::{
         unit_io::{ChangeUnitIoSettings, ReadUnitIo, UnitIoSettings},
         unit_management::ReadSelectedManifest,
@@ -34,11 +32,11 @@ use pepeunit::use_cases::{
         samples::{ClearDataPipeSamples, ReadDataPipeSamples, SampleFilter},
     },
 };
+use anyhow::{Context, Result};
+use chrono::{TimeDelta, Timelike, Utc};
 
 use super::{NoProcessor, TestDatabase, commit_manifest, init_worktree};
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL and ClickHouse"]
 async fn invalid_data_pipe_config_and_csv_keep_the_previous_configuration_and_history() -> Result<()>
 {
     let database = TestDatabase::new().await?;
@@ -152,7 +150,7 @@ output:
     .await?;
     let decoded = documents.decode(std::fs::read(&downloaded)?).await?;
     assert!(
-        matches!(decoded, pepeunit::use_cases::telemetry::pipe_documents::ConfigDocument::Parsed(config) if config.policy() == Policy::NRecords)
+        matches!(decoded, crate::use_cases::telemetry::pipe_documents::ConfigDocument::Parsed(config) if config.policy() == Policy::NRecords)
     );
 
     let history = ClickHouseStore::new(&env::var("PEPEUNIT_TEST_CLICKHOUSE_URL")?)?;
@@ -253,4 +251,8 @@ output:
     assert_eq!(cleared.total_count, 0);
     assert!(cleared.items.is_empty());
     Ok(())
+}
+
+cases! {
+    async invalid_data_pipe_config_and_csv_keep_the_previous_configuration_and_history,
 }

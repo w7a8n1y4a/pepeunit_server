@@ -237,7 +237,6 @@ fn options() -> ProcessingOptions {
     }
 }
 
-#[tokio::test]
 async fn mqtt_processing_preserves_payload_qos_and_the_selected_recipient() -> Result<()> {
     let fixture = ProcessorFixture::new().await?;
     let ports = RecordedMessages::default();
@@ -297,7 +296,6 @@ async fn mqtt_processing_preserves_payload_qos_and_the_selected_recipient() -> R
     Ok(())
 }
 
-#[tokio::test]
 async fn mqtt_processing_persists_transformed_samples_independently_of_alerts() -> Result<()> {
     let fixture = ProcessorFixture::new().await?;
     let ports = RecordedMessages::default();
@@ -361,7 +359,6 @@ async fn mqtt_processing_persists_transformed_samples_independently_of_alerts() 
     Ok(())
 }
 
-#[tokio::test]
 async fn mqtt_state_confirms_only_the_selected_commit_and_bad_logs_leave_no_partial_batch()
 -> Result<()> {
     let fixture = ProcessorFixture::new().await?;
@@ -419,4 +416,10 @@ async fn mqtt_state_confirms_only_the_selected_commit_and_bad_logs_leave_no_part
     assert_eq!(logs[1].at - logs[0].at, Duration::seconds(1));
     assert!(logs.iter().all(|log| log.unit_uuid == fixture.unit_uuid));
     Ok(())
+}
+
+cases! {
+    async mqtt_processing_preserves_payload_qos_and_the_selected_recipient,
+    async mqtt_processing_persists_transformed_samples_independently_of_alerts,
+    async mqtt_state_confirms_only_the_selected_commit_and_bad_logs_leave_no_partial_batch,
 }

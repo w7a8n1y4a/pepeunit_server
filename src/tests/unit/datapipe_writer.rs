@@ -1,15 +1,24 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use anyhow::bail;
+use anyhow::{Result, bail};
 use bytes::Bytes;
-use chrono::TimeDelta;
-use tokio::sync::Notify;
+use chrono::{TimeDelta, Utc};
+use tokio::{
+    sync::{Notify, mpsc},
+    time::timeout,
+};
+use uuid::Uuid;
 
-use super::*;
-use crate::entities::telemetry::data_pipe::{Sample, StatePoint, ValueType};
-use crate::use_cases::telemetry::resources::ResourceIncrement;
+use crate::entities::telemetry::data_pipe::{Alert, Sample, StatePoint, ValueType};
+use crate::frameworks::data_pipe::DataPipe;
+use crate::use_cases::telemetry::{
+    buffers::{AggregationRecord, LastValue, Record, TelemetryStorage, WindowRecord},
+    process_message::TelemetryWrite,
+    resources::{RecordTraffic, ResourceIncrement},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Attempt {
@@ -67,7 +76,6 @@ impl RecordTraffic for StoredBytes {
     }
 }
 
-#[tokio::test]
 async fn retries_the_same_batch_and_drains_accepted_samples_in_order_on_close() -> Result<()> {
     let storage = Arc::new(InterruptedWindowStorage::default());
     let traffic = StoredBytes::default();
@@ -117,4 +125,8 @@ async fn retries_the_same_batch_and_drains_accepted_samples_in_order_on_close() 
         3 * ResourceIncrement::DATA_PIPE_SAMPLE_BYTES
     );
     Ok(())
+}
+
+cases! {
+    async retries_the_same_batch_and_drains_accepted_samples_in_order_on_close,
 }

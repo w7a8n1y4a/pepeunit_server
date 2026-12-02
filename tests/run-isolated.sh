@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-suite="${1:?Specify module, integration, coverage, api-e2e, or load}"
+suite="${1:?Specify integration, coverage, api-e2e, or load}"
 project="pepeunit-tests-$$-$RANDOM"
 compose=(docker compose --project-name "$project" --env-file /dev/null --file tests/compose.yaml)
 if [[ "$suite" = api-e2e || "$suite" = load ]]; then
@@ -10,33 +10,36 @@ elif [[ "$suite" = coverage ]]; then
     compose+=(--profile coverage)
 fi
 trap '"${compose[@]}" down --volumes --rmi local --remove-orphans' EXIT
-integration_targets=(--test data_pipe_storage --test git_revisions --test backend_storage --test telegram_transport)
 
 printf '\nPreparing %s tests in isolated Compose project %s\n' "$suite" "$project"
 
 case "$suite" in
-    module)
-        "${compose[@]}" run --build --rm --no-deps rust-tests sh -ec \
-            'cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked --lib'
-        ;;
     integration|coverage)
-        printf '  Services  PostgreSQL, Redis, ClickHouse\n  Threads   1\n'
+        printf '  Services  PostgreSQL, Redis, ClickHouse\n'
         "${compose[@]}" up -d --wait --wait-timeout 60 postgres redis clickhouse
         if [[ "$suite" = coverage ]]; then
             mkdir -p target/coverage
-            "${compose[@]}" run --build --rm --no-deps --volume "$PWD/target/coverage:/coverage" rust-coverage \
-                sh -ec 'cargo llvm-cov --locked --lib --no-report "$@" -- --include-ignored --test-threads=1
-                    cargo llvm-cov report --cobertura --output-path /coverage/cobertura.xml
-                    cargo llvm-cov report --json --summary-only --output-path /coverage/summary.json
-                    cargo llvm-cov report' coverage "${integration_targets[@]}"
+            "${compose[@]}" run --rm --no-deps --volume "$PWD/target/coverage:/coverage" rust-coverage \
+                sh -ec 'rustup component add llvm-tools-preview
+                    cargo install cargo-llvm-cov --version 0.9.2 --locked
+                    cargo fmt --all --check
+                    cargo clippy --locked --all-targets -- -D warnings
+                    cargo llvm-cov run --locked --bin pepeunit --no-report -- test-module
+                    cargo llvm-cov run --locked --bin pepeunit --no-report -- test-integration --isolated-instance
+                    set -- --ignore-filename-regex "(^|/)src/tests/"
+                    cargo llvm-cov report "$@" --cobertura --output-path /coverage/cobertura.xml
+                    cargo llvm-cov report "$@" --json --summary-only --output-path /coverage/summary.json
+                    cargo llvm-cov report "$@"'
         else
-            "${compose[@]}" run --build --rm --no-deps rust-tests \
-                cargo test --locked "${integration_targets[@]}" -- --include-ignored --test-threads=1
+            docker build -t "$project-integration" .
+            "${compose[@]}" run --rm --no-deps integration \
+                /app/bin/pepeunit test-integration --isolated-instance
         fi
         ;;
     api-e2e|load)
+        docker build -t "$project-backend" .
         "${compose[@]}" up -d --wait --wait-timeout 60 postgres redis clickhouse emqx
-        "${compose[@]}" run --build --rm --no-deps backend /app/bin/pepeunit migration-upgrade
+        "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit migration-upgrade
         if [[ "$suite" = load ]]; then
             "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_test --set ON_ERROR_STOP=1 \
                 --command "UPDATE instance_settings SET pu_ff_grafana_integration_enable = false, pu_mqtt_client_max_messages_rate = 'infinity', pu_mqtt_client_max_bytes_rate = 'infinity', pu_mqtt_max_client_connection_rate = '1000/s'"

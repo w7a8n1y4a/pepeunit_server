@@ -7,7 +7,6 @@ use crate::entities::devices::{
     payload::Field,
 };
 
-#[test]
 fn firmware_environment_size_accounts_for_nested_escaping_and_optional_values() -> Result<()> {
     let escaped = "\u{1}'";
     let rows = [
@@ -75,7 +74,6 @@ fn firmware_environment_size_accounts_for_nested_escaping_and_optional_values() 
     Ok(())
 }
 
-#[test]
 fn firmware_environment_size_counts_float_signs_exponents_and_round_trip_digits() -> Result<()> {
     for (definition, witness) in [
         (json!({"type": "float", "enum": [0, 1.5]}), json!(-0.0)),
@@ -113,4 +111,9 @@ fn assert_size(definition: Value, witness: Value) -> Result<()> {
         "Wrong maximum for {definition}"
     );
     Ok(())
+}
+
+cases! {
+    sync firmware_environment_size_accounts_for_nested_escaping_and_optional_values,
+    sync firmware_environment_size_counts_float_signs_exponents_and_round_trip_digits,
 }

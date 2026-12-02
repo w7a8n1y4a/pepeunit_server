@@ -1,25 +1,25 @@
 use std::time::Duration;
 
+use crate::entities::instances::monitoring::InstanceResourceSample;
+use crate::entities::telemetry::data_pipe::{
+    AggregatedPoint, Aggregation, Alert, Policy, Sample, StatePoint, ValueType,
+};
+use crate::entities::telemetry::logs::{LogLevel, UnitLog};
+use crate::entities::telemetry::samples::{StoredSample, StoredState};
+use crate::interface_adapters::outbound::clickhouse::ClickHouseStore;
+use crate::use_cases::instances::monitoring::{
+    InstanceResourceHistory, collection::WriteResourceHistory,
+};
+use crate::use_cases::telemetry::buffers::{
+    AggregationRecord, FlushTelemetry, LastValue, Record, TelemetryStorage, WindowRecord,
+};
+use crate::use_cases::telemetry::process_message::TelemetryWrite;
+use crate::use_cases::telemetry::resources::{RecordTraffic, ResourceIncrement, ResourceWindow};
+use crate::use_cases::telemetry::sample_archives::SampleArchiveStore;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use klickhouse::{Client, QueryBuilder, Row};
-use pepeunit::entities::instances::monitoring::InstanceResourceSample;
-use pepeunit::entities::telemetry::data_pipe::{
-    AggregatedPoint, Aggregation, Alert, Policy, Sample, StatePoint, ValueType,
-};
-use pepeunit::entities::telemetry::logs::{LogLevel, UnitLog};
-use pepeunit::entities::telemetry::samples::{StoredSample, StoredState};
-use pepeunit::interface_adapters::outbound::clickhouse::ClickHouseStore;
-use pepeunit::use_cases::instances::monitoring::{
-    InstanceResourceHistory, collection::WriteResourceHistory,
-};
-use pepeunit::use_cases::telemetry::buffers::{
-    AggregationRecord, FlushTelemetry, LastValue, Record, TelemetryStorage, WindowRecord,
-};
-use pepeunit::use_cases::telemetry::process_message::TelemetryWrite;
-use pepeunit::use_cases::telemetry::resources::{RecordTraffic, ResourceIncrement, ResourceWindow};
-use pepeunit::use_cases::telemetry::sample_archives::SampleArchiveStore;
 use tokio::sync::OnceCell;
 use url::Url;
 use uuid::Uuid;
@@ -109,8 +109,6 @@ impl RecordTraffic for NoTraffic {
     fn record(&self, _: ResourceIncrement) {}
 }
 
-#[tokio::test]
-#[ignore = "requires the disposable ClickHouse from make test-integration"]
 async fn recovers_a_data_pipe_batch_after_storage_failure_and_a_lost_acknowledgement() -> Result<()>
 {
     let (_, admin) = connect().await?;
@@ -181,8 +179,6 @@ async fn recovers_a_data_pipe_batch_after_storage_failure_and_a_lost_acknowledge
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires the disposable ClickHouse from make test-integration"]
 async fn stores_instance_resources_and_reads_network_traffic() -> Result<()> {
     let (store, _) = connect().await?;
     let at = Utc::now()
@@ -215,8 +211,6 @@ async fn stores_instance_resources_and_reads_network_traffic() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires the disposable ClickHouse from make test-integration"]
 async fn initializes_rolls_back_and_restores_clickhouse_schema() -> Result<()> {
     let (_, reader) = connect().await?;
     let mut url = test_url()?;
@@ -275,8 +269,6 @@ async fn initializes_rolls_back_and_restores_clickhouse_schema() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires the disposable ClickHouse from make test-integration"]
 async fn writes_records_and_windows_in_the_existing_schema() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (store, reader) = connect().await?;
@@ -320,8 +312,6 @@ async fn writes_records_and_windows_in_the_existing_schema() -> Result<()> {
     }).await?
 }
 
-#[tokio::test]
-#[ignore = "requires the disposable ClickHouse from make test-integration"]
 async fn stores_aggregation_logs_and_idempotent_resource_writes() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (store, reader) = connect().await?;
@@ -390,4 +380,12 @@ fn test_url() -> Result<Url> {
         "Use the disposable ClickHouse from make test-integration"
     );
     Ok(url)
+}
+
+cases! {
+    async recovers_a_data_pipe_batch_after_storage_failure_and_a_lost_acknowledgement,
+    async stores_instance_resources_and_reads_network_traffic,
+    async initializes_rolls_back_and_restores_clickhouse_schema,
+    async writes_records_and_windows_in_the_existing_schema,
+    async stores_aggregation_logs_and_idempotent_resource_writes,
 }

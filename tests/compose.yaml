@@ -31,10 +31,9 @@ services:
       timeout: 3s
       retries: 30
 
-  rust-tests:
+  integration:
     build:
       context: ..
-      target: rust-tests
     environment: &integration-environment
       PEPEUNIT_TEST_CLICKHOUSE_URL: clickhouse://pepeunit:pepeunit-test@clickhouse:9000/pepeunit_test
       PEPEUNIT_TEST_POSTGRES_URL: postgresql://pepeunit:pepeunit-test@postgres:5432/pepeunit_test
@@ -42,11 +41,13 @@ services:
 
   rust-coverage:
     profiles: [coverage]
-    build:
-      context: ..
-      target: rust-coverage
+    image: rust:1.100.1-trixie
+    working_dir: /src
+    volumes:
+      - ..:/src:ro
     environment:
       <<: *integration-environment
+      CARGO_TARGET_DIR: /tmp/target
 
   emqx: &emqx-service
     profiles: [api-e2e]

@@ -8,7 +8,6 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::frameworks::{
-    api_e2e::{RestLoad, Suite},
     api_e2e_jobs::ApiE2eJobs,
     data_pipe::DataPipe,
     http::HttpServer,
@@ -19,6 +18,10 @@ use crate::frameworks::{
 };
 use crate::interface_adapters::outbound::{
     emqx::EmqxProvisioning, postgres::PostgresStore, security::jwt::JwtTokens,
+};
+use crate::tests::{
+    self,
+    api_e2e::{RestLoad, Suite},
 };
 use crate::use_cases::instances::{InstanceHttpRuntime, PublicationStore};
 use crate::use_cases::{errors::ApplicationError, identity::accounts::AssignInstanceOwner};
@@ -31,6 +34,8 @@ enum Command {
     MigrationUpgrade(MigrationTarget),
     MigrationRollback(MigrationTarget),
     SetOwner(Vec<OsString>),
+    ModuleTests,
+    IntegrationTests,
     ApiE2e(Vec<OsString>),
     ApiE2eChild(Vec<OsString>),
     RestLoad(Vec<OsString>),
@@ -63,6 +68,8 @@ impl Application {
                     "  migration-upgrade [target]           Apply pending migrations\n",
                     "  migration-rollback [target]          Roll back the latest migration\n",
                     "  set-owner <uuid>                    Assign the instance Owner\n",
+                    "  test-module                         Run unit tests\n",
+                    "  test-integration --isolated-instance Run tests with disposable databases\n",
                     "  test-api-e2e                        Exercise the configured instance\n",
                     "  test-load-rest                      Run HTTP load\n",
                     "  test-load-mqtt                      Run MQTT load\n\n",
@@ -75,6 +82,8 @@ impl Application {
                 return Ok(());
             }
             Command::MigrationCreate(name, target) => return Migrations::create(&name, target),
+            Command::ModuleTests => return Self::finish_test(tests::run_module()),
+            Command::IntegrationTests => return Self::finish_test(tests::run_integration()),
             _ => {}
         }
         if !matches!(command, Command::ApiE2eChild(_)) {
@@ -309,6 +318,13 @@ impl Command {
                 bail!("Usage: pepeunit migration-create <name> [target]")
             }
             [arg, args @ ..] if arg == OsStr::new("set-owner") => Ok(Self::SetOwner(args.to_vec())),
+            [arg] if arg == "test-module" => Ok(Self::ModuleTests),
+            [arg, flag] if arg == "test-integration" && flag == "--isolated-instance" => {
+                Ok(Self::IntegrationTests)
+            }
+            [arg, ..] if arg == "test-integration" => {
+                bail!("Usage: pepeunit test-integration --isolated-instance")
+            }
             [arg, args @ ..] if arg == OsStr::new("test-api-e2e") => {
                 Ok(Self::ApiE2e(args.to_vec()))
             }

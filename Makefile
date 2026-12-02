@@ -112,8 +112,7 @@ lint-rust:
 	$(CARGO) clippy --locked --all-targets -- -D warnings
 
 test-module:
-	@printf '\nRust unit tests\n  Suites    DataPipe, firmware environment, MQTT processing, public contracts\n'
-	$(CARGO) test --locked --lib
+	$(CARGO) run --locked --bin pepeunit -- test-module
 
 test-integration:
 	bash tests/run-isolated.sh integration

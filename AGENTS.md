@@ -82,19 +82,19 @@ Do not add new blocks to `README.md`.
   `src/use_cases/telemetry/`. Make background loops cancellable. Keep YAML
   configuration fields and enum values in sync with
   `src/entities/telemetry/data_pipe.rs`. Examples are in
-  `tests/api_e2e/data/datapipe/`.
+  `src/tests/api_e2e/data/datapipe/`.
 
 ## Tests
 
-- Put Rust unit tests in `tests/unit/` and run them with `make test-module`.
+- Put Rust unit tests in `src/tests/unit/` and run them with `make test-module`.
   Cover entity invariants and individual use case decisions with inputs in
   memory and fakes for ports. Unit tests run in pre-commit and CI.
-- Put Rust integration tests in `tests/integration/` and run them with
+- Put Rust integration tests in `src/tests/integration/` and run them with
   `make test-integration`. Enter application scenarios through `execute`.
   Connect the real adapters that determine the outcome. Check persisted
   state, SQL filters before pagination, transaction boundaries, and adapter
   contracts against isolated test services.
-- Put API E2E scenarios in `tests/api_e2e/`. Exercise public HTTP and MQTT
+- Put API E2E scenarios in `src/tests/api_e2e/`. Exercise public HTTP and MQTT
   behavior against a running instance with `make test-api-e2e`. Use the real
   firmware repositories. PostgreSQL may be used for fixture setup and
   restoration. Gate scenarios that affect resources across the instance on

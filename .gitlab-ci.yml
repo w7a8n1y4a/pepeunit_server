@@ -3,21 +3,12 @@ variables:
   DOCKER_IMAGE_NAME: $CI_REGISTRY_IMAGE/$CI_COMMIT_REF_SLUG
   HUB_IMAGE: w7a8n1y4a/pepeunit-server
 
-# BuildKit is a Go binary. Go 1.24+ offers X25519MLKEM768 in the ClientHello,
-# and on this network the handshake to auth.docker.io times out. The setting
-# applies only at `buildx create`, so an existing builder is recreated once.
-.ensure_multiarch_builder:
+.pull_pipeline_image:
   script:
-    - |
-      BUILDER=multiarch-builder
-      CONTAINER="buildx_buildkit_${BUILDER}0"
-      if docker buildx inspect "$BUILDER" >/dev/null 2>&1 \
-        && docker inspect "$CONTAINER" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | grep -qx 'GODEBUG=tlsmlkem=0'; then
-        docker buildx use "$BUILDER"
-      else
-        docker buildx rm -f --keep-state "$BUILDER" >/dev/null 2>&1 || true
-        docker buildx create --use --name "$BUILDER" --driver docker-container --driver-opt env.GODEBUG=tlsmlkem=0
-      fi
+    - >-
+      printf '%s\n' "$CI_ACCESS_TOKEN"
+      | docker login --username "$CI_REGISTRY_USER_MAIN" --password-stdin "$CI_REGISTRY"
+    - docker pull "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
 
 # Trivy: pinned version, DB cache lives on the runner host in $HOME/.cache/trivy.
 # If ghcr.io is unreachable from the runner, set TRIVY_DB_REPOSITORY and
@@ -25,12 +16,6 @@ variables:
 .trivy:
   variables:
     TRIVY_IMAGE: aquasec/trivy:0.76.2
-    # Strict mode: gate on MEDIUM and above, comprehensive detection (also
-    # reports CVEs that the distro vendor has not confirmed / marked as
-    # affected yet). Repo scan counts unfixed CVEs; the image gate uses
-    # --ignore-unfixed because Debian slim carries ~150 CVEs without a fix
-    # that cannot be remediated from the Dockerfile (the JSON report still
-    # lists them all).
     TRIVY_SEVERITY_GATE: MEDIUM,HIGH,CRITICAL
   tags:
     - shell-build-runer
@@ -151,8 +136,22 @@ security:rust_advisories:
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_COMMIT_REF_NAME == "master"
   script:
-    - docker build --target rust-security -t "pepeunit-rust-security:$CI_COMMIT_SHA" .
-    - docker run --rm "pepeunit-rust-security:$CI_COMMIT_SHA" --locked --format json check --warn unmaintained advisories 2> rust-advisories.json
+    - |
+      docker run --rm --volume "$CI_PROJECT_DIR:/src:ro" --workdir /src rust:1.100.1-trixie sh -ec '
+        arch=$(uname -m)
+        case "$arch" in
+          x86_64) digest=9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf ;;
+          aarch64) digest=e35a08517fd126a360361b316af76fbbbb55e608ce765010a9b5a537851b80fd ;;
+          *) exit 1 ;;
+        esac
+        archive="cargo-deny-0.22.2-$arch-unknown-linux-musl"
+        curl -fsSL --retry 2 -o "/tmp/$archive.tar.gz" \
+          "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/$archive.tar.gz"
+        printf "%s  %s\n" "$digest" "/tmp/$archive.tar.gz" | sha256sum --check --status
+        tar -xzf "/tmp/$archive.tar.gz" -C /tmp "$archive/cargo-deny"
+        RUSTUP_TOOLCHAIN=1.100.1 PATH="/tmp/$archive:$PATH" \
+          cargo deny --locked --format json check --warn unmaintained advisories
+      ' 2> rust-advisories.json
   artifacts:
     when: always
     expire_in: 30 days
@@ -228,17 +227,17 @@ build:image:master:
     - when: never
   before_script:
     - docker login -u $CI_REGISTRY_USER_MAIN -p $CI_ACCESS_TOKEN $CI_REGISTRY
-    - docker run --privileged --rm tonistiigi/binfmt --install all
-    - !reference [.ensure_multiarch_builder, script]
-    - docker buildx inspect --bootstrap
   script:
     - >-
-      docker buildx build --platform linux/amd64,linux/arm64 --pull
+      docker build --pull
       --build-arg "APK_REFRESH=${CI_JOB_ID:?CI_JOB_ID is required}"
-      --provenance=false --sbom=false -t "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" --push .
+      -t "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" .
+    - docker push "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
+    - docker image rm "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" || true
 
 deploy:image:master:
   stage: deploy
+  resource_group: pepeunit-backend-dev
   tags:
     - shell-runer
   variables:
@@ -252,6 +251,7 @@ deploy:image:master:
     - echo $PROJ
     - docker login -u $CI_REGISTRY_USER_MAIN -p $CI_ACCESS_TOKEN $CI_REGISTRY
   script:
+    - previous_image=$(docker inspect --type container --format '{{.Config.Image}}' "$PROJ" 2>/dev/null || true)
     - docker pull $DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG
     - >
       docker run --rm --user 0:0 --read-only --network none
@@ -261,18 +261,10 @@ deploy:image:master:
     - docker stop $PROJ || echo $?
     - docker rm $PROJ || echo $?
     - docker run -d --name=$PROJ -p 5401:5000 --restart=always -v /root/pepeunit/repo_cache:/app/repo_cache --env-file $ENV_FILE $DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG
-    - docker system prune -a -f
-
-module_test:repository:
-  stage: test
-  tags:
-    - shell-build-runer
-  allow_failure: false
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH || $CI_COMMIT_TAG
-  script:
-    - bash tests/run-isolated.sh module
+    - |
+      if [[ "$previous_image" == "$DOCKER_IMAGE_NAME:"* && "$previous_image" != "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" ]]; then
+        docker image rm "$previous_image" || true
+      fi
 
 integration_test:repository:
   stage: test
@@ -292,45 +284,14 @@ integration_test:repository:
         coverage_format: cobertura
         path: target/coverage/cobertura.xml
 
-api_e2e_test:repository:
-  stage: test
-  tags:
-    - shell-build-runer
-  allow_failure: false
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH || $CI_COMMIT_TAG
-  script:
-    - >-
-      env -u PU_TEST_API_E2E_PRIVATE_REPO_JSON -u PU_TEST_API_E2E_COMPILED_REPO_JSON
-      bash tests/run-isolated.sh api-e2e --check-launcher
-      --require-case mqtt_last_value_updates_unit_io
-      --require-case mqtt_link_chain_stops_after_unlink
-      --require-case owner_launches_rust_suite
-
-api_e2e_test:protected_fixtures:
-  stage: test
-  tags:
-    - shell-build-runer
-  rules:
-    - if: '$CI_COMMIT_REF_PROTECTED != "true" || $CI_PIPELINE_SOURCE == "merge_request_event"'
-      when: never
-    - if: '$PU_TEST_API_E2E_PRIVATE_REPO_JSON || $PU_TEST_API_E2E_COMPILED_REPO_JSON'
-  script:
-    - |
-      fixture_args=()
-      if [[ -n "${PU_TEST_API_E2E_PRIVATE_REPO_JSON:-}" ]]; then
-        fixture_args+=(--case private_repository_credentials)
-      fi
-      if [[ -n "${PU_TEST_API_E2E_COMPILED_REPO_JSON:-}" ]]; then
-        fixture_args+=(--case compiled_firmware_release_and_mqtt_command)
-      fi
-      bash tests/run-isolated.sh api-e2e --require-all "${fixture_args[@]}"
-
 api_e2e_test:image:master:
   stage: test
+  resource_group: pepeunit-backend-dev
+  needs:
+    - job: deploy:image:master
+      artifacts: false
   tags:
-    - shell-build-runer
+    - shell-runer
   allow_failure: false
   variables:
     PROJ: pepeunit-backend-dev
@@ -339,8 +300,15 @@ api_e2e_test:image:master:
       when: on_success
     - when: never
   script:
-    - docker build --target runtime -t pepeunit-api-e2e-test .
     - |
+      deployment="$(docker inspect --type container --format '{{.Id}} {{.Config.Image}}' "$PROJ")"
+      read -r container_id deployed_image <<< "$deployment"
+      expected_image="$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
+      if [[ "$deployed_image" != "$expected_image" ]]; then
+        printf 'Deployment %s runs %s, expected %s\n' "$PROJ" "$deployed_image" "$expected_image" >&2
+        exit 1
+      fi
+
       test_env=()
       for name in \
         PU_TEST_API_E2E_CLEAR_DATA_AFTER_RUN \
@@ -354,9 +322,20 @@ api_e2e_test:image:master:
           test_env+=(--env "$name")
         fi
       done
-      docker run --rm --env-file "$ENV_FILE" "${test_env[@]}" pepeunit-api-e2e-test /app/bin/pepeunit test-api-e2e --wait
-    - docker container prune -f
-    - docker images -f "dangling=true" -q | xargs -r docker rmi || true
+      test_args=(
+        --wait
+        --require-case mqtt_last_value_updates_unit_io
+        --require-case mqtt_link_chain_stops_after_unlink
+      )
+      if [[ "${CI_COMMIT_REF_PROTECTED:-}" == "true" ]]; then
+        if [[ -n "${PU_TEST_API_E2E_PRIVATE_REPO_JSON:-}" ]]; then
+          test_args+=(--require-case private_repository_credentials)
+        fi
+        if [[ -n "${PU_TEST_API_E2E_COMPILED_REPO_JSON:-}" ]]; then
+          test_args+=(--require-case compiled_firmware_release_and_mqtt_command)
+        fi
+      fi
+      docker exec "${test_env[@]}" "$container_id" /app/bin/pepeunit test-api-e2e "${test_args[@]}"
 
 load_test_api:image:master:
   stage: test
@@ -369,6 +348,7 @@ load_test_api:image:master:
       when: manual
     - when: never
   before_script:
+    - !reference [.pull_pipeline_image, script]
     - echo "Waiting for the backend to be responsive..."
     - export PU_DOMAIN=$(grep '^PU_DOMAIN=' $ENV_FILE | cut -d '=' -f2)
   script:
@@ -382,10 +362,7 @@ load_test_api:image:master:
           sleep 1
         fi
       done
-    - docker build --target runtime -t pepeunit-load-test .
-    - docker run --rm --env-file $ENV_FILE pepeunit-load-test /app/bin/pepeunit test-load-rest
-    - docker container prune -f
-    - docker images -f "dangling=true" -q | xargs -r docker rmi || true
+    - docker run --rm --env-file "$ENV_FILE" "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" /app/bin/pepeunit test-load-rest
 
 load_test_mqtt:image:master:
   stage: test
@@ -398,6 +375,7 @@ load_test_mqtt:image:master:
       when: manual
     - when: never
   before_script:
+    - !reference [.pull_pipeline_image, script]
     - echo "Waiting for the backend to be responsive..."
     - export PU_DOMAIN=$(grep '^PU_DOMAIN=' $ENV_FILE | cut -d '=' -f2)
   script:
@@ -411,10 +389,7 @@ load_test_mqtt:image:master:
           sleep 1
         fi
       done
-    - docker build --target runtime -t pepeunit-load-test .
-    - docker run --rm --env-file $ENV_FILE pepeunit-load-test /app/bin/pepeunit test-load-mqtt
-    - docker container prune -f
-    - docker images -f "dangling=true" -q | xargs -r docker rmi || true
+    - docker run --rm --env-file "$ENV_FILE" "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" /app/bin/pepeunit test-load-mqtt
 
 tag:
   stage: tag
@@ -423,15 +398,13 @@ tag:
   rules:
     - if: $CI_COMMIT_TAG
       when: on_success
-  before_script:
-    - docker run --privileged --rm tonistiigi/binfmt --install all
-    - !reference [.ensure_multiarch_builder, script]
-    - docker buildx inspect --bootstrap
   script:
     - >-
-      docker buildx build --platform linux/amd64,linux/arm64 --pull
+      docker build --pull
       --build-arg "APK_REFRESH=${CI_JOB_ID:?CI_JOB_ID is required}"
-      --provenance=false --sbom=false -t "$HUB_IMAGE:$CI_COMMIT_TAG" --push .
+      -t "$HUB_IMAGE:$CI_COMMIT_TAG" .
+    - docker push "$HUB_IMAGE:$CI_COMMIT_TAG"
+    - docker image rm "$HUB_IMAGE:$CI_COMMIT_TAG" || true
 
 release:
   stage: release

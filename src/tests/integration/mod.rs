@@ -1,0 +1,16 @@
+use super::Case;
+
+mod backend_storage;
+mod data_pipe_storage;
+mod fixture_git;
+mod git_revisions;
+mod telegram_transport;
+
+pub(super) const SUITES: &[&[Case]] = &[
+    backend_storage::CASES,
+    backend_storage::data_pipe_regression::CASES,
+    backend_storage::firmware_regression::CASES,
+    data_pipe_storage::CASES,
+    git_revisions::CASES,
+    telegram_transport::CASES,
+];

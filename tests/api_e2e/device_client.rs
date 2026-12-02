@@ -1,14 +1,11 @@
-use std::{io::ErrorKind, process::Stdio};
-
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+use pepeunit_client::{
+    BaseInputTopic, MqttOptions, MqttTls, PepeunitClient, RestartMode, file_manager,
+};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdout, Command},
-    time::timeout,
-};
+use tokio::{sync::mpsc, time::timeout};
 
 use crate::entities::devices::firmware::BackendCommand;
 
@@ -18,116 +15,112 @@ use super::{
     devices::{Device, PREVIOUS_FIRMWARE},
 };
 
-pub(super) struct DeviceClient {
-    child: Child,
-    events: Lines<BufReader<ChildStdout>>,
+struct DeviceClient {
+    client: PepeunitClient,
+    events: mpsc::Receiver<(BaseInputTopic, DeviceSnapshot)>,
     directory: TempDir,
 }
 
-impl DeviceClient {
-    const SCRIPT: &str = include_str!("device_client.py");
-    pub(super) const MISSING_REASON: &str = "the official Python device client is not installed";
+struct DeviceSnapshot {
+    commit: String,
+    delay: Option<i64>,
+    has_bounded_counter: bool,
+}
 
-    async fn available() -> Result<bool> {
-        let status = Command::new("python3")
-            .args(["-I", "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('pepeunit_client') else 3)"])
-            .kill_on_drop(true)
-            .status()
-            .await;
-        match status {
-            Ok(status) if status.success() => Ok(true),
-            Ok(status) if status.code() == Some(3) => Ok(false),
-            Ok(status) => bail!("Device client availability check exited with {status}"),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error).context("Start Python device client"),
+impl DeviceSnapshot {
+    fn capture(client: &PepeunitClient) -> Self {
+        let settings = client.settings();
+        Self {
+            commit: settings.pu_commit_version.clone(),
+            delay: settings.get("DELAY_PUB_MSG").and_then(Value::as_i64),
+            has_bounded_counter: client.io_topics().input.contains_key("bounded_counter"),
         }
     }
+}
 
+impl DeviceClient {
     async fn start(environment: &[u8]) -> Result<Self> {
         let directory = tempfile::tempdir()?;
-        tokio::fs::write(directory.path().join(".env"), environment).await?;
-        let transport = if Api::enabled("PU_TEST_MQTT_TLS") {
-            "tls"
+        let env_path = directory.path().join(".env");
+        tokio::fs::write(&env_path, environment).await?;
+        let tls = if Api::enabled("PU_TEST_MQTT_TLS") {
+            MqttTls::Required
         } else {
-            "auto"
+            MqttTls::Auto
         };
-        let mut command = Command::new("python3");
-        command
-            .args(["-I", "-u", "-c", Self::SCRIPT, transport])
-            .current_dir(directory.path())
-            .env_remove("PU_TEST_API_E2E_OWNER_TOKEN")
-            .env_remove("PU_TEST_API_E2E_BACKEND_TOKEN")
-            .env_remove("PU_TEST_API_E2E_PRIVATE_REPO_JSON")
-            .env_remove("PU_TEST_API_E2E_COMPILED_REPO_JSON")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let mut child = command
-            .spawn()
-            .context("Start the Pepeunit device client")?;
-        let stdout = child
-            .stdout
-            .take()
-            .context("Read the device client events")?;
+        let client = PepeunitClient::builder(env_path, directory.path().join("device.log"))
+            .enable_mqtt(MqttOptions {
+                tls,
+                ..MqttOptions::default()
+            })
+            .restart_mode(RestartMode::EnvTopicsOnly)
+            .console_log(false)
+            .build()?;
+        let (sender, events) = mpsc::channel(8);
+        client.set_mqtt_input_handler(move |client, message| {
+            let sender = sender.clone();
+            async move {
+                let topics = client.io_topics();
+                let topic = topics
+                    .input_name(&message.topic)
+                    .and_then(BaseInputTopic::from_name);
+                if let Some(topic @ (BaseInputTopic::EnvUpdate | BaseInputTopic::Update)) = topic {
+                    sender
+                        .try_send((topic, DeviceSnapshot::capture(&client)))
+                        .map_err(|error| pepeunit_client::Error::Mqtt(error.to_string()))?;
+                }
+                Ok(())
+            }
+        })?;
+        client
+            .connect()
+            .await
+            .context("Connect the Pepeunit device client")?;
         Ok(Self {
-            child,
-            events: BufReader::new(stdout).lines(),
+            client,
+            events,
             directory,
         })
     }
 
-    async fn event(&mut self, name: &str) -> Result<Value> {
-        let line = timeout(Api::EVENT_TIMEOUT, self.events.next_line())
+    async fn event(&mut self, expected: BaseInputTopic) -> Result<DeviceSnapshot> {
+        let (topic, state) = timeout(Api::EVENT_TIMEOUT, self.events.recv())
             .await
-            .with_context(|| format!("Device client did not report {name}"))??
-            .context("Device client exited while running the firmware scenario")?;
-        let event: Value = serde_json::from_str(&line).context("Decode device client event")?;
-        if let Some(error) = event["error"].as_str() {
-            bail!("Device client error: {error}");
-        }
+            .with_context(|| format!("Device client did not report {}", expected.as_str()))?
+            .context("Device client stopped while waiting for an update")?;
         ensure!(
-            event["event"] == name,
-            "Expected device client event {name}, received {event}"
+            topic == expected,
+            "Expected device client event {}, received {}",
+            expected.as_str(),
+            topic.as_str()
         );
-        Ok(event)
+        Ok(state)
     }
 
-    async fn report_state(&mut self) -> Result<()> {
-        self.child
-            .stdin
-            .as_mut()
-            .context("Device client input is closed")?
-            .write_all(b"state\n")
-            .await
-            .context("Request device state")
-    }
-
-    fn installed(&self, key: &str) -> Result<String> {
-        dotenvy::from_path_iter(self.directory.path().join(".env"))?
-            .find_map(|entry| match entry {
-                Ok((name, value)) => (name == key).then_some(Ok(value)),
-                Err(error) => Some(Err(error)),
-            })
-            .with_context(|| format!("Installed environment is missing {key}"))?
-            .context("Read installed environment")
-    }
-
-    async fn stop(mut self) -> Result<()> {
-        drop(self.child.stdin.take());
-        let status = timeout(Api::EVENT_TIMEOUT, self.child.wait())
-            .await
-            .context("Wait for the device client to disconnect")??;
-        ensure!(status.success(), "The device client exited with {status}");
+    async fn report_state(&self) -> Result<()> {
+        ensure!(
+            self.client.publish_state().await?,
+            "The device client has no state output"
+        );
         Ok(())
+    }
+
+    fn installed(&self, key: &str) -> Result<Value> {
+        file_manager::read_env(self.directory.path().join(".env"))?
+            .remove(key)
+            .with_context(|| format!("Installed environment is missing {key}"))
+    }
+
+    async fn stop(self) -> Result<()> {
+        self.client
+            .disconnect()
+            .await
+            .context("Disconnect the device client")
     }
 }
 
 impl Run {
     pub(super) async fn check_firmware_client(&self) -> Result<Outcome> {
-        if !DeviceClient::available().await? {
-            return Ok(Outcome::Skipped(DeviceClient::MISSING_REASON));
-        }
         let user = self.account('f').await?;
         let mut repo = self.universal(&user.token).await?;
         let target = std::mem::replace(&mut repo.commit, PREVIOUS_FIRMWARE.to_owned());
@@ -147,16 +140,13 @@ impl Run {
         .bytes()
         .await?;
         let mut client = DeviceClient::start(&environment).await?;
-        let ready = client.event("ready").await?;
+        let ready = DeviceSnapshot::capture(&client.client);
         ensure!(
-            ready["commit"] == PREVIOUS_FIRMWARE && ready["delay"] == 1,
+            ready.commit == PREVIOUS_FIRMWARE && ready.delay == Some(1),
             "The device client started with an unexpected environment"
         );
         ensure!(
-            !ready["inputs"]
-                .as_array()
-                .context("Missing installed input topics")?
-                .contains(&json!("bounded_counter")),
+            !ready.has_bounded_counter,
             "The previous fixture already contains the new input"
         );
 
@@ -170,11 +160,12 @@ impl Run {
         device
             .command(&self.api, &user.token, BackendCommand::EnvUpdate.as_wire())
             .await?;
-        let env_update = client.event("env_update").await?;
+        let env_update = client.event(BaseInputTopic::EnvUpdate).await?;
         ensure!(
-            env_update["delay"] == 37
-                && env_update["commit"] == PREVIOUS_FIRMWARE
-                && client.installed("DELAY_PUB_MSG")? == "37",
+            env_update.delay == Some(37)
+                && env_update.commit == PREVIOUS_FIRMWARE
+                && client.installed("DELAY_PUB_MSG")? == 37
+                && client.installed("PU_COMMIT_VERSION")? == PREVIOUS_FIRMWARE,
             "EnvUpdate did not apply the new value while preserving the installed commit"
         );
 
@@ -190,13 +181,10 @@ impl Run {
             row["target_commit"] == target,
             "The target commit was not saved"
         );
-        let update = client.event("update").await?;
+        let update = client.event(BaseInputTopic::Update).await?;
         ensure!(
-            update["commit"] == target
-                && update["inputs"]
-                    .as_array()
-                    .context("Missing refreshed input topics")?
-                    .contains(&json!("bounded_counter"))
+            update.commit == target
+                && update.has_bounded_counter
                 && client.installed("PU_COMMIT_VERSION")? == target
                 && client.directory.path().join("unit.yml").is_file(),
             "The device client did not install the requested firmware and refresh its topics"

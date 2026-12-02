@@ -36,7 +36,7 @@ The comparison uses tag `1.5.0`. Its 55 unit test functions and 216 service test
 
 `make test-module` runs in-memory checks. `make test-integration` uses disposable services. `bash tests/run-isolated.sh api-e2e --check-launcher` starts the two instances, Grafana and their dependencies with deployment image versions. It uses the real Git fixtures. The protected CI job requires each private repository or compiled release scenario with a configured JSON fixture to execute.
 
-The instance Owner launches API E2E through `POST /instances/integration_tests`. The suite reports failed cases and skip reasons. It continues checking independent scenarios after a failure when cleanup succeeds. Instance-wide scenarios require the disposable profile. The runtime image includes the pinned Python device client for the firmware scenario. When running a standalone binary, the report marks that scenario as skipped if the client is unavailable to `python3`.
+The instance Owner launches API E2E through `POST /instances/integration_tests`. The suite reports failed cases and skip reasons. It continues checking independent scenarios after a failure when cleanup succeeds. Instance-wide scenarios require the disposable profile. The firmware scenario runs the Rust device client in the `pepeunit` executable.
 
 `make test-coverage` instruments the unit and integration suites and writes `target/coverage/cobertura.xml` and `target/coverage/summary.json`. The report measures the Rust code executed by those suites. Use the individual `entities`, `use_cases`, `interface_adapters` and `frameworks` files to choose additional checks. Report the full API E2E outcomes alongside the line coverage report.
 

@@ -638,8 +638,7 @@ impl Case {
                 return Ok(Outcome::Skipped("use --check-launcher from the CLI"));
             }
             Self::Launcher => {
-                run.check_launcher(options.requires(Self::FirmwareClient.name()))
-                    .await?;
+                run.check_launcher().await?;
             }
         }
         Ok(Outcome::Passed)

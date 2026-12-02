@@ -234,7 +234,7 @@ build:image:master:
   script:
     - >-
       docker buildx build --platform linux/amd64,linux/arm64 --pull
-      --build-arg "APT_REFRESH=${CI_JOB_ID:?CI_JOB_ID is required}"
+      --build-arg "APK_REFRESH=${CI_JOB_ID:?CI_JOB_ID is required}"
       --provenance=false --sbom=false -t "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" --push .
 
 deploy:image:master:
@@ -257,7 +257,7 @@ deploy:image:master:
       docker run --rm --user 0:0 --read-only --network none
       -v /root/pepeunit/repo_cache:/app/repo_cache
       "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
-      /bin/bash -ec 'chown -R -P --no-dereference 10001:10001 /app/repo_cache'
+      /bin/chown -R -h -P 10001:10001 /app/repo_cache
     - docker stop $PROJ || echo $?
     - docker rm $PROJ || echo $?
     - docker run -d --name=$PROJ -p 5401:5000 --restart=always -v /root/pepeunit/repo_cache:/app/repo_cache --env-file $ENV_FILE $DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG
@@ -304,7 +304,6 @@ api_e2e_test:repository:
     - >-
       env -u PU_TEST_API_E2E_PRIVATE_REPO_JSON -u PU_TEST_API_E2E_COMPILED_REPO_JSON
       bash tests/run-isolated.sh api-e2e --check-launcher
-      --require-case firmware_installed_by_pepeunit_client
       --require-case mqtt_last_value_updates_unit_io
       --require-case mqtt_link_chain_stops_after_unlink
       --require-case owner_launches_rust_suite
@@ -431,7 +430,7 @@ tag:
   script:
     - >-
       docker buildx build --platform linux/amd64,linux/arm64 --pull
-      --build-arg "APT_REFRESH=${CI_JOB_ID:?CI_JOB_ID is required}"
+      --build-arg "APK_REFRESH=${CI_JOB_ID:?CI_JOB_ID is required}"
       --provenance=false --sbom=false -t "$HUB_IMAGE:$CI_COMMIT_TAG" --push .
 
 release:

@@ -30,6 +30,7 @@ num-bigint = "0.4"
 num-rational = "0.4"
 num-traits = "0.2"
 openssl = "0.10"
+pepeunit-client = { git = "https://git.pepemoss.com/pepe/pepeunit/libs/pepeunit_rust_client.git", rev = "6b6bd809855da61d58c95539da4d941f9a3313ef", version = "=1.5.3" }
 percent-encoding = "2"
 png = "0.18"
 redis = { version = "1", features = ["tokio-native-tls-comp", "streams"] }

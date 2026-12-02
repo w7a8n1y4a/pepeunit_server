@@ -6,7 +6,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Case, Cleanup, Outcome, Run, UserKey, client::Api, device_client::DeviceClient};
+use super::{Case, Cleanup, Outcome, Run, UserKey, client::Api};
 
 impl Run {
     pub(super) async fn check_instance(&self) -> Result<()> {
@@ -949,7 +949,7 @@ impl Run {
         Ok(())
     }
 
-    pub(super) async fn check_launcher(&self, require_device_client: bool) -> Result<()> {
+    pub(super) async fn check_launcher(&self) -> Result<()> {
         let before = self.api.get(Api::CURRENT, None).await?["state"].clone();
         let lists_notifications = self.feature("pu_ff_notification_enable");
         let notifications = || {
@@ -1013,7 +1013,6 @@ impl Run {
             };
             let firmware = Case::FirmwareClient.name();
             let firmware_passed = format!("{firmware} PASSED");
-            let firmware_skipped = format!("{firmware} SKIPPED ({})", DeviceClient::MISSING_REASON);
             Api::wait(
                 Api::EVENT_TIMEOUT,
                 "Owner API test result log was not delivered",
@@ -1033,12 +1032,10 @@ impl Run {
                                     "owner_controls_admin_role PASSED",
                                     "mqtt_link_chain_stops_after_unlink PASSED",
                                     last_value,
+                                    firmware_passed.as_str(),
                                 ]
                                 .iter()
                                 .all(|line| log.contains(line))
-                                    && (log.contains(&firmware_passed)
-                                        || (!require_device_client
-                                            && log.contains(&firmware_skipped)))
                             })
                     })
                 },

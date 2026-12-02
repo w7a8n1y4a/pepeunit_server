@@ -109,21 +109,19 @@ impl Link {
         let source = UnitConnection::connect(&source.environment).await?;
         let mut target = UnitConnection::connect(&target.environment).await?;
         target.subscribe(&input).await?;
-        let mut warmup_writes = 0;
-        run.receive_after(
-            &mut target,
-            &input,
-            || {
-                warmup_writes += 1;
-                source.publish(&output, Bytes::from_static(br#"{"readings":[0]}"#))
-            },
-            |wire| {
-                serde_json::from_slice::<Readings>(wire)
-                    .is_ok_and(|packet| packet.readings == [Self::CELSIUS_OFFSET])
-            },
-        )
-        .await
-        .context("Warm up the typed MQTT route")?;
+        let warmup_writes = source
+            .wait_for_route(
+                &output,
+                &mut target,
+                &input,
+                Bytes::from_static(br#"{"readings":[0]}"#),
+                |wire| {
+                    serde_json::from_slice::<Readings>(wire)
+                        .is_ok_and(|packet| packet.readings == [Self::CELSIUS_OFFSET])
+                },
+            )
+            .await
+            .context("Warm up the typed MQTT route")?;
         Ok(Self {
             source,
             direct,

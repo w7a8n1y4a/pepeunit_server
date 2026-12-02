@@ -56,6 +56,7 @@ impl Topic {
 
 impl UnitConnection {
     const TIMEOUT: Duration = Duration::from_secs(12);
+    const ROUTE_PROBE_INTERVAL: Duration = Duration::from_millis(500);
     const REQUESTS: usize = 256;
     const INBOX: usize = 256;
 
@@ -179,6 +180,32 @@ impl UnitConnection {
         self.receive_matching(topic, Api::EVENT_TIMEOUT, accept)
             .await?
             .with_context(|| format!("No matching MQTT message on {}", topic.name))
+    }
+
+    pub async fn wait_for_route(
+        &self,
+        output: &Topic,
+        target: &mut Self,
+        input: &Topic,
+        probe: Bytes,
+        accept: impl Fn(&Bytes) -> bool,
+    ) -> Result<u64> {
+        timeout(Api::EVENT_TIMEOUT, async {
+            let mut writes = 0;
+            loop {
+                self.publish(output, probe.clone()).await?;
+                writes += 1;
+                if target
+                    .receive_matching(input, Self::ROUTE_PROBE_INTERVAL, &accept)
+                    .await?
+                    .is_some()
+                {
+                    return Ok(writes);
+                }
+            }
+        })
+        .await
+        .with_context(|| format!("MQTT route to {} did not become ready", input.name))?
     }
 
     pub async fn enqueue_tracked(&self, topic: &Topic, data: Bytes) -> Result<PublishNotice> {

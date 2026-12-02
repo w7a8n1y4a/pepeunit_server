@@ -11,7 +11,7 @@ use chrono::{TimeDelta, Timelike, Utc};
 use flate2::read::ZlibDecoder;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
-use tokio::time::{Instant, timeout};
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::{
@@ -1022,8 +1022,7 @@ impl Run {
         )
         .await?;
         to.subscribe(&input).await?;
-        wait_for_route(
-            &from,
+        from.wait_for_route(
             &publish,
             &mut to,
             &input,
@@ -1090,24 +1089,15 @@ impl Run {
         middle.subscribe(&relay_in).await?;
         to.subscribe(&sink_in).await?;
         let probe = Bytes::copy_from_slice(Uuid::new_v4().as_bytes());
-        wait_for_route(
-            &from,
-            &source_out,
-            &mut middle,
-            &relay_in,
-            probe.clone(),
-            |data| data == &probe,
-        )
+        from.wait_for_route(&source_out, &mut middle, &relay_in, probe.clone(), |data| {
+            data == &probe
+        })
         .await?;
-        wait_for_route(
-            &middle,
-            &relay_out,
-            &mut to,
-            &sink_in,
-            probe.clone(),
-            |data| data == &probe,
-        )
-        .await?;
+        middle
+            .wait_for_route(&relay_out, &mut to, &sink_in, probe.clone(), |data| {
+                data == &probe
+            })
+            .await?;
 
         let expected = Bytes::copy_from_slice(Uuid::new_v4().as_bytes());
         from.publish(&source_out, expected.clone()).await?;
@@ -1129,15 +1119,11 @@ impl Run {
         )
         .await?;
         Api::json(create(&relay_out, &source_in), StatusCode::CREATED).await?;
-        wait_for_route(
-            &middle,
-            &relay_out,
-            &mut from,
-            &source_in,
-            probe.clone(),
-            |data| data == &probe,
-        )
-        .await?;
+        middle
+            .wait_for_route(&relay_out, &mut from, &source_in, probe.clone(), |data| {
+                data == &probe
+            })
+            .await?;
 
         let after_delete = Bytes::copy_from_slice(Uuid::new_v4().as_bytes());
         from.publish(&source_out, after_delete.clone()).await?;
@@ -1247,32 +1233,6 @@ impl Run {
         trigger().await?;
         connection.expect_message(topic, accept).await?;
         Ok(())
-    }
-}
-
-async fn wait_for_route(
-    source: &UnitConnection,
-    output: &Topic,
-    sink: &mut UnitConnection,
-    input: &Topic,
-    probe: Bytes,
-    accept: impl Fn(&Bytes) -> bool,
-) -> Result<()> {
-    let deadline = Instant::now() + Api::EVENT_TIMEOUT;
-    loop {
-        source.publish(output, probe.clone()).await?;
-        if sink
-            .receive_matching(input, Duration::from_millis(500), &accept)
-            .await?
-            .is_some()
-        {
-            return Ok(());
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "MQTT route to {} did not become ready",
-            input.name
-        );
     }
 }
 

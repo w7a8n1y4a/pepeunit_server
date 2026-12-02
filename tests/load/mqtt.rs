@@ -76,7 +76,7 @@ struct PublishWindow {
 }
 
 impl PublishWindow {
-    const DEADLINE_HEADROOM: Duration = Duration::from_millis(12);
+    const DEADLINE_HEADROOM: Duration = Duration::from_millis(250);
 
     fn slot(self, sequence: u64, expected: u64, phase: f64) -> Instant {
         let duration = self.end - self.start;

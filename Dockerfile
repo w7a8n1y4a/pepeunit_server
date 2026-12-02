@@ -63,7 +63,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     rustup component add llvm-tools-preview && cargo install cargo-llvm-cov --version 0.9.2 --locked
 COPY --from=rust-test-source /src/ ./
 
-FROM rust-toolchain AS rust-security
+FROM rust-test-tools AS rust-security
 COPY --from=rust-source /src/ ./
 
 RUN cargo install cargo-deny --version 0.22.2 --locked

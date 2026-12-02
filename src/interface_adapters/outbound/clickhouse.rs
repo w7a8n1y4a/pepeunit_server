@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use klickhouse::{
     Bytes, Client, ClientOptions, DateTime as ChDateTime, DateTime64, Row, Tz, Value,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use url::Url;
 use uuid::Uuid;
 
@@ -30,7 +30,22 @@ struct NativeConnection {
     host: String,
     port: u16,
     options: ClientOptions,
-    client: Mutex<Option<Client>>,
+    session: Mutex<Option<Arc<NativeSession>>>,
+}
+
+struct NativeSession {
+    client: Client,
+    supports_deduplication_mode: OnceCell<bool>,
+}
+
+enum InsertDeduplication {
+    Enabled,
+    Disabled,
+}
+
+#[derive(Row)]
+struct DeduplicationSupport {
+    supported: u8,
 }
 
 #[derive(Row)]
@@ -173,7 +188,7 @@ impl ClickHouseStore {
             host,
             port,
             options,
-            client: Mutex::new(None),
+            session: Mutex::new(None),
         });
         Ok(Self { connection })
     }
@@ -324,11 +339,19 @@ impl ClickHouseStore {
         token: Uuid,
         rows: Vec<T>,
     ) -> Result<()> {
-        let query = format!(
-            "INSERT INTO {table} SETTINGS deduplicate_insert = 'enable', \
-             insert_deduplication_token = '{token}' FORMAT Native"
-        );
-        self.insert(&query, rows, Self::REQUEST_TIMEOUT).await
+        self.connection
+            .request_session(Self::REQUEST_TIMEOUT, |session| async move {
+                let deduplication = session
+                    .insert_deduplication(InsertDeduplication::Enabled)
+                    .await?;
+                let query = format!(
+                    "INSERT INTO {table} SETTINGS {deduplication}, \
+                     insert_deduplication_token = '{token}' FORMAT Native"
+                );
+                session.client.insert_native_block(&query, rows).await
+            })
+            .await
+            .context("Insert ClickHouse rows")
     }
 
     async fn insert<T: Row + Send + Sync + 'static>(
@@ -393,16 +416,31 @@ impl NativeConnection {
     where
         F: Future<Output = klickhouse::Result<T>>,
     {
-        let mut current = self.client.lock().await;
+        self.request_session(timeout, |session| operation(session.client.clone()))
+            .await
+    }
+
+    async fn request_session<T, F>(
+        &self,
+        timeout: Duration,
+        operation: impl FnOnce(Arc<NativeSession>) -> F,
+    ) -> Result<T>
+    where
+        F: Future<Output = klickhouse::Result<T>>,
+    {
+        let mut current = self.session.lock().await;
         let result = tokio::time::timeout(timeout, async {
             if current.is_none() {
-                *current = Some(self.connect().await?);
+                *current = Some(Arc::new(NativeSession {
+                    client: self.connect().await?,
+                    supports_deduplication_mode: OnceCell::new(),
+                }));
             }
-            let client = current
+            let session = current
                 .as_ref()
                 .cloned()
                 .context("Missing ClickHouse connection")?;
-            operation(client).await.map_err(anyhow::Error::new)
+            operation(session).await.map_err(anyhow::Error::new)
         })
         .await;
         match result {
@@ -416,5 +454,31 @@ impl NativeConnection {
                 Err(error.into())
             }
         }
+    }
+}
+
+impl NativeSession {
+    async fn insert_deduplication(
+        &self,
+        mode: InsertDeduplication,
+    ) -> klickhouse::Result<&'static str> {
+        let supports_mode = self
+            .supports_deduplication_mode
+            .get_or_try_init(|| async {
+                self.client
+                    .query_one::<DeduplicationSupport>(
+                        "SELECT toUInt8(count() > 0) AS supported FROM system.settings \
+                         WHERE name = 'deduplicate_insert'",
+                    )
+                    .await
+                    .map(|row| row.supported != 0)
+            })
+            .await?;
+        Ok(match (*supports_mode, mode) {
+            (true, InsertDeduplication::Enabled) => "deduplicate_insert = 'enable'",
+            (true, InsertDeduplication::Disabled) => "deduplicate_insert = 'disable'",
+            (false, InsertDeduplication::Enabled) => "insert_deduplicate = 1",
+            (false, InsertDeduplication::Disabled) => "insert_deduplicate = 0",
+        })
     }
 }

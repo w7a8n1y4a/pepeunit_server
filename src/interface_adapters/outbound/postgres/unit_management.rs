@@ -36,13 +36,14 @@ impl UnitManagementStore for PostgresStore {
         let icon = stage_icon(&mut transaction, icon, Utc::now().naive_utc()).await?;
         let updated = Utc::now().naive_utc();
         let data = record.data;
-        let inserted = sqlx::query(
+        let inserted: Option<UnitRow> = sqlx::query_as(
             "INSERT INTO units (uuid, icon_uuid, visibility_level, name, create_datetime,
                                 is_auto_update_unit, is_compilable_unit, is_only_tag_update,
                                 target_firmware_platform, target_branch, target_commit,
                                 last_update_datetime, creator_uuid, repo_uuid)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-             ON CONFLICT ON CONSTRAINT units_creator_name_key DO NOTHING",
+             ON CONFLICT ON CONSTRAINT units_creator_name_key DO NOTHING
+             RETURNING *",
         )
         .bind(record.uuid)
         .bind(icon.uuid)
@@ -58,13 +59,13 @@ impl UnitManagementStore for PostgresStore {
         .bind(updated)
         .bind(record.creator)
         .bind(data.repo_uuid)
-        .execute(&mut *transaction)
+        .fetch_optional(&mut *transaction)
         .await
         .context("Create Unit")?;
-        if inserted.rows_affected() == 0 {
+        let Some(unit) = inserted else {
             transaction.rollback().await?;
             return Ok(None);
-        }
+        };
 
         insert_topics(
             &mut transaction,
@@ -75,9 +76,7 @@ impl UnitManagementStore for PostgresStore {
             updated,
         )
         .await?;
-        let unit = UnitRow::for_uuid(&mut *transaction, record.uuid, false)
-            .await?
-            .context("Read created Unit")?;
+        let unit = Unit::try_from(unit)?;
         transaction
             .commit()
             .await

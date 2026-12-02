@@ -54,7 +54,7 @@ struct RequestObservation {
     metrics: Arc<HttpMetrics>,
     handler: Option<MatchedPath>,
     method: &'static str,
-    started: Instant,
+    started: Option<Instant>,
     request_size: u64,
     response_size: u64,
     status: u16,
@@ -116,6 +116,12 @@ impl HttpMetrics {
         let handler = request.extensions().get::<MatchedPath>().cloned();
         let request_size = Self::length(request.headers()).unwrap_or_default();
         let response = next.run(request).await;
+        let event_stream = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
         let status = response.status().as_u16() / 100;
         let response_size = Self::length(response.headers())
             .or_else(|| response.body().size_hint().exact())
@@ -124,7 +130,7 @@ impl HttpMetrics {
             metrics,
             handler,
             method,
-            started,
+            started: (!event_stream).then_some(started),
             request_size,
             response_size,
             status,
@@ -151,7 +157,7 @@ impl HttpMetrics {
 
 impl RequestObservation {
     fn finish(self) {
-        let elapsed = self.started.elapsed().as_secs_f64();
+        let elapsed = self.started.map(|started| started.elapsed().as_secs_f64());
         let handler = self.handler.as_ref().map_or("none", MatchedPath::as_str);
         let mut counters = self
             .metrics
@@ -164,13 +170,15 @@ impl RequestObservation {
         };
         let method = route.methods.entry(self.method).or_default();
         *method.requests.entry(self.status).or_default() += 1;
-        method.latency.record(elapsed, Histogram::LOW_RES_BOUNDS);
         route.requests += 1;
         route.request_bytes += self.request_size;
         route.response_bytes += self.response_size;
-        counters
-            .total_latency
-            .record(elapsed, Histogram::HIGH_RES_BOUNDS);
+        if let Some(elapsed) = elapsed {
+            method.latency.record(elapsed, Histogram::LOW_RES_BOUNDS);
+            counters
+                .total_latency
+                .record(elapsed, Histogram::HIGH_RES_BOUNDS);
+        }
     }
 }
 
@@ -279,6 +287,9 @@ impl Counters {
                     for (handler, route) in &self.routes {
                         let handler = Self::quoted_label(handler);
                         for (method, samples) in &route.methods {
+                            if samples.latency.count == 0 {
+                                continue;
+                            }
                             let labels = format!("handler={handler},method=\"{method}\"");
                             samples.latency.render(
                                 &mut output,

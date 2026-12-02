@@ -7,7 +7,7 @@ use crate::interface_adapters::outbound::documents::deflate::Deflater;
 const PIXEL_BYTES: usize = 3;
 const ROW_BYTES: usize = SIDE * PIXEL_BYTES;
 const DATA_CHUNK_SIZE: usize = 64 * 1024;
-const LEVEL: i32 = 9;
+const LEVEL: i32 = 5;
 const WINDOW_BITS: i32 = 15;
 const MEMORY_LEVEL: i32 = 9;
 

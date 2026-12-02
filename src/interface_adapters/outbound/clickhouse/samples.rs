@@ -4,7 +4,7 @@ use klickhouse::{Bytes, Client, QueryBuilder, Row, ToSql, Value};
 use num_traits::ToPrimitive;
 use uuid::Uuid;
 
-use super::{AggregationRow, ClickHouseStore, NLastRow, WindowRow};
+use super::{AggregationRow, ClickHouseStore, InsertDeduplication, NLastRow, WindowRow};
 use crate::entities::telemetry::data_pipe::{Aggregation, Policy, ValueType};
 use crate::entities::telemetry::samples::{SampleTime, StoredSample, StoredState};
 use crate::use_cases::devices::unit_logs::UnitLogHistory;
@@ -165,9 +165,12 @@ impl SampleArchiveStore for ClickHouseStore {
     ) -> Result<()> {
         let prepared = ImportedSamples::prepare(uuid, policy, items)?;
         self.connection
-            .request(Self::REQUEST_TIMEOUT, move |client| async move {
-                Self::clear_unit_samples(&client, uuid).await?;
-                prepared.insert(&client).await
+            .request_session(Self::REQUEST_TIMEOUT, move |session| async move {
+                let deduplication = session
+                    .insert_deduplication(InsertDeduplication::Disabled)
+                    .await?;
+                Self::clear_unit_samples(&session.client, uuid).await?;
+                prepared.insert(&session.client, deduplication).await
             })
             .await
             .context("Replace DataPipe history")
@@ -390,21 +393,23 @@ impl ImportedSamples {
         }
     }
 
-    async fn insert(self, client: &Client) -> klickhouse::Result<()> {
+    async fn insert(self, client: &Client, deduplication: &str) -> klickhouse::Result<()> {
         match self {
-            Self::Records(rows) => Self::send(client, RECORDS_TABLE, rows).await,
-            Self::Windows(rows) => Self::send(client, WINDOW_TABLE, rows).await,
-            Self::Aggregates(rows) => Self::send(client, AGGREGATION_TABLE, rows).await,
+            Self::Records(rows) => Self::send(client, RECORDS_TABLE, deduplication, rows).await,
+            Self::Windows(rows) => Self::send(client, WINDOW_TABLE, deduplication, rows).await,
+            Self::Aggregates(rows) => {
+                Self::send(client, AGGREGATION_TABLE, deduplication, rows).await
+            }
         }
     }
 
     async fn send<R: Row + Send + Sync + 'static>(
         client: &Client,
         table: &str,
+        deduplication: &str,
         rows: Vec<R>,
     ) -> klickhouse::Result<()> {
-        let query =
-            format!("INSERT INTO {table} SETTINGS deduplicate_insert = 'disable' FORMAT Native");
+        let query = format!("INSERT INTO {table} SETTINGS {deduplication} FORMAT Native");
         let mut rows = rows.into_iter();
         while rows.len() != 0 {
             let batch = rows.by_ref().take(Self::BATCH_SIZE).collect::<Vec<_>>();

@@ -150,8 +150,12 @@ impl<R: InstanceHttpRuntime> GrafanaOrganizations for GrafanaApi<R> {
             return Ok(id.to_owned());
         }
         let org = session.ensure_org(&user.hash_public_key).await?;
-        session.ensure_member(&org, user).await?;
-        session.ensure_datasource(&org).await?;
+        let (membership, datasource) = tokio::join!(
+            session.ensure_member(&org, user),
+            session.ensure_datasource(&org)
+        );
+        membership?;
+        datasource?;
         Ok(org)
     }
 
@@ -250,9 +254,6 @@ impl GrafanaSession {
     }
 
     async fn ensure_org(&self, name: &str) -> Result<String> {
-        if let Some(id) = self.find_org(name).await? {
-            return Ok(id.to_string());
-        }
         let response = self
             .request(
                 Method::POST,

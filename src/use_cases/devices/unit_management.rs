@@ -14,11 +14,11 @@ use crate::entities::devices::{
     manifest::Manifest,
     payload::Declaration,
     topics::{Direction, UnitIo, Visibility},
-    unit::Unit,
+    unit::{Unit, UnitId},
 };
 use crate::entities::identity::icons::IconContent;
-use crate::entities::identity::{Agent, AgentType, UserRole};
-use crate::entities::repositories::Repository;
+use crate::entities::identity::{Agent, AgentType, UserId, UserRole};
+use crate::entities::repositories::{Repository, RepositoryId};
 use crate::entities::shared::{error_code::ErrorCode, name::NamePolicy};
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::{authorization::Authorization, icons::IconImages};
@@ -29,7 +29,7 @@ use crate::use_cases::repositories::{
 };
 
 pub struct NewUnitCommand {
-    pub repo_uuid: Uuid,
+    pub repository: RepositoryId,
     pub visibility_level: Visibility,
     pub name: String,
     pub target_branch: String,
@@ -40,8 +40,8 @@ pub struct NewUnitCommand {
 }
 
 pub struct CreateUnitRecord {
-    pub uuid: Uuid,
-    pub creator: Uuid,
+    pub unit: UnitId,
+    pub creator: UserId,
     pub data: NewUnitCommand,
     pub compiled: bool,
     pub created: NaiveDateTime,
@@ -71,7 +71,6 @@ pub trait UnitManagementStore: UnitCatalog + UnitOwners + RepositoryCatalog {
         record: CreateUnitRecord,
         icon: IconContent,
     ) -> impl Future<Output = Result<Option<Unit>>> + Send;
-    fn delete_unit(&self, uuid: Uuid) -> impl Future<Output = Result<Option<Vec<Uuid>>>> + Send;
     fn topic_uuids(
         &self,
         unit: Uuid,
@@ -86,6 +85,22 @@ pub trait UnitHistory: Send + Sync {
     fn clear(&self, units: &[Uuid], topics: &[Uuid]) -> impl Future<Output = Result<()>> + Send;
 }
 
+pub trait UnitRemovalStore: Send + Sync {
+    type Pending: PendingUnitRemoval;
+
+    fn lock_unit_for_removal(
+        &self,
+        unit: UnitId,
+    ) -> impl Future<Output = Result<Option<Self::Pending>>> + Send;
+}
+
+pub trait PendingUnitRemoval: Send {
+    fn creator(&self) -> UserId;
+    fn stage_delete(&mut self) -> impl Future<Output = Result<Vec<Uuid>>> + Send;
+    fn commit(self) -> impl Future<Output = Result<()>> + Send;
+}
+
+#[derive(Clone)]
 pub struct ReadSelectedManifest<W, M> {
     pub worktrees: W,
     pub documents: M,
@@ -203,14 +218,14 @@ where
         agent: &Agent,
         mut data: NewUnitCommand,
     ) -> Result<Unit, ApplicationError> {
-        let creator = Authorization(agent).user(UserRole::User)?.uuid;
+        let creator = UserId(Authorization(agent).user(UserRole::User)?.uuid);
         validate_name(&data.name)?;
         let row = self
             .store
-            .find(data.repo_uuid)
+            .find(data.repository.0)
             .await?
             .ok_or_else(repository_not_found)?;
-        require_repository_credentials(&self.vault, &row.repository, creator)?;
+        require_repository_credentials(&self.vault, &row.repository, creator.0)?;
         let created = Utc::now().naive_utc();
         let revision = data.revision();
         validate_pin(&revision)?;
@@ -226,15 +241,15 @@ where
         if data.is_auto_update_unit {
             data.target_commit = None;
         }
-        let uuid = Uuid::new_v4();
-        let icon = self.images.generate(uuid.to_string()).await?;
+        let unit = UnitId(Uuid::new_v4());
+        let icon = self.images.generate(unit.0.to_string()).await?;
         let defaults = self.store.default_last_value_enabled().await?;
         let topics = new_topics(&manifest, defaults);
         let unit = self
             .store
             .create_unit(
                 CreateUnitRecord {
-                    uuid,
+                    unit,
                     creator,
                     data,
                     compiled,
@@ -252,23 +267,20 @@ where
     }
 }
 
-impl<R: UnitManagementStore, H: UnitHistory, P: ProcessorNotifier> RemoveUnit<R, H, P> {
-    pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<(), ApplicationError> {
+impl<R: UnitRemovalStore, H: UnitHistory, P: ProcessorNotifier> RemoveUnit<R, H, P> {
+    pub async fn execute(&self, agent: &Agent, unit: UnitId) -> Result<(), ApplicationError> {
         let authorization = Authorization(agent);
         authorization.user(UserRole::User)?;
-        let creator = self
+        let mut removal = self
             .store
-            .unit_owner(uuid)
+            .lock_unit_for_removal(unit)
             .await?
             .ok_or_else(unit_not_found)?;
-        authorization.check_creator(Some(creator), "Unit")?;
-        let topics = self
-            .store
-            .delete_unit(uuid)
-            .await?
-            .ok_or_else(unit_not_found)?;
+        authorization.check_creator(Some(removal.creator().0), "Unit")?;
+        let topics = removal.stage_delete().await?;
+        self.history.clear(&[unit.0], &topics).await?;
+        removal.commit().await?;
         self.notifier.reload().await;
-        self.history.clear(&[uuid], &topics).await?;
         Ok(())
     }
 }

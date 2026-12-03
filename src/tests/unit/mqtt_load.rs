@@ -175,7 +175,7 @@ fn mqtt_routing_budget_uses_server_samples_from_the_current_run() -> Result<()> 
     Ok(())
 }
 
-cases! {
+unit_cases! {
     sync mqtt_load_default_exercises_all_four_policies_and_links_half_the_units,
     sync mqtt_load_assigns_all_messages_to_policies_with_uneven_unit_counts,
     sync mqtt_load_requires_capacity_for_the_requested_publish_and_forwarding_rates,

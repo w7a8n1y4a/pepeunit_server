@@ -5,6 +5,9 @@ pub mod permissions;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserId(pub Uuid);
+
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub enum AgentType {
     Bot,

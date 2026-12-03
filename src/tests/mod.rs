@@ -3,16 +3,32 @@ use std::panic::catch_unwind;
 use anyhow::Result;
 
 macro_rules! run_case {
-    (sync $test:ident) => {
+    (sync $test:path) => {
         $crate::tests::CaseResult::into_result($test())
     };
-    (async $test:ident) => {
+    (async $test:path) => {
         $crate::tests::CaseResult::into_result(
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
                 .block_on($test()),
         )
+    };
+}
+
+macro_rules! unit_cases {
+    ($($kind:ident $case:ident),+ $(,)?) => {
+        cases!($($kind $case),+);
+
+        #[cfg(test)]
+        mod cargo_tests {
+            $(
+                #[test]
+                fn $case() -> ::anyhow::Result<()> {
+                    run_case!($kind super::$case)
+                }
+            )+
+        }
     };
 }
 

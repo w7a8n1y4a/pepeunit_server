@@ -429,7 +429,7 @@ async fn mqtt_state_confirms_only_the_selected_commit_and_bad_logs_leave_no_part
     Ok(())
 }
 
-cases! {
+unit_cases! {
     async mqtt_processing_preserves_payload_qos_and_the_selected_recipient,
     async mqtt_processing_persists_transformed_samples_independently_of_alerts,
     async mqtt_state_confirms_only_the_selected_commit_and_bad_logs_leave_no_partial_batch,

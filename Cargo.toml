@@ -12,7 +12,7 @@ anyhow = "1"
 arc-swap = "1"
 axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
-bytes = "1"
+bytes = { version = "1", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 crc32fast = "1"
 csv = "1"

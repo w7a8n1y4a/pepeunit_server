@@ -113,7 +113,7 @@ fn assert_size(definition: Value, witness: Value) -> Result<()> {
     Ok(())
 }
 
-cases! {
+unit_cases! {
     sync firmware_environment_size_accounts_for_nested_escaping_and_optional_values,
     sync firmware_environment_size_counts_float_signs_exponents_and_round_trip_digits,
 }

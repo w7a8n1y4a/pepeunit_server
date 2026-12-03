@@ -13,7 +13,8 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::entities::telemetry::data_pipe::{Alert, Sample, StatePoint, ValueType};
-use crate::frameworks::data_pipe::DataPipe;
+use crate::frameworks::data_pipe::{DataPipe, TelemetryRequest};
+use crate::interface_adapters::outbound::telemetry_spool::TelemetrySpool;
 use crate::use_cases::telemetry::{
     buffers::{AggregationRecord, LastValue, Record, TelemetryStorage, WindowRecord},
     process_message::TelemetryWrite,
@@ -30,6 +31,7 @@ struct Attempt {
 struct InterruptedWindowStorage {
     attempts: Mutex<Vec<Attempt>>,
     interrupted: Notify,
+    pause_first: bool,
 }
 
 impl TelemetryStorage for Arc<InterruptedWindowStorage> {
@@ -42,16 +44,22 @@ impl TelemetryStorage for Arc<InterruptedWindowStorage> {
     }
 
     async fn window(&self, token: Uuid, records: &[WindowRecord]) -> Result<()> {
-        let mut attempts = self.attempts.lock().unwrap();
-        attempts.push(Attempt {
-            token,
-            values: records
-                .iter()
-                .map(|record| record.point.value.clone())
-                .collect(),
-        });
-        if attempts.len() == 1 {
+        let first = {
+            let mut attempts = self.attempts.lock().unwrap();
+            attempts.push(Attempt {
+                token,
+                values: records
+                    .iter()
+                    .map(|record| record.point.value.clone())
+                    .collect(),
+            });
+            attempts.len() == 1
+        };
+        if first {
             self.interrupted.notify_one();
+            if self.pause_first {
+                std::future::pending::<()>().await;
+            }
             bail!("Window write interrupted");
         }
         Ok(())
@@ -79,9 +87,12 @@ impl RecordTraffic for StoredBytes {
 async fn retries_the_same_batch_and_drains_accepted_samples_in_order_on_close() -> Result<()> {
     let storage = Arc::new(InterruptedWindowStorage::default());
     let traffic = StoredBytes::default();
+    let directory = tempfile::tempdir()?;
+    let spool = TelemetrySpool::open(directory.path().to_path_buf(), "test".into()).await?;
     let (tx, rx) = mpsc::channel(2);
     let writer = tokio::spawn(DataPipe::write_effects(
         rx,
+        spool,
         storage.clone(),
         traffic.clone(),
         2,
@@ -89,27 +100,20 @@ async fn retries_the_same_batch_and_drains_accepted_samples_in_order_on_close() 
     ));
     let io = Uuid::new_v4();
     let at = Utc::now();
-    let sample = |value| {
-        TelemetryWrite::Sample(
-            io,
-            Sample::Window {
-                point: StatePoint {
-                    value: Bytes::from_static(value),
-                    kind: ValueType::Number,
-                    at,
-                },
-                expires_at: at + TimeDelta::hours(1),
-            },
-        )
-    };
-    tx.send(sample(b"1")).await?;
-    tx.send(sample(b"2")).await?;
+    let (first, first_accepted) = window_request(io, at, b"1");
+    let (second, second_accepted) = window_request(io, at, b"2");
+    tx.send(first).await?;
+    tx.send(second).await?;
+    first_accepted.await?;
+    second_accepted.await?;
     timeout(Duration::from_secs(3), storage.interrupted.notified()).await?;
     assert_eq!(traffic.0.load(Ordering::Relaxed), 0);
 
-    tx.send(sample(b"3")).await?;
+    let (third, third_accepted) = window_request(io, at, b"3");
+    tx.send(third).await?;
     drop(tx);
     timeout(Duration::from_secs(5), writer).await???;
+    third_accepted.await?;
 
     let attempts = storage.attempts.lock().unwrap();
     assert_eq!(attempts.len(), 3);
@@ -125,6 +129,90 @@ async fn retries_the_same_batch_and_drains_accepted_samples_in_order_on_close() 
         3 * ResourceIncrement::DATA_PIPE_SAMPLE_BYTES
     );
     Ok(())
+}
+
+async fn replays_accepted_samples_with_the_same_token_after_the_writer_stops() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let spool = TelemetrySpool::open(directory.path().to_path_buf(), "replay".into()).await?;
+    let storage = Arc::new(InterruptedWindowStorage {
+        pause_first: true,
+        ..Default::default()
+    });
+    let traffic = StoredBytes::default();
+    let (tx, rx) = mpsc::channel(2);
+    let writer = tokio::spawn(DataPipe::write_effects(
+        rx,
+        spool,
+        storage.clone(),
+        traffic.clone(),
+        2,
+        Duration::from_secs(60),
+    ));
+    let io = Uuid::new_v4();
+    let at = Utc::now();
+    let (first, first_accepted) = window_request(io, at, b"1");
+    let (second, second_accepted) = window_request(io, at, b"2");
+    tx.send(first).await?;
+    tx.send(second).await?;
+    first_accepted.await?;
+    second_accepted.await?;
+    timeout(Duration::from_secs(3), storage.interrupted.notified()).await?;
+    let (third, third_accepted) = window_request(io, at, b"3");
+    tx.send(third).await?;
+    timeout(Duration::from_secs(3), third_accepted).await??;
+    writer.abort();
+    assert!(writer.await.expect_err("Writer stopped").is_cancelled());
+    drop(tx);
+
+    let spool = TelemetrySpool::open(directory.path().to_path_buf(), "replay".into()).await?;
+    let (tx, rx) = mpsc::channel(2);
+    let (fourth, fourth_accepted) = window_request(io, at, b"4");
+    tx.send(fourth).await?;
+    drop(tx);
+    timeout(
+        Duration::from_secs(3),
+        DataPipe::write_effects(
+            rx,
+            spool,
+            storage.clone(),
+            traffic.clone(),
+            2,
+            Duration::from_secs(60),
+        ),
+    )
+    .await??;
+    fourth_accepted.await?;
+    let attempts = storage.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 3);
+    assert_eq!(attempts[0], attempts[1]);
+    assert_eq!(
+        attempts[1].values,
+        [Bytes::from_static(b"1"), Bytes::from_static(b"2")]
+    );
+    assert_eq!(
+        attempts[2].values,
+        [Bytes::from_static(b"3"), Bytes::from_static(b"4")]
+    );
+    assert_ne!(attempts[1].token, attempts[2].token);
+    Ok(())
+}
+
+fn window_request(
+    io: Uuid,
+    at: DateTime<Utc>,
+    value: &'static [u8],
+) -> (TelemetryRequest, tokio::sync::oneshot::Receiver<()>) {
+    TelemetryRequest::new(TelemetryWrite::Sample(
+        io,
+        Sample::Window {
+            point: StatePoint {
+                value: Bytes::from_static(value),
+                kind: ValueType::Number,
+                at,
+            },
+            expires_at: at + TimeDelta::hours(1),
+        },
+    ))
 }
 
 fn resource_batches_count_distinct_unit_io_hours() -> Result<()> {
@@ -154,7 +242,8 @@ fn resource_batches_count_distinct_unit_io_hours() -> Result<()> {
     Ok(())
 }
 
-cases! {
+unit_cases! {
     async retries_the_same_batch_and_drains_accepted_samples_in_order_on_close,
+    async replays_accepted_samples_with_the_same_token_after_the_writer_stops,
     sync resource_batches_count_distinct_unit_io_hours,
 }

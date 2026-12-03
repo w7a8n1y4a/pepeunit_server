@@ -4,7 +4,7 @@ use std::future::Future;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -61,7 +61,7 @@ pub enum MessageEffect {
     Persist(TelemetryWrite),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize, Serialize)]
 pub enum TelemetryWrite {
     Sample(Uuid, Sample),
     Alert(Alert),

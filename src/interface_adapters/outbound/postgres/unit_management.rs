@@ -8,13 +8,15 @@ use uuid::Uuid;
 use super::{PostgresStore, icons::stage_icon, units::UnitRow};
 use crate::entities::devices::{
     topics::{Direction, Visibility},
-    unit::{FirmwareUpdateStatus, Unit},
+    unit::{FirmwareUpdateStatus, Unit, UnitId},
 };
-use crate::entities::identity::icons::IconContent;
+use crate::entities::identity::{UserId, icons::IconContent};
 use crate::entities::telemetry::data_pipe::DataPipeConfig;
 use crate::use_cases::devices::firmware::commands::FirmwareCommandStore;
 use crate::use_cases::devices::firmware::revisions::{FirmwareRevisionStore, RevisionResult};
-use crate::use_cases::devices::unit_management::{CreateUnitRecord, NewTopic, UnitManagementStore};
+use crate::use_cases::devices::unit_management::{
+    CreateUnitRecord, NewTopic, PendingUnitRemoval, UnitManagementStore, UnitRemovalStore,
+};
 
 impl UnitManagementStore for PostgresStore {
     async fn default_last_value_enabled(&self) -> Result<bool> {
@@ -45,7 +47,7 @@ impl UnitManagementStore for PostgresStore {
              ON CONFLICT ON CONSTRAINT units_creator_name_key DO NOTHING
              RETURNING *",
         )
-        .bind(record.uuid)
+        .bind(record.unit.0)
         .bind(icon.uuid)
         .bind(data.visibility_level.as_wire())
         .bind(data.name)
@@ -57,8 +59,8 @@ impl UnitManagementStore for PostgresStore {
         .bind(data.target_branch)
         .bind(data.target_commit)
         .bind(updated)
-        .bind(record.creator)
-        .bind(data.repo_uuid)
+        .bind(record.creator.0)
+        .bind(data.repository.0)
         .fetch_optional(&mut *transaction)
         .await
         .context("Create Unit")?;
@@ -69,8 +71,8 @@ impl UnitManagementStore for PostgresStore {
 
         insert_topics(
             &mut transaction,
-            record.uuid,
-            record.creator,
+            record.unit.0,
+            record.creator.0,
             data.visibility_level,
             record.topics,
             updated,
@@ -82,32 +84,6 @@ impl UnitManagementStore for PostgresStore {
             .await
             .context("Commit Unit, icon and topics")?;
         Ok(Some(unit))
-    }
-
-    async fn delete_unit(&self, uuid: Uuid) -> Result<Option<Vec<Uuid>>> {
-        let mut transaction = self.pool.begin().await?;
-        let exists: Option<Uuid> =
-            sqlx::query_scalar("SELECT uuid FROM units WHERE uuid = $1 FOR UPDATE")
-                .bind(uuid)
-                .fetch_optional(&mut *transaction)
-                .await
-                .context("Lock Unit for removal")?;
-        if exists.is_none() {
-            transaction.rollback().await?;
-            return Ok(None);
-        }
-        let ios: Vec<Uuid> = sqlx::query_scalar("SELECT uuid FROM units_io WHERE unit_uuid = $1")
-            .bind(uuid)
-            .fetch_all(&mut *transaction)
-            .await
-            .context("Read UnitIOs to delete")?;
-        sqlx::query("DELETE FROM units WHERE uuid = $1")
-            .bind(uuid)
-            .execute(&mut *transaction)
-            .await
-            .context("Delete Unit")?;
-        transaction.commit().await.context("Commit Unit removal")?;
-        Ok(Some(ios))
     }
 
     async fn topic_uuids(&self, unit: Uuid) -> Result<HashMap<(Direction, String), Uuid>> {
@@ -124,6 +100,58 @@ impl UnitManagementStore for PostgresStore {
                 Ok(((direction, name), uuid))
             })
             .collect()
+    }
+}
+
+pub struct LockedUnit {
+    unit: UnitId,
+    creator: UserId,
+    transaction: Transaction<'static, Postgres>,
+}
+
+impl UnitRemovalStore for PostgresStore {
+    type Pending = LockedUnit;
+
+    async fn lock_unit_for_removal(&self, unit: UnitId) -> Result<Option<LockedUnit>> {
+        let mut transaction = self.pool.begin().await?;
+        let creator =
+            sqlx::query_scalar("SELECT creator_uuid FROM units WHERE uuid = $1 FOR UPDATE")
+                .bind(unit.0)
+                .fetch_optional(&mut *transaction)
+                .await
+                .context("Lock Unit for removal")?;
+        Ok(creator.map(|creator| LockedUnit {
+            unit,
+            creator: UserId(creator),
+            transaction,
+        }))
+    }
+}
+
+impl PendingUnitRemoval for LockedUnit {
+    fn creator(&self) -> UserId {
+        self.creator
+    }
+
+    async fn stage_delete(&mut self) -> Result<Vec<Uuid>> {
+        let topics = sqlx::query_scalar("SELECT uuid FROM units_io WHERE unit_uuid = $1")
+            .bind(self.unit.0)
+            .fetch_all(&mut *self.transaction)
+            .await
+            .context("Read UnitIOs to delete")?;
+        sqlx::query("DELETE FROM units WHERE uuid = $1")
+            .bind(self.unit.0)
+            .execute(&mut *self.transaction)
+            .await
+            .context("Delete Unit")?;
+        Ok(topics)
+    }
+
+    async fn commit(self) -> Result<()> {
+        self.transaction
+            .commit()
+            .await
+            .context("Commit Unit removal")
     }
 }
 

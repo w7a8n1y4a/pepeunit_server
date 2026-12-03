@@ -1,3 +1,5 @@
+mod routes;
+
 use std::{
     path::PathBuf,
     sync::{
@@ -12,6 +14,7 @@ use arc_swap::ArcSwap;
 use tokio::{net::TcpListener, sync::Notify};
 use tokio_util::sync::CancellationToken;
 
+use self::routes::{DeviceRoutes, HttpRoutes};
 use crate::frameworks::{
     api_e2e_jobs::ApiE2eJobs,
     federation_jobs::FederationJobs,
@@ -23,55 +26,29 @@ use crate::frameworks::{
     settings::{ApiE2eEnvironment, HttpEnvironment},
     telegram_jobs::TelegramBotJob,
 };
-use crate::interface_adapters::inbound::http::{
-    PublicApi, PublishedView, access_log,
-    account_writes::AccountWritesApi,
-    dashboards::DashboardsApi,
-    documentation::ApiDocumentation,
-    e2e_cleanup::ApiE2eCleanupApi,
-    federation::FederationApi,
-    firmware_downloads::{FirmwareDownloadsApi, UnitLogDownloadsApi},
-    firmware_environment::FirmwareEnvironmentApi,
-    firmware_updates::FirmwareUpdatesApi,
-    grafana_auth::{GrafanaAuthApi, GrafanaSessionCookie},
-    icons::IconsApi,
-    instance_operations::InstanceOperationsApi,
-    instances::InstanceOwnerApi,
-    io_writes::UnitIoWritesApi,
-    login::LoginApi,
-    manifests::ManifestApi,
-    metrics,
-    mqtt::MqttApi,
-    notifications::NotificationsApi,
-    permissions::PermissionsApi,
-    pipe_configuration::DataPipeConfigApi,
-    repositories::RepositoriesApi,
-    repository_writes::RepositoryWritesApi,
-    routing_timing::RoutingTimingApi,
-    sample_archives::SampleArchivesApi,
-    samples::DataPipeSamplesApi,
-    telegram_webhook::{TELEGRAM_WEBHOOK_PATH, TelegramWebhook},
-    unit_io::UnitIoApi,
-    unit_management::UnitManagementApi,
-    units::UnitsApi,
-    users::UsersApi,
+use crate::interface_adapters::inbound::{
+    http::{
+        PublishedView, access_log,
+        documentation::ApiDocumentation,
+        grafana_auth::GrafanaSessionCookie,
+        metrics,
+        telegram_webhook::{TELEGRAM_WEBHOOK_PATH, TelegramWebhook},
+    },
+    mqtt::BrokerSettings,
+    presentation::startup::print_startup_banner,
+    telegram::{
+        cases::{BotCases, BotJobCases},
+        catalog::BotCatalog,
+        dispatch::{BotPresentation, DispatchBot},
+        protocol::BotIdentity,
+        units::UnitOperations,
+    },
 };
-use crate::interface_adapters::inbound::mqtt::BrokerSettings;
-use crate::interface_adapters::inbound::presentation::startup::print_startup_banner;
-use crate::interface_adapters::inbound::telegram::{
-    cases::{BotCases, BotJobCases},
-    catalog::BotCatalog,
-    dispatch::{BotPresentation, DispatchBot},
-    protocol::BotIdentity,
-    units::UnitOperations,
-};
-use crate::interface_adapters::instance_settings::SettingsDocuments;
 use crate::interface_adapters::outbound::{
     clickhouse::ClickHouseStore,
     documents::{
         data_pipe_config::YamlDataPipe, firmware_archives::LocalFirmwareArchives, images::PngIcons,
-        sample_csv::DataPipeCsv, unit_logs::LocalUnitLogWriter,
-        unit_manifest::UnitManifestRepository,
+        sample_csv::DataPipeCsv, unit_manifest::UnitManifestRepository,
     },
     federation::PeerHttp,
     git::{GitWorktrees, hosting::HostingApi},
@@ -82,101 +59,42 @@ use crate::interface_adapters::outbound::{
         ProcessorReload, RedisChallenges, RedisTelegramLinks, grafana::RedisGrafanaAccess,
         notifications::RedisNotifications, telegram_state::RedisTelegramState,
     },
+    routing_meter::RoutingMeter,
     security::{
-        jwt::JwtTokens, repository_vault::EncryptedRepositoryVault, signatures::Mldsa87,
-        text_cipher::AesGcmTextCipher,
+        jwt::JwtTokens, repository_vault::EncryptedRepositoryVault, text_cipher::AesGcmTextCipher,
     },
     telegram::{TelegramApi, TelegramMenuRefresh},
 };
 use crate::use_cases::{
-    dashboards::{
-        datasource::ReadDatasource,
-        management::{
-            CreateDashboard, CreateDashboardPanel, LinkPanelUnitIo, ListDashboards, ReadDashboard,
-            ReadDashboardPanels, RemoveDashboard, RemoveDashboardPanel, UnlinkPanelUnitIo,
-        },
-        publication::PublishDashboard,
-    },
     devices::{
-        access::AuthorizeMqttTopic,
-        environment::{
-            MeasureUnitEnvironment, ReadUnitEnvironment, ResetUnitEnvironment, SaveUnitEnvironment,
-            UnitEnvironments,
-        },
+        environment::{ReadUnitEnvironment, UnitEnvironments},
         firmware::{
             ReadFirmwareVersion,
             artifacts::DownloadFirmware,
             commands::{ListUnitCommands, SendUnitCommand},
-            revisions::{
-                ChangeFirmware, FirmwareRevisions, PreviewFirmwareChange, ScheduleFirmwareFleet,
-            },
+            revisions::{FirmwareRevisions, ScheduleFirmwareFleet},
         },
-        links::{
-            CheckLinkCompatibility, CompareLinkContracts, CreateLink, ReadLinkEndpoints, RemoveLink,
-        },
-        manifest::{PreviewManifest, ReadManifestDocumentation},
-        messages::{InspectInputState, SendInputState},
-        unit::{ReadUnit, ReadUnitState, SetUnitState},
-        unit_io::{ChangeUnitIoSettings, ListUnitIos, ReadUnitIo},
-        unit_list::ListUnits,
-        unit_logs::{ExportUnitLogs, ListUnitLogs},
-        unit_management::{CreateUnit, ListUnitTopics, ReadSelectedManifest, RemoveUnit},
+        links::CompareLinkContracts,
+        unit::ReadUnit,
+        unit_io::ReadUnitIo,
+        unit_management::ReadSelectedManifest,
     },
     federation::{
-        ReadPeerAddresses, ReadPeers,
         collection::CollectPeer,
-        management::{
-            ChangePeerTrust, RegisterPeer, RemovePeer, SchedulePeerScan, normalize_peer_address,
-        },
+        management::{SchedulePeerScan, normalize_peer_address},
     },
-    identity::{
-        ResolveAgent,
-        accounts::{ChangeLogin, ListUsers, ReadUser},
-        grafana::{
-            AuthorizeGrafanaClient, ExchangeGrafanaCode, GrafanaClient, IssueGrafanaTicket,
-            ReadGrafanaProfile, RedeemGrafanaTicket,
-        },
-        icons::{ReadIcon, UploadIcon},
-        login::{AuthenticateUser, IssueLoginChallenge},
-        permissions::{GrantResourcePermission, ListResourcePermissions, RevokeResourcePermission},
-        registration::{ChangeAccountAccess, RegisterUser},
-        telegram::{OfferTelegramVerification, ReadTelegramUpdateSettings, TelegramRuntime},
-    },
-    instances::{
-        PublishInstance,
-        manage::ChangeInstanceSettings,
-        monitoring::{
-            ReadInstanceMetrics, ReadInstanceResources, ReadInstanceSettings, ReadInstanceTraffic,
-        },
-    },
-    notifications::{
-        ChangeNotificationSettings, ListNotifications, MarkAllNotificationsRead,
-        MarkNotificationRead, ReadNotification, ReadNotificationSettings, SubscribeNotifications,
-    },
+    identity::telegram::{ReadTelegramUpdateSettings, TelegramRuntime},
+    instances::{PublishInstance, monitoring::ReadInstanceMetrics},
     operations::{
-        CreateOperation,
-        api_e2e_cleanup::{ApiE2eNames, ClearApiE2eData, RemoveTestAccount, TestAccountCleanup},
+        api_e2e_cleanup::{ApiE2eNames, TestAccountCleanup},
         api_e2e_launch::ScheduleApiE2eTests,
-        restart::{RecordInstanceStarted, RequestInstanceRestart},
+        restart::RecordInstanceStarted,
     },
-    repositories::{
-        DescribeRepository, ListFirmwarePlatforms, ListRepositories, ListRepositoryCommits,
-        ReadRepositoryCredentials, RemoveRepository,
-        mutation::{
-            CreateGitRepository, ImportPublicRepository, RefreshRepository, RegisterGitRepository,
-            SaveRepositoryCredentials, ScheduleRepositoryFleetSync, ScheduleRepositorySync,
-        },
+    repositories::mutation::{
+        CreateGitRepository, ImportPublicRepository, RefreshRepository,
+        ScheduleRepositoryFleetSync, ScheduleRepositorySync,
     },
-    telemetry::{
-        pipe_documents::{
-            DownloadDataPipeConfig, PipeConfiguration, PreviewDataPipeConfig, ReadDataPipeOptions,
-            SaveDataPipeConfig,
-        },
-        resources::ReadUnitIoTraffic,
-        routing_timing::{ReadRoutingTiming, RemoveRoutingTiming, StartRoutingTiming},
-        sample_archives::{ExportDataPipeSamples, ImportDataPipeSamples},
-        samples::{ClearDataPipeSamples, ReadDataPipeSamples},
-    },
+    telemetry::pipe_documents::PipeConfiguration,
 };
 
 pub struct HttpServer {
@@ -186,7 +104,7 @@ pub struct HttpServer {
     pub redis_dsn: String,
     pub temporary: PathBuf,
     pub tokens: JwtTokens,
-    pub routing_meter: crate::interface_adapters::outbound::routing_meter::RoutingMeter,
+    pub routing_meter: RoutingMeter,
     pub restart: RestartRequest,
     pub started: Arc<Notify>,
     pub listener: TcpListener,
@@ -241,10 +159,6 @@ impl HttpServer {
             snapshot: Arc::new(ArcSwap::from_pointee(first)),
             page_limit: AtomicI32::new(maximum),
         });
-        let identity = ResolveAgent {
-            accounts: self.postgres.clone(),
-            tokens: self.tokens.clone(),
-        };
         let app_prefix = self.environment.firmware.app_prefix.clone();
         let pending = RedisChallenges::new(&self.redis_dsn)?;
         let resources = ClickHouseStore::new(&self.clickhouse_dsn)?;
@@ -343,36 +257,27 @@ impl HttpServer {
             token: &self.tokens.issue_backend(&domain)?,
         }
         .publisher()?;
-        let link_endpoints = ReadLinkEndpoints {
-            store: self.postgres.clone(),
-            reserved_inputs: reserved_inputs.clone(),
+        let selected = ReadSelectedManifest {
+            worktrees: worktrees.clone(),
+            documents: manifests.clone(),
         };
         let link_contracts = Arc::new(CompareLinkContracts {
             store: self.postgres.clone(),
-            selected: ReadSelectedManifest {
-                worktrees: worktrees.clone(),
-                documents: manifests.clone(),
-            },
+            selected: selected.clone(),
             definitions,
         });
         let environments = Arc::new(UnitEnvironments {
             store: self.postgres.clone(),
-            selected: ReadSelectedManifest {
-                worktrees: worktrees.clone(),
-                documents: manifests.clone(),
-            },
+            selected: selected.clone(),
             instance: self.environment.firmware.clone(),
-            cipher: encryption.clone(),
+            cipher: encryption,
             credentials: self.tokens.clone(),
         });
         let commands = Arc::new(SendUnitCommand {
             store: self.postgres.clone(),
-            selected: ReadSelectedManifest {
-                worktrees: worktrees.clone(),
-                documents: manifests.clone(),
-            },
+            selected: selected.clone(),
             logs: resources.clone(),
-            publisher: mqtt.clone(),
+            publisher: mqtt,
             domain: domain.clone(),
         });
         let revisions = Arc::new(FirmwareRevisions {
@@ -386,10 +291,7 @@ impl HttpServer {
         let pipe_configs = Arc::new(PipeConfiguration {
             store: self.postgres.clone(),
             read: ReadUnitIo(self.postgres.clone()),
-            selected: ReadSelectedManifest {
-                worktrees: worktrees.clone(),
-                documents: manifests.clone(),
-            },
+            selected,
             documents: pipe_documents.clone(),
         });
         let sample_csv = DataPipeCsv {
@@ -482,498 +384,62 @@ impl HttpServer {
         } else {
             (axum::Router::new(), None)
         };
-        let router = PublicApi {
-            identity: identity.clone(),
-            peers: ReadPeers(self.postgres.clone()),
-            addresses: ReadPeerAddresses(self.postgres.clone()),
-            published: published.clone(),
-        }
-        .router(&self.environment.prefix)
-        .merge(ApiDocumentation::router(
-            &self.environment.prefix,
-            &app_prefix,
-            bot_identity.is_some(),
-        )?)
-        .merge(bot_routes)
-        .merge(
-            ManifestApi {
-                identity: identity.clone(),
-                preview: PreviewManifest(manifests.clone()),
-                readme: ReadManifestDocumentation(manifests.clone()),
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            FederationApi {
-                identity: identity.clone(),
-                register: RegisterPeer(self.postgres.clone()),
-                change: ChangePeerTrust(self.postgres.clone()),
-                remove: RemovePeer(self.postgres.clone()),
-                scan: SchedulePeerScan {
-                    store: self.postgres.clone(),
-                    scheduler: federation_jobs.clone(),
-                },
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            IconsApi {
-                read: ReadIcon(self.postgres.clone()),
-                upload: UploadIcon {
-                    identity: identity.clone(),
-                    images: PngIcons,
-                    icons: self.postgres.clone(),
-                },
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            GrafanaAuthApi {
-                identity: identity.clone(),
-                issue: IssueGrafanaTicket {
-                    runtime: self.postgres.clone(),
-                    tokens: self.tokens.clone(),
-                    tickets: grafana_access.clone(),
-                },
-                redeem: RedeemGrafanaTicket {
-                    runtime: self.postgres.clone(),
-                    tickets: grafana_access.clone(),
-                },
-                authorize: AuthorizeGrafanaClient {
-                    configured: GrafanaClient {
-                        client_id: GrafanaClient::ID.into(),
-                        redirect_uri: grafana_redirect,
-                    },
-                    accounts: self.postgres.clone(),
-                    users: ReadUser(self.postgres.clone()),
-                    grafana: grafana.clone(),
-                    grants: grafana_access.clone(),
-                },
-                token: ExchangeGrafanaCode(grafana_access.clone()),
-                profile: ReadGrafanaProfile {
-                    runtime: self.postgres.clone(),
-                    grants: grafana_access,
-                },
-                cookie: GrafanaSessionCookie::new(&self.environment.prefix, secure),
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            DashboardsApi {
-                identity: identity.clone(),
-                instance: published.clone(),
-                create: CreateDashboard(self.postgres.clone()),
-                read: ReadDashboard(self.postgres.clone()),
-                list: ListDashboards(self.postgres.clone()),
-                delete: RemoveDashboard(self.postgres.clone()),
-                create_panel: CreateDashboardPanel(self.postgres.clone()),
-                panels: ReadDashboardPanels(self.postgres.clone()),
-                delete_panel: RemoveDashboardPanel(self.postgres.clone()),
-                link: LinkPanelUnitIo(self.postgres.clone()),
-                unlink: UnlinkPanelUnitIo(self.postgres.clone()),
-                publish: PublishDashboard {
-                    store: self.postgres.clone(),
-                    grafana: grafana.clone(),
-                    history: samples.clone(),
-                    documents: pipe_documents.clone(),
-                    tokens: self.tokens.clone(),
-                },
-                datasource: ReadDatasource {
-                    store: self.postgres.clone(),
-                    history: samples.clone(),
-                    documents: pipe_documents.clone(),
-                },
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            AccountWritesApi {
-                identity: identity.clone(),
-                register: RegisterUser {
-                    store: self.postgres.clone(),
-                    signatures: Mldsa87,
-                    images: PngIcons,
-                    grafana: grafana.clone(),
-                },
-                access: ChangeAccountAccess {
-                    store: self.postgres.clone(),
-                    menu: menus.clone(),
-                },
-                verification: OfferTelegramVerification {
-                    runtime: self.postgres.clone(),
-                    codes: telegram_links,
-                },
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            ApiE2eCleanupApi {
-                identity: identity.clone(),
-                remove_account: RemoveTestAccount(cleanup.clone()),
-                clear: ClearApiE2eData(cleanup),
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            RoutingTimingApi {
-                identity: identity.clone(),
-                start: StartRoutingTiming(self.routing_meter.clone()),
-                read: ReadRoutingTiming(self.routing_meter.clone()),
-                remove: RemoveRoutingTiming(self.routing_meter),
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            InstanceOperationsApi {
-                identity: identity.clone(),
-                e2e: ScheduleApiE2eTests(e2e_jobs.clone()),
-                restart: RequestInstanceRestart {
-                    operations: CreateOperation(self.postgres.clone()),
-                    restart: self.restart,
-                },
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(MqttApi::router(
-            AuthorizeMqttTopic {
-                identity: identity.clone(),
-                topics: self.postgres.clone(),
-                domain: domain.clone(),
-            },
-            &self.environment.prefix,
-        ))
-        .merge(
-            UnitIoApi {
-                identity: identity.clone(),
-                list: ListUnitIos {
-                    units: self.postgres.clone(),
-                    reserved_inputs: reserved_inputs.clone(),
-                },
-                instance: published.clone(),
-                traffic: ReadUnitIoTraffic {
-                    unit_io: ReadUnitIo(self.postgres.clone()),
-                    history: ClickHouseStore::new(&self.clickhouse_dsn)?,
-                },
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            UnitIoWritesApi {
-                identity: identity.clone(),
-                settings: ChangeUnitIoSettings {
-                    store: self.postgres.clone(),
-                    notifier: notifier.clone(),
-                },
-                compare: CheckLinkCompatibility {
-                    endpoints: link_endpoints.clone(),
-                    compare: link_contracts.clone(),
-                },
-                create_link: CreateLink {
-                    endpoints: link_endpoints,
-                    compare: link_contracts,
-                    notifier: notifier.clone(),
-                },
-                remove_link: RemoveLink {
-                    store: self.postgres.clone(),
-                    notifier: notifier.clone(),
-                },
-                input: SendInputState {
-                    inspect: InspectInputState {
-                        store: self.postgres.clone(),
-                        selected: ReadSelectedManifest {
-                            worktrees: worktrees.clone(),
-                            documents: manifests.clone(),
-                        },
-                        reserved_inputs: reserved_inputs.clone(),
-                    },
-                    publisher: mqtt,
-                    domain: domain.clone(),
-                },
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            DataPipeSamplesApi {
-                identity: identity.clone(),
-                read: ReadDataPipeSamples {
-                    units: self.postgres.clone(),
-                    history: samples.clone(),
-                },
-                clear: ClearDataPipeSamples {
-                    units: self.postgres.clone(),
-                    history: samples.clone(),
-                },
-                instance: published.clone(),
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            DataPipeConfigApi {
-                identity: identity.clone(),
-                options: ReadDataPipeOptions(pipe_configs.clone()),
-                preview: PreviewDataPipeConfig(pipe_configs.clone()),
-                save: SaveDataPipeConfig {
-                    configs: pipe_configs,
-                    notifier: notifier.clone(),
-                },
-                download: DownloadDataPipeConfig {
-                    store: self.postgres.clone(),
-                    documents: pipe_documents.clone(),
-                },
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            SampleArchivesApi {
-                identity: identity.clone(),
-                export: ExportDataPipeSamples {
-                    units: self.postgres.clone(),
-                    history: samples.clone(),
-                    documents: pipe_documents.clone(),
-                    csv: sample_csv.clone(),
-                },
-                import: ImportDataPipeSamples {
-                    units: self.postgres.clone(),
-                    history: samples,
-                    documents: pipe_documents,
-                    csv: sample_csv,
-                },
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            FirmwareEnvironmentApi {
-                identity: identity.clone(),
-                read: ReadUnitEnvironment(environments.clone()),
-                measure: MeasureUnitEnvironment(environments.clone()),
-                save: SaveUnitEnvironment(environments.clone()),
-                reset: ResetUnitEnvironment(self.postgres.clone()),
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            FirmwareDownloadsApi {
-                identity: identity.clone(),
-                download: DownloadFirmware {
-                    environments,
-                    archives: LocalFirmwareArchives {
-                        directory: temporary.clone(),
-                        sources: worktrees.clone(),
-                    },
-                },
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            FirmwareUpdatesApi {
-                identity: identity.clone(),
-                change: ChangeFirmware(revisions.clone()),
-                preview: PreviewFirmwareChange(revisions),
-                command: commands,
-                fleet: ScheduleFirmwareFleet(firmware_jobs.clone()),
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            UnitLogDownloadsApi {
-                identity: identity.clone(),
-                export: ExportUnitLogs {
-                    units: self.postgres.clone(),
-                    history: resources.clone(),
-                    writer: LocalUnitLogWriter(temporary),
-                },
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            UnitManagementApi {
-                identity: identity.clone(),
-                create: CreateUnit {
-                    store: self.postgres.clone(),
-                    images: PngIcons,
-                    vault: credentials.clone(),
-                    notifier: notifier.clone(),
-                    selected: ReadSelectedManifest {
-                        worktrees: worktrees.clone(),
-                        documents: manifests.clone(),
-                    },
-                },
-                remove: RemoveUnit {
-                    store: self.postgres.clone(),
-                    history: resources.clone(),
-                    notifier,
-                },
-                topics: ListUnitTopics {
-                    store: self.postgres.clone(),
-                    domain: domain.clone(),
-                    selected: ReadSelectedManifest {
-                        worktrees: worktrees.clone(),
-                        documents: manifests,
-                    },
-                },
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            UnitsApi {
-                identity: identity.clone(),
-                details: ReadUnit(self.postgres.clone()),
-                list: ListUnits {
-                    units: self.postgres.clone(),
-                    reserved_inputs,
-                },
-                read_state: ReadUnitState {
-                    units: self.postgres.clone(),
-                    cipher: encryption.clone(),
-                },
-                set_state: SetUnitState {
-                    units: self.postgres.clone(),
-                    cipher: encryption,
-                },
-                logs: ListUnitLogs {
-                    units: self.postgres.clone(),
-                    history: resources.clone(),
-                },
-                firmware: ReadFirmwareVersion {
-                    catalog: self.postgres.clone(),
-                    worktrees: worktrees.clone(),
-                },
-                instance: published.clone(),
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            UsersApi {
-                identity: identity.clone(),
-                read: ReadUser(self.postgres.clone()),
-                list: ListUsers(self.postgres.clone()),
-                change_login: ChangeLogin(self.postgres.clone()),
-                instance: published.clone(),
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            PermissionsApi {
-                identity: identity.clone(),
-                grant: GrantResourcePermission(self.postgres.clone()),
-                list: ListResourcePermissions(self.postgres.clone()),
-                revoke: RevokeResourcePermission(self.postgres.clone()),
-                instance: published.clone(),
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            NotificationsApi {
-                identity: identity.clone(),
-                read: ReadNotification(self.postgres.clone()),
-                list: ListNotifications(self.postgres.clone()),
-                mark: MarkNotificationRead(self.postgres.clone()),
-                mark_all: MarkAllNotificationsRead(self.postgres.clone()),
-                read_settings: ReadNotificationSettings(self.postgres.clone()),
-                change_settings: ChangeNotificationSettings(self.postgres.clone()),
-                subscribe: SubscribeNotifications {
-                    runtime: self.postgres.clone(),
-                    stream: redis_notifications.clone(),
-                },
-                instance: published.clone(),
-                shutdown: shutdown.clone(),
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            RepositoryWritesApi {
-                identity: identity.clone(),
-                worktrees: worktrees.clone(),
-                register: RegisterGitRepository {
-                    creation: CreateGitRepository {
-                        store: self.postgres.clone(),
-                        platforms: platforms.clone(),
-                        vault: credentials.clone(),
-                        images: PngIcons,
-                    },
-                    dispatcher: repository_jobs.clone(),
-                },
-                credentials: SaveRepositoryCredentials {
-                    store: self.postgres.clone(),
-                    platforms,
-                    vault: credentials.clone(),
-                },
-                sync: ScheduleRepositorySync {
-                    store: self.postgres.clone(),
-                    vault: credentials.clone(),
-                    dispatcher: repository_jobs.clone(),
-                },
-                fleet: ScheduleRepositoryFleetSync(repository_jobs.clone()),
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            RepositoriesApi {
-                identity: identity.clone(),
-                describe: DescribeRepository {
-                    catalog: self.postgres.clone(),
-                    worktrees: worktrees.clone(),
-                },
-                list: ListRepositories {
-                    catalog: self.postgres.clone(),
-                    worktrees: worktrees.clone(),
-                },
-                commits: ListRepositoryCommits {
-                    catalog: self.postgres.clone(),
-                    worktrees: worktrees.clone(),
-                },
-                platforms: ListFirmwarePlatforms {
-                    catalog: self.postgres.clone(),
-                    worktrees: worktrees.clone(),
-                },
-                remove: RemoveRepository {
-                    catalog: self.postgres.clone(),
-                    worktrees,
-                },
-                credentials: ReadRepositoryCredentials {
-                    catalog: self.postgres.clone(),
-                    credentials,
-                },
-                instance: published.clone(),
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            InstanceOwnerApi {
-                identity: identity.clone(),
-                settings: ReadInstanceSettings(self.postgres.clone()),
-                change: ChangeInstanceSettings {
-                    store: self.postgres.clone(),
-                    documents: SettingsDocuments::new()?,
-                    has_grafana_credentials,
-                },
-                history: ReadInstanceResources(resources.clone()),
-                traffic: ReadInstanceTraffic {
-                    settings: self.postgres.clone(),
-                    resources: resources.clone(),
-                },
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            LoginApi {
-                identity,
-                challenge: IssueLoginChallenge {
-                    accounts: self.postgres.clone(),
-                    tokens: self.tokens.clone(),
-                    pending: pending.clone(),
-                    domain: domain.clone(),
-                },
-                authenticate: AuthenticateUser {
-                    accounts: self.postgres.clone(),
-                    tokens: self.tokens,
-                    pending,
-                    signature: Mldsa87,
-                    domain,
-                },
-            }
-            .router(&self.environment.prefix),
-        );
+        let routes = HttpRoutes {
+            prefix: &self.environment.prefix,
+            postgres: &self.postgres,
+            tokens: &self.tokens,
+            published: &published,
+            domain: &domain,
+            resources: &resources,
+            samples: &samples,
+            notifier: &notifier,
+        };
+        let router = routes
+            .instances(
+                federation_jobs.clone(),
+                cleanup,
+                &e2e_jobs,
+                self.restart,
+                has_grafana_credentials,
+            )?
+            .merge(ApiDocumentation::router(
+                &self.environment.prefix,
+                &app_prefix,
+                bot_identity.is_some(),
+            )?)
+            .merge(bot_routes)
+            .merge(routes.accounts(
+                &grafana,
+                &menus,
+                telegram_links,
+                pending,
+                &redis_notifications,
+                &shutdown,
+            ))
+            .merge(routes.dashboards(
+                &grafana,
+                grafana_access,
+                grafana_redirect,
+                secure,
+                &pipe_documents,
+            ))
+            .merge(routes.repositories(
+                manifests,
+                &worktrees,
+                platforms,
+                &credentials,
+                &repository_jobs,
+            ))
+            .merge(routes.devices(DeviceRoutes {
+                credentials: &credentials,
+                reserved_inputs,
+                temporary,
+                firmware_jobs: &firmware_jobs,
+                revisions,
+                link_contracts,
+                traffic: ClickHouseStore::new(&self.clickhouse_dsn)?,
+            }))
+            .merge(routes.telemetry(pipe_configs, pipe_documents, sample_csv, self.routing_meter));
         let router = if metrics_enabled {
             metrics::instrument(router, &app_prefix)
         } else {

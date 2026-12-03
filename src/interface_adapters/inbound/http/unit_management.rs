@@ -12,9 +12,10 @@ use serde_json::Value;
 
 use super::units::UnitResponse;
 use super::{ApiError, ValidationIssue, ValidationResponse, get_only, session};
+use crate::entities::{devices::unit::UnitId, repositories::RepositoryId};
 use crate::use_cases::devices::unit_management::{
     CreateUnit, ListUnitTopics, NewUnitCommand, ProcessorNotifier, RemoveUnit, UnitHistory,
-    UnitManagementStore, UnitTopic, UnitTopics,
+    UnitManagementStore, UnitRemovalStore, UnitTopic, UnitTopics,
 };
 use crate::use_cases::identity::icons::IconImages;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
@@ -30,7 +31,7 @@ pub struct UnitManagementApi<R, T, W, M, I, V, P, H> {
 
 impl<R, T, W, M, I, V, P, H> UnitManagementApi<R, T, W, M, I, V, P, H>
 where
-    R: UnitManagementStore + AgentAccounts + 'static,
+    R: UnitManagementStore + UnitRemovalStore + AgentAccounts + 'static,
     T: AgentTokens + 'static,
     W: RepositoryWorktrees + RepositoryFiles + 'static,
     M: CommittedManifestReader + 'static,
@@ -71,7 +72,7 @@ where
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        api.remove.execute(&identity.agent, uuid).await?;
+        api.remove.execute(&identity.agent, UnitId(uuid)).await?;
         Ok(StatusCode::NO_CONTENT)
     }
 
@@ -141,7 +142,7 @@ impl UnitBody {
             return Err(ApiError::Request(ValidationResponse { detail }));
         }
         Ok(NewUnitCommand {
-            repo_uuid,
+            repository: RepositoryId(repo_uuid),
             visibility_level,
             name,
             target_branch,

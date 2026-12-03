@@ -10,6 +10,7 @@ use crate::entities::{
     devices::{
         manifest::Manifest,
         topics::{Direction, TopicLink, Visibility},
+        unit::UnitId,
     },
     identity::permissions::PermissionEntity,
     identity::{Agent, UserAgent, UserRole, accounts::UserProfile},
@@ -47,7 +48,7 @@ use crate::use_cases::{
         links::{CompareLinkContracts, CreateLink, LinkEndpoints, ReadLinkEndpoints, RemoveLink},
         unit_io::{ChangeUnitIoSettings, ListUnitIos, UnitIoFilter, UnitIoSettings},
         unit_list::{IncludedIo, ListUnits, UnitListFilter},
-        unit_management::{ProcessorNotifier, ReadSelectedManifest},
+        unit_management::{ProcessorNotifier, ReadSelectedManifest, RemoveUnit, UnitHistory},
     },
     errors::{ApplicationError, Fault},
     identity::{
@@ -410,6 +411,98 @@ struct NoProcessor;
 
 impl ProcessorNotifier for NoProcessor {
     async fn reload(&self) {}
+}
+
+struct UnitHistoryProbe {
+    unit: Uuid,
+    topic: Uuid,
+    available: bool,
+}
+
+impl UnitHistory for UnitHistoryProbe {
+    async fn clear(&self, units: &[Uuid], topics: &[Uuid]) -> Result<()> {
+        assert_eq!(units, [self.unit]);
+        assert_eq!(topics, [self.topic]);
+        ensure!(self.available, "Simulated ClickHouse outage");
+        Ok(())
+    }
+}
+
+async fn unit_removal_rolls_back_after_history_failure_and_can_be_retried() -> Result<()> {
+    let database = TestDatabase::new().await?;
+    let creator = database.register(&TestDatabase::key()?).await?.uuid;
+    let repo = database.local_repo(creator).await?;
+    let unit = database
+        .local_unit(creator, repo, "cleanup", Visibility::Public)
+        .await?;
+    let icon = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO icons (uuid, image_bin, create_datetime, size, image_hash)
+         SELECT $2, image_bin, icons.create_datetime, size, image_hash
+         FROM units JOIN icons ON icons.uuid = units.icon_uuid WHERE units.uuid = $1",
+    )
+    .bind(unit)
+    .bind(icon)
+    .execute(&database.sql)
+    .await?;
+    sqlx::query("UPDATE units SET icon_uuid = $2 WHERE uuid = $1")
+        .bind(unit)
+        .bind(icon)
+        .execute(&database.sql)
+        .await?;
+    let topic = database
+        .local_io(unit, "out", Direction::Output, Visibility::Public, 1)
+        .await?;
+    let agent = Agent::User(UserAgent {
+        uuid: creator,
+        role: UserRole::User,
+    });
+    let removal = RemoveUnit {
+        store: database.store.clone(),
+        history: UnitHistoryProbe {
+            unit,
+            topic,
+            available: false,
+        },
+        notifier: NoProcessor,
+    };
+
+    let failure = removal
+        .execute(&agent, UnitId(unit))
+        .await
+        .expect_err("History is unavailable");
+    assert!(
+        matches!(&failure, ApplicationError::Internal(error) if error.to_string().contains("Simulated ClickHouse outage")),
+        "{failure:?}"
+    );
+    let remaining = || {
+        sqlx::query_as::<_, (bool, bool, bool)>(
+            "SELECT EXISTS (SELECT 1 FROM units WHERE uuid = $1),
+                    EXISTS (SELECT 1 FROM units_io WHERE uuid = $2),
+                    EXISTS (SELECT 1 FROM icons WHERE uuid = $3)",
+        )
+        .bind(unit)
+        .bind(topic)
+        .bind(icon)
+        .fetch_one(&database.sql)
+    };
+    assert_eq!(remaining().await?, (true, true, true));
+
+    let retry = RemoveUnit {
+        store: PostgresStore::connect(database.postgres.as_str(), 2).await?,
+        history: UnitHistoryProbe {
+            available: true,
+            ..removal.history
+        },
+        notifier: NoProcessor,
+    };
+    retry.execute(&agent, UnitId(unit)).await?;
+    assert_eq!(remaining().await?, (false, false, false));
+    assert!(matches!(
+        retry.execute(&agent, UnitId(unit)).await,
+        Err(ApplicationError::Fault(error)) if error.code == ErrorCode::UnitNotFound
+    ));
+    Ok(())
 }
 
 async fn unit_io_settings_check_visibility_after_locking_the_parent() -> Result<()> {
@@ -1417,6 +1510,7 @@ async fn pending_notifications_skip_locked_rows_and_keep_terminal_reports() -> R
 
 cases! {
     async unit_io_filters_grants_and_linked_inputs_before_paginating,
+    async unit_removal_rolls_back_after_history_failure_and_can_be_retried,
     async unit_io_settings_check_visibility_after_locking_the_parent,
     async concurrent_links_share_the_last_input_or_output_slot_atomically,
     async unit_visibility_and_explicit_grants_filter_the_count_before_pagination,

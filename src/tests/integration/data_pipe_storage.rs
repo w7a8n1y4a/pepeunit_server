@@ -11,7 +11,7 @@ use crate::use_cases::instances::monitoring::{
     InstanceResourceHistory, collection::WriteResourceHistory,
 };
 use crate::use_cases::telemetry::buffers::{
-    AggregationRecord, FlushTelemetry, LastValue, Record, TelemetryStorage, WindowRecord,
+    AggregationRecord, FlushMode, FlushTelemetry, LastValue, Record, TelemetryStorage, WindowRecord,
 };
 use crate::use_cases::telemetry::process_message::TelemetryWrite;
 use crate::use_cases::telemetry::resources::{RecordTraffic, ResourceIncrement, ResourceWindow};
@@ -124,11 +124,11 @@ async fn recovers_a_data_pipe_batch_after_storage_failure_and_a_lost_acknowledge
         let mut flush = FlushTelemetry::new(WindowStorage {
             clickhouse: store,
             lose_first_ack: true.into(),
-        }, NoTraffic);
+        }, NoTraffic, Default::default());
         let io = Uuid::new_v4();
         let at = Utc::now();
         for (index, value) in [b"42", b"43"].into_iter().enumerate() {
-            flush.buffers.add(TelemetryWrite::Sample(io, Sample::Window {
+            flush.pending.add(TelemetryWrite::Sample(io, Sample::Window {
                 point: StatePoint {
                     value: Bytes::from_static(value),
                     kind: ValueType::Number,
@@ -137,12 +137,13 @@ async fn recovers_a_data_pipe_batch_after_storage_failure_and_a_lost_acknowledge
                 expires_at: at + TimeDelta::hours(1),
             }));
         }
-        let unavailable = flush.execute(2).await;
+        assert!(flush.pending.prepare(FlushMode::Batch(2)));
+        let unavailable = flush.execute().await;
         reader.execute("RENAME TABLE paused_window_entry TO window_entry").await?;
         assert!(unavailable.is_err());
-        let committed = flush.execute(2).await.expect_err("The first acknowledgement is lost");
+        let committed = flush.execute().await.expect_err("The first acknowledgement is lost");
         assert!(format!("{committed:#}").contains("Acknowledgement lost"));
-        flush.flush_periodic().await?;
+        flush.execute().await?;
         let rows = reader.query_collect::<WindowRow>(
             "SELECT state, toString(state_type) AS kind, create_datetime AS at, expiration_datetime AS expires_at, size
              FROM window_entry ORDER BY create_datetime",

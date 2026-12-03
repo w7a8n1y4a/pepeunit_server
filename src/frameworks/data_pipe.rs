@@ -1,6 +1,7 @@
 use std::{
+    collections::VecDeque,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -10,7 +11,7 @@ use anyhow::{Context, Result, anyhow};
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     task::JoinSet,
     time::{sleep, timeout},
 };
@@ -29,8 +30,9 @@ use crate::interface_adapters::outbound::processor_configuration::CachedGitDefin
 use crate::interface_adapters::outbound::redis::ConfigurationSignals;
 use crate::interface_adapters::outbound::routing_meter::RoutingMeter;
 use crate::interface_adapters::outbound::security::jwt::JwtTokens;
+use crate::interface_adapters::outbound::telemetry_spool::{SpoolReplay, TelemetrySpool};
 use crate::use_cases::telemetry::buffers::{
-    AggregationRecord, FlushTelemetry, LastValue, Record, TelemetryStorage, WindowRecord,
+    AggregationRecord, FlushMode, FlushTelemetry, LastValue, Record, TelemetryStorage, WindowRecord,
 };
 use crate::use_cases::telemetry::configuration::{
     PipeConfigurations, RefreshConfiguration, Snapshot,
@@ -54,13 +56,82 @@ struct LiveConfiguration {
     enabled: AtomicBool,
 }
 
-struct ProcessorPorts {
+struct ProcessorIo {
     postgres: PostgresStore,
     logs: ClickHouseStore,
     publisher: MqttPublisher,
-    effects: mpsc::Sender<TelemetryWrite>,
+    effects: mpsc::Sender<TelemetryRequest>,
     resources: ResourceMeter,
     routing_meter: RoutingMeter,
+}
+
+struct ProcessorPorts {
+    io: Arc<ProcessorIo>,
+    confirmations: Mutex<VecDeque<oneshot::Receiver<()>>>,
+}
+
+pub(crate) struct TelemetryRequest {
+    write: TelemetryWrite,
+    accepted: oneshot::Sender<()>,
+}
+
+impl TelemetryRequest {
+    pub(crate) fn new(write: TelemetryWrite) -> (Self, oneshot::Receiver<()>) {
+        let (accepted, confirmed) = oneshot::channel();
+        (Self { write, accepted }, confirmed)
+    }
+}
+
+struct TelemetryBatch {
+    writes: Vec<TelemetryWrite>,
+    confirmations: Vec<oneshot::Sender<()>>,
+}
+
+struct TelemetryInput {
+    inbox: mpsc::Receiver<TelemetryRequest>,
+    received: Vec<TelemetryRequest>,
+    delayed: Option<TelemetryBatch>,
+    closed: bool,
+}
+
+impl TelemetryInput {
+    async fn receive(&mut self) -> bool {
+        self.closed = self
+            .inbox
+            .recv_many(&mut self.received, DataPipe::RECEIVE_BATCH_SIZE)
+            .await
+            == 0;
+        !self.closed
+    }
+
+    async fn stage(&mut self, spool: &mut TelemetrySpool) -> Result<Option<Vec<TelemetryWrite>>> {
+        let TelemetryBatch {
+            writes,
+            confirmations,
+        } = self.delayed.take().unwrap_or_else(|| {
+            let (writes, confirmations) = self
+                .received
+                .drain(..)
+                .map(|request| (request.write, request.accepted))
+                .unzip();
+            TelemetryBatch {
+                writes,
+                confirmations,
+            }
+        });
+        let (writes, accepted) = spool.append(writes).await?;
+        if !accepted {
+            self.delayed = Some(TelemetryBatch {
+                writes,
+                confirmations,
+            });
+            return Ok(None);
+        }
+        for confirmed in confirmations {
+            let _ = confirmed.send(());
+        }
+        Ok(Some(writes))
+    }
 }
 
 struct Storage {
@@ -115,8 +186,12 @@ impl DataPipe {
         let metrics_storage = ClickHouseStore::new(&self.environment.clickhouse_dsn)?;
         let log_storage = ClickHouseStore::new(&self.environment.clickhouse_dsn)?;
         let maintenance_storage = ClickHouseStore::new(&self.environment.clickhouse_dsn)?;
+        let spool = tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            result = TelemetrySpool::open(self.environment.repo_cache.clone(), self.environment.domain.clone()) => result?,
+        };
         let (effects, effect_inbox) = mpsc::channel(Self::EFFECT_CAPACITY);
-        let ports = Arc::new(ProcessorPorts {
+        let io = Arc::new(ProcessorIo {
             postgres: postgres.clone(),
             logs: log_storage,
             publisher,
@@ -132,15 +207,16 @@ impl DataPipe {
             inboxes.push(sender);
             workers.spawn(Self::process(
                 inbox,
-                Arc::clone(&ports),
+                Arc::clone(&io),
                 Arc::clone(&configuration),
                 Arc::clone(&runtime),
             ));
         }
-        drop(ports);
+        drop(io);
 
         let mut writer = tokio::spawn(Self::write_effects(
             effect_inbox,
+            spool,
             Storage {
                 postgres: postgres.clone(),
                 clickhouse,
@@ -283,11 +359,15 @@ impl DataPipe {
 
     async fn process(
         mut inbox: mpsc::Receiver<IncomingMessage>,
-        ports: Arc<ProcessorPorts>,
+        io: Arc<ProcessorIo>,
         configuration: Arc<LiveConfiguration>,
         runtime: Arc<PipeRuntimeSettings>,
     ) -> Result<()> {
-        let mut processor = ProcessMessage::new(ports.as_ref(), &runtime.processing);
+        let ports = ProcessorPorts {
+            io,
+            confirmations: Mutex::new(VecDeque::with_capacity(ProcessorPorts::CONFIRMATION_LIMIT)),
+        };
+        let mut processor = ProcessMessage::new(&ports, &runtime.processing);
         let mut batch = Vec::with_capacity(Self::RECEIVE_BATCH_SIZE);
         while inbox.recv_many(&mut batch, Self::RECEIVE_BATCH_SIZE).await != 0 {
             for message in batch.drain(..) {
@@ -305,46 +385,105 @@ impl DataPipe {
                 }
             }
         }
-        Ok(())
+        ports.drain().await
     }
 
     pub(crate) async fn write_effects<S: TelemetryStorage, M: RecordTraffic>(
-        mut inbox: mpsc::Receiver<TelemetryWrite>,
+        inbox: mpsc::Receiver<TelemetryRequest>,
+        (mut spool, replay): (TelemetrySpool, SpoolReplay),
         storage: S,
         traffic: M,
         batch_size: usize,
         flush_interval: Duration,
     ) -> Result<()> {
         let mut ticker = lifecycle::interval(flush_interval);
-        let mut flush = FlushTelemetry::new(storage, traffic);
-        let mut queue = Vec::with_capacity(Self::EFFECT_CAPACITY);
+        let mut flush = FlushTelemetry::new(storage, traffic, replay.pending);
+        let mut input = TelemetryInput {
+            inbox,
+            received: Vec::with_capacity(Self::RECEIVE_BATCH_SIZE),
+            delayed: None,
+            closed: false,
+        };
+        Self::flush_spool(
+            &mut flush,
+            &mut spool,
+            &mut input,
+            FlushMode::Periodic,
+            replay.queued,
+        )
+        .await?;
         loop {
-            let (limit, closed) = tokio::select! {
-                _ = ticker.tick() => (None, false),
-                count = inbox.recv_many(&mut queue, Self::EFFECT_CAPACITY) => {
-                    for effect in queue.drain(..) {
-                        flush.buffers.add(effect);
-                    }
-                    ((count > 0).then_some(batch_size), count == 0)
+            if input.closed {
+                return Self::flush_spool(
+                    &mut flush,
+                    &mut spool,
+                    &mut input,
+                    FlushMode::Periodic,
+                    Vec::new(),
+                )
+                .await;
+            }
+            let ready = if input.delayed.is_some() {
+                true
+            } else {
+                tokio::select! {
+                    _ = ticker.tick() => false,
+                    ready = input.receive() => ready,
                 }
             };
-            loop {
-                let result = match limit {
-                    Some(limit) => flush.execute(limit).await,
-                    None => flush.flush_periodic().await,
-                };
-                match result {
-                    Ok(()) => break,
-                    Err(error) => {
+            let mut mode = FlushMode::Periodic;
+            if ready && let Some(writes) = input.stage(&mut spool).await? {
+                for write in writes {
+                    flush.pending.add(write);
+                }
+                mode = FlushMode::Batch(batch_size);
+            }
+            Self::flush_spool(&mut flush, &mut spool, &mut input, mode, Vec::new()).await?;
+            if input.delayed.is_some() {
+                sleep(Self::RECONNECT_DELAY).await;
+            }
+        }
+    }
+
+    async fn flush_spool<S: TelemetryStorage, M: RecordTraffic>(
+        flush: &mut FlushTelemetry<S, M>,
+        spool: &mut TelemetrySpool,
+        input: &mut TelemetryInput,
+        mode: FlushMode,
+        mut queued: Vec<TelemetryWrite>,
+    ) -> Result<()> {
+        if flush.pending.prepare(mode) {
+            spool.checkpoint(&flush.pending).await?;
+        }
+        if flush.pending.prepared() {
+            {
+                let store = async {
+                    while let Err(error) = flush.execute().await {
                         tracing::warn!(error = %format_args!("{error:#}"), "Retrying DataPipe flush");
                         sleep(Self::RECONNECT_DELAY).await;
                     }
+                };
+                tokio::pin!(store);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = &mut store => break,
+                        ready = input.receive(), if !input.closed && input.delayed.is_none() => {
+                            if ready && let Some(writes) = input.stage(spool).await? {
+                                queued.extend(writes);
+                            }
+                        }
+                    }
                 }
             }
-            if closed {
-                return Ok(());
+            for write in queued {
+                flush.pending.add(write);
             }
+            spool.checkpoint(&flush.pending).await?;
+        } else if matches!(mode, FlushMode::Periodic) && spool.has_appended() {
+            spool.checkpoint(&flush.pending).await?;
         }
+        Ok(())
     }
 
     async fn read_signals(
@@ -505,47 +644,85 @@ impl DataPipe {
     }
 }
 
+impl ProcessorPorts {
+    const CONFIRMATION_LIMIT: usize = 64;
+
+    async fn stage(&self, write: TelemetryWrite) -> Result<()> {
+        let (request, confirmed) = TelemetryRequest::new(write);
+        self.io
+            .effects
+            .send(request)
+            .await
+            .context("DataPipe writer stopped")?;
+        let oldest = {
+            let mut pending = self
+                .confirmations
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            pending.push_back(confirmed);
+            if pending.len() >= Self::CONFIRMATION_LIMIT {
+                pending.pop_front()
+            } else {
+                None
+            }
+        };
+        if let Some(confirmed) = oldest {
+            confirmed.await.context("DataPipe write was not staged")?;
+        }
+        Ok(())
+    }
+
+    async fn drain(self) -> Result<()> {
+        let pending = self
+            .confirmations
+            .into_inner()
+            .unwrap_or_else(|error| error.into_inner());
+        for confirmed in pending {
+            confirmed.await.context("DataPipe write was not staged")?;
+        }
+        Ok(())
+    }
+}
+
 impl MessagePorts for ProcessorPorts {
     async fn effect(&self, event: MessageEffect) -> Result<()> {
         match event {
             MessageEffect::Resource(increment) => {
-                self.resources.record(increment);
+                self.io.resources.record(increment);
                 Ok(())
             }
-            MessageEffect::Persist(write) => self
-                .effects
-                .send(write)
-                .await
-                .context("DataPipe writer stopped"),
+            MessageEffect::Persist(write) => self.stage(write).await,
         }
     }
 
     async fn publish(&self, message: OutgoingMessage) -> Result<()> {
         let timing = message.routing_timestamp;
-        self.publisher.publish(message).await?;
+        self.io.publisher.publish(message).await?;
         if let Some(timing) = timing {
-            self.routing_meter
+            self.io
+                .routing_meter
                 .record(timing.run, timing.received.elapsed());
         }
         Ok(())
     }
 
     async fn reject(&self, unit_io_uuid: Uuid, reason: &Rejection) -> Result<()> {
-        self.postgres
+        self.io
+            .postgres
             .set_last_message_error(unit_io_uuid, reason)
             .await
     }
 
     async fn update_state(&self, state: UnitState<'_>) -> Result<()> {
-        self.postgres.update_unit_state(state).await
+        self.io.postgres.update_unit_state(state).await
     }
 
     async fn store_logs(&self, logs: &[UnitLog]) -> Result<()> {
-        self.logs.insert_logs(logs).await
+        self.io.logs.insert_logs(logs).await
     }
 
     async fn touch_unit(&self, unit_uuid: Uuid, at: DateTime<Utc>) -> Result<()> {
-        self.postgres.touch_unit(unit_uuid, at).await
+        self.io.postgres.touch_unit(unit_uuid, at).await
     }
 }
 

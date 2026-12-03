@@ -765,7 +765,7 @@ fn backend_tokens_preserve_claims_and_reject_another_signing_key() -> Result<()>
     Ok(())
 }
 
-cases! {
+unit_cases! {
     sync aborted_api_e2e_runs_count_only_executed_scenarios_in_pass_rate,
     async signed_sessions_use_the_current_account_and_expiration,
     sync user_role_requirements_distinguish_all_agents_and_roles,

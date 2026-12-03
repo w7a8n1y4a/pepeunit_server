@@ -20,7 +20,7 @@ use crate::use_cases::devices::firmware::revisions::{
 };
 use crate::use_cases::operations::{CreateOperation, FinishOperation};
 
-type RevisionWorkflow = FirmwareRevisions<
+pub(super) type RevisionWorkflow = FirmwareRevisions<
     PostgresStore,
     GitWorktrees<PostgresStore>,
     Arc<UnitManifestRepository>,

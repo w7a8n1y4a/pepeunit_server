@@ -5,6 +5,9 @@ use uuid::Uuid;
 
 use crate::entities::devices::manifest::ManifestSearch;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepositoryId(pub Uuid);
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum GitPlatform {
     Gitlab,

@@ -15,7 +15,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::{
-    Run,
+    Cleanup, Run,
     client::{Account, Api},
     mqtt::{Topic, UnitConnection},
 };
@@ -276,6 +276,20 @@ impl Run {
             self.api.get(&env_path, Some(&user.token)).await?["TEST_PROFILE"] == profile,
             "The unit environment did not round-trip"
         );
+        Api::expect(
+            self.api.request(Method::DELETE, &path, Some(&user.token)),
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        self.cleanup.lock().expect("Test cleanup lock").retain(|record| {
+            !matches!(record, Cleanup::Resource { path: tracked, token } if tracked == &path && token == &user.token)
+        });
+        Api::expect_error(
+            self.api.request(Method::GET, &path, Some(&user.token)),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "UNIT_NOT_FOUND",
+        )
+        .await?;
         Ok(())
     }
 

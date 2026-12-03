@@ -5,6 +5,9 @@ use uuid::Uuid;
 
 use super::{firmware::FirmwareRevision, topics::Visibility};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnitId(pub Uuid);
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub enum FirmwareUpdateStatus {
     RequestSent,

@@ -516,7 +516,7 @@ fn alert_target() -> AlertTarget {
     }
 }
 
-cases! {
+unit_cases! {
     sync applies_exact_affine_ucum_coefficients_from_the_legacy_registry,
     sync converts_products_quotients_powers_and_groups_with_exact_ucum_coefficients,
     sync reads_versioned_manifest_defaults_and_nested_declarations,

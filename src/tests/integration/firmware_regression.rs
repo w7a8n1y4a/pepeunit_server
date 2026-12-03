@@ -9,6 +9,7 @@ use crate::entities::{
         unit::UnitRevision,
     },
     identity::{Agent, UserAgent, UserRole},
+    repositories::RepositoryId,
     shared::error_code::ErrorCode,
 };
 use crate::interface_adapters::outbound::{
@@ -105,7 +106,7 @@ output:
         notifier: NoProcessor,
     };
     let data = || NewUnitCommand {
-        repo_uuid: repo,
+        repository: RepositoryId(repo),
         visibility_level: Visibility::Public,
         name: "original".into(),
         target_branch: "main".into(),

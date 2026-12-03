@@ -227,7 +227,7 @@ async fn sync_topics(
     }
     let lower_visibility: Vec<_> = Visibility::ALL
         .into_iter()
-        .filter(|visibility| *visibility < unit.visibility_level)
+        .filter(|visibility| !unit.visibility_level.allows_child(*visibility))
         .map(Visibility::as_wire)
         .collect();
     if !lower_visibility.is_empty() {

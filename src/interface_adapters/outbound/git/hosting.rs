@@ -5,10 +5,12 @@ use moka::sync::Cache;
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::entities::repositories::{GitCredentials, GitPlatform, Repository};
+use crate::entities::repositories::{
+    FirmwarePlatform, FirmwareReleases, GitCredentials, GitPlatform, Repository,
+};
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
-use crate::use_cases::repositories::mutation::{GitHosting, GitHostingRuntime, ReleaseAssets};
+use crate::use_cases::repositories::mutation::{GitHosting, GitHostingRuntime};
 
 #[derive(Clone)]
 pub struct HostingApi<R> {
@@ -194,7 +196,7 @@ impl<R: GitHostingRuntime> GitHosting for HostingApi<R> {
         &self,
         repo: &Repository,
         credentials: Option<&GitCredentials>,
-    ) -> Result<ReleaseAssets, ApplicationError> {
+    ) -> Result<FirmwareReleases, ApplicationError> {
         let project = self
             .project(repo.platform, &repo.repository_url, credentials)
             .await?;
@@ -211,7 +213,10 @@ impl<R: GitHostingRuntime> GitHosting for HostingApi<R> {
                             release
                                 .assets
                                 .into_iter()
-                                .map(|asset| (asset.name, asset.browser_download_url))
+                                .map(|asset| FirmwarePlatform {
+                                    name: asset.name,
+                                    link: asset.browser_download_url,
+                                })
                                 .collect(),
                         )
                     })
@@ -228,12 +233,12 @@ impl Project<'_> {
         Ok(info.id.ok_or_else(invalid_credentials)?)
     }
 
-    async fn gitlab_releases(&self) -> Result<ReleaseAssets, ApplicationError> {
+    async fn gitlab_releases(&self) -> Result<FirmwareReleases, ApplicationError> {
         const PAGE_SIZE: usize = 100;
         let id = self.id().await?;
         let path = format!("{id}/releases");
         let mut page = 1;
-        let mut output = ReleaseAssets::new();
+        let mut output = FirmwareReleases::new();
         loop {
             let request = self
                 .request(&path)
@@ -245,13 +250,19 @@ impl Project<'_> {
                     .assets
                     .sources
                     .into_iter()
-                    .map(|source| (source.format, source.url))
+                    .map(|source| FirmwarePlatform {
+                        name: source.format,
+                        link: source.url,
+                    })
                     .chain(
                         release
                             .assets
                             .links
                             .into_iter()
-                            .map(|link| (link.name, link.url)),
+                            .map(|link| FirmwarePlatform {
+                                name: link.name,
+                                link: link.url,
+                            }),
                     )
                     .collect();
                 output.insert(release.tag_name, assets);

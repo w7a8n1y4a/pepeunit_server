@@ -1,18 +1,22 @@
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
 use num_traits::ToPrimitive;
-use sqlx::{Executor, FromRow, Postgres, QueryBuilder, Row};
+use sqlx::{Executor, FromRow, Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
 
 use super::PostgresStore;
 use super::device_visibility::{DeviceTable, input_allows_link, linked_to_owned_output};
+use super::units::UnitRow;
 use crate::entities::devices::topics::{Direction, UnitIo, Visibility};
 use crate::entities::identity::Agent;
 use crate::use_cases::devices::access::{MqttTopics, TopicOwner};
 use crate::use_cases::devices::messages::{InputStateStore, MqttPayloadLimit};
+use crate::use_cases::devices::unit::unit_not_found;
 use crate::use_cases::devices::unit_io::{
-    UnitIoFilter, UnitIoSettings, UnitIoSettingsStore, UnitIoStore,
+    PendingUnitIoSettings, UnitIoFilter, UnitIoSettings, UnitIoSettingsStore, UnitIoStore,
+    unit_io_not_found,
 };
+use crate::use_cases::errors::ApplicationError;
 use crate::use_cases::pagination::{Page, Paged, SortOrder};
 use crate::use_cases::telemetry::pipe_documents::PipeSettingsStore;
 
@@ -227,10 +231,53 @@ impl PipeSettingsStore for PostgresStore {
     }
 }
 
+pub struct LockedUnitIoSettings {
+    transaction: Transaction<'static, Postgres>,
+    uuid: Uuid,
+    parent_visibility: Visibility,
+    current_visibility: Visibility,
+}
+
 impl UnitIoSettingsStore for PostgresStore {
-    async fn update_unit_io_settings(
+    type Pending = LockedUnitIoSettings;
+
+    async fn lock_unit_io_settings(
         &self,
+        unit: Uuid,
         uuid: Uuid,
+    ) -> Result<Self::Pending, ApplicationError> {
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .context("Begin UnitIO settings change")?;
+        let parent = UnitRow::for_uuid(&mut *transaction, unit, true)
+            .await?
+            .ok_or_else(unit_not_found)?;
+        let io = UnitIoDetailsRow::for_uuid(&mut *transaction, uuid)
+            .await?
+            .filter(|io| io.unit_uuid == unit)
+            .ok_or_else(unit_io_not_found)?;
+        Ok(LockedUnitIoSettings {
+            transaction,
+            uuid,
+            parent_visibility: parent.visibility_level,
+            current_visibility: io.visibility_level,
+        })
+    }
+}
+
+impl PendingUnitIoSettings for LockedUnitIoSettings {
+    fn parent_visibility(&self) -> Visibility {
+        self.parent_visibility
+    }
+
+    fn current_visibility(&self) -> Visibility {
+        self.current_visibility
+    }
+
+    async fn commit(
+        mut self,
         settings: &UnitIoSettings,
         updated_at: NaiveDateTime,
     ) -> Result<Option<UnitIo>> {
@@ -243,7 +290,6 @@ impl UnitIoSettingsStore for PostgresStore {
                     .context("UnitIO max_connections exceeds PostgreSQL integer range")
             })
             .transpose()?;
-        let mut transaction = self.pool.begin().await?;
         let changed = sqlx::query(
             "UPDATE units_io SET visibility_level = COALESCE($2, visibility_level),
              is_rewritable_input = COALESCE($3, is_rewritable_input),
@@ -251,20 +297,20 @@ impl UnitIoSettingsStore for PostgresStore {
              max_connections = COALESCE($5, max_connections), last_update_datetime = $6
              WHERE uuid = $1",
         )
-        .bind(uuid)
+        .bind(self.uuid)
         .bind(settings.visibility_level.map(Visibility::as_wire))
         .bind(settings.is_rewritable_input)
         .bind(settings.is_data_pipe_active)
         .bind(maximum)
         .bind(updated_at)
-        .execute(&mut *transaction)
+        .execute(&mut *self.transaction)
         .await
         .context("Update UnitIO settings")?;
         if changed.rows_affected() == 0 {
             return Ok(None);
         }
-        let row = UnitIoDetailsRow::for_uuid(&mut *transaction, uuid).await?;
-        transaction.commit().await?;
+        let row = UnitIoDetailsRow::for_uuid(&mut *self.transaction, self.uuid).await?;
+        self.transaction.commit().await?;
         Ok(row)
     }
 }

@@ -4,7 +4,7 @@ use crate::entities::devices::{
     compatibility::{CompatibilityIssue, LinkCompatibility},
     payload::Declaration,
     routing::UnitConversions,
-    topics::{Direction, MqttAction, Visibility},
+    topics::{Direction, LinkUsage, MqttAction, Visibility},
 };
 use crate::entities::identity::permissions::{DeviceResource, GrantHolder, ResourceOwners};
 use crate::entities::instances::monitoring::TrafficPeriod;
@@ -20,7 +20,7 @@ use crate::use_cases::{
     devices::{
         access::{AuthorizeMqttTopic, MqttTopics, TopicOwner},
         environment::FirmwareCredentials,
-        links::{LinkEndpoints, LinkUsage},
+        links::LinkEndpoints,
         visibility::{DeviceVisibility, VisibilityGrants},
     },
     errors::ApplicationError,
@@ -362,7 +362,10 @@ fn link_limits_allow_the_last_slot_and_reject_full_or_duplicate_links() {
             exists,
         };
         assert_eq!(
-            usage.check(endpoints, 2, 3).err().map(|fault| fault.code),
+            endpoints
+                .check_usage(usage, 2, 3)
+                .err()
+                .map(|fault| fault.code),
             expected
         );
     }

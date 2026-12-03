@@ -85,7 +85,6 @@ async fn selects_head_tags_and_full_pins_from_the_requested_remote_branch() -> R
         repository_url: String::new(),
         is_public_repository: true,
         cipher_credentials_private_repository: None,
-        releases_data: None,
         local_repository_size: 0,
         is_have_front_unit_yml: false,
         front_unit_yml_search: None,

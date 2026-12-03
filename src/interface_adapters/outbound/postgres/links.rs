@@ -3,8 +3,8 @@ use sqlx::{Executor, Postgres};
 use uuid::Uuid;
 
 use super::PostgresStore;
-use crate::entities::devices::topics::TopicLink;
-use crate::use_cases::devices::links::{LinkEndpoints, LinkStore, LinkUsage};
+use crate::entities::devices::topics::{LinkUsage, TopicLink};
+use crate::use_cases::devices::links::{LinkEndpoints, LinkStore};
 use crate::use_cases::devices::unit_io::unit_io_not_found;
 use crate::use_cases::errors::ApplicationError;
 
@@ -38,8 +38,8 @@ impl LinkStore for PostgresStore {
                 .map(|(_, cap)| *cap)
                 .ok_or_else(unit_io_not_found)
         };
-        link_usage(&mut *transaction, endpoints).await?.check(
-            endpoints,
+        endpoints.check_usage(
+            link_usage(&mut *transaction, endpoints).await?,
             cap(endpoints.input_uuid)?,
             cap(endpoints.output_uuid)?,
         )?;

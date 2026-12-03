@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{NaiveDateTime, TimeDelta, Utc};
-use indexmap::IndexMap;
 use uuid::Uuid;
 
 use super::{CatalogRow, RepositoryCatalog, RepositoryCredentialVault};
@@ -12,15 +11,13 @@ use crate::entities::identity::icons::IconContent;
 use crate::entities::identity::{Agent, AgentType, UserRole};
 use crate::entities::instances::PublicRepository;
 use crate::entities::repositories::{
-    CredentialStatus, GitCredentials, GitPlatform, RepoStatus, Repository, RepositoryCredential,
-    RepositoryCredentials,
+    CredentialStatus, FirmwareReleases, GitCredentials, GitPlatform, RepoStatus, Repository,
+    RepositoryCredential, RepositoryCredentials,
 };
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault, FaultKind};
 use crate::use_cases::federation::collection::DiscoveredRepositories;
 use crate::use_cases::identity::{OwnerAccount, authorization::Authorization, icons::IconImages};
-
-pub type ReleaseAssets = IndexMap<String, Vec<(String, String)>>;
 
 pub struct RegisterRepositoryInput {
     pub platform: GitPlatform,
@@ -55,7 +52,7 @@ pub trait GitHostingRuntime: Send + Sync {
 }
 
 pub struct RepositorySyncUpdate {
-    pub releases: Option<String>,
+    pub fetched_releases: Option<FirmwareReleases>,
     pub local_size: i32,
     pub has_manifest: bool,
     pub search: Option<ManifestSearch>,
@@ -113,7 +110,7 @@ pub trait GitHosting: Send + Sync {
         &self,
         repo: &Repository,
         credentials: Option<&GitCredentials>,
-    ) -> impl Future<Output = Result<ReleaseAssets, ApplicationError>> + Send;
+    ) -> impl Future<Output = Result<FirmwareReleases, ApplicationError>> + Send;
 }
 
 pub trait RepositoryFiles: Send + Sync {
@@ -223,6 +220,7 @@ impl<
             .await?;
         Ok(CatalogRow {
             repository,
+            releases_data: None,
             child_unit_count: 0,
         })
     }
@@ -573,12 +571,7 @@ impl<
         let remote_size = self.platforms.remote_size(repo, credentials).await?;
         limits.check(remote_size)?;
         self.worktree.synchronize(repo, credentials).await?;
-        let releases = self.platforms.releases(repo, credentials).await?;
-        update.releases = if releases.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(&releases).context("Encode repository releases")?)
-        };
+        update.fetched_releases = Some(self.platforms.releases(repo, credentials).await?);
         let size = self.worktree.cached_size(repo).await?;
         if let Err(error) = limits.check(size) {
             self.worktree.discard_cache(repo.uuid).await?;
@@ -607,7 +600,7 @@ impl<
 impl From<&Repository> for RepositorySyncUpdate {
     fn from(repository: &Repository) -> Self {
         Self {
-            releases: repository.releases_data.clone(),
+            fetched_releases: None,
             local_size: repository.local_repository_size,
             has_manifest: repository.is_have_front_unit_yml,
             search: repository.front_unit_yml_search.clone(),

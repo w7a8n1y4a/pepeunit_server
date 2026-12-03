@@ -9,6 +9,10 @@ pub struct FirmwareRevision<'a> {
 }
 
 impl<'a> FirmwareRevision<'a> {
+    pub fn allows_update_mode(compiled: bool, auto_update: bool, tags_only: bool) -> bool {
+        !compiled || !auto_update || tags_only
+    }
+
     pub fn new(
         branch: &'a str,
         commit: Option<&'a str>,

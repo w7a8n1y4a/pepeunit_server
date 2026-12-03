@@ -21,7 +21,8 @@ use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::{authorization::Authorization, icons::IconImages};
 use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
 use crate::use_cases::repositories::{
-    RepositoryCatalog, RepositoryCredentialVault, RepositoryWorktrees, repository_not_found,
+    CatalogRow, RepositoryCatalog, RepositoryCredentialVault, RepositoryWorktrees,
+    repository_not_found,
 };
 
 pub struct NewUnitCommand {
@@ -214,18 +215,12 @@ where
             .search()
             .context("Missing Unit search fields")?
             .is_compiled();
-        if compiled && data.is_auto_update_unit && !data.is_only_tag_update {
-            return Err(Fault::unit_invalid(
-                ErrorCode::UnitAutoupdateTagsOnly,
-                "Compiled units use only tags when updating automatically",
-            )
-            .into());
-        }
+        validate_update_mode(compiled, data.is_auto_update_unit, data.is_only_tag_update)?;
         require_release(compiled, &version)?;
         if compiled {
             release_asset(
                 &self.store,
-                &row.repository,
+                &row,
                 &version,
                 data.target_firmware_platform.as_deref(),
             )?;
@@ -359,6 +354,20 @@ pub(super) fn validate_pin(revision: &FirmwareRevision<'_>) -> Result<(), Fault>
     Ok(())
 }
 
+pub(super) fn validate_update_mode(
+    compiled: bool,
+    auto_update: bool,
+    tags_only: bool,
+) -> Result<(), Fault> {
+    if FirmwareRevision::allows_update_mode(compiled, auto_update, tags_only) {
+        return Ok(());
+    }
+    Err(Fault::unit_invalid(
+        ErrorCode::UnitAutoupdateTagsOnly,
+        "Compiled units use only tags when updating automatically",
+    ))
+}
+
 pub(super) fn require_release(compiled: bool, version: &FirmwareVersion) -> Result<(), Fault> {
     if compiled && version.tag.is_none() {
         return Err(Fault::git_invalid(
@@ -371,20 +380,17 @@ pub(super) fn require_release(compiled: bool, version: &FirmwareVersion) -> Resu
 
 pub(super) fn release_asset(
     store: &impl RepositoryCatalog,
-    repo: &Repository,
+    row: &CatalogRow,
     version: &FirmwareVersion,
     platform: Option<&str>,
 ) -> Result<FirmwarePlatform, ApplicationError> {
-    let encoded = repo
-        .releases_data
-        .as_deref()
-        .filter(|releases| !releases.is_empty())
+    let mut releases = store
+        .firmware_releases(row)?
         .ok_or_else(|| Fault::invalid(ErrorCode::RepoReleasesMissing, "Releases does not exist"))?;
-    let mut releases = store.decode_releases(encoded)?;
     let items = version
         .tag
         .as_ref()
-        .and_then(|tag| releases.remove(tag))
+        .and_then(|tag| releases.shift_remove(tag))
         .filter(|items| !items.is_empty())
         .ok_or_else(|| {
             Fault::git_invalid(

@@ -7,7 +7,9 @@ use super::unit::UnitCatalog;
 use super::unit_io::{UnitIoStore, require_direction, unit_io_not_found};
 use super::unit_management::{ProcessorNotifier, ReadSelectedManifest, manifest_field};
 use crate::entities::devices::compatibility::LinkCompatibility;
-use crate::entities::devices::topics::{Direction, TopicLink, UnitIo};
+use crate::entities::devices::topics::{
+    Direction, LinkUsage, LinkUsageViolation, TopicLink, UnitIo,
+};
 use crate::entities::identity::{Agent, UserRole};
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
@@ -22,41 +24,30 @@ pub struct LinkEndpoints {
     pub input_uuid: Uuid,
 }
 
-pub struct LinkUsage {
-    pub incoming: i64,
-    pub outgoing: i64,
-    pub exists: bool,
-}
-
-impl LinkUsage {
-    pub fn check(
-        &self,
-        endpoints: LinkEndpoints,
+impl LinkEndpoints {
+    pub(crate) fn check_usage(
+        self,
+        usage: LinkUsage,
         input_max: i32,
         output_max: i32,
     ) -> Result<(), Fault> {
-        if self.incoming >= i64::from(input_max) {
-            return Err(Fault::unit_io_invalid(
+        usage.check(input_max, output_max).map_err(|violation| match violation {
+            LinkUsageViolation::IncomingLimit => Fault::unit_io_invalid(
                 ErrorCode::UnitIoInputConnectionLimit,
                 format!(
                     "Maximum number of incoming connections ({input_max}) reached for input node {}",
-                    endpoints.input_uuid
+                    self.input_uuid
                 ),
-            ));
-        }
-        if self.outgoing >= i64::from(output_max) {
-            return Err(Fault::unit_io_invalid(
+            ),
+            LinkUsageViolation::OutgoingLimit => Fault::unit_io_invalid(
                 ErrorCode::UnitIoOutputConnectionLimit,
                 format!(
                     "Maximum number of outgoing connections ({output_max}) reached for output node {}",
-                    endpoints.output_uuid
+                    self.output_uuid
                 ),
-            ));
-        }
-        if self.exists {
-            return Err(Fault::unit_io_invalid(ErrorCode::LinkExists, "Link exist"));
-        }
-        Ok(())
+            ),
+            LinkUsageViolation::Duplicate => Fault::unit_io_invalid(ErrorCode::LinkExists, "Link exist"),
+        })
     }
 }
 
@@ -202,7 +193,7 @@ where
         let (creator, output, input) = self.endpoints.execute(agent, endpoints).await?;
         let store = &self.endpoints.store;
         let usage = store.connection_usage(endpoints).await?;
-        usage.check(endpoints, input.max_connections, output.max_connections)?;
+        endpoints.check_usage(usage, input.max_connections, output.max_connections)?;
         let compatibility = self.compare.execute(&output, &input).await?;
         if let Some(issue) = compatibility.issue {
             let path = if compatibility.path.is_empty() {

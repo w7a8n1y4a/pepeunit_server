@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
+use indexmap::IndexMap;
 use serde::{Deserialize, de::value::StrDeserializer};
 use sqlx::{Postgres, QueryBuilder, Transaction, types::Json};
 use uuid::Uuid;
@@ -23,6 +24,8 @@ use crate::use_cases::repositories::{
     CatalogRow, GitRuntime, PendingRepositoryRemoval, RepositoryCatalog, RepositoryFilter,
     RepositoryRemovals,
 };
+
+type StoredFirmwareReleases = IndexMap<String, Vec<(String, String)>>;
 
 impl RepositoryMutations for PostgresStore {
     async fn url_is_used(&self, url: &str) -> Result<bool> {
@@ -60,7 +63,6 @@ impl RepositoryMutations for PostgresStore {
             repository_url: repo.url,
             is_public_repository: repo.public,
             cipher_credentials_private_repository: repo.credentials,
-            releases_data: None,
             local_repository_size: 0,
             is_have_front_unit_yml: false,
             front_unit_yml_search: None,
@@ -140,15 +142,22 @@ impl RepositoryMutations for PostgresStore {
         } else {
             RepoStatus::Updated
         };
+        let replace_releases = update.fetched_releases.is_some();
+        let releases_data = update
+            .fetched_releases
+            .filter(|releases| !releases.is_empty())
+            .map(encode_firmware_releases)
+            .transpose()?;
         sqlx::query(
-            "UPDATE repo SET releases_data = $3, local_repository_size = $4,
-                    is_have_front_unit_yml = $5, front_unit_yml_search = $6,
-                    sync_status = $7, sync_error = $8
+            "UPDATE repo SET releases_data = CASE WHEN $3 THEN $4 ELSE releases_data END,
+                    local_repository_size = $5, is_have_front_unit_yml = $6,
+                    front_unit_yml_search = $7, sync_status = $8, sync_error = $9
              WHERE uuid = $1 AND sync_last_datetime = $2",
         )
         .bind(uuid)
         .bind(started)
-        .bind(update.releases)
+        .bind(replace_releases)
+        .bind(releases_data)
         .bind(update.local_size)
         .bind(update.has_manifest)
         .bind(update.search.map(Json))
@@ -166,6 +175,20 @@ impl RepositoryMutations for PostgresStore {
             .await
             .context("Read repository IDs")
     }
+}
+
+fn encode_firmware_releases(releases: FirmwareReleases) -> Result<String> {
+    let stored: StoredFirmwareReleases = releases
+        .into_iter()
+        .map(|(tag, platforms)| {
+            let platforms = platforms
+                .into_iter()
+                .map(|platform| (platform.name, platform.link))
+                .collect();
+            (tag, platforms)
+        })
+        .collect();
+    serde_json::to_string(&stored).context("Encode repository releases")
 }
 
 impl GitHostingRuntime for PostgresStore {
@@ -292,7 +315,6 @@ impl TryFrom<RepositoryRow> for CatalogRow {
                 repository_url: row.repository_url,
                 is_public_repository: row.is_public_repository,
                 cipher_credentials_private_repository: row.cipher_credentials_private_repository,
-                releases_data: row.releases_data,
                 local_repository_size: row.local_repository_size,
                 is_have_front_unit_yml: row.is_have_front_unit_yml,
                 front_unit_yml_search: row.front_unit_yml_search.and_then(|value| value.0),
@@ -303,6 +325,7 @@ impl TryFrom<RepositoryRow> for CatalogRow {
                 last_update_datetime: row.last_update_datetime,
                 creator_uuid: row.creator_uuid,
             },
+            releases_data: row.releases_data,
             child_unit_count: row.child_unit_count,
         })
     }
@@ -355,8 +378,14 @@ impl RepositoryCatalog for PostgresStore {
         Ok(Paged { total_count, items })
     }
 
-    fn decode_releases(&self, text: &str) -> Result<FirmwareReleases, ApplicationError> {
-        let stored: HashMap<String, Vec<(String, String)>> = match serde_json::from_str(text) {
+    fn firmware_releases(
+        &self,
+        row: &CatalogRow,
+    ) -> Result<Option<FirmwareReleases>, ApplicationError> {
+        let Some(text) = row.releases_data.as_deref().filter(|text| !text.is_empty()) else {
+            return Ok(None);
+        };
+        let stored: StoredFirmwareReleases = match serde_json::from_str(text) {
             Ok(releases) => releases,
             Err(error) if error.is_syntax() || error.is_eof() => {
                 return Err(Fault::json_invalid(
@@ -371,7 +400,7 @@ impl RepositoryCatalog for PostgresStore {
                     .into());
             }
         };
-        Ok(stored
+        let releases = stored
             .into_iter()
             .map(|(tag, platforms)| {
                 let platforms = platforms
@@ -380,7 +409,8 @@ impl RepositoryCatalog for PostgresStore {
                     .collect();
                 (tag, platforms)
             })
-            .collect())
+            .collect();
+        Ok(Some(releases))
     }
 }
 
@@ -451,4 +481,3 @@ impl PendingRepositoryRemoval for LockedRepository {
             .context("Commit repository deletion")
     }
 }
-use std::collections::HashMap;

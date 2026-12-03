@@ -80,7 +80,7 @@ impl From<RepositoryDetails> for RepositoryResponse {
             platform: repo.platform,
             repository_url: repo.repository_url,
             is_public_repository: repo.is_public_repository,
-            releases_data: repo.releases_data,
+            releases_data: details.releases_data,
             local_repository_size: repo.local_repository_size,
             is_have_front_unit_yml: repo.is_have_front_unit_yml,
             front_unit_yml_search: repo.front_unit_yml_search,

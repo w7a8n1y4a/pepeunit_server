@@ -3,10 +3,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use chrono::{NaiveDateTime, Utc};
-use num_bigint::{BigInt, Sign};
+use num_bigint::BigInt;
 use uuid::Uuid;
 
-use super::unit::{UnitCatalog, unit_not_found};
 use super::unit_management::ProcessorNotifier;
 use super::visibility::VisibilityGrants;
 use crate::entities::devices::topics::{Direction, UnitIo, Visibility};
@@ -46,10 +45,21 @@ pub struct UnitIoSettings {
     pub max_connections: Option<BigInt>,
 }
 
-pub trait UnitIoSettingsStore: SampleUnits + UnitCatalog {
-    fn update_unit_io_settings(
+pub trait UnitIoSettingsStore: SampleUnits {
+    type Pending: PendingUnitIoSettings;
+
+    fn lock_unit_io_settings(
         &self,
+        unit: Uuid,
         uuid: Uuid,
+    ) -> impl Future<Output = Result<Self::Pending, ApplicationError>> + Send;
+}
+
+pub trait PendingUnitIoSettings: Send {
+    fn parent_visibility(&self) -> Visibility;
+    fn current_visibility(&self) -> Visibility;
+    fn commit(
+        self,
         settings: &UnitIoSettings,
         updated_at: NaiveDateTime,
     ) -> impl Future<Output = Result<Option<UnitIo>>> + Send;
@@ -98,7 +108,7 @@ impl<R: UnitIoSettingsStore, P: ProcessorNotifier> ChangeUnitIoSettings<R, P> {
         if settings
             .max_connections
             .as_ref()
-            .is_some_and(|limit| limit.sign() != Sign::Plus)
+            .is_some_and(|limit| !UnitIo::allows_max_connections(limit))
         {
             return Err(Fault::unit_io_invalid(
                 ErrorCode::UnitIoMaxConnections,
@@ -106,21 +116,19 @@ impl<R: UnitIoSettingsStore, P: ProcessorNotifier> ChangeUnitIoSettings<R, P> {
             )
             .into());
         }
-        let unit = self
-            .store
-            .unit(io.unit_uuid)
-            .await?
-            .ok_or_else(unit_not_found)?;
-        if unit.visibility_level > settings.visibility_level.unwrap_or(io.visibility_level) {
+        let change = self.store.lock_unit_io_settings(io.unit_uuid, uuid).await?;
+        let visibility = settings
+            .visibility_level
+            .unwrap_or(change.current_visibility());
+        if !change.parent_visibility().allows_child(visibility) {
             return Err(Fault::invalid(
                 ErrorCode::UnitVisibilityParentBelowChild,
                 "The visibility level of the parent object Unit is lower than that of the child object UnitIO",
             )
             .into());
         }
-        let updated = self
-            .store
-            .update_unit_io_settings(uuid, &settings, Utc::now().naive_utc())
+        let updated = change
+            .commit(&settings, Utc::now().naive_utc())
             .await?
             .ok_or_else(unit_io_not_found)?;
         if settings.is_data_pipe_active.is_some() && self.store.data_pipe_enabled().await? {

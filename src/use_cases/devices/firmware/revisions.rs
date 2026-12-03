@@ -13,7 +13,6 @@ use crate::entities::devices::{
     unit::{Unit, UnitRevision},
 };
 use crate::entities::identity::{Agent, AgentType, UserRole};
-use crate::entities::repositories::Repository;
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::devices::environment::{
     EnvironmentStore, FirmwareCredentials, UnitEnvironments,
@@ -23,12 +22,12 @@ use crate::use_cases::devices::unit::{UnitStateCipher, owned_unit};
 use crate::use_cases::devices::unit_logs::UnitLogHistory;
 use crate::use_cases::devices::unit_management::{
     NewTopic, ProcessorNotifier, new_topics, release_asset, require_release, validate_name,
-    validate_pin,
+    validate_pin, validate_update_mode,
 };
 use crate::use_cases::errors::{ApplicationError, Fault, FaultKind};
 use crate::use_cases::identity::authorization::Authorization;
 use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
-use crate::use_cases::repositories::{RepositoryWorktrees, repository_not_found};
+use crate::use_cases::repositories::{CatalogRow, RepositoryWorktrees, repository_not_found};
 
 pub enum RevisionResult {
     Saved,
@@ -90,7 +89,7 @@ where
 {
     async fn resolve(
         &self,
-        repository: &Repository,
+        row: &CatalogRow,
         target: &mut Unit,
     ) -> Result<(FirmwareVersion, Manifest), ApplicationError> {
         let revision = FirmwareRevision::new(
@@ -104,19 +103,17 @@ where
         let (version, manifest) = self
             .environments
             .selected
-            .execute(repository, &revision)
+            .execute(&row.repository, &revision)
             .await?;
         target.is_compilable_unit = manifest
             .search()
             .context("Missing Unit search fields")?
             .is_compiled();
-        if target.is_compilable_unit && target.is_auto_update_unit && !target.is_only_tag_update {
-            return Err(Fault::unit_invalid(
-                ErrorCode::UnitAutoupdateTagsOnly,
-                "Compiled units use only tags when updating automatically",
-            )
-            .into());
-        }
+        validate_update_mode(
+            target.is_compilable_unit,
+            target.is_auto_update_unit,
+            target.is_only_tag_update,
+        )?;
         if target.is_auto_update_unit {
             target.target_commit = None;
         }
@@ -124,7 +121,7 @@ where
         if target.is_compilable_unit {
             release_asset(
                 &self.environments.store,
-                repository,
+                row,
                 &version,
                 target.target_firmware_platform.as_deref(),
             )?;
@@ -138,12 +135,11 @@ where
         mut updated: Unit,
     ) -> Result<Option<(Unit, FirmwareVersion, Manifest)>, ApplicationError> {
         let store = &self.environments.store;
-        let repository = store
+        let row = store
             .find(updated.repo_uuid)
             .await?
-            .ok_or_else(repository_not_found)?
-            .repository;
-        let (version, manifest) = self.resolve(&repository, &mut updated).await?;
+            .ok_or_else(repository_not_found)?;
+        let (version, manifest) = self.resolve(&row, &mut updated).await?;
         if updated
             .cipher_env_dict
             .as_ref()
@@ -239,20 +235,19 @@ where
             )
             .into());
         }
-        let repository = store
+        let row = store
             .find(before.repo_uuid)
             .await?
-            .ok_or_else(repository_not_found)?
-            .repository;
+            .ok_or_else(repository_not_found)?;
         let selected = &self.0.environments.selected;
         let from = selected
-            .select_version(&repository, &before.revision())
+            .select_version(&row.repository, &before.revision())
             .await?;
-        let (to, target_manifest) = self.0.resolve(&repository, &mut target).await?;
+        let (to, target_manifest) = self.0.resolve(&row, &mut target).await?;
         let warnings = if from.commit == to.commit {
             Vec::new()
         } else {
-            let before_manifest = selected.read_commit(&repository, &from.commit).await?;
+            let before_manifest = selected.read_commit(&row.repository, &from.commit).await?;
             SchemaWarning::compare(&before_manifest, &target_manifest)
         };
         Ok(FirmwarePreview {

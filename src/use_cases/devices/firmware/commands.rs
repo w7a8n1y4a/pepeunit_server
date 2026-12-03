@@ -13,7 +13,6 @@ use crate::entities::devices::{
     unit::{FirmwareUpdateStatus, Unit},
 };
 use crate::entities::identity::{Agent, AgentType};
-use crate::entities::repositories::Repository;
 use crate::use_cases::devices::messages::SendDeviceMessage;
 use crate::use_cases::devices::unit::{owned_unit, unit_not_found};
 use crate::use_cases::devices::unit_io::unit_io_not_found;
@@ -23,7 +22,7 @@ use crate::use_cases::devices::unit_management::{
 };
 use crate::use_cases::errors::ApplicationError;
 use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
-use crate::use_cases::repositories::{RepositoryWorktrees, repository_not_found};
+use crate::use_cases::repositories::{CatalogRow, RepositoryWorktrees, repository_not_found};
 
 pub trait FirmwareCommandStore: UnitManagementStore {
     fn record_firmware_request(
@@ -85,14 +84,16 @@ where
             &[AgentType::User, AgentType::Unit],
         )
         .await?;
-        let repository = self
+        let row = self
             .store
             .find(unit.repo_uuid)
             .await?
-            .ok_or_else(repository_not_found)?
-            .repository;
-        let (version, manifest) = self.selected.execute(&repository, &unit.revision()).await?;
-        self.publish(&unit, &repository, &version, &manifest, command)
+            .ok_or_else(repository_not_found)?;
+        let (version, manifest) = self
+            .selected
+            .execute(&row.repository, &unit.revision())
+            .await?;
+        self.publish(&unit, &row, &version, &manifest, command)
             .await
     }
 
@@ -103,34 +104,27 @@ where
         manifest: &Manifest,
     ) -> Result<(), ApplicationError> {
         let unit = self.store.unit(uuid).await?.ok_or_else(unit_not_found)?;
-        let repository = self
+        let row = self
             .store
             .find(unit.repo_uuid)
             .await?
-            .ok_or_else(repository_not_found)?
-            .repository;
+            .ok_or_else(repository_not_found)?;
         let actual = self
             .selected
-            .select_version(&repository, &unit.revision())
+            .select_version(&row.repository, &unit.revision())
             .await?;
         if actual.commit != expected.commit {
             return Ok(());
         }
-        self.publish(
-            &unit,
-            &repository,
-            expected,
-            manifest,
-            BackendCommand::Update,
-        )
-        .await
-        .map(|_| ())
+        self.publish(&unit, &row, expected, manifest, BackendCommand::Update)
+            .await
+            .map(|_| ())
     }
 
     async fn publish(
         &self,
         unit: &Unit,
-        repository: &Repository,
+        row: &CatalogRow,
         version: &FirmwareVersion,
         manifest: &Manifest,
         command: BackendCommand,
@@ -148,7 +142,7 @@ where
             Some(
                 release_asset(
                     &self.store,
-                    repository,
+                    row,
                     version,
                     unit.target_firmware_platform.as_deref(),
                 )?

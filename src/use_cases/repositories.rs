@@ -16,12 +16,14 @@ use crate::use_cases::pagination::{Page, PageRequest, Paged, SortOrder};
 
 pub struct RepositoryDetails {
     pub repository: Repository,
+    pub releases_data: Option<String>,
     pub branches: Vec<String>,
     pub child_unit_count: i64,
 }
 
 pub struct CatalogRow {
     pub repository: Repository,
+    pub releases_data: Option<String>,
     pub child_unit_count: i64,
 }
 
@@ -56,7 +58,10 @@ pub trait RepositoryCatalog: Send + Sync {
         filter: &RepositoryFilter,
         page: Page,
     ) -> impl Future<Output = Result<Paged<CatalogRow>>> + Send;
-    fn decode_releases(&self, text: &str) -> Result<FirmwareReleases, ApplicationError>;
+    fn firmware_releases(
+        &self,
+        row: &CatalogRow,
+    ) -> Result<Option<FirmwareReleases>, ApplicationError>;
 }
 
 pub trait RepositoryWorktrees: Send + Sync {
@@ -262,18 +267,13 @@ impl<C: RepositoryCatalog, W: RepositoryWorktrees> ListFirmwarePlatforms<C, W> {
     ) -> Result<Vec<FirmwarePlatform>, ApplicationError> {
         Authorization(agent).require(&[AgentType::User])?;
         let row = CatalogRow::found(self.catalog.find(uuid).await?)?;
-        let repo = row.repository;
-        Authorization(agent).view_repository(&repo)?;
-        let Some(data) = repo
-            .releases_data
-            .as_deref()
-            .filter(|data| !data.is_empty())
-        else {
+        Authorization(agent).view_repository(&row.repository)?;
+        let Some(mut releases) = self.catalog.firmware_releases(&row)? else {
             return Ok(Vec::new());
         };
-        let mut releases = self.catalog.decode_releases(data)?;
+        let repo = row.repository;
         if let Some(tag) = selection.tag.filter(|tag| !tag.is_empty()) {
-            return Ok(releases.remove(tag).unwrap_or_default());
+            return Ok(releases.shift_remove(tag).unwrap_or_default());
         }
         let tag = if let Some(commit) = selection.commit.filter(|commit| !commit.is_empty()) {
             let Some(tag) = self
@@ -296,7 +296,7 @@ impl<C: RepositoryCatalog, W: RepositoryWorktrees> ListFirmwarePlatforms<C, W> {
                 })?
         };
         Ok(releases
-            .remove(&tag)
+            .shift_remove(&tag)
             .context("Missing release data for the selected tag")?)
     }
 }
@@ -309,6 +309,7 @@ impl RepositoryDetails {
             .unwrap_or_default();
         Self {
             repository: row.repository,
+            releases_data: row.releases_data,
             child_unit_count: row.child_unit_count,
             branches,
         }

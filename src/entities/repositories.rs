@@ -100,7 +100,6 @@ pub struct Repository {
     pub repository_url: String,
     pub is_public_repository: bool,
     pub cipher_credentials_private_repository: Option<String>,
-    pub releases_data: Option<String>,
     pub local_repository_size: i32,
     pub is_have_front_unit_yml: bool,
     pub front_unit_yml_search: Option<ManifestSearch>,
@@ -111,12 +110,10 @@ pub struct Repository {
     pub last_update_datetime: NaiveDateTime,
     pub creator_uuid: Option<Uuid>,
 }
-use std::collections::HashMap;
-
 #[derive(Serialize)]
 pub struct FirmwarePlatform {
     pub name: String,
     pub link: String,
 }
 
-pub type FirmwareReleases = HashMap<String, Vec<FirmwarePlatform>>;
+pub type FirmwareReleases = IndexMap<String, Vec<FirmwarePlatform>>;

@@ -15,7 +15,7 @@ use crate::entities::{
     identity::{Agent, UserAgent, UserRole, accounts::UserProfile},
     notifications::{ActivityNotice, activity::BackendErrorGroup},
     operations::{OperationKind, OperationStatus},
-    repositories::{GitCredentials, GitPlatform, RepoStatus, Repository},
+    repositories::{FirmwareReleases, GitCredentials, GitPlatform, RepoStatus, Repository},
     shared::error_code::ErrorCode,
 };
 use crate::interface_adapters::{
@@ -71,9 +71,10 @@ use crate::use_cases::{
     },
     pagination::{PageRequest, SortOrder},
     repositories::mutation::{
-        CommittedManifestReader, GitHosting, NewRepository, RefreshRepository, ReleaseAssets,
-        RepositoryJob, RepositoryMutations,
+        CommittedManifestReader, GitHosting, NewRepository, RefreshRepository, RepositoryJob,
+        RepositoryMutations,
     },
+    repositories::{DescribeRepository, ListFirmwarePlatforms, ReleaseSelection},
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -409,6 +410,79 @@ struct NoProcessor;
 
 impl ProcessorNotifier for NoProcessor {
     async fn reload(&self) {}
+}
+
+async fn unit_io_settings_check_visibility_after_locking_the_parent() -> Result<()> {
+    let database = TestDatabase::new().await?;
+    let creator = database.register(&TestDatabase::key()?).await?.uuid;
+    let agent = Agent::User(UserAgent {
+        uuid: creator,
+        role: UserRole::User,
+    });
+    let repo = database.local_repo(creator).await?;
+    let unit = database
+        .local_unit(creator, repo, "visibility", Visibility::Public)
+        .await?;
+    let io = database
+        .local_io(unit, "reading", Direction::Output, Visibility::Private, 0)
+        .await?;
+
+    let mut parent = database.sql.begin().await?;
+    let parent_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *parent)
+        .await?;
+    sqlx::query("UPDATE units SET visibility_level = $2 WHERE uuid = $1")
+        .bind(unit)
+        .bind(Visibility::Private.as_wire())
+        .execute(&mut *parent)
+        .await?;
+
+    let change = ChangeUnitIoSettings {
+        store: database.store.clone(),
+        notifier: NoProcessor,
+    };
+    let update = change.execute(
+        &agent,
+        io,
+        UnitIoSettings {
+            visibility_level: Some(Visibility::Public),
+            max_connections: Some(3.into()),
+            ..Default::default()
+        },
+    );
+    tokio::pin!(update);
+    let wait_for_parent = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+                 AND $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(parent_pid)
+            .fetch_one(&database.sql)
+            .await?;
+            if blocked {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        result = &mut update => anyhow::bail!("UnitIO settings completed while the parent was locked: {:?}", result.err()),
+        result = tokio::time::timeout(Duration::from_secs(5), wait_for_parent) => result??,
+    }
+    parent.commit().await?;
+    assert!(matches!(
+        update.await,
+        Err(ApplicationError::Fault(fault)) if fault.code == ErrorCode::UnitVisibilityParentBelowChild
+    ));
+    let (visibility, maximum): (String, i32) =
+        sqlx::query_as("SELECT visibility_level, max_connections FROM units_io WHERE uuid = $1")
+            .bind(io)
+            .fetch_one(&database.sql)
+            .await?;
+    assert_eq!(visibility, Visibility::Private.as_wire());
+    assert_eq!(maximum, 10);
+    Ok(())
 }
 
 struct RacingManifests {
@@ -1117,13 +1191,14 @@ impl GitHosting for UnavailableGitHost {
         &self,
         _: &Repository,
         _: Option<&GitCredentials>,
-    ) -> Result<ReleaseAssets, ApplicationError> {
+    ) -> Result<FirmwareReleases, ApplicationError> {
         unreachable!("Synchronization stopped at the unavailable Git platform");
     }
 }
 
 async fn repository_sync_failure_persists_the_error_and_terminal_notice() -> Result<()> {
     const URL: &str = "https://git.pepemoss.com/pepe/pepeunit/units/gitlab_unit_pub_test.git";
+    const RELEASES: &str = r#"{ "v2": [["linux", "https://example.test/v2/linux"]], "v1": [] }"#;
     let database = TestDatabase::new().await?;
     let user = database.register(&TestDatabase::key()?).await?;
     let repo = database
@@ -1142,12 +1217,18 @@ async fn repository_sync_failure_persists_the_error_and_terminal_notice() -> Res
         )
         .await?
         .context("Insert the firmware repository")?;
+    sqlx::query("UPDATE repo SET releases_data = $2 WHERE uuid = $1")
+        .bind(repo.uuid)
+        .bind(RELEASES)
+        .execute(&database.sql)
+        .await?;
     let cache = tempfile::tempdir()?;
     let vault = EncryptedRepositoryVault::new(None);
+    let worktrees = GitWorktrees::new(cache.path().into(), database.store.clone(), vault.clone());
     let refresh = RefreshRepository {
         store: database.store.clone(),
         platforms: UnavailableGitHost,
-        worktree: GitWorktrees::new(cache.path().into(), database.store.clone(), vault.clone()),
+        worktree: worktrees.clone(),
         vault,
         manifests: Arc::new(UnitManifestRepository::new()?),
     };
@@ -1176,6 +1257,34 @@ async fn repository_sync_failure_persists_the_error_and_terminal_notice() -> Res
             .await?;
     assert_eq!(status, RepoStatus::Error.as_wire());
     assert!(error.contains(UnavailableGitHost::TIMEOUT));
+    let agent = Agent::User(UserAgent {
+        uuid: user.uuid,
+        role: UserRole::User,
+    });
+    let details = DescribeRepository {
+        catalog: database.store.clone(),
+        worktrees: worktrees.clone(),
+    }
+    .execute(&agent, repo.uuid)
+    .await?;
+    assert_eq!(details.releases_data.as_deref(), Some(RELEASES));
+    let platforms = ListFirmwarePlatforms {
+        catalog: database.store.clone(),
+        worktrees,
+    }
+    .execute(
+        &agent,
+        repo.uuid,
+        ReleaseSelection {
+            tag: Some("v2"),
+            commit: None,
+            branch: None,
+        },
+    )
+    .await?;
+    assert_eq!(platforms.len(), 1);
+    assert_eq!(platforms[0].name, "linux");
+    assert_eq!(platforms[0].link, "https://example.test/v2/linux");
     let notice: String = sqlx::query_scalar(
         "SELECT data->>'result' FROM notifications
          WHERE user_uuid = $1 AND type = $2 AND data->>'status' = $3",
@@ -1287,6 +1396,7 @@ async fn pending_notifications_skip_locked_rows_and_keep_terminal_reports() -> R
 
 cases! {
     async unit_io_filters_grants_and_linked_inputs_before_paginating,
+    async unit_io_settings_check_visibility_after_locking_the_parent,
     async concurrent_links_share_the_last_input_or_output_slot_atomically,
     async unit_visibility_and_explicit_grants_filter_the_count_before_pagination,
     async scheduled_reports_are_delivered_once_per_recipient_and_slot,

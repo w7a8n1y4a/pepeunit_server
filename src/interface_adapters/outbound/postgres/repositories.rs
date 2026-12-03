@@ -7,7 +7,11 @@ use serde::{Deserialize, de::value::StrDeserializer};
 use sqlx::{Postgres, QueryBuilder, Transaction, types::Json};
 use uuid::Uuid;
 
-use super::{PostgresStore, icons::stage_icon};
+use super::{
+    PostgresStore,
+    icons::stage_icon,
+    listing::{append_page, search_patterns, sort_direction},
+};
 use crate::entities::devices::manifest::ManifestSearch;
 use crate::entities::identity::icons::IconContent;
 use crate::entities::repositories::{
@@ -15,7 +19,7 @@ use crate::entities::repositories::{
 };
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
-use crate::use_cases::pagination::{Page, Paged, SortOrder};
+use crate::use_cases::pagination::{Page, Paged};
 use crate::use_cases::repositories::mutation::{
     GitHostingRuntime, GitHostingSettings, NewRepository, RepositoryMutations,
     RepositorySyncLimits, RepositorySyncUpdate, SyncClaim,
@@ -276,17 +280,15 @@ impl RepositoryRow {
     }
 
     fn order(query: &mut QueryBuilder<Postgres>, filters: &RepositoryFilter) {
-        let direction = |order| match order {
-            SortOrder::Ascending => " ASC",
-            SortOrder::Descending => " DESC",
-        };
         query
-            .push(" ORDER BY repo.create_datetime")
-            .push(direction(filters.creation))
-            .push(", repo.last_update_datetime")
-            .push(direction(filters.update));
+            .push(" ORDER BY repo.create_datetime ")
+            .push(sort_direction(filters.creation))
+            .push(", repo.last_update_datetime ")
+            .push(sort_direction(filters.update));
         if let Some(order) = filters.url {
-            query.push(", repo.repository_url").push(direction(order));
+            query
+                .push(", repo.repository_url ")
+                .push(sort_direction(order));
         }
     }
 }
@@ -344,11 +346,7 @@ impl RepositoryCatalog for PostgresStore {
     }
 
     async fn list(&self, filter: &RepositoryFilter, page: Page) -> Result<Paged<CatalogRow>> {
-        let search: Vec<_> = filter
-            .search
-            .split_whitespace()
-            .map(|word| format!("%{word}%"))
-            .collect();
+        let search = search_patterns(&filter.search);
         let mut transaction = self.read_snapshot().await?;
         let mut count = QueryBuilder::new("SELECT count(*) FROM repo");
         RepositoryRow::filter(&mut count, filter, &search);
@@ -360,11 +358,7 @@ impl RepositoryCatalog for PostgresStore {
         let mut query = QueryBuilder::new(RepositoryRow::SELECT);
         RepositoryRow::filter(&mut query, filter, &search);
         RepositoryRow::order(&mut query, filter);
-        query
-            .push(" OFFSET ")
-            .push_bind(page.offset)
-            .push(" LIMIT ")
-            .push_bind(page.limit);
+        append_page(&mut query, page);
         let rows = query
             .build_query_as::<RepositoryRow>()
             .fetch_all(&mut *transaction)

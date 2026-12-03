@@ -5,7 +5,7 @@ use chrono::NaiveDateTime;
 use sqlx::{Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
 
-use super::PostgresStore;
+use super::{PostgresStore, listing::append_page};
 use crate::entities::notifications::{NotificationKind, NotificationMessage, NotificationSettings};
 use crate::use_cases::notifications::{
     ChangePreferences, NotificationFilter, NotificationInbox, NotificationRuntime,
@@ -137,10 +137,8 @@ impl NotificationInbox for PostgresStore {
         let mut rows = QueryBuilder::new("SELECT ");
         rows.push(MessageRow::COLUMNS).push(" FROM notifications");
         MessageRow::filter_list(&mut rows, user, &filter);
-        rows.push(" ORDER BY create_datetime DESC OFFSET ")
-            .push_bind(page.offset)
-            .push(" LIMIT ")
-            .push_bind(page.limit);
+        rows.push(" ORDER BY create_datetime DESC");
+        append_page(&mut rows, page);
         let rows = rows
             .build_query_as::<MessageRow>()
             .fetch_all(&mut *transaction)

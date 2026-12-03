@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::{Map, Value};
-use sqlx::{AssertSqlSafe, Postgres, Transaction, types::Json};
+use sqlx::{AssertSqlSafe, Postgres, QueryBuilder, Transaction, types::Json};
 use uuid::Uuid;
 
-use super::PostgresStore;
+use super::{PostgresStore, listing::append_page};
 use crate::entities::federation::{CollectionStatus, Peer, PeerTrust};
 use crate::use_cases::federation::{
     PeerStore,
@@ -32,6 +32,14 @@ impl PeerRow {
     const COLUMNS: &str = "uuid, url, trust_status, last_ping, last_collection_status,
             last_success_datetime, last_attempt_datetime, consecutive_success_count,
             last_collection_error, state, create_datetime";
+    const ORDER: &str = " ORDER BY last_success_datetime DESC NULLS LAST, url ASC";
+
+    fn filter_list(query: &mut QueryBuilder<Postgres>, trust: &[String]) {
+        query
+            .push(" WHERE trust_status = ANY(")
+            .push_bind(trust)
+            .push("::text[])");
+    }
 
     async fn locked(
         transaction: &mut Transaction<'_, Postgres>,
@@ -79,23 +87,22 @@ impl TryFrom<PeerRow> for Peer {
 impl PeerStore for PostgresStore {
     async fn list(&self, trust: &[String], page: Page) -> Result<Paged<Peer>> {
         let mut transaction = self.read_snapshot().await?;
-        let total_count =
-            sqlx::query_scalar("SELECT count(*) FROM peers WHERE trust_status = ANY($1::text[])")
-                .bind(trust)
-                .fetch_one(&mut *transaction)
-                .await?;
-        let rows: Vec<PeerRow> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {}
-             FROM peers WHERE trust_status = ANY($1::text[])
-             ORDER BY last_success_datetime DESC NULLS LAST, url ASC OFFSET $2 LIMIT $3",
-            PeerRow::COLUMNS,
-        )))
-        .bind(trust)
-        .bind(page.offset)
-        .bind(page.limit)
-        .fetch_all(&mut *transaction)
-        .await
-        .context("Read peers")?;
+        let mut count = QueryBuilder::new("SELECT count(*) FROM peers");
+        PeerRow::filter_list(&mut count, trust);
+        let total_count = count
+            .build_query_scalar()
+            .fetch_one(&mut *transaction)
+            .await?;
+        let mut query = QueryBuilder::new("SELECT ");
+        query.push(PeerRow::COLUMNS).push(" FROM peers");
+        PeerRow::filter_list(&mut query, trust);
+        query.push(PeerRow::ORDER);
+        append_page(&mut query, page);
+        let rows = query
+            .build_query_as::<PeerRow>()
+            .fetch_all(&mut *transaction)
+            .await
+            .context("Read peers")?;
         transaction.commit().await?;
         let items = rows
             .into_iter()
@@ -109,14 +116,13 @@ impl PeerStore for PostgresStore {
         let total_count = sqlx::query_scalar("SELECT count(*) FROM peers")
             .fetch_one(&mut *transaction)
             .await?;
-        let items = sqlx::query_scalar(
-            "SELECT url FROM peers ORDER BY url COLLATE \"C\" ASC OFFSET $1 LIMIT $2",
-        )
-        .bind(page.offset)
-        .bind(page.limit)
-        .fetch_all(&mut *transaction)
-        .await
-        .context("Read peer URLs")?;
+        let mut query = QueryBuilder::new("SELECT url FROM peers ORDER BY url COLLATE \"C\" ASC");
+        append_page(&mut query, page);
+        let items = query
+            .build_query_scalar()
+            .fetch_all(&mut *transaction)
+            .await
+            .context("Read peer URLs")?;
         transaction.commit().await?;
         Ok(Paged { total_count, items })
     }
@@ -209,9 +215,9 @@ impl FederationRuntime for PostgresStore {
 impl PeerCollections for PostgresStore {
     async fn trusted_peers(&self) -> Result<Vec<Peer>> {
         let rows: Vec<PeerRow> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {} FROM peers WHERE trust_status = $1
-             ORDER BY last_success_datetime DESC NULLS LAST, url ASC",
-            PeerRow::COLUMNS
+            "SELECT {} FROM peers WHERE trust_status = $1{}",
+            PeerRow::COLUMNS,
+            PeerRow::ORDER,
         )))
         .bind(PeerTrust::Trust.as_wire())
         .fetch_all(&self.pool)

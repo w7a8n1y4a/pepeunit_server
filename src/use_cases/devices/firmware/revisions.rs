@@ -1,11 +1,12 @@
 use std::{future::Future, sync::Arc};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::Utc;
 use serde::Serialize;
 use uuid::Uuid;
 
 use super::commands::{FirmwareCommandStore, SendUnitCommand};
+use super::{select_version, validate_pin, validate_unit_firmware};
 use crate::entities::devices::{
     firmware::{FirmwareRevision, FirmwareVersion},
     manifest::Manifest,
@@ -21,8 +22,7 @@ use crate::use_cases::devices::messages::SendDeviceMessage;
 use crate::use_cases::devices::unit::{UnitStateCipher, owned_unit};
 use crate::use_cases::devices::unit_logs::UnitLogHistory;
 use crate::use_cases::devices::unit_management::{
-    NewTopic, ProcessorNotifier, new_topics, release_asset, require_release, validate_name,
-    validate_pin, validate_update_mode,
+    NewTopic, ProcessorNotifier, new_topics, validate_name,
 };
 use crate::use_cases::errors::{ApplicationError, Fault, FaultKind};
 use crate::use_cases::identity::authorization::Authorization;
@@ -105,26 +105,16 @@ where
             .selected
             .execute(&row.repository, &revision)
             .await?;
-        target.is_compilable_unit = manifest
-            .search()
-            .context("Missing Unit search fields")?
-            .is_compiled();
-        validate_update_mode(
-            target.is_compilable_unit,
-            target.is_auto_update_unit,
-            target.is_only_tag_update,
+        target.is_compilable_unit = validate_unit_firmware(
+            &self.environments.store,
+            row,
+            &revision,
+            &version,
+            &manifest,
+            target.target_firmware_platform.as_deref(),
         )?;
         if target.is_auto_update_unit {
             target.target_commit = None;
-        }
-        require_release(target.is_compilable_unit, &version)?;
-        if target.is_compilable_unit {
-            release_asset(
-                &self.environments.store,
-                row,
-                &version,
-                target.target_firmware_platform.as_deref(),
-            )?;
         }
         Ok((version, manifest))
     }
@@ -240,9 +230,7 @@ where
             .await?
             .ok_or_else(repository_not_found)?;
         let selected = &self.0.environments.selected;
-        let from = selected
-            .select_version(&row.repository, &before.revision())
-            .await?;
+        let from = select_version(&selected.worktrees, &row.repository, &before.revision()).await?;
         let (to, target_manifest) = self.0.resolve(&row, &mut target).await?;
         let warnings = if from.commit == to.commit {
             Vec::new()

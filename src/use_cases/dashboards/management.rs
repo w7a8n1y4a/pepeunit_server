@@ -7,14 +7,13 @@ use super::{
 };
 use crate::entities::{
     dashboards::{Dashboard, DashboardPanel, DashboardPanelView, PanelType, PanelUnitIo},
-    devices::topics::UnitIo,
     identity::{Agent, UserRole},
     shared::{error_code::ErrorCode, name::NamePolicy},
 };
 use crate::use_cases::{
     devices::{
         unit::{UnitCatalog, unit_not_found},
-        unit_io::{UnitIoStore, unit_io_not_found},
+        unit_io::{UnitIoStore, user_owned_io},
     },
     errors::{ApplicationError, Fault},
     identity::{
@@ -150,8 +149,7 @@ impl<R: DashboardPanelStore + UnitIoStore + UnitCatalog + GrafanaAccounts> LinkP
         data: AttachPanelUnitIo,
     ) -> Result<PanelUnitIo, ApplicationError> {
         ensure_grafana_enabled(&self.0).await?;
-        let creator = Authorization(agent).user(UserRole::User)?.uuid;
-        let unit_io = owned_io(&self.0, agent, data.unit_io_uuid).await?;
+        let (creator, unit_io) = user_owned_io(&self.0, agent, data.unit_io_uuid).await?;
         owned_panel(&self.0, agent, data.panel_uuid).await?;
         let maximum = self.0.maximum_unit_ios_per_panel().await?;
         match self
@@ -197,8 +195,7 @@ impl<R: DashboardPanelStore + UnitIoStore + GrafanaAccounts> UnlinkPanelUnitIo<R
         panel: Uuid,
     ) -> Result<(), ApplicationError> {
         ensure_grafana_enabled(&self.0).await?;
-        Authorization(agent).user(UserRole::User)?;
-        owned_io(&self.0, agent, unit_io).await?;
+        user_owned_io(&self.0, agent, unit_io).await?;
         owned_panel(&self.0, agent, panel).await?;
         Ok(self.0.detach_panel_unit_io(unit_io, panel).await?)
     }
@@ -227,16 +224,6 @@ async fn owned_panel(
     let panel = store.find_panel(uuid).await?.ok_or_else(panel_not_found)?;
     Authorization(agent).check_creator(panel.creator_uuid, "DashboardPanel")?;
     Ok(panel)
-}
-
-async fn owned_io(
-    store: &impl UnitIoStore,
-    agent: &Agent,
-    uuid: Uuid,
-) -> Result<UnitIo, ApplicationError> {
-    let unit_io = store.unit_io(uuid).await?.ok_or_else(unit_io_not_found)?;
-    Authorization(agent).check_creator(Some(unit_io.creator_uuid), "UnitIO")?;
-    Ok(unit_io)
 }
 
 pub(super) fn dashboard_not_found() -> Fault {

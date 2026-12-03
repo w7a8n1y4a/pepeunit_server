@@ -1,10 +1,14 @@
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
 use indexmap::IndexMap;
-use sqlx::AssertSqlSafe;
+use sqlx::{AssertSqlSafe, Postgres, QueryBuilder};
 use uuid::Uuid;
 
-use super::{PostgresStore, topics::UnitIoDetailsRow};
+use super::{
+    PostgresStore,
+    listing::{append_page, search_patterns, sort_direction},
+    topics::UnitIoDetailsRow,
+};
 use crate::entities::{
     dashboards::{
         Dashboard, DashboardPanel, DashboardPanelView, DashboardStatus, PanelType, PanelUnitIo,
@@ -18,7 +22,7 @@ use crate::use_cases::{
         AttachPanelUnitIo, DashboardFilter, DashboardPanelStore, DashboardStore, PanelAttachment,
     },
     errors::{ApplicationError, Fault},
-    pagination::{Page, Paged, SortOrder},
+    pagination::{Page, Paged},
 };
 
 #[derive(sqlx::FromRow)]
@@ -38,6 +42,15 @@ struct DashboardRow {
 impl DashboardRow {
     const COLUMNS: &str = "uuid, grafana_uuid, name, dashboard_url, inc_last_version, sync_status,
         sync_error, sync_last_datetime, create_datetime, creator_uuid";
+
+    fn filter_list(query: &mut QueryBuilder<Postgres>, creator: Uuid, patterns: &[String]) {
+        query
+            .push(" WHERE creator_uuid = ")
+            .push_bind(creator)
+            .push(" AND name ILIKE ALL(")
+            .push_bind(patterns)
+            .push("::text[])");
+    }
 }
 
 impl TryFrom<DashboardRow> for Dashboard {
@@ -140,31 +153,28 @@ impl DashboardStore for PostgresStore {
         filter: DashboardFilter,
         page: Page,
     ) -> Result<Paged<Dashboard>> {
-        let patterns: Vec<_> = filter
-            .search
-            .split_whitespace()
-            .map(|word| format!("%{word}%"))
-            .collect();
+        let patterns = search_patterns(&filter.search);
         let mut transaction = self.read_snapshot().await?;
-        let total_count = sqlx::query_scalar(
-            "SELECT count(*) FROM dashboards WHERE creator_uuid = $1 AND name ILIKE ALL($2::text[])",
-        ).bind(creator).bind(&patterns).fetch_one(&mut *transaction).await.context("Count matching dashboards")?;
-        let order = match filter.order {
-            SortOrder::Ascending => "ASC",
-            SortOrder::Descending => "DESC",
-        };
-        let rows: Vec<DashboardRow> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {} FROM dashboards WHERE creator_uuid = $1 AND name ILIKE ALL($2::text[])
-             ORDER BY create_datetime {order} OFFSET $3 LIMIT $4",
-            DashboardRow::COLUMNS,
-        )))
-        .bind(creator)
-        .bind(&patterns)
-        .bind(page.offset)
-        .bind(page.limit)
-        .fetch_all(&mut *transaction)
-        .await
-        .context("List matching dashboards")?;
+        let mut count = QueryBuilder::new("SELECT count(*) FROM dashboards");
+        DashboardRow::filter_list(&mut count, creator, &patterns);
+        let total_count = count
+            .build_query_scalar()
+            .fetch_one(&mut *transaction)
+            .await
+            .context("Count matching dashboards")?;
+
+        let mut query = QueryBuilder::new("SELECT ");
+        query.push(DashboardRow::COLUMNS).push(" FROM dashboards");
+        DashboardRow::filter_list(&mut query, creator, &patterns);
+        query
+            .push(" ORDER BY create_datetime ")
+            .push(sort_direction(filter.order));
+        append_page(&mut query, page);
+        let rows = query
+            .build_query_as::<DashboardRow>()
+            .fetch_all(&mut *transaction)
+            .await
+            .context("List matching dashboards")?;
         transaction.commit().await?;
         Ok(Paged {
             total_count,

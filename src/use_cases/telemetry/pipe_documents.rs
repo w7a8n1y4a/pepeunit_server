@@ -3,6 +3,7 @@ use std::{future::Future, sync::Arc};
 use anyhow::Result;
 use uuid::Uuid;
 
+use crate::entities::devices::payload::Declaration;
 use crate::entities::devices::topics::UnitIo;
 use crate::entities::identity::{Agent, AgentType};
 use crate::entities::instances::PublicSettings;
@@ -11,8 +12,8 @@ use crate::entities::telemetry::data_pipe::{ConfigIssue, DataPipeConfig, DataPip
 use crate::use_cases::devices::{
     messages::{BYTES_PER_KIB, MqttPayloadLimit},
     unit::UnitCatalog,
-    unit_io::{ReadUnitIo, unit_io_not_found},
-    unit_management::{ProcessorNotifier, ReadSelectedManifest, manifest_field},
+    unit_io::{ReadUnitIo, unit_io_not_found, user_owned_io},
+    unit_management::{ProcessorNotifier, ReadSelectedManifest},
 };
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::authorization::Authorization;
@@ -84,6 +85,28 @@ where
             AgentType::Backend,
         ])?)
     }
+
+    async fn read_field(
+        &self,
+        agent: &Agent,
+        uuid: Uuid,
+    ) -> Result<Arc<Declaration>, ApplicationError> {
+        let io = self.read.execute(agent, uuid).await?;
+        self.selected.field_for_io(&self.store, &io).await
+    }
+
+    async fn check_config(
+        &self,
+        config: &DataPipeConfig,
+        field: Option<&Declaration>,
+    ) -> Result<Vec<ConfigIssue>, ApplicationError> {
+        let mqtt_limit = i64::from(self.store.mqtt_payload_kib().await?) * BYTES_PER_KIB;
+        Ok(config.check(
+            mqtt_limit,
+            PublicSettings::TIME_WINDOW_SIZES,
+            field.map(|decl| &decl.field),
+        ))
+    }
 }
 
 impl<R, W, M, D> ReadDataPipeOptions<R, W, M, D>
@@ -99,13 +122,7 @@ where
         uuid: Uuid,
     ) -> Result<DataPipeOptions, ApplicationError> {
         self.0.preview_access(agent).await?;
-        let io = self.0.read.execute(agent, uuid).await?;
-        let (version, manifest) = self
-            .0
-            .selected
-            .for_uuid(&self.0.store, io.unit_uuid)
-            .await?;
-        let field = manifest_field(&io, &version, &manifest)?;
+        let field = self.0.read_field(agent, uuid).await?;
         Ok(DataPipeOptions::read(
             &field.field,
             PublicSettings::TIME_WINDOW_SIZES,
@@ -127,30 +144,12 @@ where
         bytes: Vec<u8>,
     ) -> Result<Vec<ConfigIssue>, ApplicationError> {
         self.0.preview_access(agent).await?;
-        let selection = if let Some(uuid) = uuid {
-            let io = self.0.read.execute(agent, uuid).await?;
-            let (version, manifest) = self
-                .0
-                .selected
-                .for_uuid(&self.0.store, io.unit_uuid)
-                .await?;
-            Some((io, version, manifest))
-        } else {
-            None
+        let field = match uuid {
+            Some(uuid) => Some(self.0.read_field(agent, uuid).await?),
+            None => None,
         };
-        let field = selection
-            .as_ref()
-            .map(|(io, version, manifest)| manifest_field(io, version, manifest))
-            .transpose()?;
         match self.0.documents.decode(bytes).await? {
-            ConfigDocument::Parsed(config) => {
-                let mqtt_limit = i64::from(self.0.store.mqtt_payload_kib().await?) * BYTES_PER_KIB;
-                Ok(config.check(
-                    mqtt_limit,
-                    PublicSettings::TIME_WINDOW_SIZES,
-                    field.map(|decl| &decl.field),
-                ))
-            }
+            ConfigDocument::Parsed(config) => self.0.check_config(&config, field.as_deref()).await,
             ConfigDocument::Invalid(issues) => Ok(issues),
         }
     }
@@ -172,23 +171,14 @@ where
     ) -> Result<(), ApplicationError> {
         let store = &self.configs.store;
         require_data_pipe(store).await?;
-        let authorization = Authorization(agent);
-        authorization.require(&[AgentType::User])?;
-        let io = store.unit_io(uuid).await?.ok_or_else(unit_io_not_found)?;
-        authorization.check_creator(Some(io.creator_uuid), "UnitIO")?;
+        let (_, io) = user_owned_io(store, agent, uuid).await?;
         require_active(&io)?;
-        let (version, manifest) = self.configs.selected.for_uuid(store, io.unit_uuid).await?;
-        let field = manifest_field(&io, &version, &manifest)?;
+        let field = self.configs.selected.field_for_io(store, &io).await?;
         let config = match self.configs.documents.decode(bytes).await? {
             ConfigDocument::Invalid(issues) => return Err(invalid_config(issues).into()),
             ConfigDocument::Parsed(config) => config,
         };
-        let mqtt_limit = i64::from(store.mqtt_payload_kib().await?) * BYTES_PER_KIB;
-        let issues = config.check(
-            mqtt_limit,
-            PublicSettings::TIME_WINDOW_SIZES,
-            Some(&field.field),
-        );
+        let issues = self.configs.check_config(&config, Some(&field)).await?;
         if !issues.is_empty() {
             return Err(invalid_config(issues).into());
         }

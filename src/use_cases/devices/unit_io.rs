@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::unit_management::ProcessorNotifier;
 use super::visibility::VisibilityGrants;
 use crate::entities::devices::topics::{Direction, UnitIo, Visibility};
-use crate::entities::identity::{Agent, AgentType};
+use crate::entities::identity::{Agent, AgentType, UserRole};
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::authorization::Authorization;
@@ -94,14 +94,7 @@ impl<R: UnitIoSettingsStore, P: ProcessorNotifier> ChangeUnitIoSettings<R, P> {
         uuid: Uuid,
         settings: UnitIoSettings,
     ) -> Result<UnitIo, ApplicationError> {
-        let authorization = Authorization(agent);
-        authorization.require(&[AgentType::User])?;
-        let io = self
-            .store
-            .unit_io(uuid)
-            .await?
-            .ok_or_else(unit_io_not_found)?;
-        authorization.check_creator(Some(io.creator_uuid), "UnitIO")?;
+        let (_, io) = user_owned_io(&self.store, agent, uuid).await?;
         if settings.is_rewritable_input.is_some() {
             require_direction(&io, Direction::Input)?;
         }
@@ -136,6 +129,18 @@ impl<R: UnitIoSettingsStore, P: ProcessorNotifier> ChangeUnitIoSettings<R, P> {
         }
         Ok(updated)
     }
+}
+
+pub(crate) async fn user_owned_io(
+    store: &impl UnitIoStore,
+    agent: &Agent,
+    uuid: Uuid,
+) -> Result<(Uuid, UnitIo), ApplicationError> {
+    let authorization = Authorization(agent);
+    let user = authorization.user(UserRole::User)?;
+    let io = store.unit_io(uuid).await?.ok_or_else(unit_io_not_found)?;
+    authorization.check_creator(Some(io.creator_uuid), "UnitIO")?;
+    Ok((user.uuid, io))
 }
 
 pub(crate) fn unit_io_not_found() -> Fault {

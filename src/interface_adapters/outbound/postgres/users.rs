@@ -4,6 +4,7 @@ use sqlx::{Executor, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use super::PostgresStore;
+use super::listing::{append_page, search_patterns, sort_direction};
 use super::{icons::stage_icon, notifications::stage_notification_settings};
 use crate::entities::identity::{UserRole, UserStatus, accounts::UserProfile, icons::IconContent};
 use crate::entities::notifications::NotificationSettings;
@@ -15,7 +16,7 @@ use crate::use_cases::identity::registration::{
     AccessChange, AccountAccess, AccountRegistration, GrafanaAccounts, PublicIdentity, UserQuota,
 };
 use crate::use_cases::identity::telegram::{TelegramAccounts, TelegramRuntime, TelegramSettings};
-use crate::use_cases::pagination::{Page, Paged, SortOrder};
+use crate::use_cases::pagination::{Page, Paged};
 
 impl OwnerAccount for PostgresStore {
     async fn owner_uuid(&self) -> Result<Option<Uuid>> {
@@ -99,6 +100,28 @@ impl UserRow {
     pub(super) const COLUMNS: &str = "uuid, icon_uuid, role, status, login, telegram_chat_id,
          public_key, hash_public_key, grafana_org_name, grafana_org_id, create_datetime";
 
+    fn filter_list(query: &mut QueryBuilder<Postgres>, filter: &UserFilter, search: &[String]) {
+        query
+            .push(" WHERE role = ANY(")
+            .push_bind(&filter.roles)
+            .push("::text[]) AND status = ANY(")
+            .push_bind(&filter.statuses)
+            .push("::text[])");
+        if !filter.uuids.is_empty() {
+            query
+                .push(" AND uuid = ANY(")
+                .push_bind(&filter.uuids)
+                .push("::uuid[])");
+        }
+        query
+            .push(" AND NOT EXISTS (SELECT 1 FROM unnest(")
+            .push_bind(search)
+            .push(
+                "::text[]) AS term(pattern)
+                 WHERE (login ILIKE term.pattern OR hash_public_key ILIKE term.pattern) IS NOT TRUE)",
+            );
+    }
+
     pub(super) async fn get<'e>(
         executor: impl Executor<'e, Database = Postgres>,
         uuid: Uuid,
@@ -127,50 +150,25 @@ impl UserProfiles for PostgresStore {
     }
 
     async fn list(&self, filters: &UserFilter, page: Page) -> Result<Paged<UserProfile>> {
-        let search: Vec<_> = filters
-            .search
-            .split_whitespace()
-            .map(|word| format!("%{word}%"))
-            .collect();
-        let ascending = filters.order == SortOrder::Ascending;
+        let search = search_patterns(&filters.search);
         let mut transaction = self.read_snapshot().await?;
-        let total_count = sqlx::query_scalar(
-            "SELECT count(*) FROM users
-             WHERE (cardinality($1::uuid[]) = 0 OR uuid = ANY($1))
-                AND role = ANY($2::text[]) AND status = ANY($3::text[])
-                AND NOT EXISTS (
-                    SELECT 1 FROM unnest($4::text[]) AS term(pattern)
-                    WHERE (login ILIKE term.pattern OR hash_public_key ILIKE term.pattern) IS NOT TRUE
-                )",
-        )
-            .bind(&filters.uuids)
-            .bind(&filters.roles)
-            .bind(&filters.statuses)
-            .bind(&search)
+        let mut count = QueryBuilder::new("SELECT count(*) FROM users");
+        UserRow::filter_list(&mut count, filters, &search);
+        let total_count = count
+            .build_query_scalar()
             .fetch_one(&mut *transaction)
             .await
             .context("Count filtered users")?;
-        let rows: Vec<UserRow> = sqlx::query_as(
-            "SELECT uuid, icon_uuid, role, status, login, telegram_chat_id, public_key, hash_public_key,
-                    grafana_org_name, grafana_org_id, create_datetime
-             FROM users
-             WHERE (cardinality($1::uuid[]) = 0 OR uuid = ANY($1))
-                AND role = ANY($2::text[]) AND status = ANY($3::text[])
-                AND NOT EXISTS (
-                    SELECT 1 FROM unnest($4::text[]) AS term(pattern)
-                    WHERE (login ILIKE term.pattern OR hash_public_key ILIKE term.pattern) IS NOT TRUE
-                )
-             ORDER BY CASE WHEN $5::boolean THEN create_datetime END ASC,
-                      CASE WHEN NOT $5::boolean THEN create_datetime END DESC
-             OFFSET $6 LIMIT $7",
-        )
-            .bind(&filters.uuids)
-            .bind(&filters.roles)
-            .bind(&filters.statuses)
-            .bind(&search)
-            .bind(ascending)
-            .bind(page.offset)
-            .bind(page.limit)
+
+        let mut query = QueryBuilder::new("SELECT ");
+        query.push(UserRow::COLUMNS).push(" FROM users");
+        UserRow::filter_list(&mut query, filters, &search);
+        query
+            .push(" ORDER BY create_datetime ")
+            .push(sort_direction(filters.order));
+        append_page(&mut query, page);
+        let rows = query
+            .build_query_as::<UserRow>()
             .fetch_all(&mut *transaction)
             .await
             .context("List user profiles")?;

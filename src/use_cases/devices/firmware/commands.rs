@@ -6,6 +6,7 @@ use chrono::{NaiveDateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
+use super::{release_asset, select_version};
 use crate::entities::devices::{
     firmware::{BackendCommand, FirmwareVersion},
     manifest::Manifest,
@@ -17,9 +18,7 @@ use crate::use_cases::devices::messages::SendDeviceMessage;
 use crate::use_cases::devices::unit::{owned_unit, unit_not_found};
 use crate::use_cases::devices::unit_io::unit_io_not_found;
 use crate::use_cases::devices::unit_logs::UnitLogHistory;
-use crate::use_cases::devices::unit_management::{
-    ReadSelectedManifest, UnitManagementStore, release_asset,
-};
+use crate::use_cases::devices::unit_management::{ReadSelectedManifest, UnitManagementStore};
 use crate::use_cases::errors::ApplicationError;
 use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
 use crate::use_cases::repositories::{CatalogRow, RepositoryWorktrees, repository_not_found};
@@ -109,10 +108,8 @@ where
             .find(unit.repo_uuid)
             .await?
             .ok_or_else(repository_not_found)?;
-        let actual = self
-            .selected
-            .select_version(&row.repository, &unit.revision())
-            .await?;
+        let actual =
+            select_version(&self.selected.worktrees, &row.repository, &unit.revision()).await?;
         if actual.commit != expected.commit {
             return Ok(());
         }

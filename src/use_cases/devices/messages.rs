@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::unit::{UnitCatalog, UnitOwners, check_device_ownership};
 use super::unit_io::{UnitIoStore, require_direction, unit_io_not_found};
-use super::unit_management::{ReadSelectedManifest, manifest_field};
+use super::unit_management::ReadSelectedManifest;
 use crate::entities::devices::literal::{JsonLiteralError, ManifestLiteral};
 use crate::entities::devices::payload::{Codec, Payload};
 use crate::entities::devices::topics::{Direction, MqttQos, UnitIo};
@@ -107,8 +107,7 @@ where
             auth.rewrite_input(&io)?;
             auth.view_device((&io).into(), &self.store).await?;
         }
-        let (version, manifest) = self.selected.for_uuid(&self.store, io.unit_uuid).await?;
-        let field = manifest_field(&io, &version, &manifest)?;
+        let field = self.selected.field_for_io(&self.store, &io).await?;
         let payload = match field.codec {
             Codec::Raw => {
                 let bytes = Self::BASE64.decode(state).map_err(|_| {

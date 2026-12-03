@@ -5,7 +5,10 @@ use anyhow::{Context, Result};
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use uuid::Uuid;
 
-use super::{CatalogRow, RepositoryCatalog, RepositoryCredentialVault};
+use super::{
+    CatalogRow, RepositoryCatalog, RepositoryCredentialVault, credentials_denied,
+    require_repository_credentials,
+};
 use crate::entities::devices::manifest::{Manifest, ManifestSearch};
 use crate::entities::identity::icons::IconContent;
 use crate::entities::identity::{Agent, AgentType, UserRole};
@@ -400,27 +403,7 @@ impl<R: RepositoryCatalog, V: RepositoryCredentialVault, D: RepositoryScheduler>
             )
             .into());
         };
-        if !repo.is_public_repository {
-            let entries = self
-                .vault
-                .open(repo.cipher_credentials_private_repository.as_deref())?;
-            if entries.is_empty() {
-                return Err(Fault::forbidden(
-                    ErrorCode::AccessRepoNoCredentials,
-                    "This Repo has no Credentials",
-                )
-                .into());
-            }
-            let credential = entries.get(user.uuid).ok_or_else(|| {
-                Fault::forbidden(
-                    ErrorCode::AccessNoPlatformCredentials,
-                    "This User has no external Platform Credentials for operation with Repo",
-                )
-            })?;
-            if credential.status != CredentialStatus::Valid {
-                return Err(credentials_denied(credential.status).into());
-            }
-        }
+        require_repository_credentials(&self.vault, &repo, user.uuid)?;
         Ok(self
             .dispatcher
             .schedule(
@@ -670,18 +653,6 @@ fn sync_credentials<'a>(
             "Credentials has no permission, status: NotVerified",
         )),
     }
-}
-
-fn credentials_denied(status: CredentialStatus) -> Fault {
-    let status = match status {
-        CredentialStatus::Valid => "Valid",
-        CredentialStatus::Error => "Error",
-        CredentialStatus::NotVerified => "NotVerified",
-    };
-    Fault::forbidden(
-        ErrorCode::AccessPlatformCredentialsStatus,
-        format!("Status Credentials external Platform: {status}"),
-    )
 }
 
 fn url_exists(url: &str) -> Fault {

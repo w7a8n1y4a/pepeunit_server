@@ -10,6 +10,7 @@ use moka::sync::Cache;
 use tokio::{
     fs,
     io::{AsyncBufReadExt, BufReader},
+    process::Command,
     sync::{Mutex, MutexGuard},
 };
 use uuid::Uuid;
@@ -134,34 +135,14 @@ impl<R: GitRuntime> GitWorktrees<R> {
         .context("Join Git staging directory creation")?
         .context("Create Git staging directory")?;
         let staged = stage.path().join(uuid.to_string());
-        let status = GitWorktree::command(
-            &self.cache,
-            &[
-                "-c",
-                "protocol.allow=never",
-                "-c",
-                "protocol.https.allow=always",
-                "-c",
-                "protocol.http.allow=always",
-                "clone",
-                "--",
-                url,
-            ],
-        )
-        .arg(&staged)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_HTTP_LOW_SPEED_LIMIT", Self::HTTP_LOW_SPEED)
-        .env("GIT_HTTP_LOW_SPEED_TIME", timeout)
-        .stdout(Stdio::null())
-        .status()
-        .await
-        .context("Clone Git repository")?;
+        let status = Self::network_command(&self.cache, timeout)
+            .args(["clone", "--", url])
+            .arg(&staged)
+            .status()
+            .await
+            .context("Clone Git repository")?;
         if !status.success() {
-            return Err(Fault::git_invalid(
-                ErrorCode::GitRepoInvalidUrlOrCredentials,
-                "No valid repo_url or credentials",
-            )
-            .into());
+            return Err(Self::invalid_remote().into());
         }
 
         let _branches = GitWorktree::lock_branch_read(uuid).await;
@@ -215,6 +196,33 @@ impl<R: GitRuntime> GitWorktrees<R> {
     fn absent() -> Fault {
         Fault::git_invalid(ErrorCode::GitRepoNotExist, "Physic repository not exist")
     }
+
+    fn network_command(path: &Path, timeout: &str) -> Command {
+        let mut command = GitWorktree::command(
+            path,
+            &[
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.https.allow=always",
+                "-c",
+                "protocol.http.allow=always",
+            ],
+        );
+        command
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_HTTP_LOW_SPEED_LIMIT", Self::HTTP_LOW_SPEED)
+            .env("GIT_HTTP_LOW_SPEED_TIME", timeout)
+            .stdout(Stdio::null());
+        command
+    }
+
+    fn invalid_remote() -> Fault {
+        Fault::git_invalid(
+            ErrorCode::GitRepoInvalidUrlOrCredentials,
+            "No valid repo_url or credentials",
+        )
+    }
 }
 
 impl<R: GitRuntime> RepositoryFiles for GitWorktrees<R> {
@@ -232,15 +240,8 @@ impl<R: GitRuntime> RepositoryFiles for GitWorktrees<R> {
             return self.publish_clone(repo.uuid, &path, &url, &timeout).await;
         }
         let head = format!("+HEAD*:{CACHE_HEAD}*");
-        let status = GitWorktree::command(
-            &path,
-            &[
-                "-c",
-                "protocol.allow=never",
-                "-c",
-                "protocol.https.allow=always",
-                "-c",
-                "protocol.http.allow=always",
+        let status = Self::network_command(&path, &timeout)
+            .args([
                 "fetch",
                 "--atomic",
                 "--prune",
@@ -250,15 +251,10 @@ impl<R: GitRuntime> RepositoryFiles for GitWorktrees<R> {
                 "+refs/heads/*:refs/remotes/origin/*",
                 "+refs/tags/*:refs/tags/*",
                 &head,
-            ],
-        )
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_HTTP_LOW_SPEED_LIMIT", Self::HTTP_LOW_SPEED)
-        .env("GIT_HTTP_LOW_SPEED_TIME", timeout)
-        .stdout(Stdio::null())
-        .status()
-        .await
-        .context("Fetch Git worktree")?;
+            ])
+            .status()
+            .await
+            .context("Fetch Git worktree")?;
         {
             let _branches = GitWorktree::lock_branch_read(repo.uuid).await;
             self.branches.invalidate(&repo.uuid);
@@ -268,11 +264,7 @@ impl<R: GitRuntime> RepositoryFiles for GitWorktrees<R> {
                 .await?
                 .is_none()
         {
-            return Err(Fault::git_invalid(
-                ErrorCode::GitRepoInvalidUrlOrCredentials,
-                "No valid repo_url or credentials",
-            )
-            .into());
+            return Err(Self::invalid_remote().into());
         }
         Ok(())
     }

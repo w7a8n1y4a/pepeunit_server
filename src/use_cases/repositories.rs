@@ -7,7 +7,8 @@ use uuid::Uuid;
 use crate::entities::devices::firmware::{FirmwareRevision, FirmwareVersion};
 use crate::entities::identity::{Agent, AgentType, UserRole};
 use crate::entities::repositories::{
-    FirmwarePlatform, FirmwareReleases, Repository, RepositoryCredential, RepositoryCredentials,
+    CredentialStatus, FirmwarePlatform, FirmwareReleases, Repository, RepositoryCredential,
+    RepositoryCredentials,
 };
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
@@ -114,6 +115,41 @@ pub trait GitRuntime: Send + Sync {
 pub trait RepositoryCredentialVault: Send + Sync {
     fn open(&self, encrypted: Option<&str>) -> Result<RepositoryCredentials, ApplicationError>;
     fn seal(&self, entries: &RepositoryCredentials) -> Result<String, ApplicationError>;
+}
+
+pub(crate) fn require_repository_credentials(
+    vault: &impl RepositoryCredentialVault,
+    repo: &Repository,
+    user: Uuid,
+) -> Result<(), ApplicationError> {
+    if repo.is_public_repository {
+        return Ok(());
+    }
+    let entries = vault.open(repo.cipher_credentials_private_repository.as_deref())?;
+    if entries.is_empty() {
+        return Err(Fault::forbidden(
+            ErrorCode::AccessRepoNoCredentials,
+            "This Repo has no Credentials",
+        )
+        .into());
+    }
+    let entry = entries.get(user).ok_or_else(|| {
+        Fault::forbidden(
+            ErrorCode::AccessNoPlatformCredentials,
+            "This User has no external Platform Credentials for operation with Repo",
+        )
+    })?;
+    if entry.status != CredentialStatus::Valid {
+        return Err(credentials_denied(entry.status).into());
+    }
+    Ok(())
+}
+
+fn credentials_denied(status: CredentialStatus) -> Fault {
+    Fault::forbidden(
+        ErrorCode::AccessPlatformCredentialsStatus,
+        format!("Status Credentials external Platform: {}", status.as_ref()),
+    )
 }
 
 pub struct DescribeRepository<C, W> {

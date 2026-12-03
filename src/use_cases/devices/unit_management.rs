@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::{NaiveDateTime, Utc};
 use uuid::Uuid;
 
+use super::firmware::{select_version, validate_pin, validate_unit_firmware};
 use super::manifest::ManifestFile;
 use super::unit::{UnitCatalog, UnitOwners, owned_unit, unit_not_found};
 use crate::entities::devices::{
@@ -16,14 +18,14 @@ use crate::entities::devices::{
 };
 use crate::entities::identity::icons::IconContent;
 use crate::entities::identity::{Agent, AgentType, UserRole};
-use crate::entities::repositories::{CredentialStatus, FirmwarePlatform, Repository};
+use crate::entities::repositories::Repository;
 use crate::entities::shared::{error_code::ErrorCode, name::NamePolicy};
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::{authorization::Authorization, icons::IconImages};
 use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
 use crate::use_cases::repositories::{
-    CatalogRow, RepositoryCatalog, RepositoryCredentialVault, RepositoryWorktrees,
-    repository_not_found,
+    RepositoryCatalog, RepositoryCredentialVault, RepositoryWorktrees, repository_not_found,
+    require_repository_credentials,
 };
 
 pub struct NewUnitCommand {
@@ -121,6 +123,15 @@ impl<W: RepositoryWorktrees + RepositoryFiles, M: CommittedManifestReader>
         self.for_unit(store, &unit).await
     }
 
+    pub(crate) async fn field_for_io(
+        &self,
+        store: &(impl UnitCatalog + RepositoryCatalog),
+        io: &UnitIo,
+    ) -> Result<Arc<Declaration>, ApplicationError> {
+        let (version, manifest) = self.for_uuid(store, io.unit_uuid).await?;
+        Ok(Arc::clone(manifest_field(io, &version, &manifest)?))
+    }
+
     pub(super) async fn for_unit(
         &self,
         catalog: &impl RepositoryCatalog,
@@ -138,19 +149,9 @@ impl<W: RepositoryWorktrees + RepositoryFiles, M: CommittedManifestReader>
         repo: &Repository,
         revision: &FirmwareRevision<'_>,
     ) -> Result<(FirmwareVersion, Manifest), ApplicationError> {
-        let version = self.select_version(repo, revision).await?;
+        let version = select_version(&self.worktrees, repo, revision).await?;
         let manifest = self.read_commit(repo, &version.commit).await?;
         Ok((version, manifest))
-    }
-
-    pub(super) async fn select_version(
-        &self,
-        repo: &Repository,
-        revision: &FirmwareRevision<'_>,
-    ) -> Result<FirmwareVersion, ApplicationError> {
-        let version = self.worktrees.select_firmware(repo, revision).await?;
-        require_release(revision.release_required, &version)?;
-        Ok(version)
     }
 
     pub(super) async fn read_commit(
@@ -171,11 +172,10 @@ pub(crate) fn manifest_field<'a>(
     io: &UnitIo,
     version: &FirmwareVersion,
     manifest: &'a Manifest,
-) -> Result<&'a Declaration, Fault> {
+) -> Result<&'a Arc<Declaration>, Fault> {
     manifest
         .topics(io.direction)
         .get(&io.topic_name)
-        .map(AsRef::as_ref)
         .ok_or_else(|| {
             Fault::unit_io_invalid(
                 ErrorCode::UnitIoNotFound,
@@ -210,25 +210,19 @@ where
             .find(data.repo_uuid)
             .await?
             .ok_or_else(repository_not_found)?;
-        check_repo_credentials(&self.vault, &row.repository, creator)?;
+        require_repository_credentials(&self.vault, &row.repository, creator)?;
         let created = Utc::now().naive_utc();
         let revision = data.revision();
         validate_pin(&revision)?;
         let (version, manifest) = self.selected.execute(&row.repository, &revision).await?;
-        let compiled = manifest
-            .search()
-            .context("Missing Unit search fields")?
-            .is_compiled();
-        validate_update_mode(compiled, data.is_auto_update_unit, data.is_only_tag_update)?;
-        require_release(compiled, &version)?;
-        if compiled {
-            release_asset(
-                &self.store,
-                &row,
-                &version,
-                data.target_firmware_platform.as_deref(),
-            )?;
-        }
+        let compiled = validate_unit_firmware(
+            &self.store,
+            &row,
+            &revision,
+            &version,
+            &manifest,
+            data.target_firmware_platform.as_deref(),
+        )?;
         if data.is_auto_update_unit {
             data.target_commit = None;
         }
@@ -344,123 +338,6 @@ pub(super) fn validate_name(name: &str) -> Result<(), Fault> {
         ErrorCode::UnitNameInvalid,
         "Name is not correct",
     ))
-}
-
-pub(super) fn validate_pin(revision: &FirmwareRevision<'_>) -> Result<(), Fault> {
-    if let Some(commit) = revision.pinned
-        && (commit.is_empty() || revision.branch.is_empty())
-    {
-        return Err(Fault::unit_invalid(
-            ErrorCode::UnitManualUpdateBranchCommit,
-            "Unit updated manually requires branch and commit to be filled out",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn validate_update_mode(
-    compiled: bool,
-    auto_update: bool,
-    tags_only: bool,
-) -> Result<(), Fault> {
-    if FirmwareRevision::allows_update_mode(compiled, auto_update, tags_only) {
-        return Ok(());
-    }
-    Err(Fault::unit_invalid(
-        ErrorCode::UnitAutoupdateTagsOnly,
-        "Compiled units use only tags when updating automatically",
-    ))
-}
-
-pub(super) fn require_release(compiled: bool, version: &FirmwareVersion) -> Result<(), Fault> {
-    if compiled && version.tag.is_none() {
-        return Err(Fault::git_invalid(
-            ErrorCode::GitRepoCommitWithoutTag,
-            format!("Commit {} without Tag", version.commit),
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn release_asset(
-    store: &impl RepositoryCatalog,
-    row: &CatalogRow,
-    version: &FirmwareVersion,
-    platform: Option<&str>,
-) -> Result<FirmwarePlatform, ApplicationError> {
-    let mut releases = store
-        .firmware_releases(row)?
-        .ok_or_else(|| Fault::invalid(ErrorCode::RepoReleasesMissing, "Releases does not exist"))?;
-    let items = version
-        .tag
-        .as_ref()
-        .and_then(|tag| releases.shift_remove(tag))
-        .filter(|items| !items.is_empty())
-        .ok_or_else(|| {
-            Fault::git_invalid(
-                ErrorCode::GitRepoTagNoPlatforms,
-                "Release tag has no platforms",
-            )
-        })?;
-    if let Some(index) = items
-        .iter()
-        .position(|item| Some(item.name.as_str()) == platform)
-    {
-        return Ok(items
-            .into_iter()
-            .nth(index)
-            .expect("Located firmware platform"));
-    }
-    let names = items
-        .iter()
-        .map(|item| format!("'{}'", item.name))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(Fault::git_invalid(
-        ErrorCode::GitRepoPlatformNotFound,
-        format!(
-            "Platform {} not found, available: [{names}]",
-            platform.unwrap_or("None")
-        ),
-    )
-    .into())
-}
-
-pub(super) fn check_repo_credentials(
-    vault: &impl RepositoryCredentialVault,
-    repo: &Repository,
-    user: Uuid,
-) -> Result<(), ApplicationError> {
-    if repo.is_public_repository {
-        return Ok(());
-    }
-    let entries = vault.open(repo.cipher_credentials_private_repository.as_deref())?;
-    if entries.is_empty() {
-        return Err(Fault::forbidden(
-            ErrorCode::AccessRepoNoCredentials,
-            "This Repo has no Credentials",
-        )
-        .into());
-    }
-    let entry = entries.get(user).ok_or_else(|| {
-        Fault::forbidden(
-            ErrorCode::AccessNoPlatformCredentials,
-            "This User has no external Platform Credentials for operation with Repo",
-        )
-    })?;
-    match entry.status {
-        CredentialStatus::Valid => Ok(()),
-        CredentialStatus::Error => Err(Fault::forbidden(
-            ErrorCode::AccessPlatformCredentialsStatus,
-            "Status Credentials external Platform: Error",
-        )
-        .into()),
-        CredentialStatus::NotVerified => Err(Fault::forbidden(
-            ErrorCode::AccessPlatformCredentialsStatus,
-            "Status Credentials external Platform: NotVerified",
-        )
-        .into()),
-    }
 }
 
 pub(super) fn new_topics(manifest: &Manifest, defaults: bool) -> Vec<NewTopic> {

@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use sqlx::{Postgres, QueryBuilder};
 use uuid::Uuid;
 
-use super::PostgresStore;
+use super::{PostgresStore, listing::append_page};
 use crate::entities::identity::permissions::{
     DeviceResource, GrantHolder, PermissionEntity, PermissionGrant, ResourceOwners,
 };
@@ -173,11 +173,8 @@ impl PermissionStore for PostgresStore {
             .context("Count resource permissions")?;
         let mut select = QueryBuilder::new(PermissionRow::SELECT);
         PermissionRow::filter(&mut select, resource, agent_type);
-        select
-            .push(" ORDER BY uuid OFFSET ")
-            .push_bind(page.offset)
-            .push(" LIMIT ")
-            .push_bind(page.limit);
+        select.push(" ORDER BY uuid");
+        append_page(&mut select, page);
         let rows = select
             .build_query_as::<PermissionRow>()
             .fetch_all(&mut *transaction)

@@ -37,10 +37,10 @@ use crate::interface_adapters::{
 };
 use crate::use_cases::{
     dashboards::{
-        AttachPanelUnitIo,
+        AttachPanelUnitIo, DashboardFilter,
         management::{
-            CreateDashboard, CreateDashboardPanel, LinkPanelUnitIo, NewDashboardPanel,
-            ReadDashboardPanels, UnlinkPanelUnitIo,
+            CreateDashboard, CreateDashboardPanel, LinkPanelUnitIo, ListDashboards,
+            NewDashboardPanel, ReadDashboardPanels, UnlinkPanelUnitIo,
         },
     },
     devices::{
@@ -955,6 +955,27 @@ async fn dashboards_apply_creator_uniqueness_and_the_persisted_panel_limit() -> 
     let shared_name = dashboards
         .execute(&bob_agent, dashboard.name.clone())
         .await?;
+    let list = ListDashboards(database.store.clone());
+    for (offset, expected) in [(0, Some(dashboard.uuid)), (1, None)] {
+        let page = list
+            .execute(
+                &alice_agent,
+                DashboardFilter {
+                    search: "DASH BOARD".into(),
+                    order: SortOrder::Ascending,
+                },
+                PageRequest {
+                    offset: Some(offset.into()),
+                    limit: Some(1.into()),
+                },
+                10,
+            )
+            .await?;
+        assert_eq!(page.total_count, 1);
+        let ids: Vec<_> = page.items.iter().map(|item| item.uuid).collect();
+        assert_eq!(ids.as_slice(), expected.as_slice());
+    }
+
     let panels = CreateDashboardPanel(database.store.clone());
     let new_panel = |dashboard_uuid| NewDashboardPanel {
         dashboard_uuid,

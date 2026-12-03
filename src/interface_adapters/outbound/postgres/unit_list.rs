@@ -7,6 +7,7 @@ use uuid::Uuid;
 use super::{
     PostgresStore,
     device_visibility::{DeviceTable, input_allows_link, linked_to_owned_output},
+    listing::{append_page, search_patterns, sort_direction},
     topics::UnitIoDetailsRow,
     units::UnitRow,
 };
@@ -14,7 +15,7 @@ use crate::entities::devices::topics::UnitIo;
 use crate::entities::devices::unit::Unit;
 use crate::entities::identity::Agent;
 use crate::use_cases::devices::unit_list::{IncludedIo, UnitListFilter, UnitListStore, UnitWithIo};
-use crate::use_cases::pagination::{Page, Paged, SortOrder};
+use crate::use_cases::pagination::{Page, Paged};
 
 struct Listings<'a> {
     filter: &'a UnitListFilter,
@@ -45,11 +46,7 @@ impl UnitListStore for PostgresStore {
         let mut units = QueryBuilder::new(UnitRow::DETAIL_SELECT);
         listings.match_units(&mut units);
         listings.order_units(&mut units);
-        units
-            .push(" OFFSET ")
-            .push_bind(page.offset)
-            .push(" LIMIT ")
-            .push_bind(page.limit);
+        append_page(&mut units, page);
         let rows = units
             .build_query_as::<UnitRow>()
             .fetch_all(&mut *transaction)
@@ -82,15 +79,10 @@ impl<'a> Listings<'a> {
             }
             _ => None,
         };
-        let search = filter
-            .search
-            .split_whitespace()
-            .map(|word| format!("%{word}%"))
-            .collect();
         Self {
             filter,
             viewer,
-            search,
+            search: search_patterns(&filter.search),
             linked_viewer,
             reserved_inputs,
         }
@@ -205,16 +197,12 @@ impl<'a> Listings<'a> {
     }
 
     fn order_units(&self, query: &mut QueryBuilder<Postgres>) {
-        let direction = |order| match order {
-            SortOrder::Ascending => " ASC",
-            SortOrder::Descending => " DESC",
-        };
         query
-            .push(" ORDER BY unit.create_datetime")
-            .push(direction(self.filter.create_order))
-            .push(", unit.last_update_datetime")
-            .push(direction(self.filter.update_order))
-            .push(", unit.name")
-            .push(direction(self.filter.name_order));
+            .push(" ORDER BY unit.create_datetime ")
+            .push(sort_direction(self.filter.create_order))
+            .push(", unit.last_update_datetime ")
+            .push(sort_direction(self.filter.update_order))
+            .push(", unit.name ")
+            .push(sort_direction(self.filter.name_order));
     }
 }

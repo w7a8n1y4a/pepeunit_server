@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use super::PostgresStore;
 use super::device_visibility::{DeviceTable, input_allows_link, linked_to_owned_output};
+use super::listing::{append_page, search_patterns, sort_direction};
 use super::units::UnitRow;
 use crate::entities::devices::topics::{Direction, UnitIo, Visibility};
 use crate::entities::identity::Agent;
@@ -17,7 +18,7 @@ use crate::use_cases::devices::unit_io::{
     unit_io_not_found,
 };
 use crate::use_cases::errors::ApplicationError;
-use crate::use_cases::pagination::{Page, Paged, SortOrder};
+use crate::use_cases::pagination::{Page, Paged};
 use crate::use_cases::telemetry::pipe_documents::PipeSettingsStore;
 
 #[derive(sqlx::FromRow)]
@@ -176,29 +177,23 @@ impl UnitIoStore for PostgresStore {
         reserved_inputs: &[String],
         page: Page,
     ) -> Result<Paged<UnitIo>> {
-        let search = filter
-            .search
-            .split_whitespace()
-            .map(|term| format!("%{term}%"))
-            .collect::<Vec<_>>();
-        let direction = match filter.order {
-            SortOrder::Ascending => " ASC",
-            SortOrder::Descending => " DESC",
-        };
+        let search = search_patterns(&filter.search);
+        let direction = sort_direction(filter.order);
         let mut query = QueryBuilder::new(
             "WITH matching AS NOT MATERIALIZED (SELECT io.uuid, io.create_datetime FROM units_io AS io",
         );
         UnitIoDetailsRow::apply_filter(&mut query, filter, viewer, &search, reserved_inputs);
-        query.push(") SELECT totals.total_count, page.*
-            FROM (SELECT count(*) AS total_count FROM matching) AS totals LEFT JOIN (")
+        query
+            .push(
+                ") SELECT totals.total_count, page.*
+            FROM (SELECT count(*) AS total_count FROM matching) AS totals LEFT JOIN (",
+            )
             .push(UnitIoDetailsRow::DETAIL_SELECT)
-            .push(" JOIN (SELECT uuid FROM matching ORDER BY create_datetime")
-            .push(direction)
-            .push(" OFFSET ")
-            .push_bind(page.offset)
-            .push(" LIMIT ")
-            .push_bind(page.limit)
-            .push(") AS selected ON io.uuid = selected.uuid) AS page ON TRUE ORDER BY page.create_datetime")
+            .push(" JOIN (SELECT uuid FROM matching ORDER BY create_datetime ")
+            .push(direction);
+        append_page(&mut query, page);
+        query
+            .push(") AS selected ON io.uuid = selected.uuid) AS page ON TRUE ORDER BY page.create_datetime ")
             .push(direction);
         let rows = query
             .build()

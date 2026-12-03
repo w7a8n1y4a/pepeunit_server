@@ -4,6 +4,7 @@ mod e2e_cleanup;
 mod environments;
 mod icons;
 mod links;
+mod listing;
 mod notifications;
 mod operations;
 mod peers;

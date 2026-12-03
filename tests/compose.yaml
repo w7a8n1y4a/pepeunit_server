@@ -52,6 +52,10 @@ services:
   emqx: &emqx-service
     profiles: [api-e2e]
     image: emqx/emqx:6.3.2
+    ulimits: &mqtt-ulimits
+      nofile:
+        soft: 16384
+        hard: 16384
     healthcheck:
       test: [CMD, /opt/emqx/bin/emqx, ctl, status]
       interval: 2s
@@ -88,6 +92,7 @@ services:
     build:
       context: ..
     depends_on: [postgres, redis, clickhouse, emqx]
+    ulimits: *mqtt-ulimits
     environment: &backend-environment
       PU_DOMAIN: nginx
       PU_SECURE: "False"
@@ -129,6 +134,7 @@ services:
       PU_CLICKHOUSE_DATABASE_URL: clickhouse://pepeunit:pepeunit-test@clickhouse:9000/pepeunit_peer
       PU_REDIS_URL: redis://peer-redis:6379/0
       PU_MQTT_HOST: peer-emqx
+      PU_MQTT_INTERNAL_HOST: peer-emqx
 
 volumes:
   repo-cache:

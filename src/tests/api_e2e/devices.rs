@@ -408,12 +408,10 @@ impl Run {
             StatusCode::NO_CONTENT,
         )
         .await?;
-        ensure!(
-            timeout(Duration::from_millis(500), connection.received.recv())
-                .await
-                .is_err(),
-            "State preview published MQTT data"
-        );
+        if let Ok(message) = timeout(Duration::from_millis(500), connection.received.recv()).await {
+            message?;
+            anyhow::bail!("State preview published MQTT data");
+        }
         let write = format!("/unit_ios/set_state_input/{}", binary.uuid);
         self.receive_after(
             &mut connection,

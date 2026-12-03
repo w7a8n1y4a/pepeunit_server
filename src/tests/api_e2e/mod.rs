@@ -22,7 +22,7 @@ mod device_client;
 mod devices;
 mod mqtt;
 #[path = "../load/mqtt.rs"]
-mod mqtt_load;
+pub(super) mod mqtt_load;
 #[path = "../load/rest.rs"]
 mod rest_load;
 mod telemetry;
@@ -50,6 +50,7 @@ enum Cleanup {
     Resource { path: String, token: String },
     Account { uuid: String, hash: String },
     Admin { uuid: String },
+    RoutingTiming(Uuid),
 }
 
 #[derive(Default)]
@@ -442,10 +443,21 @@ impl Run {
     }
 
     async fn unit(&self, user: &Account, repo: &Repo, visibility: &str) -> Result<Value> {
+        self.named_unit(user, repo, visibility, &self.name('u'))
+            .await
+    }
+
+    async fn named_unit(
+        &self,
+        user: &Account,
+        repo: &Repo,
+        visibility: &str,
+        name: &str,
+    ) -> Result<Value> {
         self.create(
             "/units",
             &user.token,
-            &Self::unit_body(repo, &self.name('u'), visibility),
+            &Self::unit_body(repo, name, visibility),
         )
         .await
     }
@@ -457,6 +469,14 @@ impl Run {
             .push(resource);
     }
 
+    async fn clean_load(&self) -> Result<()> {
+        self.cleanup
+            .lock()
+            .expect("Test cleanup lock")
+            .retain(|record| matches!(record, Cleanup::Account { .. } | Cleanup::RoutingTiming(_)));
+        self.clean_from(0, true).await
+    }
+
     async fn clean_from(&self, checkpoint: usize, clear: bool) -> Result<()> {
         let requests = self
             .cleanup
@@ -465,6 +485,7 @@ impl Run {
             .split_off(checkpoint);
         let mut failures = Vec::new();
         for record in requests.into_iter().rev() {
+            let test_account = matches!(record, Cleanup::Account { .. });
             let (request, status) = match record {
                 Cleanup::Resource { path, token } if clear => (
                     self.api.request(Method::DELETE, &path, Some(&token)),
@@ -480,6 +501,14 @@ impl Run {
                         .query(&[("hash_public_key", hash)]),
                     StatusCode::NO_CONTENT,
                 ),
+                Cleanup::RoutingTiming(run) => (
+                    self.api.request(
+                        Method::DELETE,
+                        &crate::interface_adapters::inbound::http::routing_timing::path(run),
+                        Some(&self.backend),
+                    ),
+                    StatusCode::NO_CONTENT,
+                ),
                 Cleanup::Admin { uuid } => (
                     self.api.request(
                         Method::PATCH,
@@ -490,7 +519,13 @@ impl Run {
                 ),
                 _ => continue,
             };
-            if let Err(error) = Api::expect(request.timeout(Self::CLEANUP_TIMEOUT), status).await {
+            let request = request.timeout(Self::CLEANUP_TIMEOUT);
+            let removed = if test_account {
+                Api::expect_test_account_removed(request).await
+            } else {
+                Api::expect(request, status).await
+            };
+            if let Err(error) = removed {
                 failures.push(format!("{error:#}"));
             }
         }

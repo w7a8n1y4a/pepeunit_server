@@ -20,6 +20,9 @@ use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::devices::messages::SendDeviceMessage;
 use crate::use_cases::errors::Fault;
 use crate::use_cases::telemetry::process_message::{IncomingMessage, OutgoingMessage};
+use crate::use_cases::telemetry::routing_timing::RoutingTimestamp;
+
+pub const ROUTING_RUN_PROPERTY: &str = "pepeunit-routing-run";
 
 pub struct BrokerSettings<'a> {
     pub domain: &'a str,
@@ -210,6 +213,20 @@ impl MqttSubscriber {
     }
 
     fn decode(&self, packet: Publish) -> Option<IncomingMessage> {
+        let routing_timestamp = packet
+            .properties
+            .as_ref()
+            .and_then(|properties| {
+                properties
+                    .user_properties
+                    .iter()
+                    .find(|(key, _)| key == ROUTING_RUN_PROPERTY)
+            })
+            .and_then(|(_, value)| Uuid::try_parse(value).ok())
+            .map(|run| RoutingTimestamp {
+                run,
+                received: std::time::Instant::now(),
+            });
         let (domain, address) = std::str::from_utf8(&packet.topic).ok()?.split_once('/')?;
         let unit_io_uuid = Uuid::try_parse(address).ok()?;
         if domain != &*self.domain
@@ -224,6 +241,7 @@ impl MqttSubscriber {
             unit_io_uuid,
             wire: packet.payload,
             received_at: Utc::now(),
+            routing_timestamp,
         })
     }
 

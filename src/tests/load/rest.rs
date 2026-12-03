@@ -422,9 +422,9 @@ impl Profile {
 
     fn parse(args: &[OsString]) -> Result<Self> {
         let mut profile = Self {
-            users: setting("PU_TEST_LOAD_REST_USERS", 40)?,
+            users: setting("PU_TEST_LOAD_REST_USERS", 400)?,
             spawn_rate: setting("PU_TEST_LOAD_REST_SPAWN_RATE", 10)?,
-            duration: setting("PU_TEST_LOAD_REST_DURATION", 15)?,
+            duration: setting("PU_TEST_LOAD_REST_DURATION", 120)?,
         };
         let mut args = args.iter();
         while let Some(option) = args.next() {

@@ -10,5 +10,6 @@ pub mod monitoring;
 pub mod postgres;
 pub mod processor_configuration;
 pub mod redis;
+pub mod routing_meter;
 pub mod security;
 pub mod telegram;

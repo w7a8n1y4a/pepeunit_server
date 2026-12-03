@@ -31,14 +31,29 @@ impl E2eCleanupStore for PostgresStore {
         rows.into_iter().map(UserProfile::try_from).collect()
     }
 
-    async fn owned_units(&self, account: Uuid) -> Result<Vec<Uuid>> {
-        sqlx::query_scalar(
-            "SELECT uuid FROM units WHERE creator_uuid = $1 ORDER BY create_datetime DESC",
+    async fn owned_unit_history(&self, account: Uuid) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
+        let rows: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "SELECT u.uuid, io.uuid FROM units u LEFT JOIN units_io io ON io.unit_uuid = u.uuid
+             WHERE u.creator_uuid = $1 ORDER BY u.uuid",
         )
         .bind(account)
         .fetch_all(&self.pool)
         .await
-        .context("Read test account Units")
+        .context("Read test account Units and UnitIOs")?;
+        let mut units: Vec<_> = rows.iter().map(|(unit, _)| *unit).collect();
+        units.dedup();
+        let topics = rows.into_iter().filter_map(|(_, topic)| topic).collect();
+        Ok((units, topics))
+    }
+
+    async fn delete_owned_units(&self, account: Uuid, units: &[Uuid]) -> Result<()> {
+        sqlx::query("DELETE FROM units WHERE creator_uuid = $1 AND uuid = ANY($2)")
+            .bind(account)
+            .bind(units)
+            .execute(&self.pool)
+            .await
+            .context("Remove test account Units")?;
+        Ok(())
     }
 
     async fn owned_repositories(&self, account: Uuid) -> Result<Vec<Uuid>> {

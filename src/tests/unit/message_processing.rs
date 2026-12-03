@@ -32,6 +32,7 @@ use crate::use_cases::telemetry::{
         IncomingMessage, MessageEffect, MessagePorts, OutgoingMessage, ProcessMessage,
         ProcessingOptions, TelemetryWrite, UnitState,
     },
+    routing_timing::RoutingTimestamp,
 };
 
 const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -166,6 +167,7 @@ output:
             unit_io_uuid: self.topics[topic],
             wire: wire.into(),
             received_at: DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            routing_timestamp: None,
         }
     }
 }
@@ -253,9 +255,13 @@ async fn mqtt_processing_preserves_payload_qos_and_the_selected_recipient() -> R
             json!({"input_uuid": input, "data": value}).to_string(),
         )
     };
-    process
-        .execute(&fixture.snapshot, None, selected(a, 10))
-        .await?;
+    let timing = RoutingTimestamp {
+        run: Uuid::new_v4(),
+        received: std::time::Instant::now(),
+    };
+    let mut measured = selected(a, 10);
+    measured.routing_timestamp = Some(timing);
+    process.execute(&fixture.snapshot, None, measured).await?;
     assert!(
         process
             .execute(&fixture.snapshot, None, selected(b, 5))
@@ -284,6 +290,11 @@ async fn mqtt_processing_preserves_payload_qos_and_the_selected_recipient() -> R
     assert_eq!(messages[2].unit_io_uuid, a);
     assert_eq!(messages[2].qos, 1);
     assert_eq!(messages[2].wire, "10");
+    let observed = messages[2]
+        .routing_timestamp
+        .expect("Preserved routing timestamp");
+    assert_eq!(observed.run, timing.run);
+    assert_eq!(observed.received, timing.received);
     let rejected = ports.rejected.lock().unwrap();
     assert_eq!(rejected.len(), 2);
     assert_eq!(rejected[0].0, fixture.topics["selected"]);

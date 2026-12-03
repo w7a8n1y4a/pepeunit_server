@@ -6,9 +6,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::entities::identity::{Agent, AgentType, UserRole, accounts::UserProfile};
-use crate::use_cases::devices::unit_management::{
-    ProcessorNotifier, UnitHistory, UnitManagementStore,
-};
+use crate::use_cases::devices::unit_management::{ProcessorNotifier, UnitHistory};
 use crate::use_cases::errors::ApplicationError;
 use crate::use_cases::identity::{
     accounts::UserProfiles,
@@ -107,16 +105,22 @@ impl ApiE2eNames {
     }
 }
 
-pub trait E2eCleanupStore:
-    UserProfiles + UnitManagementStore + RepositoryRemovals + GrafanaAccounts
-{
+pub trait E2eCleanupStore: UserProfiles + RepositoryRemovals + GrafanaAccounts {
     fn test_accounts(
         &self,
         login_prefix: &str,
         legacy_hash: Option<&str>,
         legacy_keys: &[&str],
     ) -> impl Future<Output = Result<Vec<UserProfile>>> + Send;
-    fn owned_units(&self, account: Uuid) -> impl Future<Output = Result<Vec<Uuid>>> + Send;
+    fn owned_unit_history(
+        &self,
+        account: Uuid,
+    ) -> impl Future<Output = Result<(Vec<Uuid>, Vec<Uuid>)>> + Send;
+    fn delete_owned_units(
+        &self,
+        account: Uuid,
+        units: &[Uuid],
+    ) -> impl Future<Output = Result<()>> + Send;
     fn owned_repositories(&self, account: Uuid) -> impl Future<Output = Result<Vec<Uuid>>> + Send;
     fn delete_test_account(
         &self,
@@ -147,16 +151,10 @@ impl<
 > TestAccountCleanup<R, H, W, G, P>
 {
     async fn delete_units(&self, account: Uuid) -> Result<()> {
-        let units = self.store.owned_units(account).await?;
-        for &unit in &units {
-            if self.store.unit_owner(unit).await? != Some(account) {
-                continue;
-            }
-            let topics = self.store.topic_uuids(unit).await?.into_values().collect();
-            self.history.clear(unit, topics).await?;
-            self.store.delete_unit(unit).await?;
-        }
+        let (units, topics) = self.store.owned_unit_history(account).await?;
         if !units.is_empty() {
+            self.history.clear(&units, &topics).await?;
+            self.store.delete_owned_units(account, &units).await?;
             self.notifier.reload().await;
         }
         Ok(())

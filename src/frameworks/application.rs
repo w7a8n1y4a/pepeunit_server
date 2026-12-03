@@ -17,7 +17,8 @@ use crate::frameworks::{
     settings::{DataPipeEnvironment, DatabaseEnvironment, HttpEnvironment},
 };
 use crate::interface_adapters::outbound::{
-    emqx::EmqxProvisioning, postgres::PostgresStore, security::jwt::JwtTokens,
+    emqx::EmqxProvisioning, postgres::PostgresStore, routing_meter::RoutingMeter,
+    security::jwt::JwtTokens,
 };
 use crate::tests::{
     self,
@@ -204,10 +205,12 @@ impl Application {
             let shutdown = CancellationToken::new();
             let started = Arc::new(Notify::new());
             let restart = lifecycle::RestartRequest::default();
+            let routing_meter = RoutingMeter::default();
             let pipe = DataPipe {
                 environment: network.clone(),
                 postgres: postgres.clone(),
                 tokens: tokens.clone(),
+                routing_meter: routing_meter.clone(),
             };
             let data_pipe = async {
                 tokio::select! {
@@ -223,6 +226,7 @@ impl Application {
                 temporary: temporary.path().to_path_buf(),
                 environment: http.clone(),
                 tokens: tokens.clone(),
+                routing_meter,
                 restart: restart.clone(),
                 started: started.clone(),
                 listener,

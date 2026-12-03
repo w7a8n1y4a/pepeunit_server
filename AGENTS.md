@@ -76,8 +76,11 @@ Do not add new blocks to `README.md`.
   stable and make the ClickHouse scripts safe to rerun. Migration paths are
   `migrations/postgresql/` and `migrations/clickhouse/`.
 - Read environment variables in `src/frameworks/settings.rs`. Pass configured
-  values or the appropriate settings port to other layers. Update
-  `.env_example` when adding an environment variable.
+  values or the appropriate settings port to other layers. Add each new
+  variable to `.env_example`. Every variable in `.env_example` must have a
+  non-empty example value.
+- Keep the minimum set of variables required for deployment in `.env.global`
+  and `.env.local` in the `pepeunit_deploy` repository.
 - Keep DataPipe rules in `src/entities/` and scenarios in
   `src/use_cases/telemetry/`. Make background loops cancellable. Keep YAML
   configuration fields and enum values in sync with

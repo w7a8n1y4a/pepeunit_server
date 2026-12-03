@@ -389,7 +389,16 @@ load_test_mqtt:image:master:
           sleep 1
         fi
       done
-    - docker run --rm --env-file "$ENV_FILE" "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" /app/bin/pepeunit test-load-mqtt
+    - |
+      load_env=()
+      for name in PU_TEST_LOAD_MQTT_{UNIT_COUNT,RPS,DURATION}; do
+        if [[ -v "$name" ]]; then
+          load_env+=(--env "$name")
+        fi
+      done
+      docker run --rm --ulimit nofile=16384:16384 \
+        --env-file "$ENV_FILE" "${load_env[@]}" "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" \
+        /app/bin/pepeunit test-load-mqtt
 
 tag:
   stage: tag

@@ -48,6 +48,7 @@ use crate::interface_adapters::inbound::http::{
     pipe_configuration::DataPipeConfigApi,
     repositories::RepositoriesApi,
     repository_writes::RepositoryWritesApi,
+    routing_timing::RoutingTimingApi,
     sample_archives::SampleArchivesApi,
     samples::DataPipeSamplesApi,
     telegram_webhook::{TELEGRAM_WEBHOOK_PATH, TelegramWebhook},
@@ -177,6 +178,7 @@ use crate::use_cases::{
             SaveDataPipeConfig,
         },
         resources::ReadUnitIoTraffic,
+        routing_timing::{ReadRoutingTiming, RemoveRoutingTiming, StartRoutingTiming},
         sample_archives::{ExportDataPipeSamples, ImportDataPipeSamples},
         samples::{ClearDataPipeSamples, ReadDataPipeSamples},
     },
@@ -189,6 +191,7 @@ pub struct HttpServer {
     pub redis_dsn: String,
     pub temporary: PathBuf,
     pub tokens: JwtTokens,
+    pub routing_meter: crate::interface_adapters::outbound::routing_meter::RoutingMeter,
     pub restart: RestartRequest,
     pub started: Arc<Notify>,
     pub listener: TcpListener,
@@ -213,8 +216,7 @@ impl HttpServer {
             shutdown.clone(),
             publication_requested.clone(),
         );
-        let mqtt_host = self.environment.descriptor.mqtt_host.clone();
-        let mqtt_port = self.environment.descriptor.mqtt_port;
+        let mqtt_endpoint = self.environment.mqtt_endpoint.clone();
         let swagger = self.environment.descriptor.swagger.clone();
         let grafana_url = self.environment.descriptor.grafana.clone();
         let mut publisher =
@@ -340,8 +342,8 @@ impl HttpServer {
         });
         let (mqtt, mqtt_connection) = BrokerSettings {
             domain: &domain,
-            host: &mqtt_host,
-            port: mqtt_port,
+            host: &mqtt_endpoint.host,
+            port: mqtt_endpoint.port,
             keep_alive: mqtt_keep_alive,
             token: &self.tokens.issue_backend(&domain)?,
         }
@@ -614,6 +616,15 @@ impl HttpServer {
                 identity: identity.clone(),
                 remove_account: RemoveTestAccount(cleanup.clone()),
                 clear: ClearApiE2eData(cleanup),
+            }
+            .router(&self.environment.prefix),
+        )
+        .merge(
+            RoutingTimingApi {
+                identity: identity.clone(),
+                start: StartRoutingTiming(self.routing_meter.clone()),
+                read: ReadRoutingTiming(self.routing_meter.clone()),
+                remove: RemoveRoutingTiming(self.routing_meter),
             }
             .router(&self.environment.prefix),
         )

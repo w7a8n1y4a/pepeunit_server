@@ -10,7 +10,7 @@ use openssl::{
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, multipart};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 #[derive(Clone)]
 pub(crate) struct Api {
@@ -128,6 +128,43 @@ impl Api {
 
     pub async fn expect(request: RequestBuilder, status: StatusCode) -> Result<Response> {
         let (operation, response) = Self::send(request).await?;
+        Self::expect_status(operation, response, status).await
+    }
+
+    pub async fn expect_test_account_removed(request: RequestBuilder) -> Result<Response> {
+        let retry = request.try_clone();
+        let removal = Self::send(request).await;
+        let retryable = match &removal {
+            Ok((_, response)) => response.status() == StatusCode::GATEWAY_TIMEOUT,
+            Err(error) => error.chain().any(|cause| {
+                use std::io::{Error, ErrorKind};
+
+                cause
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|error| error.is_timeout())
+                    || cause.downcast_ref::<Error>().is_some_and(|error| {
+                        matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof
+                        )
+                    })
+            }),
+        };
+        if retryable && let Some(retry) = retry {
+            eprintln!(
+                "[cleanup] Retrying test account removal after a gateway timeout or connection loss"
+            );
+            return Self::expect(retry, StatusCode::NO_CONTENT).await;
+        }
+        let (operation, response) = removal?;
+        Self::expect_status(operation, response, StatusCode::NO_CONTENT).await
+    }
+
+    async fn expect_status(
+        operation: String,
+        response: Response,
+        status: StatusCode,
+    ) -> Result<Response> {
         let actual = response.status();
         if actual != status {
             let error = response.json::<Value>().await.unwrap_or_default();
@@ -183,17 +220,27 @@ impl Api {
         ResponseFuture: Future<Output = Result<Value>>,
     {
         let deadline = Instant::now() + wait;
-        loop {
-            let value = read().await?;
-            if ready(&value) {
-                return Ok(value);
+        let mut transport_error = None;
+        while Instant::now() < deadline {
+            match timeout_at(deadline, read()).await {
+                Ok(Ok(value)) if ready(&value) => return Ok(value),
+                Ok(Ok(_)) => transport_error = None,
+                Ok(Err(error))
+                    if error
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(|error| error.is_connect() || error.is_timeout()) =>
+                {
+                    transport_error = Some(error);
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => break,
             }
-            ensure!(
-                Instant::now() < deadline,
-                "{description} after {} s",
-                wait.as_secs()
-            );
-            sleep(Self::POLL_INTERVAL).await;
+            sleep_until((Instant::now() + Self::POLL_INTERVAL).min(deadline)).await;
+        }
+        let message = format!("{description} after {} s", wait.as_secs());
+        match transport_error {
+            Some(error) => Err(error.context(message)),
+            None => Err(anyhow::anyhow!(message)),
         }
     }
 

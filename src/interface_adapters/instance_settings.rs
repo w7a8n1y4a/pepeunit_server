@@ -3,6 +3,7 @@ use num_bigint::BigInt;
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 
+use crate::entities::instances::RuntimePublicSettings;
 use crate::entities::instances::settings::InstanceSettings;
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
@@ -340,7 +341,10 @@ impl SettingField {
             SettingKind::Text(64, TextRule::CountRate),
         ),
         Self::required("pu_mqtt_max_client_id_len", SettingKind::Integer(1, 1024)),
-        Self::required("pu_mqtt_max_clients", SettingKind::Integer(1, 1024)),
+        Self::required(
+            "pu_mqtt_max_clients",
+            SettingKind::Integer(1, RuntimePublicSettings::MAX_MQTT_CLIENTS),
+        ),
         Self::required(
             "pu_mqtt_max_len_message_queue",
             SettingKind::Integer(1, 1024),

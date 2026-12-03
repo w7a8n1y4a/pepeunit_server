@@ -27,6 +27,7 @@ use crate::interface_adapters::outbound::clickhouse::ClickHouseStore;
 use crate::interface_adapters::outbound::postgres::{DataPipeSettingsRow, PostgresStore};
 use crate::interface_adapters::outbound::processor_configuration::CachedGitDefinitions;
 use crate::interface_adapters::outbound::redis::ConfigurationSignals;
+use crate::interface_adapters::outbound::routing_meter::RoutingMeter;
 use crate::interface_adapters::outbound::security::jwt::JwtTokens;
 use crate::use_cases::telemetry::buffers::{
     AggregationRecord, FlushTelemetry, LastValue, Record, TelemetryStorage, WindowRecord,
@@ -44,6 +45,7 @@ pub struct DataPipe {
     pub environment: DataPipeEnvironment,
     pub postgres: PostgresStore,
     pub tokens: JwtTokens,
+    pub routing_meter: RoutingMeter,
 }
 
 struct LiveConfiguration {
@@ -58,6 +60,7 @@ struct ProcessorPorts {
     publisher: MqttPublisher,
     effects: mpsc::Sender<TelemetryWrite>,
     resources: ResourceMeter,
+    routing_meter: RoutingMeter,
 }
 
 struct Storage {
@@ -100,8 +103,8 @@ impl DataPipe {
 
         let broker = BrokerSettings {
             domain: &self.environment.domain,
-            host: &self.environment.mqtt_host,
-            port: self.environment.mqtt_port,
+            host: &self.environment.mqtt_endpoint.host,
+            port: self.environment.mqtt_endpoint.port,
             keep_alive: runtime.keep_alive,
             token: &token,
         };
@@ -119,6 +122,7 @@ impl DataPipe {
             publisher,
             effects,
             resources: resources.clone(),
+            routing_meter: self.routing_meter.clone(),
         });
         let runtime = Arc::new(runtime);
         let mut workers = JoinSet::new();
@@ -517,7 +521,13 @@ impl MessagePorts for ProcessorPorts {
     }
 
     async fn publish(&self, message: OutgoingMessage) -> Result<()> {
-        self.publisher.publish(message).await
+        let timing = message.routing_timestamp;
+        self.publisher.publish(message).await?;
+        if let Some(timing) = timing {
+            self.routing_meter
+                .record(timing.run, timing.received.elapsed());
+        }
+        Ok(())
     }
 
     async fn reject(&self, unit_io_uuid: Uuid, reason: &Rejection) -> Result<()> {

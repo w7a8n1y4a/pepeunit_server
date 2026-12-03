@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::entities::operations::OperationKind;
 use crate::entities::shared::error_code::ErrorCode;
-use crate::frameworks::settings::{ApiE2eEnvironment, DatabaseEnvironment};
+use crate::frameworks::settings::{ApiE2eEnvironment, DatabaseEnvironment, MqttLoadEnvironment};
 use crate::interface_adapters::outbound::{postgres::PostgresStore, security::jwt::JwtTokens};
 use crate::tests::api_e2e::{
     MqttLoad,
@@ -151,11 +151,14 @@ impl ApiE2eJobs {
 
     pub async fn run_mqtt_load() -> Result<()> {
         let (environment, secret) = ApiE2eEnvironment::for_command()?;
-        let backend = JwtTokens::new(&secret)?.issue_backend_session(
-            &environment.domain,
-            Utc::now().timestamp() + SuiteLauncher::LIFETIME_SECONDS,
-        )?;
-        let load = super::settings::MqttLoadEnvironment::load()?;
+        let load = MqttLoadEnvironment::load()?;
+        let duration = i64::try_from(load.duration.as_secs())
+            .context("PU_TEST_LOAD_MQTT_DURATION is too large")?;
+        let expires = (Utc::now().timestamp() + SuiteLauncher::LIFETIME_SECONDS)
+            .checked_add(duration)
+            .context("PU_TEST_LOAD_MQTT_DURATION is too large")?;
+        let backend =
+            JwtTokens::new(&secret)?.issue_backend_session(&environment.domain, expires)?;
         MqttLoad::execute(Api::new(environment.base_url)?, backend, load).await
     }
 

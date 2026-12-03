@@ -23,4 +23,4 @@ transformations:
 processing_policy:
   policy_type: "Aggregation"
   time_window_size: 60
-  aggregation_functions: "Avg"
+  aggregation_functions: "Sum"

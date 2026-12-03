@@ -18,6 +18,7 @@ pub mod permissions;
 pub mod pipe_configuration;
 pub mod repositories;
 pub mod repository_writes;
+pub mod routing_timing;
 pub mod sample_archives;
 pub mod samples;
 pub mod telegram_webhook;

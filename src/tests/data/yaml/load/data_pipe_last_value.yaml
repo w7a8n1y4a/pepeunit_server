@@ -7,7 +7,7 @@ filters:
   type_input_value: "Text"
 
   type_value_filtering: "BlackList"
-  filtering_values: ["one", "two", "three"]
+  filtering_values: ["one", "two", "three", '{"readings":[0]}']
 
   max_rate: 0
   last_unique_check: false

@@ -1,4 +1,5 @@
 use super::Case;
+use super::api_e2e::mqtt_load;
 
 mod data_pipe;
 mod datapipe_writer;
@@ -11,5 +12,6 @@ pub(super) const SUITES: &[&[Case]] = &[
     datapipe_writer::CASES,
     firmware_environment::CASES,
     message_processing::CASES,
+    mqtt_load::tests::CASES,
     public_contracts::CASES,
 ];

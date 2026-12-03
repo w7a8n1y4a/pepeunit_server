@@ -79,7 +79,7 @@ pub trait ProcessorNotifier: Send + Sync {
 }
 
 pub trait UnitHistory: Send + Sync {
-    fn clear(&self, unit: Uuid, topics: Vec<Uuid>) -> impl Future<Output = Result<()>> + Send;
+    fn clear(&self, units: &[Uuid], topics: &[Uuid]) -> impl Future<Output = Result<()>> + Send;
 }
 
 pub struct ReadSelectedManifest<W, M> {
@@ -275,7 +275,7 @@ impl<R: UnitManagementStore, H: UnitHistory, P: ProcessorNotifier> RemoveUnit<R,
             .await?
             .ok_or_else(unit_not_found)?;
         self.notifier.reload().await;
-        self.history.clear(uuid, topics).await?;
+        self.history.clear(&[uuid], &topics).await?;
         Ok(())
     }
 }

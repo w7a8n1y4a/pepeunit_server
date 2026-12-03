@@ -42,7 +42,7 @@ case "$suite" in
         "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit migration-upgrade
         if [[ "$suite" = load ]]; then
             "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_test --set ON_ERROR_STOP=1 \
-                --command "UPDATE instance_settings SET pu_ff_grafana_integration_enable = false, pu_mqtt_client_max_messages_rate = 'infinity', pu_mqtt_client_max_bytes_rate = 'infinity', pu_mqtt_max_client_connection_rate = '1000/s'"
+                --command 'UPDATE instance_settings SET pu_ff_grafana_integration_enable = false'
         else
             "${compose[@]}" up -d --wait --wait-timeout 120 grafana peer-emqx peer-redis
             "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_test --set ON_ERROR_STOP=1 \
@@ -59,7 +59,7 @@ case "$suite" in
         fi
         if [[ "$suite" = load ]]; then
             load_env=()
-            for name in PU_TEST_LOAD_MQTT_{REPO_URL,DURATION,UNIT_COUNT,LINK_PAIRS,RPS,VALUE_TYPE,DUPLICATE_COUNT,MESSAGE_SIZE,POLICY_TYPE,WORKERS,MIN_STORED_RPS,BUFFER_QOS0}; do
+            for name in PU_TEST_LOAD_MQTT_{UNIT_COUNT,RPS,DURATION}; do
                 if [[ -v "$name" ]]; then
                     load_env+=(--env "$name")
                 fi

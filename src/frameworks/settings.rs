@@ -18,6 +18,13 @@ pub struct DataPipeEnvironment {
     pub redis_dsn: String,
     pub mqtt_host: String,
     pub mqtt_port: u16,
+    pub mqtt_endpoint: MqttEndpoint,
+}
+
+#[derive(Clone)]
+pub struct MqttEndpoint {
+    pub host: String,
+    pub port: u16,
 }
 
 pub struct DatabaseEnvironment {
@@ -41,19 +48,17 @@ impl DataPipeEnvironment {
     const CACHE: &str = "PU_SAVE_REPO_PATH";
     const MQTT_HOST: &str = "PU_MQTT_HOST";
     const MQTT_PORT: &str = "PU_MQTT_PORT";
+    const MQTT_INTERNAL_HOST: &str = "PU_MQTT_INTERNAL_HOST";
+    const MQTT_INTERNAL_PORT: &str = "PU_MQTT_INTERNAL_PORT";
     const DEFAULT_MQTT_PORT: u16 = 1883;
+    const DEFAULT_MQTT_INTERNAL_HOST: &str = "emqx";
     const DEFAULT_REDIS: &str = "redis://redis:6379/0";
     const DEFAULT_CACHE: &str = "repo_cache";
 
     pub fn load() -> Result<Self> {
-        let mqtt_port = match env::var(Self::MQTT_PORT) {
-            Ok(port) => port
-                .parse::<u16>()
-                .context("PU_MQTT_PORT must be between 1 and 65535")?,
-            Err(env::VarError::NotPresent) => Self::DEFAULT_MQTT_PORT,
-            Err(error) => return Err(error).context("Read PU_MQTT_PORT"),
-        };
-        ensure!(mqtt_port != 0, "PU_MQTT_PORT must be between 1 and 65535");
+        let mqtt_port = Self::mqtt_port()?;
+        let mqtt_host = Self::required(Self::MQTT_HOST)?;
+        let mqtt_endpoint = Self::mqtt_endpoint(mqtt_port)?;
         let databases = DatabaseEnvironment::load()?;
         Ok(Self {
             domain: Self::required(Self::DOMAIN)?,
@@ -63,9 +68,45 @@ impl DataPipeEnvironment {
             postgres_dsn: databases.postgres_dsn,
             clickhouse_dsn: databases.clickhouse_dsn,
             redis_dsn: env::var(Self::REDIS).unwrap_or_else(|_| Self::DEFAULT_REDIS.into()),
-            mqtt_host: Self::required(Self::MQTT_HOST)?,
+            mqtt_host,
             mqtt_port,
+            mqtt_endpoint,
         })
+    }
+
+    fn mqtt_port() -> Result<u16> {
+        let mqtt_port = match env::var(Self::MQTT_PORT) {
+            Ok(port) => port
+                .parse::<u16>()
+                .context("PU_MQTT_PORT must be between 1 and 65535")?,
+            Err(env::VarError::NotPresent) => Self::DEFAULT_MQTT_PORT,
+            Err(error) => return Err(error).context("Read PU_MQTT_PORT"),
+        };
+        ensure!(mqtt_port != 0, "PU_MQTT_PORT must be between 1 and 65535");
+        Ok(mqtt_port)
+    }
+
+    fn mqtt_endpoint(public_port: u16) -> Result<MqttEndpoint> {
+        let host = Self::optional_nonempty(Self::MQTT_INTERNAL_HOST)?
+            .unwrap_or_else(|| Self::DEFAULT_MQTT_INTERNAL_HOST.into());
+        let port = Self::optional_nonempty(Self::MQTT_INTERNAL_PORT)?
+            .map(|port| port.parse::<u16>())
+            .transpose()
+            .context("PU_MQTT_INTERNAL_PORT must be between 1 and 65535")?
+            .unwrap_or(public_port);
+        ensure!(
+            port != 0,
+            "PU_MQTT_INTERNAL_PORT must be between 1 and 65535"
+        );
+        Ok(MqttEndpoint { host, port })
+    }
+
+    fn optional_nonempty(key: &str) -> Result<Option<String>> {
+        match env::var(key) {
+            Ok(value) => Ok(Some(value).filter(|value| !value.is_empty())),
+            Err(env::VarError::NotPresent) => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("Read {key}")),
+        }
     }
 
     fn required(key: &str) -> Result<String> {
@@ -153,6 +194,7 @@ pub struct HttpEnvironment {
     pub repo_cache: PathBuf,
     pub encryption_key: Option<String>,
     pub descriptor: crate::use_cases::instances::InstanceDescriptor,
+    pub mqtt_endpoint: MqttEndpoint,
     pub firmware: FirmwareEnvironment,
     pub grafana: GrafanaEnvironment,
     pub emqx: EmqxEnvironment,
@@ -195,31 +237,34 @@ pub struct ApiE2eEnvironment {
 }
 
 pub(crate) struct MqttLoadEnvironment {
-    pub link_pairs: Option<usize>,
+    pub units: usize,
+    pub messages_per_second: u64,
+    pub duration: Duration,
+    pub isolated_storage: Option<String>,
     pub management: Result<EmqxManagement>,
 }
 
 impl MqttLoadEnvironment {
-    const LINK_PAIRS: &str = "PU_TEST_LOAD_MQTT_LINK_PAIRS";
-    const MAX_LINK_PAIRS: usize = 16;
+    pub(crate) const DEFAULT_UNITS: u64 = 5_000;
+    pub(crate) const DEFAULT_RPS: u64 = 20_000;
+    pub(crate) const DEFAULT_DURATION_SECONDS: u64 = 120;
 
     pub fn load() -> Result<Self> {
-        let link_pairs = match env::var(Self::LINK_PAIRS) {
-            Ok(value) => {
-                let count = value
-                    .parse::<usize>()
-                    .context("Parse PU_TEST_LOAD_MQTT_LINK_PAIRS")?;
-                ensure!(
-                    (1..=Self::MAX_LINK_PAIRS).contains(&count),
-                    "{} must be between 1 and {}",
-                    Self::LINK_PAIRS,
-                    Self::MAX_LINK_PAIRS
-                );
-                Some(count)
-            }
-            Err(env::VarError::NotPresent) => None,
-            Err(error) => return Err(error).context("Read PU_TEST_LOAD_MQTT_LINK_PAIRS"),
-        };
+        let units = Self::number("PU_TEST_LOAD_MQTT_UNIT_COUNT", Self::DEFAULT_UNITS)?;
+        let messages_per_second = Self::number("PU_TEST_LOAD_MQTT_RPS", Self::DEFAULT_RPS)?;
+        let duration = Duration::from_secs(Self::number(
+            "PU_TEST_LOAD_MQTT_DURATION",
+            Self::DEFAULT_DURATION_SECONDS,
+        )?);
+        let isolated_storage = env::var("PEPEUNIT_LOAD_ISOLATED_STORAGE")
+            .is_ok_and(|value| {
+                matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                )
+            })
+            .then(DatabaseEnvironment::clickhouse_dsn)
+            .transpose()?;
         let management = (|| {
             let host = DataPipeEnvironment::required(DataPipeEnvironment::MQTT_HOST)?;
             HttpEnvironment::mqtt_management(
@@ -228,9 +273,20 @@ impl MqttLoadEnvironment {
             )
         })();
         Ok(Self {
-            link_pairs,
+            units: usize::try_from(units).context("Invalid PU_TEST_LOAD_MQTT_UNIT_COUNT")?,
+            messages_per_second,
+            duration,
+            isolated_storage,
             management,
         })
+    }
+
+    fn number(key: &str, default: u64) -> Result<u64> {
+        match env::var(key) {
+            Ok(value) => value.parse().with_context(|| format!("Parse {key}")),
+            Err(env::VarError::NotPresent) => Ok(default),
+            Err(error) => Err(error).with_context(|| format!("Read {key}")),
+        }
     }
 }
 
@@ -343,6 +399,7 @@ impl HttpEnvironment {
             repo_cache: network.repo_cache.clone(),
             encryption_key: env::var(Self::ENCRYPT_KEY).ok(),
             descriptor,
+            mqtt_endpoint: network.mqtt_endpoint.clone(),
             monitoring: MonitoringEnvironment::load()?,
             emqx: EmqxEnvironment {
                 management: mqtt_management,

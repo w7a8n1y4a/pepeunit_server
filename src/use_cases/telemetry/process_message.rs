@@ -15,17 +15,20 @@ use crate::entities::telemetry::data_pipe::{Alert, PipeState, Sample};
 use crate::entities::telemetry::logs::{LogLevel, UnitLog};
 use crate::use_cases::telemetry::configuration::{Node, PipeConfigurations, Snapshot};
 use crate::use_cases::telemetry::resources::ResourceIncrement;
+use crate::use_cases::telemetry::routing_timing::RoutingTimestamp;
 
 pub struct IncomingMessage {
     pub unit_io_uuid: Uuid,
     pub wire: Bytes,
     pub received_at: DateTime<Utc>,
+    pub routing_timestamp: Option<RoutingTimestamp>,
 }
 
 pub struct OutgoingMessage {
     pub unit_io_uuid: Uuid,
     pub wire: Bytes,
     pub qos: u8,
+    pub routing_timestamp: Option<RoutingTimestamp>,
 }
 
 pub struct UnitState<'a> {
@@ -112,6 +115,7 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
             unit_io_uuid,
             wire,
             received_at,
+            routing_timestamp,
         } = message;
         let source = snapshot
             .nodes
@@ -144,7 +148,8 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
                             &source.declaration.field,
                             &target.declaration.field,
                         );
-                        if let Err(error) = self.forward(target, converted).await {
+                        if let Err(error) = self.forward(target, converted, routing_timestamp).await
+                        {
                             tracing::debug!(output = %unit_io_uuid, %input, %error, "Cannot forward UnitIO message");
                             routing_error = Some(error);
                         }
@@ -160,7 +165,10 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
                         .conversions
                         .convert_json(data, Some(field), &target.declaration.field)
                         .map(Payload::Json);
-                    routing_error = self.forward(target, converted).await.err();
+                    routing_error = self
+                        .forward(target, converted, routing_timestamp)
+                        .await
+                        .err();
                 }
                 None => {}
             }
@@ -226,7 +234,12 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
         }
     }
 
-    async fn forward(&self, target: &Node, value: Result<Payload, Rejection>) -> Result<()> {
+    async fn forward(
+        &self,
+        target: &Node,
+        value: Result<Payload, Rejection>,
+        routing_timestamp: Option<RoutingTimestamp>,
+    ) -> Result<()> {
         let declaration = &target.declaration;
         let wire = value.and_then(|value| declaration.encode(value));
         let (wire, qos) = match (wire, declaration.qos) {
@@ -243,6 +256,7 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
                 unit_io_uuid: target.unit_io.uuid,
                 wire,
                 qos,
+                routing_timestamp,
             })
             .await
     }

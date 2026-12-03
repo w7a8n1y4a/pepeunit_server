@@ -54,6 +54,10 @@ pub struct RuntimePublicSettings {
     pub pu_mqtt_max_topic_levels: i32,
 }
 
+impl RuntimePublicSettings {
+    pub const MAX_MQTT_CLIENTS: i64 = 65_536;
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct PublicSettings {
     #[serde(flatten)]

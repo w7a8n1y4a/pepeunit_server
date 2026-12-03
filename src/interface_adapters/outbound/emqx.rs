@@ -80,7 +80,7 @@ impl AuthorizationSource {
 }
 
 impl EmqxProvisioning<'_> {
-    const AUTH_CACHE_CAPACITY: usize = 1024;
+    const AUTH_CACHE_CAPACITY: usize = 8192;
     const AUTH_CACHE_TTL: &str = "10m";
     const READINESS_ATTEMPTS: usize = 61;
     const READINESS_DELAY: Duration = Duration::from_secs(1);

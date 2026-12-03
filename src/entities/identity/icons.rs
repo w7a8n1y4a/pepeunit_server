@@ -23,7 +23,6 @@ pub struct IconTarget {
 pub enum IconTargetKind {
     User,
     Unit,
-    UnitGroup,
     Instance,
 }
 
@@ -33,13 +32,12 @@ impl IconContent {
 }
 
 impl IconTargetKind {
-    pub const ALL: [Self; 4] = [Self::User, Self::Unit, Self::UnitGroup, Self::Instance];
+    pub const ALL: [Self; 3] = [Self::User, Self::Unit, Self::Instance];
 
     pub fn as_wire(self) -> &'static str {
         match self {
             Self::User => "User",
             Self::Unit => "Unit",
-            Self::UnitGroup => "UnitGroup",
             Self::Instance => "Instance",
         }
     }

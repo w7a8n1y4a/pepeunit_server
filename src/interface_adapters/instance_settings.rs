@@ -326,7 +326,6 @@ impl SettingField {
             "pu_instance_user_max_count",
             SettingKind::Integer(1, 1000000),
         ),
-        Self::required("pu_instance_user_max_group", SettingKind::Integer(8, 32)),
         Self::required(
             "pu_mqtt_client_max_bytes_rate",
             SettingKind::Text(64, TextRule::BytesRate),

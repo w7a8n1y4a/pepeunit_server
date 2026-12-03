@@ -2,7 +2,6 @@ mod agents;
 mod device_visibility;
 mod e2e_cleanup;
 mod environments;
-mod groups;
 mod icons;
 mod links;
 mod notifications;

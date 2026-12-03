@@ -86,10 +86,7 @@ impl<R: IconReplacements + AgentAccounts, T: AgentTokens, I: IconImages> UploadI
             .lock_icon_target(target)
             .await?
             .ok_or_else(|| target_missing(target.kind))?;
-        if matches!(
-            target.kind,
-            IconTargetKind::Unit | IconTargetKind::UnitGroup
-        ) {
+        if target.kind == IconTargetKind::Unit {
             authorization.check_creator(locked.creator(), target.kind.as_wire())?;
         }
         Ok(locked.replace(image).await?)
@@ -100,7 +97,6 @@ fn target_missing(kind: IconTargetKind) -> Fault {
     let (code, message) = match kind {
         IconTargetKind::User => (ErrorCode::UserNotFound, "User does not exist"),
         IconTargetKind::Unit => (ErrorCode::UnitNotFound, "Unit does not exist"),
-        IconTargetKind::UnitGroup => (ErrorCode::UnitGroupNotFound, "UnitGroup does not exist"),
         IconTargetKind::Instance => (
             ErrorCode::InstanceSettingsNotFound,
             "InstanceSettings does not exist",

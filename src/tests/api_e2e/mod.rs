@@ -74,7 +74,6 @@ enum Case {
     FirmwareClient,
     CompiledFirmware,
     Permissions,
-    Groups,
     Device,
     DataPipe,
     LastValue,
@@ -588,7 +587,7 @@ impl Run {
 }
 
 impl Case {
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 26] = [
         Self::Instance,
         Self::Account,
         Self::Roles,
@@ -599,7 +598,6 @@ impl Case {
         Self::FirmwareClient,
         Self::CompiledFirmware,
         Self::Permissions,
-        Self::Groups,
         Self::Device,
         Self::DataPipe,
         Self::LastValue,
@@ -630,7 +628,6 @@ impl Case {
             Self::FirmwareClient => "firmware_installed_by_pepeunit_client",
             Self::CompiledFirmware => "compiled_firmware_release_and_mqtt_command",
             Self::Permissions => "unit_and_io_permissions",
-            Self::Groups => "unit_group_membership_and_icon",
             Self::Device => "mqtt_device_workflow",
             Self::DataPipe => "mqtt_to_data_pipe_storage",
             Self::LastValue => "mqtt_last_value_updates_unit_io",
@@ -662,7 +659,6 @@ impl Case {
             Self::FirmwareClient => return run.check_firmware_client().await,
             Self::CompiledFirmware => return run.check_compiled_firmware().await,
             Self::Permissions => run.check_permissions().await?,
-            Self::Groups => run.check_groups().await?,
             Self::Device => run.check_device().await?,
             Self::DataPipe | Self::LastValue | Self::DataPipeCsv
                 if !run.feature("pu_ff_datapipe_enable") =>

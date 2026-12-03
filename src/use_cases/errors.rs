@@ -21,7 +21,6 @@ pub enum FaultKind {
     FeatureDisabled,
     DataPipeInvalid,
     GrafanaInvalid,
-    UnitGroupInvalid,
     UnitInvalid,
     UnitIoInvalid,
     MqttInvalid,
@@ -96,14 +95,6 @@ impl Fault {
     pub fn grafana_invalid(code: ErrorCode, message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             kind: FaultKind::GrafanaInvalid,
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub fn unit_group_invalid(code: ErrorCode, message: impl Into<Cow<'static, str>>) -> Self {
-        Self {
-            kind: FaultKind::UnitGroupInvalid,
             code,
             message: message.into(),
         }

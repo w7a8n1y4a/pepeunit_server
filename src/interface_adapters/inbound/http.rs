@@ -5,7 +5,6 @@ pub mod firmware_downloads;
 pub mod firmware_environment;
 pub mod firmware_updates;
 pub mod grafana_auth;
-pub mod groups;
 pub mod icons;
 pub mod instances;
 pub mod io_writes;
@@ -335,10 +334,6 @@ impl IntoResponse for ApiError {
                     FaultKind::GrafanaInvalid => {
                         (StatusCode::UNPROCESSABLE_ENTITY, "Grafana Error")
                     }
-                    FaultKind::UnitGroupInvalid => (
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "Unit Group Validation Error",
-                    ),
                     FaultKind::UnitInvalid => {
                         (StatusCode::UNPROCESSABLE_ENTITY, "Unit Validation Error")
                     }

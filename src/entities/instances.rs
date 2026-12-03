@@ -40,7 +40,6 @@ pub struct RuntimePublicSettings {
     pub pu_instance_unit_state_send_interval: i32,
     pub pu_instance_user_auth_token_expiration: i32,
     pub pu_instance_user_max_count: i32,
-    pub pu_instance_user_max_group: i32,
     pub pu_mqtt_client_max_bytes_rate: String,
     pub pu_mqtt_client_max_messages_rate: String,
     pub pu_mqtt_keepalive: i32,

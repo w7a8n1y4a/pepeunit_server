@@ -34,7 +34,6 @@ use crate::interface_adapters::inbound::http::{
     firmware_environment::FirmwareEnvironmentApi,
     firmware_updates::FirmwareUpdatesApi,
     grafana_auth::{GrafanaAuthApi, GrafanaSessionCookie},
-    groups::UnitGroupsApi,
     icons::IconsApi,
     instance_operations::InstanceOperationsApi,
     instances::InstanceOwnerApi,
@@ -111,10 +110,6 @@ use crate::use_cases::{
             revisions::{
                 ChangeFirmware, FirmwareRevisions, PreviewFirmwareChange, ScheduleFirmwareFleet,
             },
-        },
-        groups::{
-            AddGroupUnit, ChangeUnitGroup, CreateUnitGroup, ListGroupUnits, ListUnitGroups,
-            ReadUnitGroup, RemoveGroupUnit, RemoveUnitGroup,
         },
         links::{
             CheckLinkCompatibility, CompareLinkContracts, CreateLink, ReadLinkEndpoints, RemoveLink,
@@ -843,24 +838,6 @@ impl HttpServer {
                     catalog: self.postgres.clone(),
                     worktrees: worktrees.clone(),
                 },
-                instance: published.clone(),
-            }
-            .router(&self.environment.prefix),
-        )
-        .merge(
-            UnitGroupsApi {
-                identity: identity.clone(),
-                create: CreateUnitGroup {
-                    groups: self.postgres.clone(),
-                    images: PngIcons,
-                },
-                list: ListUnitGroups(self.postgres.clone()),
-                read: ReadUnitGroup(self.postgres.clone()),
-                change: ChangeUnitGroup(self.postgres.clone()),
-                remove: RemoveUnitGroup(self.postgres.clone()),
-                members: ListGroupUnits(self.postgres.clone()),
-                add_member: AddGroupUnit(self.postgres.clone()),
-                remove_member: RemoveGroupUnit(self.postgres.clone()),
                 instance: published.clone(),
             }
             .router(&self.environment.prefix),

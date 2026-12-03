@@ -136,12 +136,11 @@ impl IconUpload {
             .ok_or_else(|| Self::missing(Self::ENTITY_TYPE))
             .and_then(|value| {
                 IconTargetKind::from_wire(&value).ok_or_else(|| {
-                    let [user, unit, group, instance] =
-                        IconTargetKind::ALL.map(IconTargetKind::as_wire);
+                    let [user, unit, instance] = IconTargetKind::ALL.map(IconTargetKind::as_wire);
                     ValidationIssue::enum_value(
                         ["body", Self::ENTITY_TYPE],
                         value,
-                        format!("'{user}', '{unit}', '{group}' or '{instance}'"),
+                        format!("'{user}', '{unit}' or '{instance}'"),
                     )
                 })
             })

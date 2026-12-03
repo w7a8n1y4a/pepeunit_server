@@ -1,7 +1,6 @@
 pub mod access;
 pub mod environment;
 pub mod firmware;
-pub mod groups;
 pub mod links;
 pub mod manifest;
 pub mod messages;

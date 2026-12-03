@@ -129,7 +129,6 @@ fn target_columns(kind: IconTargetKind) -> (&'static str, &'static str) {
     match kind {
         IconTargetKind::User => ("users", "NULL::uuid"),
         IconTargetKind::Unit => ("units", "creator_uuid"),
-        IconTargetKind::UnitGroup => ("unit_groups", "creator_uuid"),
         IconTargetKind::Instance => ("instance_settings", "NULL::uuid"),
     }
 }

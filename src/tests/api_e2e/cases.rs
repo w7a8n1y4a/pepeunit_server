@@ -74,7 +74,6 @@ impl Run {
         for field in [
             "pu_instance_max_pagination_size",
             "pu_instance_user_max_count",
-            "pu_instance_user_max_group",
         ] {
             Api::expect_error(
                 self.api
@@ -638,97 +637,6 @@ impl Run {
             }
         }
         Ok(Outcome::Passed)
-    }
-
-    pub(super) async fn check_groups(&self) -> Result<()> {
-        let user = self.account('u').await?;
-        let other = self.account('o').await?;
-        let repo = self.universal(&user.token).await?;
-        let unit = self.unit(&user, &repo, "Public").await?;
-        let name = self.name('g');
-        let group = self
-            .create("/unit_groups", &user.token, &json!({"name": name}))
-            .await?;
-        self.create("/unit_groups", &other.token, &json!({"name": name}))
-            .await?;
-        let path = format!("/unit_groups/{}", Api::field(&group, "uuid")?);
-        for token in [&other.token, &self.owner] {
-            Api::expect_error(
-                self.api.request(Method::GET, &path, Some(token)),
-                StatusCode::FORBIDDEN,
-                "ACCESS_NOT_CREATOR",
-            )
-            .await?;
-        }
-        for (name, code) in [
-            (name.as_str(), "UNIT_GROUP_NAME_NOT_UNIQUE"),
-            ("bad name", "UNIT_GROUP_NAME_INVALID"),
-        ] {
-            Api::expect_error(
-                self.api
-                    .request(Method::POST, "/unit_groups", Some(&user.token))
-                    .json(&json!({"name": name})),
-                StatusCode::UNPROCESSABLE_ENTITY,
-                code,
-            )
-            .await?;
-        }
-        let member = format!("{path}/units/{}", Api::field(&unit, "uuid")?);
-        Api::expect(
-            self.api.request(Method::POST, &member, Some(&user.token)),
-            StatusCode::NO_CONTENT,
-        )
-        .await?;
-        Api::expect_error(
-            self.api.request(Method::POST, &member, Some(&user.token)),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "UNIT_GROUP_UNIT_ALREADY_IN_GROUP",
-        )
-        .await?;
-        let listing = format!("{path}/units");
-        for (offset, count) in [(0, 1), (1, 0)] {
-            let page = Api::json(
-                self.api
-                    .request(Method::GET, &listing, Some(&user.token))
-                    .query(&[("limit", 1), ("offset", offset)]),
-                StatusCode::OK,
-            )
-            .await?;
-            ensure!(
-                page["count"] == 1
-                    && page["units"]
-                        .as_array()
-                        .is_some_and(|units| units.len() == count),
-                "Unexpected group members page"
-            );
-        }
-        let icon = Api::expect(
-            self.api.request(
-                Method::GET,
-                &format!("/icons/{}", Api::field(&group, "icon_uuid")?),
-                None,
-            ),
-            StatusCode::OK,
-        )
-        .await?;
-        ensure!(
-            icon.headers()
-                .get("content-type")
-                .is_some_and(|value| value == "image/png"),
-            "Group icon format changed"
-        );
-        Api::expect(
-            self.api.request(Method::DELETE, &member, Some(&user.token)),
-            StatusCode::NO_CONTENT,
-        )
-        .await?;
-        Api::expect_error(
-            self.api.request(Method::DELETE, &member, Some(&user.token)),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "UNIT_GROUP_LINK_NOT_FOUND",
-        )
-        .await?;
-        Ok(())
     }
 
     pub(super) async fn check_federation(&self) -> Result<()> {

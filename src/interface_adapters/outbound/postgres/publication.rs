@@ -101,8 +101,8 @@ impl PublicationStore for PostgresStore {
                         pu_instance_max_pagination_size, pu_instance_max_state_size, pu_instance_repo_max_size,
                         pu_instance_repo_min_interval_sync, pu_instance_retention_days, pu_instance_unit_log_expiration,
                         pu_instance_unit_state_send_interval, pu_instance_user_auth_token_expiration,
-                        pu_instance_user_max_count, pu_instance_user_max_group, pu_mqtt_client_max_bytes_rate,
-                        pu_mqtt_client_max_messages_rate, pu_mqtt_keepalive, pu_mqtt_max_client_connection_rate,
+                        pu_instance_user_max_count, pu_mqtt_client_max_bytes_rate, pu_mqtt_client_max_messages_rate,
+                        pu_mqtt_keepalive, pu_mqtt_max_client_connection_rate,
                         pu_mqtt_max_client_id_len, pu_mqtt_max_clients, pu_mqtt_max_len_message_queue,
                         pu_mqtt_max_payload_size, pu_mqtt_max_qos, pu_mqtt_max_topic_alias, pu_mqtt_max_topic_levels
                     ) AS settings) AS settings

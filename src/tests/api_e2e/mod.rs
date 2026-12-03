@@ -379,17 +379,30 @@ impl Run {
             }
         };
         let uuid = Api::field(&row, "uuid")?.to_owned();
-        let path = format!("/repo/{uuid}");
-        let synced = Api::wait(
-            Duration::from_secs(180),
-            "Repository synchronization did not finish",
-            || self.api.get(&path, Some(token)),
-            |row| matches!(row["sync_status"].as_str(), Some("Updated" | "Error")),
-        )
-        .await?;
+        let mut synced = self.wait_for_repo_sync(token, &uuid, None).await?;
+        if !created && let Some(credentials) = credentials {
+            ensure!(
+                synced["platform"] == platform && synced["is_public_repository"] == false,
+                "Existing test repository {uuid} is not private on {platform}"
+            );
+            self.save_repo_credentials(token, &uuid, credentials)
+                .await?;
+            let path = format!("/repo/update_local_repository/{uuid}");
+            Api::expect(
+                self.api.request(Method::PATCH, &path, Some(token)),
+                StatusCode::NO_CONTENT,
+            )
+            .await?;
+            synced = self
+                .wait_for_repo_sync(token, &uuid, Some(&synced["sync_last_datetime"]))
+                .await?;
+        }
         ensure!(
             synced["sync_status"] == "Updated",
-            "Synchronization failed for the configured {platform} test repository"
+            "Synchronization failed for the configured {platform} test repository {uuid}: {}",
+            synced["sync_error"]
+                .as_str()
+                .unwrap_or("Unknown sync error")
         );
         let branch = synced["branches"][0]
             .as_str()
@@ -417,6 +430,42 @@ impl Run {
             commit,
             created,
         })
+    }
+
+    async fn save_repo_credentials(
+        &self,
+        token: &str,
+        uuid: &str,
+        credentials: &Value,
+    ) -> Result<()> {
+        let path = format!("/repo/set_credentials/{uuid}");
+        Api::expect(
+            self.api
+                .request(Method::PATCH, &path, Some(token))
+                .json(credentials),
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn wait_for_repo_sync(
+        &self,
+        token: &str,
+        uuid: &str,
+        after: Option<&Value>,
+    ) -> Result<Value> {
+        let path = format!("/repo/{uuid}");
+        Api::wait(
+            Duration::from_secs(180),
+            "Repository synchronization did not finish",
+            || self.api.get(&path, Some(token)),
+            |row| {
+                matches!(row["sync_status"].as_str(), Some("Updated" | "Error"))
+                    && after.is_none_or(|previous| row["sync_last_datetime"] != *previous)
+            },
+        )
+        .await
     }
 
     async fn universal(&self, token: &str) -> Result<Repo> {

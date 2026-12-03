@@ -578,14 +578,10 @@ impl Run {
                 "ACCESS_PRIVATE_REPO",
             )
             .await?;
-            let set = format!("/repo/set_credentials/{}", repo.uuid);
-            Api::expect(
-                self.api
-                    .request(Method::PATCH, &set, Some(&user.token))
-                    .json(&credentials),
-                StatusCode::NO_CONTENT,
-            )
-            .await?;
+            if repo.created {
+                self.save_repo_credentials(&user.token, &repo.uuid, &credentials)
+                    .await?;
+            }
             let read = format!("/repo/get_credentials/{}", repo.uuid);
             let saved = self.api.get(&read, Some(&user.token)).await?;
             ensure!(
@@ -609,27 +605,36 @@ impl Run {
             )
             .await?;
             if repo.created {
-                Api::expect(
-                    self.api
-                        .request(Method::PATCH, &set, Some(&user.token))
-                        .json(&json!({
-                            "username": credentials["username"],
-                            "pat_token": "invalid-api-e2e",
-                        })),
-                    StatusCode::NO_CONTENT,
+                self.save_repo_credentials(&other.token, &repo.uuid, &credentials)
+                    .await?;
+                ensure!(
+                    self.api.get(&read, Some(&other.token)).await?["status"] == "Valid",
+                    "Expected status Valid for the second test user's {platform} credentials"
+                );
+                self.save_repo_credentials(
+                    &other.token,
+                    &repo.uuid,
+                    &json!({
+                        "username": credentials["username"],
+                        "pat_token": "invalid-api-e2e",
+                    }),
                 )
                 .await?;
-                let rejected = self.api.get(&read, Some(&user.token)).await?;
+                let rejected = self.api.get(&read, Some(&other.token)).await?;
                 ensure!(
                     rejected["status"] == "Error",
                     "Expected status Error for invalid {platform} credentials"
                 );
                 Api::expect_error(
-                    self.api.request(Method::PATCH, &sync, Some(&user.token)),
+                    self.api.request(Method::PATCH, &sync, Some(&other.token)),
                     StatusCode::FORBIDDEN,
                     "ACCESS_PLATFORM_CREDENTIALS_STATUS",
                 )
                 .await?;
+                ensure!(
+                    self.api.get(&read, Some(&user.token)).await? == saved,
+                    "Replacing the second user's {platform} credentials changed the first user's credentials"
+                );
             }
         }
         Ok(Outcome::Passed)

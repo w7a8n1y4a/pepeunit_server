@@ -2,7 +2,7 @@ use std::{collections::HashSet, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
-use reqwest::{Method, StatusCode};
+use reqwest::{Method, StatusCode, header::HeaderValue};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -43,6 +43,14 @@ impl Run {
                 == entries.len(),
             "Error codes overlap"
         );
+        Api::expect_error(
+            self.api
+                .request(Method::GET, "/instances/current", None)
+                .header("x-auth-token", HeaderValue::from_bytes(b"\xff")?),
+            StatusCode::FORBIDDEN,
+            "ACCESS_TOKEN_INVALID",
+        )
+        .await?;
         let openapi = self.api.get("/openapi.json", None).await?;
         ensure!(
             Api::field(&openapi, "openapi")?.starts_with("3."),

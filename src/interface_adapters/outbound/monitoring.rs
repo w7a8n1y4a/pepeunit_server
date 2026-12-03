@@ -1,5 +1,6 @@
 pub mod logporter;
 pub mod loki;
+pub(crate) mod readiness;
 
 use anyhow::{Context, Result};
 use reqwest::{Client, redirect::Policy};

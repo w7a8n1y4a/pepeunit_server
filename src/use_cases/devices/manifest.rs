@@ -65,11 +65,12 @@ pub trait ManifestDocuments: Send + Sync {
     ) -> impl Future<Output = Result<Result<ManifestDocumentation, InvalidManifest>>> + Send;
 }
 
-pub struct ManifestUpload;
+pub struct ManifestFile;
 pub struct PreviewManifest<D>(pub D);
 pub struct ReadManifestDocumentation<D>(pub D);
 
-impl ManifestUpload {
+impl ManifestFile {
+    pub const NAME: &str = "unit.yml";
     pub const MAX_BYTES: usize = 1024 * 1024;
 
     pub fn validate_size(size: usize) -> Result<(), Fault> {
@@ -85,7 +86,7 @@ impl ManifestUpload {
 
 impl<D: ManifestDocuments> PreviewManifest<D> {
     pub async fn execute(&self, bytes: Vec<u8>) -> Result<Vec<ManifestIssue>> {
-        if let Err(fault) = ManifestUpload::validate_size(bytes.len()) {
+        if let Err(fault) = ManifestFile::validate_size(bytes.len()) {
             return Ok(vec![ManifestIssue::new(
                 Vec::new(),
                 fault.message,
@@ -103,7 +104,7 @@ impl<D: ManifestDocuments> ReadManifestDocumentation<D> {
         bytes: Vec<u8>,
     ) -> Result<ManifestDocumentation, ApplicationError> {
         Authorization(agent).user(UserRole::User)?;
-        ManifestUpload::validate_size(bytes.len())?;
+        ManifestFile::validate_size(bytes.len())?;
         Ok(self
             .0
             .read_documentation(bytes)

@@ -1,11 +1,12 @@
 use std::future::Future;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::management::{PeerManagement, normalize_peer_address, require_peer};
+use super::management::{PeerManagement, PeerScan, normalize_peer_address, require_peer};
 use crate::entities::{
     federation::{CollectionStatus, Peer, PeerTrust},
     instances::PublicRepository,
@@ -79,6 +80,85 @@ pub struct CollectPeer<R, C, D> {
     pub local_address: String,
 }
 
+pub struct ScanPeers<'a, R, C, D>(pub &'a CollectPeer<R, C, D>);
+pub struct MaintainFederation<'a, R, C, D>(pub &'a CollectPeer<R, C, D>);
+
+impl<R: PeerCollections, C: PeerCollector, D: DiscoveredRepositories> ScanPeers<'_, R, C, D> {
+    pub async fn execute<F: Future<Output = ()> + Send>(
+        &self,
+        scan: PeerScan,
+        wait: impl Fn() -> F + Send + Sync,
+    ) -> Result<String, ApplicationError> {
+        match scan {
+            PeerScan::One(uuid) => self.scan_one(uuid).await,
+            PeerScan::All => self.scan_all(&wait).await,
+        }
+    }
+
+    async fn scan_one(&self, uuid: Uuid) -> Result<String, ApplicationError> {
+        let peer = self.0.execute(uuid).await?;
+        if peer.last_collection_status != Some(CollectionStatus::Success) {
+            let message = peer
+                .last_collection_error
+                .unwrap_or_else(|| format!("Collection {} is failed", peer.url));
+            return Err(Fault::peer_invalid(ErrorCode::PeerCollectionFailed, message).into());
+        }
+        let (scheme, path) = peer.url.split_once("://").context("Malformed peer URL")?;
+        let (host, _) = path.split_once('/').context("Peer URL without path")?;
+        let ping = peer
+            .last_ping
+            .context("Peer collection did not report ping")?;
+        Ok(format!(
+            "Scanned {scheme}://{host}, ping {:.0} ms",
+            ping.round_ties_even()
+        ))
+    }
+
+    async fn scan_all<F: Future<Output = ()> + Send>(
+        &self,
+        wait: &(impl Fn() -> F + Sync),
+    ) -> Result<String, ApplicationError> {
+        self.0.store.federation_settings().await?.enabled()?;
+        let peers = self.0.store.trusted_peers().await?;
+        let scanned = peers.len();
+        let mut scans: FuturesUnordered<_> = peers
+            .into_iter()
+            .map(|peer| async move {
+                wait().await;
+                (peer.uuid, self.0.execute(peer.uuid).await)
+            })
+            .collect();
+        let mut failed = 0;
+        while let Some((uuid, result)) = scans.next().await {
+            match result {
+                Ok(peer) if peer.last_collection_status == Some(CollectionStatus::Success) => {}
+                Ok(_) => failed += 1,
+                Err(error) => {
+                    failed += 1;
+                    tracing::warn!(error_code = error.error_code(), %uuid, %error, "Cannot collect peer");
+                }
+            }
+        }
+        Ok(format!("Scanned {scanned}, failed {failed}"))
+    }
+}
+
+impl<R: PeerCollections, C: PeerCollector, D: DiscoveredRepositories>
+    MaintainFederation<'_, R, C, D>
+{
+    pub async fn execute<F: Future<Output = ()> + Send>(
+        &self,
+        wait: impl Fn() -> F + Send + Sync,
+    ) -> Result<bool, ApplicationError> {
+        if !self.0.store.federation_settings().await?.enabled {
+            return Ok(false);
+        }
+        ScanPeers(self.0).execute(PeerScan::All, wait).await?;
+        self.0.remove_stale().await?;
+        Ok(true)
+    }
+}
+
 impl<R: PeerCollections, C: PeerCollector, D: DiscoveredRepositories> CollectPeer<R, C, D> {
     pub async fn execute(&self, uuid: Uuid) -> Result<Peer, ApplicationError> {
         let settings = self.store.federation_settings().await?.enabled()?;
@@ -109,7 +189,7 @@ impl<R: PeerCollections, C: PeerCollector, D: DiscoveredRepositories> CollectPee
         Ok(peer)
     }
 
-    pub async fn remove_stale(&self) -> Result<(), ApplicationError> {
+    async fn remove_stale(&self) -> Result<(), ApplicationError> {
         let settings = self.store.federation_settings().await?.enabled()?;
         let threshold = Utc::now() - TimeDelta::days(i64::from(settings.retention_days));
         for peer in self.store.trusted_peers().await? {

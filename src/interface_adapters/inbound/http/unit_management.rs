@@ -16,7 +16,6 @@ use crate::use_cases::devices::unit_management::{
     CreateUnit, ListUnitTopics, NewUnitCommand, ProcessorNotifier, RemoveUnit, UnitHistory,
     UnitManagementStore, UnitTopic, UnitTopics,
 };
-use crate::use_cases::errors::ApplicationError;
 use crate::use_cases::identity::icons::IconImages;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
@@ -84,7 +83,7 @@ where
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
         let topics = api.topics.execute(&identity.agent, uuid).await?;
-        let yaml = TopicsYaml::render(topics).map_err(ApplicationError::from)?;
+        let yaml = TopicsYaml::render(topics)?;
         Ok((
             [
                 (header::CONTENT_TYPE, "application/yaml"),

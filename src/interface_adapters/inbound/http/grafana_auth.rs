@@ -16,17 +16,14 @@ use url::form_urlencoded;
 use uuid::Uuid;
 
 use super::{ApiError, Query, ValidationIssue, ValidationResponse, get_only, session};
-use crate::use_cases::{
-    errors::ApplicationError,
-    identity::{
-        AgentAccounts, AgentTokens, ResolveAgent,
-        grafana::{
-            AuthorizeGrafanaClient, ExchangeGrafanaCode, GRAFANA_SESSION_SECONDS, GrafanaClient,
-            GrafanaGrants, GrafanaTickets, GrafanaTokens, IssueGrafanaTicket, IssuedGrafanaTicket,
-            ReadGrafanaProfile, RedeemGrafanaTicket,
-        },
-        registration::{GrafanaAccounts, GrafanaOrganizations},
+use crate::use_cases::identity::{
+    AgentAccounts, AgentTokens, ResolveAgent,
+    grafana::{
+        AuthorizeGrafanaClient, ExchangeGrafanaCode, GRAFANA_SESSION_SECONDS, GrafanaClient,
+        GrafanaGrants, GrafanaTickets, GrafanaTokens, IssueGrafanaTicket, IssuedGrafanaTicket,
+        ReadGrafanaProfile, RedeemGrafanaTicket,
     },
+    registration::{GrafanaAccounts, GrafanaOrganizations},
 };
 
 pub struct GrafanaAuthApi<R, T, G, S> {
@@ -155,11 +152,7 @@ where
         let key = query.one("ticket").ok_or_else(|| {
             ValidationIssue::missing(["query", "ticket"], Value::Null).into_request()
         })?;
-        let redeemed = api
-            .redeem
-            .execute(key)
-            .await
-            .map_err(ApplicationError::from)?;
+        let redeemed = api.redeem.execute(key).await?;
         let target = match &redeemed {
             Some(ticket) => match &ticket.path {
                 Some(path) => {
@@ -225,11 +218,7 @@ where
     ) -> Result<Response, ApiError> {
         session(&api.identity, request.headers()).await?;
         let code = read_code(request).await?;
-        let access = api
-            .token
-            .execute(&code)
-            .await
-            .map_err(ApplicationError::from)?;
+        let access = api.token.execute(&code).await?;
         Ok(match access {
             Some(access) => Json(access).into_response(),
             None => OAuthError::Grant.response(),
@@ -250,12 +239,7 @@ where
         let Some(token) = token else {
             return Ok(OAuthError::Token.response());
         };
-        let Some(profile) = api
-            .profile
-            .execute(token)
-            .await
-            .map_err(ApplicationError::from)?
-        else {
+        let Some(profile) = api.profile.execute(token).await? else {
             return Ok(OAuthError::Grant.response());
         };
         Ok(Json(ProfileResponse {
@@ -360,9 +344,7 @@ impl GrafanaSessionCookie {
                     .to_string(),
             );
         }
-        let cookie = HeaderValue::from_str(&cookie)
-            .map_err(anyhow::Error::from)
-            .map_err(ApplicationError::from)?;
+        let cookie = HeaderValue::from_str(&cookie).map_err(anyhow::Error::from)?;
         response.headers_mut().insert(header::SET_COOKIE, cookie);
         Ok(())
     }

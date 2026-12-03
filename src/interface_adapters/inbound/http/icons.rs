@@ -14,7 +14,6 @@ use uuid::Uuid;
 use super::validation::legacy_timestamp;
 use super::{ApiError, ValidationIssue, ValidationResponse, get_only, request_token, upload};
 use crate::entities::identity::icons::{IconContent, IconMetadata, IconTarget, IconTargetKind};
-use crate::use_cases::errors::ApplicationError;
 use crate::use_cases::identity::icons::{
     IconImages, IconReplacements, IconStore, ReadIcon, UploadIcon,
 };
@@ -68,7 +67,7 @@ where
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
         let icon = api.read.execute(uuid).await?;
         let etag = HeaderValue::from_str(&format!("\"{}\"", icon.image_hash))
-            .map_err(|error| ApplicationError::Internal(error.into()))?;
+            .map_err(anyhow::Error::from)?;
         Ok((
             [
                 (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),

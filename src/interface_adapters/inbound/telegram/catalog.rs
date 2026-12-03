@@ -32,7 +32,7 @@ use crate::use_cases::{
     federation::{
         PeerStore, ReadPeers,
         collection::FederationRuntime,
-        management::{PeerManagement, ReadPeer},
+        management::{PeerManagement, ReadPeer, ReadPeerScanAccess},
     },
     identity::{
         authorization::Authorization, registration::GrafanaAccounts, telegram::TelegramSettings,
@@ -400,7 +400,10 @@ where
                 None,
             )]);
         }
-        if self.store.federation_settings().await?.enabled {
+        if ReadPeerScanAccess(self.store.clone())
+            .execute(agent)
+            .await?
+        {
             buttons.push(vec![Decree::ScanAll.button(view, "Scan all peers", None)]);
         }
         buttons.push(vec![Decree::UpdateAllRepos.button(
@@ -570,8 +573,9 @@ where
                     }
                 }
                 let mut keyboard = Vec::new();
-                if Authorization(agent).user(UserRole::Admin).is_ok()
-                    && self.store.federation_settings().await?.enabled
+                if ReadPeerScanAccess(self.store.clone())
+                    .execute(agent)
+                    .await?
                 {
                     keyboard.push(vec![Decree::Scan.button(view, "↻ Scan peer", Some(uuid))]);
                 }

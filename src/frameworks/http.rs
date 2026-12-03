@@ -140,7 +140,7 @@ use crate::use_cases::{
         login::{AuthenticateUser, IssueLoginChallenge},
         permissions::{GrantResourcePermission, ListResourcePermissions, RevokeResourcePermission},
         registration::{ChangeAccountAccess, RegisterUser},
-        telegram::{OfferTelegramVerification, TelegramRuntime},
+        telegram::{OfferTelegramVerification, ReadTelegramUpdateSettings, TelegramRuntime},
     },
     instances::{
         PublishInstance,
@@ -459,7 +459,7 @@ impl HttpServer {
             ));
             let secret = self.tokens.telegram_webhook_secret(&bot_settings.token);
             let routes = TelegramWebhook {
-                runtime: self.postgres.clone(),
+                update_settings: ReadTelegramUpdateSettings(self.postgres.clone()),
                 dispatcher: dispatcher.clone(),
                 settings: bot_settings.clone(),
                 bot,
@@ -467,7 +467,7 @@ impl HttpServer {
             }
             .router(&self.environment.prefix);
             let job = TelegramBotJob {
-                runtime: self.postgres.clone(),
+                update_settings: ReadTelegramUpdateSettings(self.postgres.clone()),
                 api: telegram.clone(),
                 dispatcher,
                 settings: bot_settings,

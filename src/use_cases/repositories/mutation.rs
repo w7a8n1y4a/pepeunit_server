@@ -15,6 +15,7 @@ use crate::entities::repositories::{
     RepositoryCredential, RepositoryCredentials,
 };
 use crate::entities::shared::error_code::ErrorCode;
+use crate::use_cases::devices::manifest::ManifestFile;
 use crate::use_cases::errors::{ApplicationError, Fault, FaultKind};
 use crate::use_cases::federation::collection::DiscoveredRepositories;
 use crate::use_cases::identity::{OwnerAccount, authorization::Authorization, icons::IconImages};
@@ -583,8 +584,11 @@ impl<
         let Some(commit) = self.worktree.front_commit(repo).await? else {
             return Ok(());
         };
-        static MANIFEST: &str = "unit.yml";
-        let bytes = match self.worktree.read_at(repo, &commit, MANIFEST).await {
+        let bytes = match self
+            .worktree
+            .read_at(repo, &commit, ManifestFile::NAME)
+            .await
+        {
             Ok(bytes) => bytes,
             Err(ApplicationError::Fault(fault)) if fault.code == ErrorCode::GitRepoFileNotFound => {
                 return Ok(());
@@ -592,6 +596,7 @@ impl<
             Err(error) => return Err(error),
         };
         update.has_manifest = true;
+        ManifestFile::validate_size(bytes.len())?;
         update.search = self.manifests.parse(bytes).await?.search().cloned();
         Ok(())
     }

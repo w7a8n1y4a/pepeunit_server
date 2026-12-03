@@ -1,34 +1,27 @@
 use std::{sync::Arc, time::Duration};
 
-use anyhow::Result;
-use serde::Deserialize;
-use serde_json::json;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::interface_adapters::{
-    inbound::telegram::protocol::{BotCommand, BotIdentity, TelegramDispatcher, UpdateType},
+    inbound::telegram::protocol::{BotIdentity, TelegramDispatcher},
     outbound::telegram::{TelegramApi, TelegramFailure},
 };
 use crate::use_cases::{
-    identity::telegram::{MenuAccess, TelegramMode, TelegramRuntime, TelegramSettings},
+    identity::telegram::{
+        ReadTelegramUpdateSettings, TelegramMode, TelegramRuntime, TelegramSettings,
+    },
     instances::InstanceHttpRuntime,
 };
 
 pub struct TelegramBotJob<R, D> {
-    pub runtime: R,
+    pub update_settings: ReadTelegramUpdateSettings<R>,
     pub api: TelegramApi<R>,
     pub dispatcher: Arc<D>,
     pub settings: TelegramSettings,
     pub bot: BotIdentity,
     pub webhook: String,
     pub secret: String,
-}
-
-#[derive(Deserialize)]
-struct WebhookInfo {
-    url: String,
-    allowed_updates: Option<Vec<String>>,
 }
 
 impl<R, D> TelegramBotJob<R, D>
@@ -49,15 +42,7 @@ where
     }
 
     async fn run(self) {
-        let defaults = json!({
-            "commands": BotCommand::for_access(&MenuAccess::default()),
-            "scope": {"type": "all_private_chats"},
-        });
-        if let Err(error) = self
-            .api
-            .call::<bool>(&self.settings, "setMyCommands", &defaults)
-            .await
-        {
+        if let Err(error) = self.api.set_default_commands(&self.settings).await {
             tracing::warn!(error = %format_args!("{error:#}"), "Cannot set Telegram default commands");
         }
         match self.settings.mode {
@@ -69,7 +54,11 @@ where
     async fn maintain_webhook(&self) {
         let mut registered = false;
         loop {
-            let next = match self.configure_webhook(registered).await {
+            let next = match self
+                .api
+                .register_webhook(&self.settings, &self.webhook, &self.secret, registered)
+                .await
+            {
                 Ok(current) => {
                     if current && !registered {
                         tracing::info!(
@@ -86,33 +75,9 @@ where
         }
     }
 
-    async fn configure_webhook(&self, registered: bool) -> Result<bool> {
-        let current: WebhookInfo = self
-            .api
-            .call(&self.settings, "getWebhookInfo", &json!({}))
-            .await?;
-        let mut active = current.allowed_updates.unwrap_or_default();
-        active.sort_unstable();
-        let expected = UpdateType::ALL.map(|update| update.as_ref().to_owned());
-        if registered && current.url == self.webhook && active == expected {
-            return Ok(true);
-        }
-        let payload = json!({
-            "url": self.webhook,
-            "secret_token": self.secret,
-            "allowed_updates": UpdateType::ALL,
-            "drop_pending_updates": !current.url.is_empty() && current.url != self.webhook,
-        });
-        self.api.call(&self.settings, "setWebhook", &payload).await
-    }
-
     async fn poll(&self) {
         loop {
-            match self
-                .api
-                .call::<bool>(&self.settings, "deleteWebhook", &json!({}))
-                .await
-            {
+            match self.api.delete_webhook(&self.settings).await {
                 Ok(_) => {
                     tracing::info!(
                         proxy_configured = !self.settings.proxy.trim().is_empty(),
@@ -134,8 +99,12 @@ where
             match self.api.poll(&self.settings, offset).await {
                 Ok(updates) if updates.is_empty() => {}
                 Ok(updates) => {
-                    let current = match self.runtime.telegram_settings().await {
-                        Ok(current) => current,
+                    let settings = match self
+                        .update_settings
+                        .execute(TelegramMode::Polling, &self.settings)
+                        .await
+                    {
+                        Ok(settings) => settings,
                         Err(error) => {
                             tokio::time::sleep(Self::retry_delay(
                                 "Cannot read settings for Telegram updates",
@@ -145,16 +114,11 @@ where
                             continue;
                         }
                     };
-                    let settings = TelegramSettings {
-                        token: self.settings.token.clone(),
-                        proxy: self.settings.proxy.clone(),
-                        ..current
-                    };
                     for update in updates {
                         offset = Some(update.update_id.saturating_add(1));
-                        if settings.enabled {
+                        if let Some(settings) = &settings {
                             self.dispatcher
-                                .dispatch(self.bot, &settings, TelegramMode::Polling, update)
+                                .dispatch(self.bot, settings, TelegramMode::Polling, update)
                                 .await;
                         }
                     }

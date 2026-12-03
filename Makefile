@@ -39,9 +39,9 @@ help:
 		'test-module       Run Rust unit tests' \
 		'test-integration  Run Rust integration tests with isolated services' \
 		'test-coverage     Measure unit and integration test coverage' \
-		'test-api-e2e      Run HTTP and MQTT E2E against the configured instance' \
-		'test-load-rest    Run REST load tests' \
-		'test-load-mqtt    Run MQTT load tests'
+		'test-api-e2e      Run HTTP and MQTT E2E against the configured test instance' \
+		'test-load-rest    Run REST load tests against the configured test instance' \
+		'test-load-mqtt    Run MQTT load tests against the configured test instance'
 
 install:
 	$(CARGO) fetch --locked

@@ -8,20 +8,19 @@ use axum::{
     response::Response,
     routing::get,
 };
-use num_bigint::BigInt;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use tempfile::TempPath;
 use tower_http::services::ServeFile;
 
 use super::{ApiError, Query, ValidationIssue, ValidationResponse, get_only, session};
 use crate::entities::devices::firmware::FirmwareArchive;
-use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::devices::environment::{EnvironmentStore, FirmwareCredentials};
-use crate::use_cases::devices::firmware::artifacts::{DownloadFirmware, FirmwareArchives};
+use crate::use_cases::devices::firmware::artifacts::{
+    DownloadFirmware, FirmwareArchiveRequest, FirmwareArchives,
+};
 use crate::use_cases::devices::unit::UnitOwners;
 use crate::use_cases::devices::unit::UnitStateCipher;
 use crate::use_cases::devices::unit_logs::{ExportUnitLogs, UnitLogHistory, UnitLogWriter};
-use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::repositories::RepositoryWorktrees;
 use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
@@ -74,9 +73,7 @@ where
         };
         reply.headers_mut().insert(
             header::CONTENT_DISPOSITION,
-            HeaderValue::from_str(&attachment)
-                .map_err(anyhow::Error::from)
-                .map_err(ApplicationError::from)?,
+            HeaderValue::from_str(&attachment).map_err(anyhow::Error::from)?,
         );
         Ok(reply)
     }
@@ -117,9 +114,9 @@ where
     ) -> Result<Response, ApiError> {
         let identity = session(&api.identity, request.headers()).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        let archive = api
+        let (archive, _) = api
             .download
-            .execute(&identity.agent, uuid, FirmwareArchive::Zip)
+            .execute(&identity.agent, uuid, FirmwareArchiveRequest::Zip)
             .await?;
         serve_download(archive, request, "application/zip").await
     }
@@ -131,9 +128,9 @@ where
     ) -> Result<Response, ApiError> {
         let identity = session(&api.identity, request.headers()).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        let archive = api
+        let (archive, _) = api
             .download
-            .execute(&identity.agent, uuid, FirmwareArchive::Tar)
+            .execute(&identity.agent, uuid, FirmwareArchiveRequest::Tar)
             .await?;
         serve_download(archive, request, "application/x-tar").await
     }
@@ -148,7 +145,7 @@ where
         let mut detail = Vec::new();
         let uuid = ValidationIssue::uuid("path", "uuid", &uuid).map_err(|issue| detail.push(issue));
         let query = Query::new(query.as_deref());
-        let window = query
+        let window_bits = query
             .integer("wbits", &mut detail)
             .unwrap_or_else(|| FirmwareArchive::DEFAULT_WINDOW.into());
         let level = query
@@ -160,40 +157,10 @@ where
         if !detail.is_empty() {
             return Err(ApiError::Request(ValidationResponse { detail }));
         }
-        let window_bits = archive_integer(
-            window,
-            "Wbits",
-            FirmwareArchive::WINDOWS,
-            ErrorCode::UnitWbitsInvalid,
-        )?;
-        let level = archive_integer(
-            level,
-            "Level",
-            FirmwareArchive::LEVELS,
-            ErrorCode::UnitLevelInvalid,
-        )?;
-        let format = FirmwareArchive::Tgz { window_bits, level };
-        let archive = api.download.execute(&identity.agent, uuid, format).await?;
+        let format = FirmwareArchiveRequest::Tgz { window_bits, level };
+        let (archive, _) = api.download.execute(&identity.agent, uuid, format).await?;
         serve_download(archive, request, "application/x-tar").await
     }
-}
-
-fn archive_integer<const N: usize>(
-    value: BigInt,
-    label: &str,
-    allowed: [i32; N],
-    code: ErrorCode,
-) -> Result<i32, ApplicationError> {
-    allowed
-        .into_iter()
-        .find(|bound| BigInt::from(*bound) == value)
-        .ok_or_else(|| {
-            Fault::unit_invalid(
-                code,
-                format!("{label} {value} is not valid, available {allowed:?}"),
-            )
-            .into()
-        })
 }
 
 pub(super) async fn serve_download(
@@ -204,8 +171,7 @@ pub(super) async fn serve_download(
     let mut response = ServeFile::new(&artifact)
         .try_call(request)
         .await
-        .map_err(anyhow::Error::from)
-        .map_err(ApplicationError::from)?
+        .map_err(anyhow::Error::from)?
         .map(Body::new);
     if response.status().is_success() {
         response

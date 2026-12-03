@@ -13,7 +13,9 @@ use uuid::Uuid;
 use crate::entities::operations::OperationKind;
 use crate::entities::shared::error_code::ErrorCode;
 use crate::frameworks::settings::{ApiE2eEnvironment, DatabaseEnvironment, MqttLoadEnvironment};
-use crate::interface_adapters::outbound::{postgres::PostgresStore, security::jwt::JwtTokens};
+use crate::interface_adapters::outbound::{
+    monitoring::readiness::ApiReadiness, postgres::PostgresStore, security::jwt::JwtTokens,
+};
 use crate::tests::api_e2e::{
     MqttLoad,
     client::{Api, UserKey},
@@ -319,22 +321,10 @@ impl SuiteLauncher {
 
     async fn wait_for_api(&self) -> Result<()> {
         const DEADLINE: Duration = Duration::from_secs(60);
-        const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
         const POLL_INTERVAL: Duration = Duration::from_secs(1);
-        let client = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()?;
-        let url = format!("{}/instances/current", self.environment.base_url);
+        let readiness = ApiReadiness::new(&self.environment.base_url)?;
         tokio::time::timeout(DEADLINE, async {
-            loop {
-                if client
-                    .get(&url)
-                    .send()
-                    .await
-                    .is_ok_and(|response| response.status().is_success())
-                {
-                    return;
-                }
+            while !readiness.is_ready().await {
                 tokio::time::sleep(POLL_INTERVAL).await;
             }
         })

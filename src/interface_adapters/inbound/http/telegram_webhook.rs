@@ -14,15 +14,14 @@ use super::{ApiError, ValidationIssue};
 use crate::interface_adapters::inbound::telegram::protocol::{
     BotIdentity, TelegramDispatcher, TelegramUpdate,
 };
-use crate::use_cases::{
-    errors::ApplicationError,
-    identity::telegram::{TelegramMode, TelegramRuntime, TelegramSettings},
+use crate::use_cases::identity::telegram::{
+    ReadTelegramUpdateSettings, TelegramMode, TelegramRuntime, TelegramSettings,
 };
 
 pub const TELEGRAM_WEBHOOK_PATH: &str = "/bot";
 
 pub struct TelegramWebhook<R, D> {
-    pub runtime: R,
+    pub update_settings: ReadTelegramUpdateSettings<R>,
     pub dispatcher: Arc<D>,
     pub settings: TelegramSettings,
     pub bot: BotIdentity,
@@ -70,17 +69,11 @@ impl<R: TelegramRuntime + 'static, D: TelegramDispatcher + 'static> TelegramWebh
             )
                 .into_response());
         }
-        let current = server
-            .runtime
-            .telegram_settings()
-            .await
-            .map_err(ApplicationError::from)?;
-        if current.enabled && current.mode == TelegramMode::Webhook {
-            let settings = TelegramSettings {
-                token: server.settings.token.clone(),
-                proxy: server.settings.proxy.clone(),
-                ..current
-            };
+        if let Some(settings) = server
+            .update_settings
+            .execute(TelegramMode::Webhook, &server.settings)
+            .await?
+        {
             server
                 .dispatcher
                 .dispatch(server.bot, &settings, TelegramMode::Webhook, update)

@@ -131,9 +131,7 @@ impl Request {
             Err(issue) => (None, vec![issue]),
         };
         let [token, topic] = ValidationIssue::strings(body, [Self::TOKEN, Self::TOPIC], detail)?;
-        let action = action
-            .ok_or_else(|| anyhow::anyhow!("Missing validated MQTT action"))
-            .map_err(crate::use_cases::errors::ApplicationError::from)?;
+        let action = action.ok_or_else(|| anyhow::anyhow!("Missing validated MQTT action"))?;
         Ok(Self {
             action,
             token,

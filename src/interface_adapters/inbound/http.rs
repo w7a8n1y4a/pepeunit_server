@@ -28,6 +28,7 @@ mod upload;
 pub mod users;
 mod validation;
 
+use std::borrow::Cow;
 use std::sync::{
     Arc,
     atomic::{AtomicI32, Ordering},
@@ -98,9 +99,11 @@ struct StatusResponse {
 }
 
 enum ApiError {
-    Application(ApplicationError),
+    Fault(Fault),
+    Internal(anyhow::Error),
     Request(ValidationResponse),
     MalformedBody,
+    InvalidTokenHeader,
 }
 
 struct PeerQuery {
@@ -247,13 +250,7 @@ fn request_token(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
         .get(AUTH_TOKEN)
         .map(|header| header.to_str())
         .transpose()
-        .map_err(|_| {
-            ApplicationError::from(Fault::forbidden(
-                ErrorCode::AccessTokenInvalid,
-                "Token is invalid",
-            ))
-            .into()
-        })
+        .map_err(|_| ApiError::InvalidTokenHeader)
 }
 
 impl PeerQuery {
@@ -280,14 +277,44 @@ impl PeerQuery {
 
 impl From<ApplicationError> for ApiError {
     fn from(error: ApplicationError) -> Self {
-        Self::Application(error)
+        match error {
+            ApplicationError::Fault(fault) => Self::Fault(fault),
+            ApplicationError::Internal(error) => Self::Internal(error),
+        }
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Internal(error)
+    }
+}
+
+impl FaultResponse {
+    fn respond(
+        status: StatusCode,
+        kind: &str,
+        code: ErrorCode,
+        message: Cow<'static, str>,
+    ) -> Response {
+        let error_code = code.number();
+        let detail = format!("{}: {error_code}: {kind}: {message}", status.as_u16());
+        (
+            status,
+            axum::Extension(access_log::Failure {
+                code: error_code,
+                message,
+            }),
+            Json(Self { detail, error_code }),
+        )
+            .into_response()
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
-            Self::Application(ApplicationError::Fault(fault)) => {
+            Self::Fault(fault) => {
                 let (status, kind) = match fault.kind {
                     FaultKind::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "Validation Error"),
                     FaultKind::Forbidden => (StatusCode::FORBIDDEN, "No Access"),
@@ -342,17 +369,7 @@ impl IntoResponse for ApiError {
                     }
                     FaultKind::MqttInvalid => (StatusCode::UNPROCESSABLE_ENTITY, "MQTT Error"),
                 };
-                let error_code = fault.code.number();
-                let detail = format!("{}: {error_code}: {kind}: {fault}", status.as_u16());
-                (
-                    status,
-                    axum::Extension(access_log::Failure {
-                        code: error_code,
-                        message: fault.message,
-                    }),
-                    Json(FaultResponse { detail, error_code }),
-                )
-                    .into_response()
+                FaultResponse::respond(status, kind, fault.code, fault.message)
             }
             Self::Request(body) => {
                 let failure = body.detail.iter().find_map(ValidationIssue::log_failure);
@@ -369,7 +386,13 @@ impl IntoResponse for ApiError {
                 }),
             )
                 .into_response(),
-            Self::Application(ApplicationError::Internal(error)) => {
+            Self::InvalidTokenHeader => FaultResponse::respond(
+                StatusCode::FORBIDDEN,
+                "No Access",
+                ErrorCode::AccessTokenInvalid,
+                "Token is invalid".into(),
+            ),
+            Self::Internal(error) => {
                 tracing::error!(error = %format_args!("{error:#}"), "HTTP request failed");
                 (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
             }

@@ -4,7 +4,6 @@ use std::{
 };
 
 use anyhow::Result;
-use serde_json::json;
 use tokio::{sync::mpsc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -113,14 +112,9 @@ impl AlertDelivery {
 
     async fn send(&self, settings: &TelegramSettings, alert: &Alert, limit: usize) -> bool {
         let text: String = alert.text.chars().take(limit).collect();
-        let payload = json!({"chat_id": alert.chat, "text": text});
         loop {
-            match self
-                .api
-                .call::<serde_json::Value>(settings, "sendMessage", &payload)
-                .await
-            {
-                Ok(_) => return false,
+            match self.api.send_alert(settings, &alert.chat, &text).await {
+                Ok(()) => return false,
                 Err(error) => {
                     let failure = error.downcast_ref::<TelegramFailure>();
                     if let Some(delay) = failure.and_then(|failure| failure.retry_after) {

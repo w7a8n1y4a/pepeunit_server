@@ -15,7 +15,6 @@ use super::{ApiError, Query, ValidationIssue, ValidationResponse, get_only, sess
 use crate::entities::instances::monitoring::{InstanceNetworkTraffic, InstanceResourceSample};
 use crate::entities::instances::settings::InstanceSettings;
 use crate::interface_adapters::instance_settings::{SettingField, SettingKind, SettingsDocuments};
-use crate::use_cases::errors::ApplicationError;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::instances::manage::{
     ChangeInstanceSettings, InstanceSettingsChanges, InstanceSettingsPatch, InstanceSettingsWrites,
@@ -45,7 +44,7 @@ struct NetworkTrafficResponse {
 }
 
 impl TryFrom<InstanceNetworkTraffic> for NetworkTrafficResponse {
-    type Error = ApplicationError;
+    type Error = anyhow::Error;
 
     fn try_from(value: InstanceNetworkTraffic) -> Result<Self, Self::Error> {
         let estimated_bytes = value
@@ -123,11 +122,7 @@ where
                 }
                 (SettingKind::Integer(_, _), _) => match ValidationIssue::integer(value, name) {
                     Ok(integer) => Ok(Value::Number(
-                        integer
-                            .to_string()
-                            .parse()
-                            .map_err(anyhow::Error::from)
-                            .map_err(ApplicationError::from)?,
+                        integer.to_string().parse().map_err(anyhow::Error::from)?,
                     )),
                     Err(issue) => Err(issue),
                 },

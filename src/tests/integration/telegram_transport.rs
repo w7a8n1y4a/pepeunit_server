@@ -10,7 +10,9 @@ use crate::{
         outbound::telegram::TelegramApi,
     },
     use_cases::{
-        identity::telegram::{TelegramMode, TelegramRuntime, TelegramSettings},
+        identity::telegram::{
+            ReadTelegramUpdateSettings, TelegramMode, TelegramRuntime, TelegramSettings,
+        },
         instances::{HttpTimeouts, InstanceHttpRuntime},
     },
 };
@@ -147,7 +149,7 @@ fn start(
     let task = TelegramBotJob {
         api: TelegramApi::with_origin(runtime.clone(), origin),
         settings: runtime.0.clone(),
-        runtime,
+        update_settings: ReadTelegramUpdateSettings(runtime),
         dispatcher,
         bot: BotIdentity::from_token(TOKEN).unwrap(),
         webhook,
@@ -164,7 +166,7 @@ async fn registers_the_webhook_and_dispatches_only_authenticated_updates() -> Re
     let dispatcher = Arc::new(Dispatch(sent));
     let endpoint = listen(
         TelegramWebhook {
-            runtime: runtime.clone(),
+            update_settings: ReadTelegramUpdateSettings(runtime.clone()),
             dispatcher: dispatcher.clone(),
             settings: runtime.0.clone(),
             bot: BotIdentity::from_token(TOKEN).unwrap(),

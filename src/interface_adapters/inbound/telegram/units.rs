@@ -26,7 +26,7 @@ use crate::use_cases::{
         environment::{EnvironmentStore, FirmwareCredentials, ReadUnitEnvironment},
         firmware::{
             ReadFirmwareVersion,
-            artifacts::{DownloadFirmware, FirmwareArchives},
+            artifacts::{DownloadFirmware, FirmwareArchiveRequest, FirmwareArchives},
             commands::{FirmwareCommandStore, ListUnitCommands, SendUnitCommand},
         },
         messages::SendDeviceMessage,
@@ -167,14 +167,14 @@ where
             Ok(archive @ (Decree::Tar | Decree::Tgz | Decree::Zip)) => {
                 let unit = self.read.execute(agent, uuid).await?;
                 let format = match archive {
-                    Decree::Tar => FirmwareArchive::Tar,
-                    Decree::Zip => FirmwareArchive::Zip,
-                    _ => FirmwareArchive::Tgz {
-                        window_bits: FirmwareArchive::DEFAULT_WINDOW,
-                        level: FirmwareArchive::DEFAULT_LEVEL,
+                    Decree::Tar => FirmwareArchiveRequest::Tar,
+                    Decree::Zip => FirmwareArchiveRequest::Zip,
+                    _ => FirmwareArchiveRequest::Tgz {
+                        window_bits: FirmwareArchive::DEFAULT_WINDOW.into(),
+                        level: FirmwareArchive::DEFAULT_LEVEL.into(),
                     },
                 };
-                let artifact = self.firmware.execute(agent, uuid, format).await?;
+                let (artifact, format) = self.firmware.execute(agent, uuid, format).await?;
                 Ok(BotOutcome::Document(BotDocument {
                     filename: format!("{}.{}", unit.name, format.extension()),
                     content: DocumentContent::File(artifact),

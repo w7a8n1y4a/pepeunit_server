@@ -12,10 +12,9 @@ use axum::{
 use super::{ApiError, session, upload};
 use crate::use_cases::{
     devices::manifest::{
-        ManifestDocumentation, ManifestDocuments, ManifestIssue, ManifestUpload, PreviewManifest,
+        ManifestDocumentation, ManifestDocuments, ManifestFile, ManifestIssue, PreviewManifest,
         ReadManifestDocumentation,
     },
-    errors::ApplicationError,
     identity::{AgentAccounts, AgentTokens, ResolveAgent},
 };
 
@@ -52,12 +51,7 @@ where
     ) -> Result<Json<Vec<ManifestIssue>>, ApiError> {
         session(&api.identity, &headers).await?;
         let content = Self::upload(form).await?;
-        Ok(Json(
-            api.preview
-                .execute(content)
-                .await
-                .map_err(ApplicationError::from)?,
-        ))
+        Ok(Json(api.preview.execute(content).await?))
     }
 
     async fn readme(
@@ -68,7 +62,7 @@ where
         let identity = session(&api.identity, &headers).await?;
         let content = Self::upload(form).await?;
         let documentation = api.readme.execute(&identity.agent, content).await?;
-        let markup = ManifestReadme::render(documentation).map_err(ApplicationError::from)?;
+        let markup = ManifestReadme::render(documentation)?;
         Ok((
             [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
             markup,
@@ -77,7 +71,7 @@ where
     }
 
     async fn upload(form: Result<Multipart, MultipartRejection>) -> Result<Vec<u8>, ApiError> {
-        upload::file(form, "file", Some(ManifestUpload::MAX_BYTES + 1)).await
+        upload::file(form, "file", Some(ManifestFile::MAX_BYTES + 1)).await
     }
 }
 

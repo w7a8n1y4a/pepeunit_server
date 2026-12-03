@@ -1,16 +1,18 @@
 use std::{future::Future, path::Path, sync::Arc};
 
+use num_bigint::BigInt;
 use uuid::Uuid;
 
 use crate::entities::devices::environment::DeviceEnvironment;
-use crate::entities::devices::firmware::FirmwareArchive;
+use crate::entities::devices::firmware::{FirmwareArchive, InvalidTgzOption};
 use crate::entities::identity::{Agent, AgentType};
 use crate::entities::repositories::Repository;
+use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::devices::environment::{
     EnvironmentStore, FirmwareCredentials, UnitEnvironments, UnitSources,
 };
 use crate::use_cases::devices::unit::UnitStateCipher;
-use crate::use_cases::errors::ApplicationError;
+use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::repositories::RepositoryWorktrees;
 use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
 
@@ -41,6 +43,39 @@ pub struct DownloadFirmware<R, W, M, C, T, A> {
     pub archives: A,
 }
 
+pub enum FirmwareArchiveRequest {
+    Zip,
+    Tar,
+    Tgz { window_bits: BigInt, level: BigInt },
+}
+
+impl FirmwareArchiveRequest {
+    fn resolve(self) -> Result<FirmwareArchive, Fault> {
+        match self {
+            Self::Zip => Ok(FirmwareArchive::Zip),
+            Self::Tar => Ok(FirmwareArchive::Tar),
+            Self::Tgz { window_bits, level } => {
+                FirmwareArchive::tgz(window_bits, level).map_err(|error| match error {
+                    InvalidTgzOption::WindowBits(value) => Fault::unit_invalid(
+                        ErrorCode::UnitWbitsInvalid,
+                        format!(
+                            "Wbits {value} is not valid, available {:?}",
+                            FirmwareArchive::WINDOWS
+                        ),
+                    ),
+                    InvalidTgzOption::Level(value) => Fault::unit_invalid(
+                        ErrorCode::UnitLevelInvalid,
+                        format!(
+                            "Level {value} is not valid, available {:?}",
+                            FirmwareArchive::LEVELS
+                        ),
+                    ),
+                })
+            }
+        }
+    }
+}
+
 impl<R, W, M, C, T, A> DownloadFirmware<R, W, M, C, T, A>
 where
     R: EnvironmentStore,
@@ -54,8 +89,9 @@ where
         &self,
         agent: &Agent,
         uuid: Uuid,
-        format: FirmwareArchive,
-    ) -> Result<A::Artifact, ApplicationError> {
+        request: FirmwareArchiveRequest,
+    ) -> Result<(A::Artifact, FirmwareArchive), ApplicationError> {
+        let format = request.resolve()?;
         let UnitSources {
             unit,
             repository,
@@ -71,8 +107,10 @@ where
             .await?;
         UnitEnvironments::<R, W, M, C, T>::validate(&environment, &manifest)?;
         let source = (!unit.is_compilable_unit).then_some(&repository);
-        self.archives
+        let artifact = self
+            .archives
             .create_archive(source, &version.commit, environment, format)
-            .await
+            .await?;
+        Ok((artifact, format))
     }
 }

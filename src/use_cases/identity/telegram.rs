@@ -75,6 +75,26 @@ pub struct VerifyTelegramAccount<R, C> {
 
 pub struct ResolveTelegramAgent<R>(pub R);
 
+pub struct ReadTelegramUpdateSettings<R>(pub R);
+
+impl<R: TelegramRuntime> ReadTelegramUpdateSettings<R> {
+    pub async fn execute(
+        &self,
+        mode: TelegramMode,
+        running: &TelegramSettings,
+    ) -> Result<Option<TelegramSettings>> {
+        let current = self.0.telegram_settings().await?;
+        if !current.enabled || (mode == TelegramMode::Webhook && current.mode != mode) {
+            return Ok(None);
+        }
+        Ok(Some(TelegramSettings {
+            token: running.token.clone(),
+            proxy: running.proxy.clone(),
+            ..current
+        }))
+    }
+}
+
 impl<R: TelegramAccounts> ResolveTelegramAgent<R> {
     pub async fn execute(&self, chat: &str) -> Result<Agent, ApplicationError> {
         let account = self.0.account_by_chat(chat).await?.ok_or_else(|| {

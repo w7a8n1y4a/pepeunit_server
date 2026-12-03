@@ -54,6 +54,7 @@ pub trait FederationScheduler: Send + Sync {
 
 pub struct RegisterPeer<R>(pub R);
 pub struct ReadPeer<R>(pub R);
+pub struct ReadPeerScanAccess<R>(pub R);
 pub struct ChangePeerTrust<R>(pub R);
 pub struct RemovePeer<R>(pub R);
 pub struct SchedulePeerScan<R, S> {
@@ -81,6 +82,15 @@ impl<R: PeerManagement> ReadPeer<R> {
     pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<Peer, ApplicationError> {
         Authorization(agent).user(UserRole::User)?;
         Ok(require_peer(self.0.find_peer(uuid).await?)?)
+    }
+}
+
+impl<R: FederationRuntime> ReadPeerScanAccess<R> {
+    pub async fn execute(&self, agent: &Agent) -> Result<bool, ApplicationError> {
+        if Authorization(agent).user(UserRole::Admin).is_err() {
+            return Ok(false);
+        }
+        Ok(self.0.federation_settings().await?.enabled)
     }
 }
 

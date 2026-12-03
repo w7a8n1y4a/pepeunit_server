@@ -16,7 +16,7 @@ use crate::interface_adapters::inbound::telegram::protocol::{
 };
 use crate::use_cases::identity::registration::RefreshAccountMenu;
 use crate::use_cases::identity::telegram::{
-    ReadTelegramMenu, TelegramAccounts, TelegramRuntime, TelegramSettings,
+    MenuAccess, ReadTelegramMenu, TelegramAccounts, TelegramRuntime, TelegramSettings,
 };
 use crate::use_cases::instances::{HttpTimeouts, InstanceHttpRuntime};
 
@@ -45,6 +45,12 @@ struct TelegramReply<T> {
 #[derive(Deserialize)]
 struct TelegramParameters {
     retry_after: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct WebhookInfo {
+    url: String,
+    allowed_updates: Option<Vec<String>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -107,6 +113,65 @@ impl<R: InstanceHttpRuntime> TelegramApi<R> {
             Some(deadline),
         )
         .await
+    }
+
+    pub(crate) async fn set_default_commands(&self, settings: &TelegramSettings) -> Result<bool> {
+        self.call(
+            settings,
+            "setMyCommands",
+            &json!({
+                "commands": BotCommand::for_access(&MenuAccess::default()),
+                "scope": {"type": "all_private_chats"},
+            }),
+        )
+        .await
+    }
+
+    pub(crate) async fn register_webhook(
+        &self,
+        settings: &TelegramSettings,
+        webhook: &str,
+        secret: &str,
+        registered: bool,
+    ) -> Result<bool> {
+        let current: WebhookInfo = self.call(settings, "getWebhookInfo", &json!({})).await?;
+        let mut active = current.allowed_updates.unwrap_or_default();
+        active.sort_unstable();
+        let expected = UpdateType::ALL.map(|update| update.as_ref().to_owned());
+        if registered && current.url == webhook && active == expected {
+            return Ok(true);
+        }
+        self.call(
+            settings,
+            "setWebhook",
+            &json!({
+                "url": webhook,
+                "secret_token": secret,
+                "allowed_updates": UpdateType::ALL,
+                "drop_pending_updates": !current.url.is_empty() && current.url != webhook,
+            }),
+        )
+        .await
+    }
+
+    pub(crate) async fn delete_webhook(&self, settings: &TelegramSettings) -> Result<bool> {
+        self.call(settings, "deleteWebhook", &json!({})).await
+    }
+
+    pub(crate) async fn send_alert(
+        &self,
+        settings: &TelegramSettings,
+        chat: &str,
+        text: &str,
+    ) -> Result<()> {
+        let _: Value = self
+            .call(
+                settings,
+                "sendMessage",
+                &json!({"chat_id": chat, "text": text}),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn request<T: DeserializeOwned>(

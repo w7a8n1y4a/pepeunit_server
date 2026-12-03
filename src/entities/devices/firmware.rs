@@ -1,3 +1,5 @@
+use num_bigint::BigInt;
+use num_traits::ToPrimitive;
 use serde::{Deserialize, Serialize};
 
 #[derive(PartialEq, Eq, Hash)]
@@ -88,6 +90,11 @@ pub enum FirmwareArchive {
     Tgz { window_bits: i32, level: i32 },
 }
 
+pub enum InvalidTgzOption {
+    WindowBits(BigInt),
+    Level(BigInt),
+}
+
 impl FirmwareArchive {
     pub const DEFAULT_WINDOW: i32 = 9;
     pub const DEFAULT_LEVEL: i32 = 9;
@@ -98,6 +105,18 @@ impl FirmwareArchive {
     pub const ENVIRONMENT_PATH: &str = ".env";
     pub const TOPICS_PATH: &str = "io_topics.yml";
     pub const IGNORE_PATH: &str = ".pepeignore";
+
+    pub fn tgz(window_bits: BigInt, level: BigInt) -> Result<Self, InvalidTgzOption> {
+        let window_bits = window_bits
+            .to_i32()
+            .filter(|value| Self::WINDOWS.contains(value))
+            .ok_or(InvalidTgzOption::WindowBits(window_bits))?;
+        let level = level
+            .to_i32()
+            .filter(|value| Self::LEVELS.contains(value))
+            .ok_or(InvalidTgzOption::Level(level))?;
+        Ok(Self::Tgz { window_bits, level })
+    }
 
     pub fn extension(self) -> &'static str {
         match self {

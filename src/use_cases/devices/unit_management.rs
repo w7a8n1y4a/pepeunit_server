@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use chrono::{NaiveDateTime, Utc};
 use uuid::Uuid;
 
+use super::manifest::ManifestFile;
 use super::unit::{UnitCatalog, UnitOwners, owned_unit, unit_not_found};
 use crate::entities::devices::{
     firmware::{FirmwareRevision, FirmwareVersion},
@@ -157,8 +158,11 @@ impl<W: RepositoryWorktrees + RepositoryFiles, M: CommittedManifestReader>
         repo: &Repository,
         commit: &str,
     ) -> Result<Manifest, ApplicationError> {
-        const MANIFEST_NAME: &str = "unit.yml";
-        let content = self.worktrees.read_at(repo, commit, MANIFEST_NAME).await?;
+        let content = self
+            .worktrees
+            .read_at(repo, commit, ManifestFile::NAME)
+            .await?;
+        ManifestFile::validate_size(content.len())?;
         self.documents.parse(content).await
     }
 }

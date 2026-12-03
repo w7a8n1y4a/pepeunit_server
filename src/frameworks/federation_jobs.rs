@@ -1,19 +1,17 @@
 use std::{sync::Arc, time::Duration};
 
-use anyhow::{Context, Result};
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use anyhow::Result;
 use tokio::sync::Notify;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
 use super::lifecycle;
-use crate::entities::{federation::CollectionStatus, shared::error_code::ErrorCode};
 use crate::interface_adapters::outbound::postgres::PostgresStore;
 use crate::use_cases::{
-    errors::{ApplicationError, Fault},
+    errors::ApplicationError,
     federation::{
         collection::{
-            CollectPeer, DiscoveredRepositories, FederationRuntime, PeerCollections, PeerCollector,
+            CollectPeer, DiscoveredRepositories, MaintainFederation, PeerCollector, ScanPeers,
         },
         management::{FederationScheduler, PeerScan},
     },
@@ -111,74 +109,31 @@ impl<C: PeerCollector, D: DiscoveredRepositories> FederationWorker<C, D> {
     const MANUAL_MAX_DELAY_SECONDS: u64 = 599;
 
     async fn run(&self, scan: PeerScan) -> Result<String, ApplicationError> {
-        let outcome = match scan {
-            PeerScan::One(uuid) => self.scan_one(uuid).await,
-            PeerScan::All => self.scan_all(Self::MANUAL_MAX_DELAY_SECONDS).await,
-        };
+        let outcome = ScanPeers(&self.collect)
+            .execute(scan, || Self::stagger(Self::MANUAL_MAX_DELAY_SECONDS))
+            .await;
         self.publish.notify_one();
         outcome
     }
 
-    async fn scan_one(&self, uuid: Uuid) -> Result<String, ApplicationError> {
-        let peer = self.collect.execute(uuid).await?;
-        if peer.last_collection_status != Some(CollectionStatus::Success) {
-            let message = peer
-                .last_collection_error
-                .unwrap_or_else(|| format!("Collection {} is failed", peer.url));
-            return Err(Fault::peer_invalid(ErrorCode::PeerCollectionFailed, message).into());
-        }
-        let (scheme, path) = peer.url.split_once("://").context("Malformed peer URL")?;
-        let (host, _) = path.split_once('/').context("Peer URL without path")?;
-        let ping = peer
-            .last_ping
-            .context("Peer collection did not report ping")?;
-        Ok(format!(
-            "Scanned {scheme}://{host}, ping {:.0} ms",
-            ping.round_ties_even()
-        ))
-    }
-
-    async fn scan_all(&self, maximum_delay: u64) -> Result<String, ApplicationError> {
-        self.collect.store.federation_settings().await?.enabled()?;
-        let peers = self.collect.store.trusted_peers().await?;
-        let scanned = peers.len();
-        let mut scans: FuturesUnordered<_> = peers
-            .into_iter()
-            .map(|peer| async move {
-                let random = Uuid::new_v4().as_u128();
-                let delay = (random % u128::from(maximum_delay + 1)) as u64;
-                tokio::time::sleep(Duration::from_secs(delay)).await;
-                (peer.uuid, self.collect.execute(peer.uuid).await)
-            })
-            .collect();
-        let mut failed = 0;
-        while let Some((uuid, result)) = scans.next().await {
-            match result {
-                Ok(peer) if peer.last_collection_status == Some(CollectionStatus::Success) => {}
-                Ok(_) => failed += 1,
-                Err(error) => {
-                    failed += 1;
-                    tracing::warn!(error_code = error.error_code(), %uuid, %error, "Cannot collect peer");
-                }
-            }
-        }
-        Ok(format!("Scanned {scanned}, failed {failed}"))
+    fn stagger(maximum_delay: u64) -> tokio::time::Sleep {
+        let random = Uuid::new_v4().as_u128();
+        let delay = (random % u128::from(maximum_delay + 1)) as u64;
+        tokio::time::sleep(Duration::from_secs(delay))
     }
 
     async fn periodic(&self) {
         loop {
             tokio::time::sleep(lifecycle::until_hourly_minute(0)).await;
-            let result = async {
-                if self.collect.store.federation_settings().await?.enabled {
-                    self.scan_all(Self::SCHEDULED_MAX_DELAY_SECONDS).await?;
-                    self.collect.remove_stale().await?;
-                    self.publish.notify_one();
+            match MaintainFederation(&self.collect)
+                .execute(|| Self::stagger(Self::SCHEDULED_MAX_DELAY_SECONDS))
+                .await
+            {
+                Ok(true) => self.publish.notify_one(),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(error_code = error.error_code(), %error, "Scheduled peer collection failed");
                 }
-                Ok::<_, ApplicationError>(())
-            }
-            .await;
-            if let Err(error) = result {
-                tracing::warn!(error_code = error.error_code(), %error, "Scheduled peer collection failed");
             }
         }
     }

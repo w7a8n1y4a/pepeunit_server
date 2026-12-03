@@ -18,7 +18,6 @@ use crate::use_cases::devices::environment::{
     ResetUnitEnvironment, SaveUnitEnvironment,
 };
 use crate::use_cases::devices::unit::UnitStateCipher;
-use crate::use_cases::errors::ApplicationError;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::repositories::RepositoryWorktrees;
 use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
@@ -90,8 +89,7 @@ where
             .await?
             .to_string()
             .parse::<Number>()
-            .map_err(anyhow::Error::from)
-            .map_err(ApplicationError::from)?;
+            .map_err(anyhow::Error::from)?;
         Ok(Json(EnvironmentSizeResponse { max_chars }))
     }
 

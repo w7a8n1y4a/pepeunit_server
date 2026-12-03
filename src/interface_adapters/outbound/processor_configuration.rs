@@ -14,6 +14,7 @@ use crate::entities::devices::routing::{UnitConversions, UnitPair};
 use crate::interface_adapters::outbound::documents::unit_manifest::UnitManifestRepository;
 use crate::interface_adapters::outbound::git::GitRevisions;
 use crate::interface_adapters::outbound::measurement::UcumRegistry;
+use crate::use_cases::devices::manifest::ManifestFile;
 use crate::use_cases::telemetry::configuration::{
     RepositoryDefinitions, RepositoryVersion, VersionSelection,
 };
@@ -25,8 +26,6 @@ pub struct CachedGitDefinitions {
 }
 
 impl CachedGitDefinitions {
-    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
-    const MANIFEST: &str = "unit.yml";
     const GIT_READ_CONCURRENCY: usize = 8;
 
     pub fn new(cache: PathBuf) -> Result<Self> {
@@ -43,7 +42,7 @@ impl CachedGitDefinitions {
             .arg("-C")
             .arg(self.cache.join(version.repo_uuid.to_string()))
             .args(["cat-file", "blob"])
-            .arg(format!("{}:{}", version.commit, Self::MANIFEST))
+            .arg(format!("{}:{}", version.commit, ManifestFile::NAME))
             .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -54,10 +53,10 @@ impl CachedGitDefinitions {
             .stdout
             .take()
             .context("Read Git stdout")?
-            .take(Self::MAX_MANIFEST_BYTES + 1)
+            .take(ManifestFile::MAX_BYTES as u64 + 1)
             .read_to_end(&mut content)
             .await?;
-        if content.len() as u64 > Self::MAX_MANIFEST_BYTES {
+        if content.len() > ManifestFile::MAX_BYTES {
             child.kill().await?;
             tracing::warn!(?version, "Unit manifest exceeds the maximum size");
             return Ok(None);

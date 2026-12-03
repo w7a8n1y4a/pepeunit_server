@@ -1,0 +1,35 @@
+x-coverage-runtime: &coverage-runtime
+  image: &coverage-image rust:1.100.1-trixie
+  working_dir: /app
+  stop_grace_period: 30s
+  volumes:
+    - coverage-target:/tmp/coverage-target
+    - coverage-bin:/app/bin:ro
+
+services:
+  rust-coverage:
+    image: *coverage-image
+    command: [sleep, infinity]
+    environment:
+      CARGO_LLVM_COV_TARGET_DIR: /tmp/coverage-target
+    volumes:
+      - coverage-target:/tmp/coverage-target
+      - coverage-bin:/app/bin
+      - ../target/coverage:/coverage
+
+  backend:
+    <<: *coverage-runtime
+    build: !reset null
+    command: [env, LLVM_PROFILE_FILE=/tmp/coverage-target/backend-%m.profraw, /app/bin/pepeunit, serve]
+    environment:
+      LLVM_PROFILE_FILE: /tmp/coverage-target/api-cli-%m.profraw
+
+  peer:
+    <<: *coverage-runtime
+    command: [env, LLVM_PROFILE_FILE=/tmp/coverage-target/peer-%m.profraw, /app/bin/pepeunit, serve]
+    environment:
+      LLVM_PROFILE_FILE: /tmp/coverage-target/api-cli-%m.profraw
+
+volumes:
+  coverage-target:
+  coverage-bin:

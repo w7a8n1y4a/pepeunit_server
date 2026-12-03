@@ -3,6 +3,7 @@ use super::api_e2e::mqtt_load;
 
 mod data_pipe;
 mod datapipe_writer;
+mod federation;
 mod firmware_environment;
 mod message_processing;
 mod public_contracts;
@@ -10,6 +11,7 @@ mod public_contracts;
 pub(super) const SUITES: &[&[Case]] = &[
     data_pipe::CASES,
     datapipe_writer::CASES,
+    federation::CASES,
     firmware_environment::CASES,
     message_processing::CASES,
     mqtt_load::tests::CASES,

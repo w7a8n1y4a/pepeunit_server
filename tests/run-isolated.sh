@@ -4,59 +4,90 @@ set -euo pipefail
 suite="${1:?Specify integration, coverage, api-e2e, or load}"
 project="pepeunit-tests-$$-$RANDOM"
 compose=(docker compose --project-name "$project" --env-file /dev/null --file tests/compose.yaml)
-if [[ "$suite" = api-e2e || "$suite" = load ]]; then
-    compose+=(--profile api-e2e)
-elif [[ "$suite" = coverage ]]; then
-    compose+=(--profile coverage)
-fi
+case "$suite" in
+    coverage) compose+=(--file tests/compose.coverage.yaml --profile coverage --profile api-e2e) ;;
+    api-e2e|load) compose+=(--profile api-e2e) ;;
+esac
 trap '"${compose[@]}" down --volumes --rmi local --remove-orphans' EXIT
+
+start_storage() {
+    printf '  Services  PostgreSQL, Redis, ClickHouse\n'
+    "${compose[@]}" up -d --wait --wait-timeout 60 postgres redis clickhouse
+}
+
+start_api() {
+    "${compose[@]}" up -d --wait --wait-timeout 60 emqx
+    "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit migration-upgrade
+    if [[ "$suite" = load ]]; then
+        "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_test --set ON_ERROR_STOP=1 \
+            --command 'UPDATE instance_settings SET pu_ff_grafana_integration_enable = false'
+    else
+        if ! "${compose[@]}" up -d --wait --wait-timeout 120 grafana peer-emqx peer-redis; then
+            "${compose[@]}" logs --tail 60 grafana peer-emqx peer-redis
+            return 1
+        fi
+        "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_test --set ON_ERROR_STOP=1 \
+            --command 'CREATE DATABASE pepeunit_peer'
+        "${compose[@]}" run --rm --no-deps peer /app/bin/pepeunit migration-upgrade
+        "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_peer --set ON_ERROR_STOP=1 \
+            --command 'UPDATE instance_settings SET pu_ff_grafana_integration_enable = false'
+        "${compose[@]}" up -d --no-deps peer
+    fi
+    "${compose[@]}" up -d --no-deps backend nginx
+    if ! "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit test-api-e2e --wait --bootstrap-owner; then
+        "${compose[@]}" logs --tail 100 backend nginx emqx
+        return 1
+    fi
+}
+
+run_api_e2e() {
+    if ! "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit test-api-e2e --wait --isolated-instance "$@"; then
+        "${compose[@]}" logs --tail 150 backend nginx emqx grafana peer peer-emqx
+        return 1
+    fi
+}
 
 printf '\nPreparing %s tests in isolated Compose project %s\n' "$suite" "$project"
 
 case "$suite" in
-    integration|coverage)
-        printf '  Services  PostgreSQL, Redis, ClickHouse\n'
-        "${compose[@]}" up -d --wait --wait-timeout 60 postgres redis clickhouse
-        if [[ "$suite" = coverage ]]; then
-            mkdir -p target/coverage
-            "${compose[@]}" run --rm --no-deps --volume "$PWD/target/coverage:/coverage" rust-coverage \
-                sh -ec 'rustup component add llvm-tools-preview
-                    cargo install cargo-llvm-cov --version 0.9.2 --locked
-                    cargo fmt --all --check
-                    cargo clippy --locked --all-targets -- -D warnings
-                    cargo llvm-cov run --locked --bin pepeunit --no-report -- test-module
-                    cargo llvm-cov run --locked --bin pepeunit --no-report -- test-integration --isolated-instance
-                    set -- --ignore-filename-regex "(^|/)src/tests/"
-                    cargo llvm-cov report "$@" --cobertura --output-path /coverage/cobertura.xml
-                    cargo llvm-cov report "$@" --json --summary-only --output-path /coverage/summary.json
-                    cargo llvm-cov report "$@"'
-        else
-            docker build -t "$project-integration" .
-            "${compose[@]}" run --rm --no-deps integration \
-                /app/bin/pepeunit test-integration --isolated-instance
-        fi
+    coverage)
+        start_storage
+        mkdir -p target/coverage
+        "${compose[@]}" up -d --no-deps rust-coverage
+        "${compose[@]}" exec -T rust-coverage sh -ec 'rustup component add llvm-tools-preview
+            cargo install cargo-llvm-cov --version 0.9.2 --locked
+            cargo fmt --all --check
+            cargo clippy --locked --all-targets -- -D warnings
+            cargo llvm-cov run --locked --bin pepeunit --no-report -- test-module
+            cargo llvm-cov run --locked --bin pepeunit --no-report -- test-integration --isolated-instance
+            install "$CARGO_LLVM_COV_TARGET_DIR/debug/pepeunit" /app/bin/pepeunit'
+        start_api
+        run_api_e2e --require-case mqtt_to_data_pipe_storage \
+            --require-case federation_exchanges_state_with_a_second_instance
+        "${compose[@]}" stop backend peer
+        "${compose[@]}" exec -T rust-coverage sh -ec '
+            for server in backend peer; do
+                set -- "$CARGO_LLVM_COV_TARGET_DIR/$server-"*.profraw
+                if [ ! -s "$1" ]; then
+                    printf "Missing coverage profile for %s\n" "$server" >&2
+                    exit 1
+                fi
+            done
+            set -- --ignore-filename-regex "(^|/)src/tests/"
+            cargo llvm-cov report "$@" --cobertura --output-path /coverage/cobertura.xml
+            cargo llvm-cov report "$@" --json --summary-only --output-path /coverage/summary.json
+            cargo llvm-cov report "$@"'
+        ;;
+    integration)
+        start_storage
+        docker build -t "$project-integration" .
+        "${compose[@]}" run --rm --no-deps integration \
+            /app/bin/pepeunit test-integration --isolated-instance
         ;;
     api-e2e|load)
         docker build -t "$project-backend" .
-        "${compose[@]}" up -d --wait --wait-timeout 60 postgres redis clickhouse emqx
-        "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit migration-upgrade
-        if [[ "$suite" = load ]]; then
-            "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_test --set ON_ERROR_STOP=1 \
-                --command 'UPDATE instance_settings SET pu_ff_grafana_integration_enable = false'
-        else
-            "${compose[@]}" up -d --wait --wait-timeout 120 grafana peer-emqx peer-redis
-            "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_test --set ON_ERROR_STOP=1 \
-                --command 'CREATE DATABASE pepeunit_peer'
-            "${compose[@]}" run --rm --no-deps peer /app/bin/pepeunit migration-upgrade
-            "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_peer --set ON_ERROR_STOP=1 \
-                --command 'UPDATE instance_settings SET pu_ff_grafana_integration_enable = false'
-            "${compose[@]}" up -d --no-deps peer
-        fi
-        "${compose[@]}" up -d --no-deps backend nginx
-        if ! "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit test-api-e2e --wait --bootstrap-owner; then
-            "${compose[@]}" logs --tail 100 backend nginx emqx
-            exit 1
-        fi
+        start_storage
+        start_api
         if [[ "$suite" = load ]]; then
             load_env=()
             for name in PU_TEST_LOAD_MQTT_{UNIT_COUNT,RPS,DURATION}; do
@@ -72,16 +103,13 @@ case "$suite" in
             fi
             exit
         fi
-        api_args=(--wait --isolated-instance)
+        api_args=()
         if [[ "${2:-}" = isolated ]]; then
             api_args+=(--case bulk_firmware)
             shift
         fi
         api_args+=("${@:2}")
-        if ! "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit test-api-e2e "${api_args[@]}"; then
-            "${compose[@]}" logs --tail 150 backend nginx emqx grafana peer peer-emqx
-            exit 1
-        fi
+        run_api_e2e "${api_args[@]}"
         ;;
     *)
         printf 'Unknown test suite %s\n' "$suite" >&2

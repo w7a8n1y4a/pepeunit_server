@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::entities::devices::payload::{Codec, Declaration, Payload, Routing};
+use crate::entities::devices::payload::{Codec, Declaration, Field, Payload, Routing};
 use crate::entities::devices::routing::{AffineConversion, UnitConversions};
 use crate::entities::devices::topics::Direction;
 use crate::entities::shared::error_code::ErrorCode;
@@ -380,6 +380,114 @@ fn alert_streak_resets_and_uses_the_transformed_value_after_filters() -> Result<
     Ok(())
 }
 
+fn reports_independent_data_pipe_configuration_errors() -> Result<()> {
+    let config: DataPipeConfig = serde_json::from_value(json!({
+        "active_period": {
+            "type": "DateRange",
+            "start": "2026-01-02T00:00:00Z",
+            "end": "2026-01-01T00:00:00Z"
+        },
+        "filters": {
+            "type_input_value": "Text", "type_value_filtering": "BlackList", "filtering_values": [42]
+        },
+        "processing_policy": {"policy_type": "TimeWindow", "time_window_size": 61},
+        "alerts": {"is_enabled": true, "type_value_filtering": "WhiteList", "filtering_values": []}
+    }))?;
+    let issues: Vec<_> = config
+        .check(128, &[60, 120], None)
+        .into_iter()
+        .map(|issue| (issue.stage.key(), issue.code))
+        .collect();
+    assert_eq!(
+        issues,
+        [
+            ("active_period", ErrorCode::DatapipeActiveRangeOrder),
+            ("filters", ErrorCode::DatapipeFilterValuesText),
+            ("processing_policy", ErrorCode::DatapipeTimeWindowInvalid),
+            ("alerts", ErrorCode::DatapipeFilteringValuesRequired),
+        ]
+    );
+    Ok(())
+}
+
+fn data_pipe_validates_record_and_aggregation_policy_boundaries() -> Result<()> {
+    let issues = |policy: Value| -> Result<Vec<ErrorCode>> {
+        let config: DataPipeConfig = serde_json::from_value(json!({
+            "active_period": {"type": "Permanent"},
+            "filters": {"type_input_value": "Number"},
+            "processing_policy": policy,
+        }))?;
+        Ok(config
+            .check(128, &[60, 120], None)
+            .into_iter()
+            .map(|issue| issue.code)
+            .collect())
+    };
+    assert_eq!(
+        issues(json!({"policy_type": "NRecords"}))?,
+        [ErrorCode::DatapipeNRecordsRequired]
+    );
+    for (count, valid) in [(0, false), (1, true), (1024, true), (1025, false)] {
+        let failures = issues(json!({"policy_type": "NRecords", "n_records_count": count}))?;
+        if valid {
+            assert!(failures.is_empty(), "n_records_count {count}");
+        } else {
+            assert_eq!(
+                failures,
+                [ErrorCode::DatapipeNRecordsRange],
+                "n_records_count {count}"
+            );
+        }
+    }
+    assert_eq!(
+        issues(json!({"policy_type": "Aggregation", "aggregation_functions": "Avg"}))?,
+        [ErrorCode::DatapipeTimeWindowRequired]
+    );
+    assert_eq!(
+        issues(json!({"policy_type": "Aggregation", "time_window_size": 60}))?,
+        [ErrorCode::DatapipeAggregationFunctionsRequired]
+    );
+    assert!(
+        issues(json!({
+            "policy_type": "Aggregation", "time_window_size": 60, "aggregation_functions": "Avg"
+        }))?
+        .is_empty()
+    );
+    Ok(())
+}
+
+fn data_pipe_validates_filters_against_exact_unit_io_bounds() -> Result<()> {
+    let lower = 9_007_199_254_740_993_i64;
+    let upper = lower + 2;
+    let field: Field = serde_json::from_value(json!({"type": "int", "min": lower, "max": upper}))?;
+    let issues = |values: [i64; 2], min, max| -> Result<Vec<String>> {
+        let config: DataPipeConfig = serde_json::from_value(json!({
+            "active_period": {"type": "Permanent"},
+            "filters": {
+                "type_input_value": "Number", "type_value_filtering": "WhiteList",
+                "filtering_values": values, "type_value_threshold": "Range",
+                "threshold_min": min, "threshold_max": max
+            },
+            "processing_policy": {"policy_type": "LastValue"}
+        }))?;
+        Ok(config
+            .check(128, &[60], Some(&field))
+            .into_iter()
+            .map(|issue| {
+                assert_eq!(issue.code, ErrorCode::DatapipeIoRangeMismatch);
+                issue.message
+            })
+            .collect())
+    };
+    assert!(issues([lower, upper], lower, upper)?.is_empty());
+    assert_eq!(
+        issues([lower - 1, upper], lower - 1, upper + 1)?,
+        ["filtering_values[0]", "threshold_min", "threshold_max"]
+            .map(|name| format!("{name} must be within the UnitIO range [{lower}, {upper}]"))
+    );
+    Ok(())
+}
+
 fn history_aggregation_validates_window_boundaries_and_keeps_the_last_accepted_window() -> Result<()>
 {
     let config: DataPipeConfig = serde_json::from_value(json!({
@@ -529,6 +637,9 @@ unit_cases! {
     sync raw_data_pipe_uses_base64_and_text_transformations_use_byte_indices,
     sync active_period_is_open_and_rate_limit_accepts_its_boundary,
     sync alert_streak_resets_and_uses_the_transformed_value_after_filters,
+    sync reports_independent_data_pipe_configuration_errors,
+    sync data_pipe_validates_record_and_aggregation_policy_boundaries,
+    sync data_pipe_validates_filters_against_exact_unit_io_bounds,
     sync history_aggregation_validates_window_boundaries_and_keeps_the_last_accepted_window,
     sync history_time_window_keeps_its_expiration_boundary_and_applies_filters,
 }

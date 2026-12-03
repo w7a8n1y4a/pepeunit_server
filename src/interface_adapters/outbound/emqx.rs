@@ -82,6 +82,7 @@ impl AuthorizationSource {
 impl EmqxProvisioning<'_> {
     const AUTH_CACHE_CAPACITY: usize = 8192;
     const AUTH_CACHE_TTL: &str = "10m";
+    const MAX_MAILBOX_SIZE: u32 = 8192;
     const READINESS_ATTEMPTS: usize = 61;
     const READINESS_DELAY: Duration = Duration::from_secs(1);
 
@@ -252,7 +253,9 @@ impl EmqxProvisioning<'_> {
             },
             "flapping_detect": {"by_clientid": "none", "by_username": "none", "by_peerhost": "none"},
             "force_gc": {"enable": true, "bytes": "16MB", "count": 16_000},
-            "force_shutdown": {"enable": true, "max_heap_size": "32MB", "max_mailbox_size": 1000},
+            "force_shutdown": {
+                "enable": true, "max_heap_size": "32MB", "max_mailbox_size": Self::MAX_MAILBOX_SIZE
+            },
             "mqtt": {
                 "max_clientid_len": runtime.pu_mqtt_max_client_id_len,
                 "max_topic_alias": runtime.pu_mqtt_max_topic_alias,

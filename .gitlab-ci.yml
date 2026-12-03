@@ -397,7 +397,12 @@ load_test_mqtt:image:master:
         fi
       done
       docker run --rm --ulimit nofile=16384:16384 \
-        --env-file "$ENV_FILE" "${load_env[@]}" "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" \
+        --add-host devunit.pepeunit.com:192.168.0.10 \
+        --add-host devemqx.pepemoss.com:host-gateway \
+        --env-file "$ENV_FILE" "${load_env[@]}" \
+        --env PU_MQTT_SECURE=false \
+        --env PU_MQTT_API_PORT=18083 \
+        "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" \
         /app/bin/pepeunit test-load-mqtt
 
 tag:

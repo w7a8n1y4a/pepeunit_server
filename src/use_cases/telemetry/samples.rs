@@ -57,6 +57,14 @@ impl SampleFilter {
             order: SortOrder::Descending,
         }
     }
+
+    fn relative_cutoff(&self) -> Result<Option<NaiveDateTime>, ApplicationError> {
+        self.relative_time
+            .as_deref()
+            .filter(|time| !time.is_empty())
+            .map(|time| RelativeTime::cutoff(time, Utc::now().naive_utc()))
+            .transpose()
+    }
 }
 
 pub trait SampleUnits: UnitIoStore + UnitOwners {
@@ -70,6 +78,12 @@ pub trait SampleHistory: Send + Sync {
         cutoff: Option<NaiveDateTime>,
         page: Page,
     ) -> impl Future<Output = Result<Paged<StoredSample>>> + Send;
+    fn list_sample_rows(
+        &self,
+        filter: SampleFilter,
+        cutoff: Option<NaiveDateTime>,
+        page: Page,
+    ) -> impl Future<Output = Result<Vec<StoredSample>>> + Send;
     fn clear_samples(&self, uuid: Uuid) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -99,39 +113,42 @@ impl<U: SampleUnits, H: SampleHistory> ReadDataPipeSamples<U, H> {
             &[AgentType::User, AgentType::Unit],
         )
         .await?;
-        read_samples(&self.history, &unit_io, filter, page).await
+        if filter.policy == Policy::LastValue {
+            let items = last_value(&unit_io);
+            return Ok(Paged {
+                total_count: items.len() as i64,
+                items,
+            });
+        }
+        let cutoff = filter.relative_cutoff()?;
+        Ok(self.history.list_samples(filter, cutoff, page).await?)
     }
 }
 
-pub(crate) async fn read_samples(
+pub(crate) async fn read_sample_rows(
     history: &impl SampleHistory,
     unit_io: &UnitIo,
     filter: SampleFilter,
     page: Page,
-) -> Result<Paged<StoredSample>, ApplicationError> {
+) -> Result<Vec<StoredSample>, ApplicationError> {
     if filter.policy == Policy::LastValue {
-        let items: Vec<_> = unit_io
-            .state
-            .as_ref()
-            .map(|state| StoredSample::LastValue {
-                unit_io_uuid: unit_io.uuid,
-                state: state.clone(),
-                updated: unit_io.last_update_datetime,
-            })
-            .into_iter()
-            .collect();
-        return Ok(Paged {
-            total_count: items.len() as i64,
-            items,
-        });
+        return Ok(last_value(unit_io));
     }
-    let cutoff = filter
-        .relative_time
-        .as_deref()
-        .filter(|time| !time.is_empty())
-        .map(|time| RelativeTime::cutoff(time, Utc::now().naive_utc()))
-        .transpose()?;
-    Ok(history.list_samples(filter, cutoff, page).await?)
+    let cutoff = filter.relative_cutoff()?;
+    Ok(history.list_sample_rows(filter, cutoff, page).await?)
+}
+
+fn last_value(unit_io: &UnitIo) -> Vec<StoredSample> {
+    unit_io
+        .state
+        .as_ref()
+        .map(|state| StoredSample::LastValue {
+            unit_io_uuid: unit_io.uuid,
+            state: state.clone(),
+            updated: unit_io.last_update_datetime,
+        })
+        .into_iter()
+        .collect()
 }
 
 impl<U: SampleUnits, H: SampleHistory> ClearDataPipeSamples<U, H> {

@@ -1,0 +1,14 @@
+CREATE INDEX ix_dashboard_panels_uuid ON public.dashboard_panels USING btree (uuid);
+CREATE INDEX ix_dashboards_uuid ON public.dashboards USING btree (uuid);
+CREATE INDEX ix_icons_uuid ON public.icons USING btree (uuid);
+CREATE INDEX ix_links_uuid ON public.links USING btree (uuid);
+CREATE INDEX ix_mtm_panels_unit_ios_uuid ON public.mtm_panels_unit_ios USING btree (uuid);
+CREATE INDEX ix_notification_settings_uuid ON public.notification_settings USING btree (uuid);
+CREATE INDEX ix_notifications_uuid ON public.notifications USING btree (uuid);
+CREATE INDEX ix_operation_tasks_uuid ON public.operation_tasks USING btree (uuid);
+CREATE INDEX ix_peers_uuid ON public.peers USING btree (uuid);
+CREATE INDEX ix_permissions_uuid ON public.permissions USING btree (uuid);
+CREATE INDEX ix_repo_uuid ON public.repo USING btree (uuid);
+CREATE INDEX ix_units_io_uuid ON public.units_io USING btree (uuid);
+CREATE INDEX ix_units_uuid ON public.units USING btree (uuid);
+CREATE INDEX ix_users_uuid ON public.users USING btree (uuid);

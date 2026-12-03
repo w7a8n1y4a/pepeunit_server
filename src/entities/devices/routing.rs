@@ -192,8 +192,14 @@ impl UnitConversions {
         source: Option<&Field>,
         target: &Field,
     ) -> Result<Number, Rejection> {
-        let mut value = Self::rational(value)?;
         let pair = Self::numeric_unit_pair(source, target);
+        if target.kind == FieldKind::Int
+            && pair == (None, None)
+            && let Some(number) = value.as_i64()
+        {
+            return Ok(Number::from(number));
+        }
+        let mut value = Self::rational(value)?;
         if pair != (None, None) {
             let conversion = pair
                 .0

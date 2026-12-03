@@ -108,7 +108,6 @@ pub struct ResourceBatch {
 #[derive(Default)]
 pub struct ResourceWindows {
     windows: HashMap<(Uuid, DateTime<Utc>), ResourceWindow>,
-    increments: usize,
 }
 
 impl ResourceWindows {
@@ -129,18 +128,16 @@ impl ResourceWindows {
         window.requests += increment.requests;
         window.bytes += increment.bytes;
         window.data_pipe_bytes += increment.data_pipe_bytes;
-        self.increments += 1;
     }
 
     pub fn ready(&self, limit: usize) -> bool {
-        self.increments >= limit
+        self.windows.len() >= limit
     }
 
     pub fn take(&mut self) -> Option<ResourceBatch> {
         if self.windows.is_empty() {
             return None;
         }
-        self.increments = 0;
         let windows = self.windows.drain().map(|(_, window)| window).collect();
         Some(ResourceBatch {
             token: Uuid::new_v4(),

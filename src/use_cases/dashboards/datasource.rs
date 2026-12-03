@@ -21,7 +21,7 @@ use crate::use_cases::{
     pagination::{PageRequest, SortOrder},
     telemetry::{
         pipe_documents::{DataPipeDocuments, require_active, require_config},
-        samples::{SampleFilter, SampleHistory, read_samples},
+        samples::{SampleFilter, SampleHistory, read_sample_rows},
     },
 };
 
@@ -124,9 +124,8 @@ impl<R: DashboardPanelStore + UnitIoStore + GrafanaAccounts, H: SampleHistory, D
             order: filter.order,
             ..SampleFilter::latest(uuid, config.policy())
         };
-        let records = read_samples(&self.history, &io, sample_filter, page).await?;
+        let records = read_sample_rows(&self.history, &io, sample_filter, page).await?;
         records
-            .items
             .into_iter()
             .map(|record| {
                 DatasourceSample::from_record(

@@ -63,6 +63,12 @@ struct SampleConditions {
     arguments: Vec<Value>,
 }
 
+enum SampleSelection {
+    Counted(Page),
+    Page(Page),
+    All,
+}
+
 impl StateRow {
     const COLUMNS: &str = "unit_io_uuid, state, toString(state_type) AS kind,
         toString(create_datetime) AS created, size";
@@ -124,7 +130,28 @@ impl SampleHistory for ClickHouseStore {
         cutoff: Option<NaiveDateTime>,
         page: Page,
     ) -> Result<Paged<StoredSample>> {
-        self.stored_samples(filter, cutoff, Some(page)).await
+        let (count, items) = self
+            .stored_samples(filter, cutoff, SampleSelection::Counted(page))
+            .await?;
+        Ok(Paged {
+            total_count: count
+                .context("Missing DataPipe sample count")?
+                .try_into()
+                .context("DataPipe sample count exceeds i64")?,
+            items,
+        })
+    }
+
+    async fn list_sample_rows(
+        &self,
+        filter: SampleFilter,
+        cutoff: Option<NaiveDateTime>,
+        page: Page,
+    ) -> Result<Vec<StoredSample>> {
+        let (_, items) = self
+            .stored_samples(filter, cutoff, SampleSelection::Page(page))
+            .await?;
+        Ok(items)
     }
 
     async fn clear_samples(&self, uuid: Uuid) -> Result<()> {
@@ -154,7 +181,10 @@ impl SampleArchiveStore for ClickHouseStore {
             relative_time: None,
             order: SortOrder::Ascending,
         };
-        Ok(self.stored_samples(filter, None, None).await?.items)
+        let (_, items) = self
+            .stored_samples(filter, None, SampleSelection::All)
+            .await?;
+        Ok(items)
     }
 
     async fn replace_samples(
@@ -182,8 +212,8 @@ impl ClickHouseStore {
         &self,
         filter: SampleFilter,
         cutoff: Option<NaiveDateTime>,
-        page: Option<Page>,
-    ) -> Result<Paged<StoredSample>> {
+        selection: SampleSelection,
+    ) -> Result<(Option<u64>, Vec<StoredSample>)> {
         let conditions = SampleConditions::new(&filter, cutoff)?;
         let order = match filter.order {
             SortOrder::Ascending => "ASC",
@@ -199,7 +229,7 @@ impl ClickHouseStore {
                     StateRow::COLUMNS,
                     conditions.clause,
                 );
-                self.read_samples::<RecordsRow>(RECORDS_TABLE, conditions, &select, page)
+                self.read_samples::<RecordsRow>(RECORDS_TABLE, conditions, &select, selection)
                     .await
             }
             Policy::TimeWindow => {
@@ -209,7 +239,7 @@ impl ClickHouseStore {
                     StateRow::COLUMNS,
                     conditions.clause,
                 );
-                self.read_samples::<TimeWindowRow>(WINDOW_TABLE, conditions, &select, page)
+                self.read_samples::<TimeWindowRow>(WINDOW_TABLE, conditions, &select, selection)
                     .await
             }
             Policy::Aggregation => {
@@ -220,7 +250,7 @@ impl ClickHouseStore {
                      {} ORDER BY create_datetime {order}",
                     conditions.clause,
                 );
-                self.read_samples::<AggregateRow>(AGGREGATION_TABLE, conditions, &select, page)
+                self.read_samples::<AggregateRow>(AGGREGATION_TABLE, conditions, &select, selection)
                     .await
             }
             Policy::LastValue => bail!("LastValue is stored with the UnitIO"),
@@ -290,27 +320,29 @@ impl ClickHouseStore {
         table: &str,
         conditions: SampleConditions,
         select: &str,
-        page: Option<Page>,
-    ) -> Result<Paged<StoredSample>>
+        selection: SampleSelection,
+    ) -> Result<(Option<u64>, Vec<StoredSample>)>
     where
         R: Row + TryInto<StoredSample, Error = anyhow::Error> + Send + 'static,
     {
-        let select = page.as_ref().map_or_else(
-            || select.to_owned(),
-            |page| format!("{select} LIMIT {} OFFSET {}", page.limit, page.offset),
-        );
-        let count = page
-            .as_ref()
-            .map(|_| format!("SELECT count() AS count FROM {table} {}", conditions.clause));
+        let select = match &selection {
+            SampleSelection::Page(Page { limit: 0, .. }) => return Ok((None, Vec::new())),
+            SampleSelection::Counted(page) | SampleSelection::Page(page) => {
+                format!("{select} LIMIT {} OFFSET {}", page.limit, page.offset)
+            }
+            SampleSelection::All => select.to_owned(),
+        };
         let (count, rows) = self
             .connection
             .request(Self::REQUEST_TIMEOUT, move |client| async move {
-                let total = if let (Some(page), Some(count)) = (page, count) {
+                let total = if let SampleSelection::Counted(page) = selection {
+                    let count =
+                        format!("SELECT count() AS count FROM {table} {}", conditions.clause);
                     let total: SampleCount = client
                         .query_one(QueryBuilder::new(&count).args(conditions.arguments.clone()))
                         .await?;
                     if page.limit == 0 || page.offset as u64 >= total.count {
-                        return Ok((total.count, Vec::new()));
+                        return Ok((Some(total.count), Vec::new()));
                     }
                     Some(total.count)
                 } else {
@@ -319,7 +351,7 @@ impl ClickHouseStore {
                 let rows = client
                     .query_collect::<R>(QueryBuilder::new(&select).args(conditions.arguments))
                     .await?;
-                Ok((total.unwrap_or(rows.len() as u64), rows))
+                Ok((total, rows))
             })
             .await
             .context("Read DataPipe history")?;
@@ -327,12 +359,7 @@ impl ClickHouseStore {
             .into_iter()
             .map(TryInto::try_into)
             .collect::<Result<_>>()?;
-        Ok(Paged {
-            total_count: count
-                .try_into()
-                .context("DataPipe sample count exceeds i64")?,
-            items,
-        })
+        Ok((count, items))
     }
 }
 

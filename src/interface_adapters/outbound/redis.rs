@@ -3,12 +3,17 @@ pub mod grafana;
 pub mod notifications;
 pub mod telegram_state;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use redis::streams::{StreamRangeReply, StreamReadOptions, StreamReadReply};
-use redis::{AsyncCommands, AsyncConnectionConfig};
+use redis::{
+    AsyncCommands, AsyncConnectionConfig,
+    aio::MultiplexedConnection,
+    streams::{StreamMaxlen, StreamRangeReply, StreamReadOptions, StreamReadReply},
+};
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::use_cases::devices::unit_management::ProcessorNotifier;
@@ -16,21 +21,49 @@ use crate::use_cases::identity::login::PendingChallenges;
 use crate::use_cases::identity::telegram::TelegramVerificationCodes;
 
 #[derive(Clone)]
-pub struct ProcessorReload(redis::Client);
+pub struct ProcessorReload {
+    client: redis::Client,
+    connection: Arc<ArcSwap<OnceCell<MultiplexedConnection>>>,
+}
 
 impl ProcessorReload {
     const RELOAD: &str = "reload";
 
     pub fn new(dsn: &str) -> Result<Self> {
-        Ok(Self(redis::Client::open(dsn).context("Parse Redis URL")?))
+        Ok(Self {
+            client: redis::Client::open(dsn).context("Parse Redis URL")?,
+            connection: Arc::default(),
+        })
     }
 
     async fn send(&self) -> Result<()> {
-        let mut connection = connect(&self.0).await?;
-        let _: String = connection
-            .xadd(ConfigurationSignals::STREAM, "*", &[(Self::RELOAD, 1)])
-            .await?;
-        Ok(())
+        let mut retried = false;
+        loop {
+            let session = self.connection.load_full();
+            let mut connection = session
+                .get_or_try_init(|| connect(&self.client))
+                .await?
+                .clone();
+            let appended: redis::RedisResult<String> = connection
+                .xadd_maxlen(
+                    ConfigurationSignals::STREAM,
+                    StreamMaxlen::Approx(ConfigurationSignals::MAX_STREAM_LEN),
+                    "*",
+                    &[(Self::RELOAD, 1)],
+                )
+                .await;
+            match appended {
+                Ok(_) => return Ok(()),
+                Err(error) if error.is_connection_dropped() => {
+                    self.connection.compare_and_swap(&session, Arc::default());
+                    if retried {
+                        return Err(error.into());
+                    }
+                    retried = true;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 }
 
@@ -156,6 +189,7 @@ pub struct ConfigurationSignals {
 
 impl ConfigurationSignals {
     const STREAM: &str = "backend_message_processor";
+    const MAX_STREAM_LEN: usize = 8192;
     const START: &str = "0-0";
     const READ_SIZE: usize = 2048;
     const BLOCK_MILLIS: usize = 1000;

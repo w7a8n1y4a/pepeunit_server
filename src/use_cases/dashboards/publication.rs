@@ -26,7 +26,7 @@ use crate::use_cases::{
     pagination::Page,
     telemetry::{
         pipe_documents::{DataPipeDocuments, require_config},
-        samples::{SampleFilter, SampleHistory, read_samples},
+        samples::{SampleFilter, SampleHistory, read_sample_rows},
     },
 };
 
@@ -148,7 +148,7 @@ impl<
         }
         let config = self.documents.load(require_config(&io)?)?;
         let policy = config.policy();
-        let records = read_samples(
+        let records = read_sample_rows(
             &self.history,
             &io,
             SampleFilter::latest(io.uuid, policy),
@@ -158,7 +158,7 @@ impl<
             },
         )
         .await?;
-        let example = match records.items.into_iter().next() {
+        let example = match records.into_iter().next() {
             Some(record) => {
                 DatasourceSample::from_record(
                     record,

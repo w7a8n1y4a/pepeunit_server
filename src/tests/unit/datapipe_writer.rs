@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use bytes::Bytes;
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use tokio::{
     sync::{Notify, mpsc},
     time::timeout,
@@ -17,7 +17,7 @@ use crate::frameworks::data_pipe::DataPipe;
 use crate::use_cases::telemetry::{
     buffers::{AggregationRecord, LastValue, Record, TelemetryStorage, WindowRecord},
     process_message::TelemetryWrite,
-    resources::{RecordTraffic, ResourceIncrement},
+    resources::{RecordTraffic, ResourceIncrement, ResourceWindows},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +127,34 @@ async fn retries_the_same_batch_and_drains_accepted_samples_in_order_on_close() 
     Ok(())
 }
 
+fn resource_batches_count_distinct_unit_io_hours() -> Result<()> {
+    let mut windows = ResourceWindows::default();
+    let io = Uuid::new_v4();
+    let at = DateTime::UNIX_EPOCH;
+    let increment = |at| ResourceIncrement {
+        unit_io_uuid: io,
+        at,
+        requests: 1,
+        bytes: 10,
+        data_pipe_bytes: 0,
+    };
+    for _ in 0..3 {
+        windows.add(increment(at));
+    }
+    assert!(!windows.ready(2));
+    windows.add(increment(at + TimeDelta::hours(1)));
+    assert!(windows.ready(2));
+    let mut batch = windows.take().expect("Both resource windows are pending");
+    batch.windows.sort_unstable_by_key(|window| window.start);
+    assert_eq!(batch.windows.len(), 2);
+    assert_eq!(batch.windows[0].requests, 3);
+    assert_eq!(batch.windows[0].bytes, 30);
+    assert_eq!(batch.windows[1].requests, 1);
+    assert!(!windows.ready(1));
+    Ok(())
+}
+
 cases! {
     async retries_the_same_batch_and_drains_accepted_samples_in_order_on_close,
+    sync resource_batches_count_distinct_unit_io_hours,
 }

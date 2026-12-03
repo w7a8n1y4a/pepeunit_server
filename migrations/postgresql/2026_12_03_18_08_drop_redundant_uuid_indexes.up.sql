@@ -1,0 +1,14 @@
+DROP INDEX public.ix_dashboard_panels_uuid;
+DROP INDEX public.ix_dashboards_uuid;
+DROP INDEX public.ix_icons_uuid;
+DROP INDEX public.ix_links_uuid;
+DROP INDEX public.ix_mtm_panels_unit_ios_uuid;
+DROP INDEX public.ix_notification_settings_uuid;
+DROP INDEX public.ix_notifications_uuid;
+DROP INDEX public.ix_operation_tasks_uuid;
+DROP INDEX public.ix_peers_uuid;
+DROP INDEX public.ix_permissions_uuid;
+DROP INDEX public.ix_repo_uuid;
+DROP INDEX public.ix_units_io_uuid;
+DROP INDEX public.ix_units_uuid;
+DROP INDEX public.ix_users_uuid;

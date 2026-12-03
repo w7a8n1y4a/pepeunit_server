@@ -146,6 +146,8 @@ impl Run {
                 samples[0]["value"].as_f64() == Some(70.0) && samples[0]["time"].is_number(),
                 "Published datasource did not return the stored DataPipe sample"
             );
+            let empty = Api::json(read(token).query(&[("limit", 0)]), StatusCode::OK).await?;
+            ensure!(empty == json!([]), "A zero limit must return an empty page");
         }
         Ok(())
     }

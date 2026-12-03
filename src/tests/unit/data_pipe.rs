@@ -147,6 +147,9 @@ fn json_numbers_preserve_i64_and_reject_an_integral_float_for_int() -> Result<()
     }))?;
     let max_int = Bytes::from_static(b"9223372036854775807");
     let value = declaration.decode(&max_int)?;
+    let converted =
+        UnitConversions::default().convert(&value, &declaration.field, &declaration.field)?;
+    assert_eq!(declaration.encode(converted)?, max_int);
     assert_eq!(declaration.encode(value)?, max_int);
     for wire in [
         "9223372036854775808",

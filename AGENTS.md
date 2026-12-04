@@ -93,6 +93,12 @@ Do not add new blocks to `README.md`.
   instance-wide cases on `--isolated-instance` and run them on a disposable
   instance. Support launch by the instance Owner and scope backend operations
   to the run and its cleanup.
+- Before running any API E2E scenarios, clear test data from previous runs
+  through the Owner cleanup operation, even when
+  `PU_TEST_API_E2E_CLEAR_DATA_AFTER_RUN` is false. Require cleanup to succeed
+  before starting scenarios. The flag controls retention of the current
+  run's fixtures. Always clean up temporary peers and identify test fixtures
+  so the next run can recover data left by an interrupted run.
 - Test each guarantee at the lowest level that reproduces the regression.
   Preserve the asserted behavior when migrating tests.
 

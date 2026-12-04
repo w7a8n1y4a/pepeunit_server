@@ -50,6 +50,7 @@ enum Cleanup {
     Resource { path: String, token: String },
     Account { uuid: String, hash: String },
     Admin { uuid: String },
+    Peer(Uuid),
     RoutingTiming(Uuid),
 }
 
@@ -118,7 +119,7 @@ impl Suite {
             );
         }
         let api = Api::from_env()?;
-        let clear = Api::enabled("PU_TEST_API_E2E_CLEAR_DATA_AFTER_RUN");
+        let clear = Api::enabled(ApiE2eEnvironment::CLEAR_DATA);
         println!("\nAPI E2E profile");
         println!("  API                {}", api.target());
         println!(
@@ -135,9 +136,8 @@ impl Suite {
         if !options.required.is_empty() {
             println!("  Required cases     {}", options.required.join(", "));
         }
-        println!("  Cleanup            {clear}");
+        println!("  Cleanup after case {clear}");
         println!("collected {} items", cases.len());
-        println!("[setup] Reading instance capabilities");
         let run = Run::new(api).await?;
         let start = Instant::now();
         let (mut passed, mut failed, mut skipped) = (0, 0, 0);
@@ -239,14 +239,23 @@ impl Options {
 
 impl Run {
     const CLEANUP_TIMEOUT: Duration = Duration::from_secs(130);
+    const PRE_RUN_CLEANUP_ATTEMPTS: usize = 8;
+    const ACCOUNT_CLEANUP_ATTEMPTS: usize = 2;
 
     async fn new(api: Api) -> Result<Self> {
-        Self::with_tokens(
-            api,
-            env::var("PU_TEST_API_E2E_OWNER_TOKEN").context("Missing test Owner token")?,
-            env::var("PU_TEST_API_E2E_BACKEND_TOKEN").context("Missing test Backend token")?,
+        let owner = env::var(ApiE2eEnvironment::OWNER_TOKEN).context("Missing test Owner token")?;
+        let backend =
+            env::var(ApiE2eEnvironment::BACKEND_TOKEN).context("Missing test Backend token")?;
+        println!("[setup] Removing data from previous API E2E runs");
+        Api::expect_cleanup(
+            api.request(Method::DELETE, "/instances/api_e2e_data", Some(&owner))
+                .timeout(Self::CLEANUP_TIMEOUT),
+            Self::PRE_RUN_CLEANUP_ATTEMPTS,
         )
         .await
+        .context("Clean data from previous API E2E runs")?;
+        println!("[setup] Reading instance capabilities");
+        Self::with_tokens(api, owner, backend).await
     }
 
     async fn with_tokens(api: Api, owner: String, backend: String) -> Result<Self> {
@@ -332,6 +341,19 @@ impl Run {
             token: token.to_owned(),
         });
         Ok(result)
+    }
+
+    async fn create_peer(&self, url: &str, token: &str) -> Result<Uuid> {
+        let result = Api::json(
+            self.api
+                .request(Method::POST, "/peers", Some(token))
+                .json(&json!({"url": url})),
+            StatusCode::CREATED,
+        )
+        .await?;
+        let uuid = Uuid::parse_str(Api::field(&result, "uuid")?).context("Read test peer UUID")?;
+        self.track(Cleanup::Peer(uuid));
+        Ok(uuid)
     }
 
     async fn repo(
@@ -549,6 +571,11 @@ impl Run {
                         .query(&[("hash_public_key", hash)]),
                     StatusCode::NO_CONTENT,
                 ),
+                Cleanup::Peer(uuid) => (
+                    self.api
+                        .request(Method::DELETE, &format!("/peers/{uuid}"), Some(&self.owner)),
+                    StatusCode::NO_CONTENT,
+                ),
                 Cleanup::RoutingTiming(run) => (
                     self.api.request(
                         Method::DELETE,
@@ -569,7 +596,7 @@ impl Run {
             };
             let request = request.timeout(Self::CLEANUP_TIMEOUT);
             let removed = if test_account {
-                Api::expect_test_account_removed(request).await
+                Api::expect_cleanup(request, Self::ACCOUNT_CLEANUP_ATTEMPTS).await
             } else {
                 Api::expect(request, status).await
             };
@@ -670,7 +697,7 @@ impl Case {
             Self::DataPipeCsv => run.check_csv().await?,
             Self::Links => run.check_links().await?,
             Self::LinkChain => run.check_link_chain().await?,
-            Self::Federation => run.check_federation().await?,
+            Self::Federation => run.check_federation(options.isolated).await?,
             Self::FederationExchange
                 if !options.isolated
                     || run.api.base()?.host_str() != Some(ApiE2eEnvironment::ISOLATED_DOMAIN) =>

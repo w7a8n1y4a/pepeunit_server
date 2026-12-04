@@ -68,7 +68,9 @@ use crate::use_cases::{
         reports::{BackendErrorLogs, GenerateScheduledNotifications, UnitErrorLogs},
     },
     operations::{
-        CreateOperation, FinishOperation, OperationJournal, restart::RecordInstanceStarted,
+        CreateOperation, FinishOperation, OperationJournal,
+        api_e2e_cleanup::{ApiE2eNames, ClearApiE2eData, TestAccountCleanup},
+        restart::RecordInstanceStarted,
     },
     pagination::{PageRequest, SortOrder},
     repositories::mutation::{
@@ -414,18 +416,161 @@ impl ProcessorNotifier for NoProcessor {
 }
 
 struct UnitHistoryProbe {
-    unit: Uuid,
-    topic: Uuid,
+    units: Vec<Uuid>,
+    topics: Vec<Uuid>,
     available: bool,
 }
 
 impl UnitHistory for UnitHistoryProbe {
     async fn clear(&self, units: &[Uuid], topics: &[Uuid]) -> Result<()> {
-        assert_eq!(units, [self.unit]);
-        assert_eq!(topics, [self.topic]);
+        let sorted = |ids: &[Uuid]| {
+            let mut ids = ids.to_vec();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(sorted(units), sorted(&self.units));
+        assert_eq!(sorted(topics), sorted(&self.topics));
         ensure!(self.available, "Simulated ClickHouse outage");
         Ok(())
     }
+}
+
+async fn api_e2e_cleanup_removes_previous_run_data_and_preserves_ordinary_resources() -> Result<()>
+{
+    const RUN: &str = "00dcf1d";
+    const PROBE: &str = "http://127.0.0.1:1/api-e2e/00dcf1d/instances/current";
+    const OLDER_PROBE: &str = "http://127.0.0.1:1/api-e2e/00dcf1d/scan/instances/current";
+    const OTHER_RUN: &str = "http://127.0.0.1:1/api-e2e/54f20d1/instances/current";
+    const CURRENT: &str = "http://127.0.0.1:1/api-e2e/0edcc90/instances/current";
+    const ORDINARY: &str = "http://127.0.0.1:8000/api-e2e/00dcf1d/instances/current";
+
+    let database = TestDatabase::new().await?;
+    let owner = database.register(&TestDatabase::key()?).await?.uuid;
+    AssignInstanceOwner(database.store.clone())
+        .execute(owner)
+        .await?;
+    let fixture = database.register(&TestDatabase::key()?).await?;
+    let other_fixture = database.register(&TestDatabase::key()?).await?;
+    let regular = database.register(&TestDatabase::key()?).await?.uuid;
+    for (uuid, login) in [
+        (owner, "api_e2e_00dcf1d_o000"),
+        (fixture.uuid, "api_e2e_00dcf1d_u001"),
+        (other_fixture.uuid, "api_e2e_00dcf1d_u002"),
+        (regular, "regular_user"),
+    ] {
+        sqlx::query("UPDATE users SET login = $2 WHERE uuid = $1")
+            .bind(uuid)
+            .bind(login)
+            .execute(&database.sql)
+            .await?;
+    }
+    let repo = database.local_repo(fixture.uuid).await?;
+    let unit = database
+        .local_unit(fixture.uuid, repo, "fixture", Visibility::Private)
+        .await?;
+    let other_unit = database
+        .local_unit(other_fixture.uuid, repo, "fixture", Visibility::Private)
+        .await?;
+    for (update, uuid) in [
+        ("UPDATE repo SET icon_uuid = $2 WHERE uuid = $1", repo),
+        ("UPDATE units SET icon_uuid = $2 WHERE uuid = $1", unit),
+        (
+            "UPDATE units SET icon_uuid = $2 WHERE uuid = $1",
+            other_unit,
+        ),
+    ] {
+        let icon: Uuid = sqlx::query_scalar(
+            "INSERT INTO icons (uuid, image_bin, create_datetime, size, image_hash)
+             SELECT gen_random_uuid(), image_bin, create_datetime, size, image_hash
+             FROM icons WHERE uuid = $1 RETURNING uuid",
+        )
+        .bind(fixture.icon_uuid)
+        .fetch_one(&database.sql)
+        .await?;
+        sqlx::query(update)
+            .bind(uuid)
+            .bind(icon)
+            .execute(&database.sql)
+            .await?;
+    }
+    let topic = database
+        .local_io(unit, "out", Direction::Output, Visibility::Private, 1)
+        .await?;
+    let other_topic = database
+        .local_io(other_unit, "out", Direction::Output, Visibility::Private, 1)
+        .await?;
+    sqlx::query(
+        "INSERT INTO peers (uuid, url, trust_status, consecutive_success_count, create_datetime)
+         SELECT gen_random_uuid(), url, 'Trust', 0, now() FROM unnest($1::text[]) AS urls(url)",
+    )
+    .bind([PROBE, OLDER_PROBE, OTHER_RUN, CURRENT, ORDINARY].as_slice())
+    .execute(&database.sql)
+    .await?;
+    let cache = tempfile::tempdir()?;
+    let cleanup = ClearApiE2eData::new(Arc::new(TestAccountCleanup {
+        store: database.store.clone(),
+        history: UnitHistoryProbe {
+            units: vec![unit, other_unit],
+            topics: vec![topic, other_topic],
+            available: true,
+        },
+        worktrees: GitWorktrees::new(
+            cache.path().into(),
+            database.store.clone(),
+            EncryptedRepositoryVault::new(None),
+        ),
+        grafana: GrafanaApi::new(
+            GrafanaEnvironment {
+                url: String::new(),
+                datasource: String::new(),
+                health: String::new(),
+                admin: String::new(),
+                password: String::new(),
+            },
+            database.store.clone(),
+        ),
+        notifier: NoProcessor,
+        names: ApiE2eNames::new("abcde", CURRENT.into())?,
+    }));
+    let peers = || {
+        sqlx::query_scalar::<_, String>("SELECT url FROM peers ORDER BY url")
+            .fetch_all(&database.sql)
+    };
+    let owner_agent = Agent::User(UserAgent {
+        uuid: owner,
+        role: UserRole::Owner,
+    });
+
+    cleanup.execute(&owner_agent, Some(RUN)).await?;
+    assert_eq!(peers().await?, [CURRENT, OTHER_RUN, ORDINARY]);
+
+    cleanup.execute(&owner_agent, None).await?;
+    cleanup.execute(&owner_agent, None).await?;
+    assert_eq!(peers().await?, [CURRENT, ORDINARY]);
+    let (fixture_exists, repository_exists, unit_exists, preserved_users): (bool, bool, bool, i64) =
+        sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE uuid = ANY($1)),
+                    EXISTS(SELECT 1 FROM repo WHERE uuid = $2),
+                    EXISTS(SELECT 1 FROM units WHERE uuid = ANY($3)),
+                    (SELECT count(*) FROM users WHERE uuid IN ($4, $5))",
+        )
+        .bind([fixture.uuid, other_fixture.uuid].as_slice())
+        .bind(repo)
+        .bind([unit, other_unit].as_slice())
+        .bind(owner)
+        .bind(regular)
+        .fetch_one(&database.sql)
+        .await?;
+    assert_eq!(
+        (
+            fixture_exists,
+            repository_exists,
+            unit_exists,
+            preserved_users
+        ),
+        (false, false, false, 2)
+    );
+    Ok(())
 }
 
 async fn unit_removal_rolls_back_after_history_failure_and_can_be_retried() -> Result<()> {
@@ -460,8 +605,8 @@ async fn unit_removal_rolls_back_after_history_failure_and_can_be_retried() -> R
     let removal = RemoveUnit {
         store: database.store.clone(),
         history: UnitHistoryProbe {
-            unit,
-            topic,
+            units: vec![unit],
+            topics: vec![topic],
             available: false,
         },
         notifier: NoProcessor,
@@ -1509,6 +1654,7 @@ async fn pending_notifications_skip_locked_rows_and_keep_terminal_reports() -> R
 }
 
 cases! {
+    async api_e2e_cleanup_removes_previous_run_data_and_preserves_ordinary_resources,
     async unit_io_filters_grants_and_linked_inputs_before_paginating,
     async unit_removal_rolls_back_after_history_failure_and_can_be_retried,
     async unit_io_settings_check_visibility_after_locking_the_parent,

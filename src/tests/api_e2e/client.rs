@@ -131,10 +131,29 @@ impl Api {
         Self::expect_status(operation, response, status).await
     }
 
-    pub async fn expect_test_account_removed(request: RequestBuilder) -> Result<Response> {
-        let retry = request.try_clone();
-        let removal = Self::send(request).await;
-        let retryable = match &removal {
+    pub async fn expect_cleanup(request: RequestBuilder, attempts: usize) -> Result<Response> {
+        const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+        for attempt in 1..attempts {
+            let Some(request) = request.try_clone() else {
+                break;
+            };
+            let removal = Self::send(request).await;
+            if !Self::retryable_cleanup(&removal) {
+                let (operation, response) = removal?;
+                return Self::expect_status(operation, response, StatusCode::NO_CONTENT).await;
+            }
+            eprintln!(
+                "[cleanup] Retrying after a gateway timeout or connection loss (attempt {} of {attempts})",
+                attempt + 1
+            );
+            tokio::time::sleep(RETRY_DELAY).await;
+        }
+        Self::expect(request, StatusCode::NO_CONTENT).await
+    }
+
+    fn retryable_cleanup(removal: &Result<(String, Response)>) -> bool {
+        match removal {
             Ok((_, response)) => response.status() == StatusCode::GATEWAY_TIMEOUT,
             Err(error) => error.chain().any(|cause| {
                 use std::io::{Error, ErrorKind};
@@ -149,15 +168,7 @@ impl Api {
                         )
                     })
             }),
-        };
-        if retryable && let Some(retry) = retry {
-            eprintln!(
-                "[cleanup] Retrying test account removal after a gateway timeout or connection loss"
-            );
-            return Self::expect(retry, StatusCode::NO_CONTENT).await;
         }
-        let (operation, response) = removal?;
-        Self::expect_status(operation, response, StatusCode::NO_CONTENT).await
     }
 
     async fn expect_status(

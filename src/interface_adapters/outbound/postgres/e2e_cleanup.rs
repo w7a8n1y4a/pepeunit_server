@@ -31,12 +31,12 @@ impl E2eCleanupStore for PostgresStore {
         rows.into_iter().map(UserProfile::try_from).collect()
     }
 
-    async fn owned_unit_history(&self, account: Uuid) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
+    async fn owned_unit_history(&self, accounts: &[Uuid]) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
         let rows: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
             "SELECT u.uuid, io.uuid FROM units u LEFT JOIN units_io io ON io.unit_uuid = u.uuid
-             WHERE u.creator_uuid = $1 ORDER BY u.uuid",
+             WHERE u.creator_uuid = ANY($1) ORDER BY u.uuid",
         )
-        .bind(account)
+        .bind(accounts)
         .fetch_all(&self.pool)
         .await
         .context("Read test account Units and UnitIOs")?;
@@ -46,9 +46,9 @@ impl E2eCleanupStore for PostgresStore {
         Ok((units, topics))
     }
 
-    async fn delete_owned_units(&self, account: Uuid, units: &[Uuid]) -> Result<()> {
-        sqlx::query("DELETE FROM units WHERE creator_uuid = $1 AND uuid = ANY($2)")
-            .bind(account)
+    async fn delete_owned_units(&self, accounts: &[Uuid], units: &[Uuid]) -> Result<()> {
+        sqlx::query("DELETE FROM units WHERE creator_uuid = ANY($1) AND uuid = ANY($2)")
+            .bind(accounts)
             .bind(units)
             .execute(&self.pool)
             .await

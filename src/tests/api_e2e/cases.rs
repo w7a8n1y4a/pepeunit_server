@@ -647,7 +647,7 @@ impl Run {
         Ok(Outcome::Passed)
     }
 
-    pub(super) async fn check_federation(&self) -> Result<()> {
+    pub(super) async fn check_federation(&self, isolated: bool) -> Result<()> {
         let user = self.account('f').await?;
         let maximum = self.instance["settings"]["pu_instance_max_pagination_size"]
             .as_i64()
@@ -690,8 +690,12 @@ impl Run {
             "ACCESS_ROLE_NOT_ALLOWED",
         )
         .await?;
+        let enabled = self.feature("pu_ff_federation_enable");
+        if enabled && !isolated {
+            return Ok(());
+        }
         let admin = self.admin().await?;
-        if !self.feature("pu_ff_federation_enable") {
+        if !enabled {
             return Api::expect_error(
                 self.api.request(Method::POST, &scan, Some(&admin.token)),
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -699,16 +703,13 @@ impl Run {
             )
             .await;
         }
-        let peer = self
-            .create(
-                "/peers",
+        let id = self
+            .create_peer(
+                &format!("http://127.0.0.1:1/api-e2e/{}{}", self.id, Api::CURRENT),
                 &admin.token,
-                &json!({
-                    "url": format!("http://127.0.0.1:1/api-e2e/{}/instances/current", self.id),
-                }),
             )
-            .await?;
-        let id = Api::field(&peer, "uuid")?;
+            .await?
+            .to_string();
         Api::expect(
             self.api.request(
                 Method::POST,
@@ -760,14 +761,10 @@ impl Run {
             "Use a separate instance for federation"
         );
         let admin = self.admin().await?;
-        let peer = self
-            .create(
-                "/peers",
-                &admin.token,
-                &json!({"url": format!("{PEER}{}", Api::CURRENT)}),
-            )
-            .await?;
-        let id = Api::field(&peer, "uuid")?;
+        let id = self
+            .create_peer(&format!("{PEER}{}", Api::CURRENT), &admin.token)
+            .await?
+            .to_string();
         let scan = format!("/peers/scan/{id}");
         Api::expect(
             self.api.request(Method::POST, &scan, Some(&admin.token)),

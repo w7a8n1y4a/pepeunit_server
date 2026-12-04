@@ -224,7 +224,7 @@ impl HttpRoutes<'_> {
             ApiE2eCleanupApi {
                 identity: self.identity(),
                 remove_account: RemoveTestAccount(cleanup.clone()),
-                clear: ClearApiE2eData(cleanup),
+                clear: ClearApiE2eData::new(cleanup),
             }
             .router(self.prefix),
         )

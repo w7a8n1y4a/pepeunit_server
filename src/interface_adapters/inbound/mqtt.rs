@@ -1,3 +1,5 @@
+pub mod metrics;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +17,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use self::metrics::MqttMetrics;
 use crate::entities::devices::topics::MqttQos;
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::devices::messages::SendDeviceMessage;
@@ -122,6 +125,7 @@ impl MqttSubscriber {
     pub async fn run(
         mut self,
         workers: Vec<mpsc::Sender<IncomingMessage>>,
+        metrics: Option<Arc<MqttMetrics>>,
         shutdown: CancellationToken,
     ) -> Result<()> {
         ensure!(
@@ -169,6 +173,9 @@ impl MqttSubscriber {
                     }
                 }
                 Ok(Event::Incoming(Incoming::Publish(packet))) => {
+                    if let Some(metrics) = &metrics {
+                        metrics.received();
+                    }
                     if let Some(message) = self.decode(packet) {
                         let key = message.unit_io_uuid.as_u128();
                         let index = ((key ^ (key >> u64::BITS)) % workers.len() as u128) as usize;

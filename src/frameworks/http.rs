@@ -34,7 +34,7 @@ use crate::interface_adapters::inbound::{
         metrics,
         telegram_webhook::{TELEGRAM_WEBHOOK_PATH, TelegramWebhook},
     },
-    mqtt::BrokerSettings,
+    mqtt::{BrokerSettings, metrics::MqttMetrics},
     presentation::startup::print_startup_banner,
     telegram::{
         cases::{BotCases, BotJobCases},
@@ -104,6 +104,7 @@ pub struct HttpServer {
     pub temporary: PathBuf,
     pub tokens: JwtTokens,
     pub routing_meter: RoutingMeter,
+    pub mqtt_metrics: Option<Arc<MqttMetrics>>,
     pub restart: RestartRequest,
     pub started: Arc<Notify>,
     pub listener: TcpListener,
@@ -142,7 +143,6 @@ impl HttpServer {
             .settings
             .instance
             .pu_instance_max_pagination_size;
-        let metrics_enabled = first.instance.feature_flags.pu_ff_prometheus_enable;
         let grafana_enabled = first
             .instance
             .feature_flags
@@ -422,8 +422,8 @@ impl HttpServer {
                 traffic: ClickHouseStore::new(&self.clickhouse_dsn)?,
             }))
             .merge(routes.telemetry(pipe_configs, pipe_documents, sample_csv, self.routing_meter));
-        let router = if metrics_enabled {
-            metrics::instrument(router, &app_prefix)
+        let router = if let Some(mqtt_metrics) = self.mqtt_metrics {
+            metrics::instrument(router, &app_prefix, mqtt_metrics)
         } else {
             router
         };

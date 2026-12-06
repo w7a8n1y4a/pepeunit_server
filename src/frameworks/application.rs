@@ -18,6 +18,7 @@ use crate::frameworks::{
     migrations::{Migrations, Target as MigrationTarget},
     settings::{DataPipeEnvironment, DatabaseEnvironment, HttpEnvironment},
 };
+use crate::interface_adapters::inbound::mqtt::metrics::MqttMetrics;
 use crate::interface_adapters::outbound::{
     emqx::EmqxProvisioning, postgres::PostgresStore, routing_meter::RoutingMeter,
     security::jwt::JwtTokens,
@@ -189,23 +190,25 @@ impl Application {
                 .await
                 .context("Bind the HTTP server")?;
             let prepare_broker = async {
-                let settings = postgres.instance_settings().await?.settings;
+                let publication = postgres.instance_settings().await?;
                 let backend_token = tokens.issue_backend(&network.domain)?;
                 EmqxProvisioning {
                     environment: &http.emqx,
                     domain: &network.domain,
                     redis: &network.redis_dsn,
                     backend_token: &backend_token,
-                    settings: &settings,
+                    settings: &publication.settings,
                     timeouts: postgres.http_timeouts().await?,
                 }
                 .execute()
-                .await
+                .await?;
+                Ok::<_, anyhow::Error>(publication.flags.pu_ff_prometheus_enable)
             };
-            tokio::select! {
+            let metrics_enabled = tokio::select! {
                 result = &mut signal => return result,
                 result = prepare_broker => result?,
-            }
+            };
+            let mqtt_metrics = metrics_enabled.then(|| Arc::new(MqttMetrics::new(&network.domain)));
             let shutdown = CancellationToken::new();
             let started = Arc::new(Notify::new());
             let restart = lifecycle::RestartRequest::default();
@@ -215,6 +218,7 @@ impl Application {
                 postgres: postgres.clone(),
                 tokens: tokens.clone(),
                 routing_meter: routing_meter.clone(),
+                mqtt_metrics: mqtt_metrics.clone(),
             };
             let data_pipe = async {
                 tokio::select! {
@@ -231,6 +235,7 @@ impl Application {
                 environment: http.clone(),
                 tokens: tokens.clone(),
                 routing_meter,
+                mqtt_metrics,
                 restart: restart.clone(),
                 started: started.clone(),
                 listener,

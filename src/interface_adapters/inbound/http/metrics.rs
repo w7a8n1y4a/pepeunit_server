@@ -18,15 +18,26 @@ use axum::{
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
 
-#[derive(Default)]
+use crate::interface_adapters::inbound::{
+    metrics::{Histogram, quoted_label},
+    mqtt::metrics::MqttMetrics,
+};
+
+const HIGH_RES_BOUNDS: [f64; 21] = [
+    0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1., 1.5, 2., 2.5, 3., 3.5, 4., 4.5, 5., 7.5,
+    10., 30., 60.,
+];
+const LOW_RES_BOUNDS: [f64; 3] = [0.1, 0.5, 1.];
+
 struct HttpMetrics {
     counts: Mutex<Counters>,
+    mqtt: Arc<MqttMetrics>,
 }
 
 #[derive(Clone, Default)]
 struct Counters {
     routes: BTreeMap<String, RouteMetrics>,
-    total_latency: Histogram,
+    total_latency: Histogram<{ HIGH_RES_BOUNDS.len() }>,
 }
 
 #[derive(Clone, Default)]
@@ -40,14 +51,7 @@ struct RouteMetrics {
 #[derive(Clone, Default)]
 struct MethodMetrics {
     requests: BTreeMap<u16, u64>,
-    latency: Histogram,
-}
-
-#[derive(Clone, Default)]
-struct Histogram {
-    buckets: [u64; Self::HIGH_RES_BOUNDS.len()],
-    count: u64,
-    total_seconds: f64,
+    latency: Histogram<{ LOW_RES_BOUNDS.len() }>,
 }
 
 struct RequestObservation {
@@ -69,8 +73,11 @@ pub(super) fn path(app: &str) -> String {
     format!("{app}/metrics")
 }
 
-pub fn instrument(router: Router, app: &str) -> Router {
-    let metrics = Arc::new(HttpMetrics::default());
+pub fn instrument(router: Router, app: &str, mqtt: Arc<MqttMetrics>) -> Router {
+    let metrics = Arc::new(HttpMetrics {
+        counts: Mutex::default(),
+        mqtt,
+    });
     router
         .merge(
             Router::new()
@@ -92,11 +99,9 @@ impl HttpMetrics {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        (
-            [(header::CONTENT_TYPE, Self::CONTENT_TYPE)],
-            snapshot.render(),
-        )
-            .into_response()
+        let mut report = snapshot.render();
+        metrics.mqtt.render(&mut report);
+        ([(header::CONTENT_TYPE, Self::CONTENT_TYPE)], report).into_response()
     }
 
     async fn observe(State(metrics): State<Arc<Self>>, request: Request, next: Next) -> Response {
@@ -174,10 +179,8 @@ impl RequestObservation {
         route.request_bytes += self.request_size;
         route.response_bytes += self.response_size;
         if let Some(elapsed) = elapsed {
-            method.latency.record(elapsed, Histogram::LOW_RES_BOUNDS);
-            counters
-                .total_latency
-                .record(elapsed, Histogram::HIGH_RES_BOUNDS);
+            method.latency.record(elapsed, &LOW_RES_BOUNDS);
+            counters.total_latency.record(elapsed, &HIGH_RES_BOUNDS);
         }
     }
 }
@@ -257,7 +260,7 @@ impl Counters {
             match name {
                 Self::REQUESTS => {
                     for (handler, route) in &self.routes {
-                        let handler = Self::quoted_label(handler);
+                        let handler = quoted_label(handler);
                         for (method, samples) in &route.methods {
                             for (status, count) in &samples.requests {
                                 writeln!(output, "{name}{{handler={handler},method=\"{method}\",status=\"{status}xx\"}} {count}")
@@ -268,7 +271,7 @@ impl Counters {
                 }
                 Self::REQUEST_SIZE | Self::RESPONSE_SIZE => {
                     for (handler, route) in &self.routes {
-                        let handler = Self::quoted_label(handler);
+                        let handler = quoted_label(handler);
                         let count = route.requests;
                         let bytes = if name == Self::REQUEST_SIZE {
                             route.request_bytes
@@ -281,22 +284,19 @@ impl Counters {
                 }
                 Self::TOTAL_DURATION => {
                     self.total_latency
-                        .render(&mut output, name, "", Histogram::HIGH_RES_BOUNDS)
+                        .render(&mut output, name, "", &HIGH_RES_BOUNDS)
                 }
                 Self::ROUTE_DURATION => {
                     for (handler, route) in &self.routes {
-                        let handler = Self::quoted_label(handler);
+                        let handler = quoted_label(handler);
                         for (method, samples) in &route.methods {
                             if samples.latency.count == 0 {
                                 continue;
                             }
                             let labels = format!("handler={handler},method=\"{method}\"");
-                            samples.latency.render(
-                                &mut output,
-                                name,
-                                &labels,
-                                Histogram::LOW_RES_BOUNDS,
-                            );
+                            samples
+                                .latency
+                                .render(&mut output, name, &labels, &LOW_RES_BOUNDS);
                         }
                     }
                 }
@@ -304,71 +304,5 @@ impl Counters {
             }
         }
         output
-    }
-
-    fn quoted_label(value: &str) -> String {
-        let mut label = String::with_capacity(value.len() + 2);
-        label.push('"');
-        for character in value.chars() {
-            match character {
-                '\\' => label.push_str("\\\\"),
-                '"' => label.push_str("\\\""),
-                '\n' => label.push_str("\\n"),
-                _ => label.push(character),
-            }
-        }
-        label.push('"');
-        label
-    }
-}
-
-impl Histogram {
-    const HIGH_RES_BOUNDS: &[f64] = &[
-        0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1., 1.5, 2., 2.5, 3., 3.5, 4., 4.5, 5.,
-        7.5, 10., 30., 60.,
-    ];
-    const LOW_RES_BOUNDS: &[f64] = &[0.1, 0.5, 1.];
-
-    fn record(&mut self, seconds: f64, bounds: &[f64]) {
-        let index = bounds.partition_point(|bound| *bound < seconds);
-        if let Some(bucket) = self.buckets.get_mut(index) {
-            *bucket += 1;
-        }
-        self.count += 1;
-        self.total_seconds += seconds;
-    }
-
-    fn render(&self, result: &mut String, name: &str, labels: &str, bounds: &[f64]) {
-        let mut count = 0;
-        let label_prefix = if labels.is_empty() {
-            String::new()
-        } else {
-            format!("{labels},")
-        };
-        for (index, bound) in bounds.iter().enumerate() {
-            count += self.buckets[index];
-            writeln!(
-                result,
-                "{name}_bucket{{{label_prefix}le=\"{bound:?}\"}} {count}"
-            )
-            .expect("Write to string");
-        }
-        writeln!(
-            result,
-            "{name}_bucket{{{label_prefix}le=\"+Inf\"}} {}",
-            self.count
-        )
-        .expect("Write to string");
-        let labels = if labels.is_empty() {
-            String::new()
-        } else {
-            format!("{{{labels}}}")
-        };
-        writeln!(
-            result,
-            "{name}_count{labels} {}\n{name}_sum{labels} {}",
-            self.count, self.total_seconds
-        )
-        .expect("Write to string");
     }
 }

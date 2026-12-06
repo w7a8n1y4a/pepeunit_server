@@ -167,6 +167,7 @@ output:
 struct RecordedMessages {
     effects: Mutex<Vec<MessageEffect>>,
     publications: Mutex<Vec<OutgoingMessage>>,
+    forwarding: Mutex<Vec<bool>>,
     rejected: Mutex<Vec<(Uuid, String)>>,
     states: Mutex<Vec<(Uuid, String)>>,
     logs: Mutex<Vec<UnitLog>>,
@@ -182,6 +183,10 @@ impl MessagePorts for RecordedMessages {
     async fn publish(&self, message: OutgoingMessage) -> Result<()> {
         self.publications.lock().unwrap().push(message);
         Ok(())
+    }
+
+    fn record_forwarding(&self, _: std::time::Duration, succeeded: bool) {
+        self.forwarding.lock().unwrap().push(succeeded);
     }
 
     async fn reject(&self, uuid: Uuid, reason: &Rejection) -> Result<()> {
@@ -280,6 +285,7 @@ async fn mqtt_processing_preserves_payload_qos_and_the_selected_recipient() -> R
     assert_eq!(messages[2].unit_io_uuid, a);
     assert_eq!(messages[2].qos, 1);
     assert_eq!(messages[2].wire, "10");
+    assert_eq!(*ports.forwarding.lock().unwrap(), [true, true, false]);
     let observed = messages[2]
         .routing_timestamp
         .expect("Preserved routing timestamp");
@@ -396,6 +402,7 @@ async fn mqtt_state_confirms_only_the_selected_tag_and_bad_logs_leave_no_partial
         ),
     );
     process.execute(&fixture.snapshot, None, valid).await?;
+    assert!(ports.forwarding.lock().unwrap().is_empty());
     assert_eq!(
         *ports.states.lock().unwrap(),
         [

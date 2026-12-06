@@ -22,7 +22,9 @@ use crate::entities::telemetry::data_pipe::Alert;
 use crate::entities::telemetry::logs::UnitLog;
 use crate::frameworks::settings::{DataPipeEnvironment, PipeRuntimeSettings};
 use crate::frameworks::{lifecycle, resource_meter::ResourceMeter};
-use crate::interface_adapters::inbound::mqtt::{BrokerSettings, MqttPublisher};
+use crate::interface_adapters::inbound::mqtt::{
+    BrokerSettings, MqttPublisher, metrics::MqttMetrics,
+};
 use crate::interface_adapters::outbound::clickhouse::ClickHouseStore;
 use crate::interface_adapters::outbound::postgres::{DataPipeSettingsRow, PostgresStore};
 use crate::interface_adapters::outbound::processor_configuration::PostgresDefinitions;
@@ -46,6 +48,7 @@ pub struct DataPipe {
     pub postgres: PostgresStore,
     pub tokens: JwtTokens,
     pub routing_meter: RoutingMeter,
+    pub mqtt_metrics: Option<Arc<MqttMetrics>>,
 }
 
 struct LiveConfiguration {
@@ -61,6 +64,7 @@ struct ProcessorIo {
     effects: mpsc::Sender<TelemetryWrite>,
     resources: ResourceMeter,
     routing_meter: RoutingMeter,
+    mqtt_metrics: Option<Arc<MqttMetrics>>,
 }
 
 struct Storage {
@@ -123,6 +127,7 @@ impl DataPipe {
             effects,
             resources: resources.clone(),
             routing_meter: self.routing_meter.clone(),
+            mqtt_metrics: self.mqtt_metrics.clone(),
         });
         let runtime = Arc::new(runtime);
         let mut workers = JoinSet::new();
@@ -155,7 +160,8 @@ impl DataPipe {
             resource_shutdown.clone(),
         ));
         let mut publish_worker = tokio::spawn(publish_connection.run(publisher_shutdown.clone()));
-        let mut ingress = tokio::spawn(subscriber.run(inboxes, shutdown.clone()));
+        let mut ingress =
+            tokio::spawn(subscriber.run(inboxes, self.mqtt_metrics.clone(), shutdown.clone()));
         let (changes, change_inbox) = mpsc::channel(1);
         let mut maintenance = JoinSet::new();
         maintenance.spawn(Self::read_signals(
@@ -524,11 +530,20 @@ impl MessagePorts for ProcessorIo {
     async fn publish(&self, message: OutgoingMessage) -> Result<()> {
         let timing = message.routing_timestamp;
         self.publisher.publish(message).await?;
+        if let Some(metrics) = &self.mqtt_metrics {
+            metrics.forwarded();
+        }
         if let Some(timing) = timing {
             self.routing_meter
                 .record(timing.run, timing.received.elapsed());
         }
         Ok(())
+    }
+
+    fn record_forwarding(&self, elapsed: Duration, succeeded: bool) {
+        if let Some(metrics) = &self.mqtt_metrics {
+            metrics.record_forwarding(elapsed, succeeded);
+        }
     }
 
     async fn reject(&self, unit_io_uuid: Uuid, reason: &Rejection) -> Result<()> {

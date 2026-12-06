@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -69,6 +70,7 @@ pub enum TelemetryWrite {
 pub trait MessagePorts: Send + Sync {
     fn effect(&self, event: MessageEffect) -> impl Future<Output = Result<()>> + Send;
     fn publish(&self, message: OutgoingMessage) -> impl Future<Output = Result<()>> + Send;
+    fn record_forwarding(&self, elapsed: std::time::Duration, succeeded: bool);
     fn reject(
         &self,
         unit_io_uuid: Uuid,
@@ -139,18 +141,26 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
             self.standard_output(source, &value, &wire).await?;
             match source.declaration.routing {
                 Some(Routing::Broadcast) => {
-                    for input in snapshot.links.get(&unit_io_uuid).into_iter().flatten() {
-                        let target = &snapshot.nodes[input];
-                        let converted = snapshot.conversions.convert(
-                            &value,
-                            &source.declaration.field,
-                            &target.declaration.field,
-                        );
-                        if let Err(error) = self.forward(target, converted, routing_timestamp).await
-                        {
-                            tracing::debug!(output = %unit_io_uuid, %input, %error, "Cannot forward UnitIO message");
-                            routing_error = Some(error);
+                    if let Some(inputs) = snapshot.links.get(&unit_io_uuid)
+                        && !inputs.is_empty()
+                    {
+                        let started = Instant::now();
+                        for input in inputs {
+                            let target = &snapshot.nodes[input];
+                            let converted = snapshot.conversions.convert(
+                                &value,
+                                &source.declaration.field,
+                                &target.declaration.field,
+                            );
+                            if let Err(error) =
+                                self.forward(target, converted, routing_timestamp).await
+                            {
+                                tracing::debug!(output = %unit_io_uuid, %input, %error, "Cannot forward UnitIO message");
+                                routing_error = Some(error);
+                            }
                         }
+                        self.ports
+                            .record_forwarding(started.elapsed(), routing_error.is_none());
                     }
                 }
                 Some(Routing::SelectedLink) => {
@@ -158,6 +168,7 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
                         Ok(selection) => selection,
                         Err(reason) => return Err(self.reject(source, reason).await),
                     };
+                    let started = Instant::now();
                     let target = &snapshot.nodes[&input];
                     let converted = snapshot
                         .conversions
@@ -167,6 +178,8 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
                         .forward(target, converted, routing_timestamp)
                         .await
                         .err();
+                    self.ports
+                        .record_forwarding(started.elapsed(), routing_error.is_none());
                 }
                 None => {}
             }

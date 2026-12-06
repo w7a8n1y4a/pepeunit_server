@@ -11,6 +11,7 @@ use crate::entities::telemetry::data_pipe::{
 use crate::entities::telemetry::samples::StoredSample;
 use crate::interface_adapters::outbound::documents::unit_manifest::UnitManifestRepository;
 use crate::interface_adapters::outbound::measurement::UcumRegistry;
+use crate::use_cases::devices::manifest::InvalidManifest;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use chrono::{Duration, TimeZone, Utc};
@@ -113,6 +114,46 @@ fn refuses_unsupported_contracts_and_invalid_field_declarations() -> Result<()> 
         valid.replace("unit: Cel", "unit: Cel, codec: raw"),
     ] {
         assert!(repository.read(changed.as_bytes()).is_err(), "{changed}");
+    }
+    Ok(())
+}
+
+fn validates_platform_identifiers_by_format() -> Result<()> {
+    let repository = UnitManifestRepository::new()?;
+    let document = std::str::from_utf8(include_bytes!("../api_e2e/data/unit_manifest/unit.yml"))?;
+    let manifest = repository.read(document.as_bytes())?;
+    assert_eq!(
+        manifest
+            .search()
+            .context("Missing search metadata")?
+            .platforms,
+        ["esp32", "esp32c3", "linux-arm64", "custom-platform-v2"]
+    );
+
+    for platform in [
+        "",
+        "ESP32-S3",
+        "linux_arm64",
+        "linux--arm64",
+        "-linux",
+        "linux-",
+        "linux\n",
+    ] {
+        let changed = document.replace("custom-platform-v2", &json!(platform).to_string());
+        let error = repository
+            .read(changed.as_bytes())
+            .err()
+            .with_context(|| format!("Accepted invalid platform {platform:?}"))?
+            .downcast::<InvalidManifest>()?;
+        assert_eq!(error.issues.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&error.issues[0].path)?,
+            json!(["search", "platforms", 3])
+        );
+        assert_eq!(
+            error.issues[0].error_code,
+            ErrorCode::GitRepoUnitManifestInvalid.number()
+        );
     }
     Ok(())
 }
@@ -629,6 +670,7 @@ unit_cases! {
     sync converts_products_quotients_powers_and_groups_with_exact_ucum_coefficients,
     sync reads_versioned_manifest_defaults_and_nested_declarations,
     sync refuses_unsupported_contracts_and_invalid_field_declarations,
+    sync validates_platform_identifiers_by_format,
     sync resolves_yaml_aliases_and_preserves_explicit_scalar_types,
     sync json_numbers_preserve_i64_and_reject_an_integral_float_for_int,
     sync float_limits_keep_integers_distinct_past_exact_f64_range,

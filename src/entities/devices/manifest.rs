@@ -232,7 +232,7 @@ pub struct ManifestDictionary {
     types: Vec<FieldKind>,
     pub(super) formats: Vec<String>,
     pub(super) routing: Vec<Routing>,
-    platforms: Vec<String>,
+    platform_examples: IndexMap<String, Vec<String>>,
     name_patterns: NamePatterns,
     type_limits: TypeLimits,
     #[serde(rename = "units_of_measurement")]
@@ -248,6 +248,7 @@ pub struct ManifestDictionary {
 struct NamePatterns {
     io: String,
     env: String,
+    platform: String,
 }
 
 #[derive(Deserialize)]
@@ -288,6 +289,7 @@ pub struct ManifestContract {
     dictionary: ManifestDictionary,
     io_name: Regex,
     env_name: Regex,
+    platform_name: Regex,
 }
 
 impl Manifest {
@@ -337,8 +339,15 @@ impl ManifestContract {
         let contract = Self {
             io_name: Regex::new(&format!(r"\A(?:{})\z", dictionary.name_patterns.io))?,
             env_name: Regex::new(&format!(r"\A(?:{})\z", dictionary.name_patterns.env))?,
+            platform_name: Regex::new(&format!(r"\A(?:{})\z", dictionary.name_patterns.platform))?,
             dictionary,
         };
+        for name in contract.dictionary.platform_examples.values().flatten() {
+            ensure!(
+                contract.platform_name.is_match(name),
+                "Invalid platform example {name:?}"
+            );
+        }
         for (name, field) in &contract.dictionary.env {
             ensure!(
                 contract.env_name.is_match(name),
@@ -374,12 +383,15 @@ impl ManifestContract {
                 .into());
         }
         for (index, platform) in search.platforms.iter().enumerate() {
-            if !dictionary.platforms.contains(platform) {
-                return Err(ManifestRuleError::choice(&dictionary.platforms)
-                    .at(ManifestPath::Index(index))
-                    .at(ManifestKey::Platforms)
-                    .at(ManifestKey::Search)
-                    .into());
+            if !self.platform_name.is_match(platform) {
+                return Err(ManifestRuleError::invalid(format!(
+                    "Name must match {}",
+                    dictionary.name_patterns.platform
+                ))
+                .at(ManifestPath::Index(index))
+                .at(ManifestKey::Platforms)
+                .at(ManifestKey::Search)
+                .into());
             }
         }
         self.add_reserved(

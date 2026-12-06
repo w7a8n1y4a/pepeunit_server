@@ -3,7 +3,7 @@ contract_version: v1
 search:
   type: sensor
   name: room-thermometer
-  platforms: [esp32, esp32c3]
+  platforms: [esp32, esp32c3, linux-arm64, custom-platform-v2]
   description: Measures room temperature once per minute.
 
 docs:

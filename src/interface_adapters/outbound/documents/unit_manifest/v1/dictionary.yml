@@ -2,13 +2,33 @@ contract_version: v1
 
 unit_types: [sensor, actor, controller, observer, gateway]
 types: [bool, int, float, string, object, array, any, bytes]
-platforms: [esp8266, esp32, esp32s3, esp32c6, esp32c3, linux, windows, macos]
+platform_examples:
+  esp8266: [esp8266]
+  esp32: [esp32, esp32s2, esp32s3, esp32c2, esp32c3, esp32c5, esp32c6, esp32h2, esp32p4]
+  stm32: [stm32f1, stm32f4, stm32g0, stm32g4, stm32h7, stm32wb, stm32wl]
+  rp2: [rp2040, rp2350]
+  nrf: [nrf52, nrf53, nrf54l]
+  efr32: [efr32mg21, efr32mg24, efr32bg22]
+  simplelink: [cc13xx, cc26xx, cc32xx]
+  bouffalo: [bl60x, bl61x, bl70x]
+  mcx: [mcxa, mcxn, mcxw]
+  imxrt: [imxrt1000, imxrt1100]
+  sam: [samd21, samd51]
+  ra: [ra2, ra4, ra6, ra8]
+  psoc: [psoc4, psoc6, psoc-edge]
+  ch32: [ch32v00x, ch32v20x, ch32v30x]
+  avr: [atmega, attiny, avr-da, avr-db]
+  linux: [linux-amd64, linux-arm64, linux-armv7, linux-riscv64]
+  windows: [windows-amd64, windows-arm64]
+  macos: [macos-amd64, macos-arm64]
+  freebsd: [freebsd-amd64, freebsd-arm64]
 formats: [uuid]
 routing: [broadcast, selected-link]
 
 name_patterns:
   io: '[A-Za-z0-9_.-]+'
   env: '[A-Za-z_][A-Za-z0-9_]*'
+  platform: '[a-z0-9]+(?:-[a-z0-9]+)*'
 
 type_limits:
   int:

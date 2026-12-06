@@ -437,6 +437,7 @@ impl Run {
         let text = doc.text().await?;
         for part in [
             "# room-thermometer",
+            "Platforms | esp32, esp32c3, linux-arm64, custom-platform-v2",
             "## Installation",
             "## Work algorithm",
             "## Environment",

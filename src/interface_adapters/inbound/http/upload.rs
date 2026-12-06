@@ -1,7 +1,8 @@
 use axum::extract::{
     Multipart,
-    multipart::{Field, MultipartRejection},
+    multipart::{Field, MultipartError, MultipartRejection},
 };
+use axum::http::StatusCode;
 use serde_json::Value;
 
 use super::{ApiError, ValidationIssue};
@@ -19,26 +20,18 @@ pub(super) async fn file(
 ) -> Result<Vec<u8>, ApiError> {
     let mut document = None;
     if let Ok(mut form) = form {
-        while let Some(field) = form
-            .next_field()
-            .await
-            .map_err(|_| ApiError::MalformedBody)?
-        {
+        while let Some(field) = form.next_field().await.map_err(multipart_error)? {
             if field.name() != Some(name) {
                 continue;
             }
             if field.file_name().is_some() {
                 let content = match maximum {
                     Some(maximum) => prefix(field, maximum).await?,
-                    None => field
-                        .bytes()
-                        .await
-                        .map_err(|_| ApiError::MalformedBody)?
-                        .to_vec(),
+                    None => field.bytes().await.map_err(multipart_error)?.to_vec(),
                 };
                 document = Some(Ok(content));
             } else {
-                let text = field.text().await.map_err(|_| ApiError::MalformedBody)?;
+                let text = field.text().await.map_err(multipart_error)?;
                 document = Some(Err(ValidationIssue::new(
                     "value_error",
                     ["body", name],
@@ -56,7 +49,7 @@ pub(super) async fn file(
 pub(super) async fn prefix(mut field: Field<'_>, bytes: usize) -> Result<Vec<u8>, ApiError> {
     let mut content = Vec::new();
     while content.len() < bytes {
-        let next = field.chunk().await.map_err(|_| ApiError::MalformedBody)?;
+        let next = field.chunk().await.map_err(multipart_error)?;
         let Some(chunk) = next else {
             break;
         };
@@ -64,4 +57,12 @@ pub(super) async fn prefix(mut field: Field<'_>, bytes: usize) -> Result<Vec<u8>
         content.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
     }
     Ok(content)
+}
+
+pub(super) fn multipart_error(error: MultipartError) -> ApiError {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        ApiError::BodyTooLarge
+    } else {
+        ApiError::MalformedBody
+    }
 }

@@ -114,12 +114,12 @@ impl UnitLogHistory for ClickHouseStore {
         })
     }
 
-    async fn all_logs(&self, unit: Uuid) -> Result<Vec<UnitLog>> {
+    async fn all_logs(&self, unit: Uuid, maximum: u32) -> Result<Vec<UnitLog>> {
         let rows = self.connection.request(Self::RESOURCE_TIMEOUT, move |client| async move {
             client.query_collect::<StoredLog>(QueryBuilder::new(
                 "SELECT uuid, unit_uuid, toString(level) AS level, text, create_datetime, expiration_datetime
-                 FROM unit_logs WHERE unit_uuid = $1 ORDER BY create_datetime ASC"
-            ).arg(unit)).await
+                 FROM unit_logs WHERE unit_uuid = $1 ORDER BY create_datetime ASC LIMIT $2"
+            ).arg(unit).arg(maximum)).await
         }).await.context("Read Unit log export")?;
         rows.into_iter().map(UnitLog::try_from).collect()
     }

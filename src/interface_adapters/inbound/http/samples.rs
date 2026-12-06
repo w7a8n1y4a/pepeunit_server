@@ -3,7 +3,7 @@ use std::sync::{Arc, atomic::Ordering};
 use axum::{
     Json, Router,
     extract::{Path, RawQuery, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::{delete, get},
 };
 use serde::Serialize;
@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use super::validation::legacy_timestamp;
 use super::{
-    ApiError, PublishedView, Query, ValidationIssue, ValidationResponse, get_only, session,
+    ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
+    session,
 };
 use crate::entities::telemetry::data_pipe::{Aggregation, Policy, ValueType};
 use crate::entities::telemetry::samples::{SampleTime, StoredSample, StoredState};
@@ -147,7 +148,7 @@ where
 
     async fn list(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(raw_query): RawQuery,
     ) -> Result<Json<DataPipeResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -169,7 +170,7 @@ where
 
     async fn clear(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;

@@ -4,13 +4,13 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::{patch, post},
 };
 use serde_json::Value;
 
 use super::repositories::RepositoryResponse;
-use super::{ApiError, ValidationIssue, ValidationResponse, session};
+use super::{ApiError, SessionHeaders, ValidationIssue, ValidationResponse, session};
 use crate::entities::repositories::{GitCredentials, GitPlatform};
 use crate::use_cases::identity::icons::IconImages;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
@@ -57,7 +57,7 @@ where
 
     async fn register(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         bytes: Bytes,
     ) -> Result<(StatusCode, Json<RepositoryResponse>), ApiError> {
         let body = ValidationIssue::body(&headers, &bytes)?;
@@ -69,7 +69,7 @@ where
 
     async fn credentials(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
         bytes: Bytes,
     ) -> Result<StatusCode, ApiError> {
@@ -85,7 +85,7 @@ where
 
     async fn sync(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -96,7 +96,7 @@ where
 
     async fn fleet(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         api.fleet.execute(&identity.agent).await?;

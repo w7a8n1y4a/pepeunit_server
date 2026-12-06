@@ -1108,8 +1108,8 @@ async fn postgres_migrations_initialize_roll_back_and_recreate_the_schema() -> R
     .fetch_all(&database.sql)
     .await?;
     assert_eq!(columns, ["id", "applied_at"]);
-    let (hash, interval): (String, i32) = sqlx::query_as(
-        "SELECT image_hash, pu_datapipe_buffer_flush_interval FROM icons
+    let (hash, interval, http_limit_mode): (String, i32, String) = sqlx::query_as(
+        "SELECT image_hash, pu_datapipe_buffer_flush_interval, pu_http_limit_mode FROM icons
          JOIN instance_settings ON icons.uuid = instance_settings.icon_uuid",
     )
     .fetch_one(&database.sql)
@@ -1122,6 +1122,7 @@ async fn postgres_migrations_initialize_roll_back_and_recreate_the_schema() -> R
             .image_hash
     );
     assert_eq!(interval, 5);
+    assert_eq!(http_limit_mode, "enforce");
 
     for revision in output
         .lines()

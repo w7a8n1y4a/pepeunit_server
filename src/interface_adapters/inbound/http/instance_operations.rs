@@ -1,13 +1,8 @@
 use std::sync::Arc;
 
-use axum::{
-    Router,
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    routing::post,
-};
+use axum::{Router, extract::State, http::StatusCode, routing::post};
 
-use super::{ApiError, session};
+use super::{ApiError, SessionHeaders, session};
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::operations::{
     OperationJournal,
@@ -40,7 +35,7 @@ where
 
     async fn restart(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         api.restart.execute(&identity.agent).await?;
@@ -49,7 +44,7 @@ where
 
     async fn launch(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         api.e2e.execute(&identity.agent).await?;

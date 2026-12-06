@@ -4,6 +4,7 @@ use anyhow::Result;
 use axum::Router;
 use tokio_util::sync::CancellationToken;
 
+use crate::entities::instances::http_limits::HttpLimits;
 use crate::frameworks::{
     api_e2e_jobs::ApiE2eJobs,
     firmware_jobs::{FirmwareJobs, RevisionWorkflow},
@@ -411,6 +412,7 @@ impl HttpRoutes<'_> {
                     link: LinkPanelUnitIo(self.postgres.clone()),
                     unlink: UnlinkPanelUnitIo(self.postgres.clone()),
                     publish: PublishDashboard {
+                        maximum_days: HttpLimits::HISTORY_MAX_DAYS,
                         store: self.postgres.clone(),
                         grafana: grafana.clone(),
                         history: self.samples.clone(),
@@ -418,6 +420,7 @@ impl HttpRoutes<'_> {
                         tokens: self.tokens.clone(),
                     },
                     datasource: ReadDatasource {
+                        maximum_days: HttpLimits::HISTORY_MAX_DAYS,
                         store: self.postgres.clone(),
                         history: self.samples.clone(),
                         documents: pipe_documents.clone(),
@@ -507,6 +510,7 @@ impl HttpRoutes<'_> {
                 DataPipeSamplesApi {
                     identity: self.identity(),
                     read: ReadDataPipeSamples {
+                        maximum_days: HttpLimits::HISTORY_MAX_DAYS,
                         units: self.postgres.clone(),
                         history: self.samples.clone(),
                     },
@@ -538,12 +542,14 @@ impl HttpRoutes<'_> {
                 SampleArchivesApi {
                     identity: self.identity(),
                     export: ExportDataPipeSamples {
+                        maximum_rows: HttpLimits::EXPORT_MAX_ROWS,
                         units: self.postgres.clone(),
                         history: self.samples.clone(),
                         documents: pipe_documents.clone(),
                         csv: sample_csv.clone(),
                     },
                     import: ImportDataPipeSamples {
+                        maximum_rows: HttpLimits::EXPORT_MAX_ROWS,
                         units: self.postgres.clone(),
                         history: self.samples.clone(),
                         documents: pipe_documents,
@@ -655,6 +661,7 @@ impl HttpRoutes<'_> {
                 UnitLogDownloadsApi {
                     identity: self.identity(),
                     export: ExportUnitLogs {
+                        maximum_rows: HttpLimits::EXPORT_MAX_ROWS,
                         units: self.postgres.clone(),
                         history: self.resources.clone(),
                         writer: LocalUnitLogWriter(temporary),

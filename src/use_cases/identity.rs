@@ -16,6 +16,7 @@ use crate::entities::identity::{Agent, AgentType, UserAgent, UserRole, UserStatu
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
 
+#[derive(Clone)]
 pub struct AgentClaims {
     pub kind: AgentType,
     pub uuid: Option<Uuid>,
@@ -68,7 +69,13 @@ impl<T: AgentTokens, A: AgentAccounts> ResolveAgent<T, A> {
                 has_expiration: false,
             });
         };
-        let claims = self.tokens.verify(token, at)?;
+        self.execute_verified(self.tokens.verify(token, at)?).await
+    }
+
+    pub(crate) async fn execute_verified(
+        &self,
+        claims: AgentClaims,
+    ) -> Result<Session, ApplicationError> {
         let has_expiration = claims.has_expiration;
         let agent = self.resolve(claims).await?;
         Ok(Session {

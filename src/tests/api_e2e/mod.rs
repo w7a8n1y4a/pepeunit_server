@@ -9,12 +9,12 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::FutureExt;
-use reqwest::{Method, StatusCode};
+use reqwest::{Method, StatusCode, Url};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::frameworks::settings::ApiE2eEnvironment;
+use crate::frameworks::settings::{ApiE2eEnvironment, http_origin};
 
 mod cases;
 pub(crate) mod client;
@@ -61,6 +61,7 @@ struct Options {
     require_all: bool,
     required: Vec<String>,
     filters: Vec<String>,
+    metrics_origin: Option<Url>,
 }
 
 #[derive(Clone, Copy)]
@@ -211,6 +212,13 @@ impl Options {
                 "--check-launcher" => options.launcher = true,
                 "--isolated-instance" => options.isolated = true,
                 "--require-all" => options.require_all = true,
+                "--metrics-origin" => {
+                    let origin = arguments
+                        .next()
+                        .and_then(|arg| arg.to_str())
+                        .context("Specify the HTTP origin for API E2E metrics")?;
+                    options.metrics_origin = Some(http_origin(origin)?);
+                }
                 "--case" | "--require-case" => {
                     let name = arguments
                         .next()
@@ -684,7 +692,7 @@ impl Case {
 
     async fn execute(self, run: &Run, options: &Options) -> Result<Outcome> {
         match self {
-            Self::Instance => run.check_instance().await?,
+            Self::Instance => run.check_instance(options.isolated).await?,
             Self::Account => run.check_accounts().await?,
             Self::Roles => run.check_roles().await?,
             Self::Manifest => run.check_manifest().await?,
@@ -744,7 +752,10 @@ impl Case {
             Self::Prometheus if !run.feature("pu_ff_prometheus_enable") => {
                 return Ok(Outcome::Skipped("Prometheus is disabled"));
             }
-            Self::Prometheus => run.check_prometheus().await?,
+            Self::Prometheus => {
+                run.check_prometheus(options.metrics_origin.as_ref())
+                    .await?
+            }
             Self::FirmwareFleet if !options.isolated => {
                 return Ok(Outcome::Skipped("requires a disposable instance"));
             }

@@ -1,13 +1,17 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwap;
 use axum::http::StatusCode;
-use reqwest::{Client, redirect::Policy};
+use reqwest::{Client, Url, redirect::Policy};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 
+use super::http_budget::HttpBudget;
 use crate::entities::{
     federation::{CollectionStatus, PeerAddress},
     instances::CurrentInstance,
@@ -23,6 +27,7 @@ pub struct PeerHttp<R> {
     runtime: R,
     local: Arc<ArcSwap<PublishedSnapshot>>,
     client: Mutex<Option<(HttpTimeouts, Client)>>,
+    budget: HttpBudget,
 }
 
 #[derive(Clone, Copy)]
@@ -41,11 +46,16 @@ impl PeerPage {
 }
 
 impl<R: InstanceHttpRuntime> PeerHttp<R> {
-    pub fn new(runtime: R, local: Arc<ArcSwap<PublishedSnapshot>>) -> Self {
+    pub(crate) fn new(
+        runtime: R,
+        local: Arc<ArcSwap<PublishedSnapshot>>,
+        budget: HttpBudget,
+    ) -> Self {
         Self {
             runtime,
             local,
             client: Mutex::new(None),
+            budget,
         }
     }
 
@@ -61,6 +71,7 @@ impl<R: InstanceHttpRuntime> PeerHttp<R> {
             .redirect(Policy::none())
             .connect_timeout(timeouts.connect)
             .read_timeout(timeouts.request)
+            .timeout(timeouts.request)
             .build()
             .context("Build federation HTTP client")?;
         *cached = Some((timeouts, client.clone()));
@@ -68,12 +79,20 @@ impl<R: InstanceHttpRuntime> PeerHttp<R> {
     }
 
     async fn read(
+        &self,
         client: &Client,
         url: &str,
         page: Option<(usize, i32)>,
         maximum: usize,
     ) -> Result<Value, CollectionFailure> {
-        let mut request = client.get(url);
+        let endpoint = Url::parse(url).map_err(CollectionFailure::invalid)?;
+        let wait = self.budget.deadline.min(Duration::from_secs(30));
+        let _permit = self
+            .budget
+            .acquire(&endpoint, wait)
+            .await
+            .map_err(CollectionFailure::invalid)?;
+        let mut request = client.get(endpoint);
         if let Some((offset, limit)) = page {
             request =
                 request.query(&[("offset", offset.to_string()), ("limit", limit.to_string())]);
@@ -116,7 +135,7 @@ impl<R: InstanceHttpRuntime> PeerHttp<R> {
         url: &str,
         maximum: usize,
     ) -> Result<Map<String, Value>, CollectionFailure> {
-        let mut document = Self::read(client, url, None, maximum).await?;
+        let mut document = self.read(client, url, None, maximum).await?;
         if let Some(fields) = document.as_object_mut() {
             let local = self.local.load();
             let Value::Object(defaults) =
@@ -166,6 +185,7 @@ impl<R: InstanceHttpRuntime> PeerHttp<R> {
     }
 
     async fn all_items<T: DeserializeOwned>(
+        &self,
         client: &Client,
         base: &str,
         endpoint: PeerPage,
@@ -175,14 +195,15 @@ impl<R: InstanceHttpRuntime> PeerHttp<R> {
         let url = format!("{base}/peers/{name}");
         let mut offset = 0;
         let mut items = Vec::new();
-        loop {
-            let value = Self::read(
-                client,
-                &url,
-                Some((offset, settings.maximum_page)),
-                settings.maximum_bytes,
-            )
-            .await?;
+        for _ in 0..self.budget.maximum_pages {
+            let value = self
+                .read(
+                    client,
+                    &url,
+                    Some((offset, settings.maximum_page)),
+                    settings.maximum_bytes,
+                )
+                .await?;
             let count = value
                 .get("total_count")
                 .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))
@@ -205,6 +226,9 @@ impl<R: InstanceHttpRuntime> PeerHttp<R> {
                 return Ok(items);
             }
         }
+        Err(CollectionFailure::invalid(
+            "Peer listing exceeds the instance page limit",
+        ))
     }
 }
 
@@ -217,11 +241,15 @@ impl<R: InstanceHttpRuntime> PeerCollector for PeerHttp<R> {
         let start = Instant::now();
         let client = self.client().await.map_err(CollectionFailure::invalid)?;
         let base = PeerAddress::base(url).map_err(CollectionFailure::invalid)?;
-        let (state, urls, repositories) = tokio::try_join!(
-            self.current(&client, url, settings.maximum_bytes),
-            Self::all_items(&client, base, PeerPage::Addresses, settings),
-            Self::all_items(&client, base, PeerPage::Repositories, settings),
-        )?;
+        let (state, urls, repositories) = tokio::time::timeout(self.budget.deadline, async {
+            tokio::try_join!(
+                self.current(&client, url, settings.maximum_bytes),
+                self.all_items(&client, base, PeerPage::Addresses, settings),
+                self.all_items(&client, base, PeerPage::Repositories, settings),
+            )
+        })
+        .await
+        .map_err(CollectionFailure::invalid)??;
         let ping = (start.elapsed().as_secs_f64() * 1_000_000.0).round_ties_even() / 1_000.0;
         Ok(PeerCollection {
             state,

@@ -5,7 +5,10 @@ use tokio::sync::Notify;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
-use super::lifecycle;
+use super::{
+    job_limits::{Job, JobLimits},
+    lifecycle,
+};
 use crate::interface_adapters::outbound::postgres::PostgresStore;
 use crate::use_cases::{
     errors::ApplicationError,
@@ -22,6 +25,7 @@ pub(super) struct FederationJobs<C, D> {
     worker: Arc<FederationWorker<C, D>>,
     tasks: TaskTracker,
     shutdown: CancellationToken,
+    limits: JobLimits,
 }
 
 struct FederationWorker<C, D> {
@@ -34,21 +38,24 @@ impl<C: PeerCollector + 'static, D: DiscoveredRepositories + 'static> Federation
         collect: CollectPeer<PostgresStore, C, D>,
         publish: Arc<Notify>,
         shutdown: CancellationToken,
+        limits: JobLimits,
     ) -> Self {
         Self {
             worker: Arc::new(FederationWorker { collect, publish }),
             tasks: TaskTracker::new(),
             shutdown,
+            limits,
         }
     }
 
     pub fn start_periodic(&self) {
         let worker = self.worker.clone();
         let shutdown = self.shutdown.clone();
+        let limits = self.limits.clone();
         drop(self.tasks.spawn(async move {
             tokio::select! {
                 () = shutdown.cancelled() => {}
-                () = worker.periodic() => {}
+                () = worker.periodic(limits) => {}
             }
         }));
     }
@@ -65,6 +72,7 @@ impl<C, D> Clone for FederationJobs<C, D> {
             worker: self.worker.clone(),
             tasks: self.tasks.clone(),
             shutdown: self.shutdown.clone(),
+            limits: self.limits.clone(),
         }
     }
 }
@@ -81,6 +89,10 @@ impl<C: PeerCollector + 'static, D: DiscoveredRepositories + 'static> Federation
         let store = self.worker.collect.store.clone();
         let start = CreateOperation(store.clone());
         let kind = scan.operation();
+        let permit = self.limits.enter(Job::Peer(match scan {
+            PeerScan::One(uuid) => Some(uuid),
+            PeerScan::All => None,
+        }))?;
         let uuid = match cooldown {
             Some(cooldown) => {
                 start
@@ -94,7 +106,7 @@ impl<C: PeerCollector + 'static, D: DiscoveredRepositories + 'static> Federation
         drop(self.tasks.spawn(async move {
             let outcome = tokio::select! {
                 () = shutdown.cancelled() => return,
-                outcome = worker.run(scan) => outcome,
+                outcome = permit.execute(worker.run(scan)) => outcome,
             };
             if let Err(error) = FinishOperation(store).execute(uuid, outcome).await {
                 tracing::error!(%uuid, %error, "Cannot record federation operation result");
@@ -109,8 +121,11 @@ impl<C: PeerCollector, D: DiscoveredRepositories> FederationWorker<C, D> {
     const MANUAL_MAX_DELAY_SECONDS: u64 = 599;
 
     async fn run(&self, scan: PeerScan) -> Result<String, ApplicationError> {
+        if matches!(scan, PeerScan::All) {
+            Self::stagger(Self::MANUAL_MAX_DELAY_SECONDS).await;
+        }
         let outcome = ScanPeers(&self.collect)
-            .execute(scan, || Self::stagger(Self::MANUAL_MAX_DELAY_SECONDS))
+            .execute(scan, || std::future::ready(()))
             .await;
         self.publish.notify_one();
         outcome
@@ -122,11 +137,15 @@ impl<C: PeerCollector, D: DiscoveredRepositories> FederationWorker<C, D> {
         tokio::time::sleep(Duration::from_secs(delay))
     }
 
-    async fn periodic(&self) {
+    async fn periodic(&self, limits: JobLimits) {
         loop {
             tokio::time::sleep(lifecycle::until_hourly_minute(0)).await;
-            match MaintainFederation(&self.collect)
-                .execute(|| Self::stagger(Self::SCHEDULED_MAX_DELAY_SECONDS))
+            Self::stagger(Self::SCHEDULED_MAX_DELAY_SECONDS).await;
+            let Ok(permit) = limits.enter(Job::Peer(None)) else {
+                continue;
+            };
+            match permit
+                .execute(MaintainFederation(&self.collect).execute(|| std::future::ready(())))
                 .await
             {
                 Ok(true) => self.publish.notify_one(),

@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::{delete, patch, post},
 };
 use serde::Serialize;
@@ -12,7 +12,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::unit_io::UnitIoResponse;
-use super::{ApiError, Query, ValidationIssue, ValidationResponse, session};
+use super::{ApiError, Query, SessionHeaders, ValidationIssue, ValidationResponse, session};
 use crate::entities::devices::{compatibility::LinkCompatibility, topics::TopicLink};
 use crate::use_cases::devices::links::{
     CheckLinkCompatibility, CreateLink, LinkEndpoints, LinkStore, RemoveLink,
@@ -87,7 +87,7 @@ where
 
     async fn settings(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
         bytes: Bytes,
     ) -> Result<Json<UnitIoResponse>, ApiError> {
@@ -101,7 +101,7 @@ where
 
     async fn check_link(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         bytes: Bytes,
     ) -> Result<Json<LinkCompatibility>, ApiError> {
         let value = ValidationIssue::body(&headers, &bytes)?;
@@ -112,7 +112,7 @@ where
 
     async fn create_link(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         bytes: Bytes,
     ) -> Result<(StatusCode, Json<LinkResponse>), ApiError> {
         let value = ValidationIssue::body(&headers, &bytes)?;
@@ -124,7 +124,7 @@ where
 
     async fn remove_link(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(query): RawQuery,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -139,7 +139,7 @@ where
 
     async fn inspect_input(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
         bytes: Bytes,
     ) -> Result<StatusCode, ApiError> {
@@ -156,7 +156,7 @@ where
 
     async fn send_input(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
         bytes: Bytes,
     ) -> Result<Json<UnitIoResponse>, ApiError> {

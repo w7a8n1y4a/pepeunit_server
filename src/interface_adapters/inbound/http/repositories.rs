@@ -3,7 +3,7 @@ use std::sync::{Arc, atomic::Ordering};
 use axum::{
     Json, Router,
     extract::{Path, RawQuery, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::get,
 };
 use serde::Serialize;
@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use super::validation::legacy_timestamp;
 use super::{
-    ApiError, PublishedView, Query, ValidationIssue, ValidationResponse, get_only, session,
+    ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
+    session,
 };
 use crate::entities::devices::manifest::ManifestSearch;
 use crate::entities::repositories::{
@@ -122,7 +123,7 @@ where
 
     async fn read(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Json<RepositoryResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -133,7 +134,7 @@ where
 
     async fn remove(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -144,7 +145,7 @@ where
 
     async fn list(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(query): RawQuery,
     ) -> Result<Json<RepositoriesResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -165,7 +166,7 @@ where
 
     async fn tags(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
         RawQuery(query): RawQuery,
     ) -> Result<Json<TagsResponse>, ApiError> {
@@ -185,7 +186,7 @@ where
 
     async fn credentials(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Json<Option<RepositoryCredential>>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -195,7 +196,7 @@ where
 
     async fn assets(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
         RawQuery(query): RawQuery,
     ) -> Result<Json<Vec<String>>, ApiError> {

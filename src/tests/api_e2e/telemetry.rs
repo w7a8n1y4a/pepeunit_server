@@ -213,7 +213,7 @@ impl Run {
         Ok(())
     }
 
-    pub(super) async fn check_prometheus(&self) -> Result<()> {
+    pub(super) async fn check_prometheus(&self, origin: Option<&reqwest::Url>) -> Result<()> {
         let base = self.api.base()?;
         let swagger = reqwest::Url::parse(Api::field(&self.instance, "swagger")?)?;
         let prefix = swagger
@@ -221,7 +221,7 @@ impl Run {
             .trim_end_matches('/')
             .strip_suffix("/docs")
             .context("Read the application prefix from the Swagger URL")?;
-        let mut endpoint = base.clone();
+        let mut endpoint = origin.cloned().unwrap_or_else(|| base.clone());
         endpoint.set_path(&format!("{prefix}/metrics"));
         let metrics = Api::new(endpoint.into())?;
         let account = self.account('m').await?;

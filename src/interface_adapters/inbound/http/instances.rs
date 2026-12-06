@@ -4,14 +4,15 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, RawQuery, State},
-    http::HeaderMap,
     routing::get,
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{Map, Number, Value};
 
-use super::{ApiError, Query, ValidationIssue, ValidationResponse, get_only, session};
+use super::{
+    ApiError, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only, session,
+};
 use crate::entities::instances::monitoring::{InstanceNetworkTraffic, InstanceResourceSample};
 use crate::entities::instances::settings::InstanceSettings;
 use crate::interface_adapters::instance_settings::{SettingField, SettingKind, SettingsDocuments};
@@ -92,7 +93,7 @@ where
 
     async fn settings(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
     ) -> Result<Json<InstanceSettings>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         Ok(Json(api.settings.execute(&identity.agent).await?))
@@ -100,7 +101,7 @@ where
 
     async fn change(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         body: Bytes,
     ) -> Result<Json<InstanceSettings>, ApiError> {
         let body = ValidationIssue::body(&headers, &body)?;
@@ -163,7 +164,7 @@ where
 
     async fn history(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(raw): RawQuery,
     ) -> Result<Json<Vec<InstanceResourceSample>>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -186,7 +187,7 @@ where
 
     async fn traffic(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
     ) -> Result<Json<NetworkTrafficResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let traffic = api.traffic.execute(&identity.agent, Utc::now()).await?;

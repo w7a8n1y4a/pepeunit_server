@@ -34,11 +34,14 @@ impl SampleCsv for DataPipeCsv {
         uuid: Uuid,
         config: DataPipeConfig,
         bytes: Vec<u8>,
+        maximum: u32,
     ) -> Result<Vec<StoredSample>, ApplicationError> {
         let minimum = self.minimum_window;
-        tokio::task::spawn_blocking(move || CsvInput::decode(&config, uuid, minimum, &bytes))
-            .await
-            .context("Join the DataPipe CSV reader")?
+        tokio::task::spawn_blocking(move || {
+            CsvInput::decode(&config, uuid, minimum, &bytes, maximum)
+        })
+        .await
+        .context("Join the DataPipe CSV reader")?
     }
 
     async fn archive(&self, samples: Vec<StoredSample>) -> Result<TempPath> {
@@ -96,6 +99,7 @@ impl CsvInput<'_> {
         uuid: Uuid,
         minimum: u32,
         bytes: &[u8],
+        maximum: u32,
     ) -> Result<Vec<StoredSample>, ApplicationError> {
         let content = std::str::from_utf8(bytes).context("Decode DataPipe CSV as UTF-8")?;
         let mut reader = ReaderBuilder::new()
@@ -108,6 +112,13 @@ impl CsvInput<'_> {
         let mut history = HistoryRows::new(config, uuid, minimum);
         let mut samples = Vec::new();
         for (index, row) in reader.records().enumerate() {
+            if index >= maximum as usize {
+                return Err(Fault::invalid(
+                    ErrorCode::HttpResultTooLarge,
+                    "CSV import exceeds the instance row limit",
+                )
+                .into());
+            }
             let fields = row.context("Read DataPipe CSV row")?;
             let input = CsvInput {
                 header: &header,

@@ -83,6 +83,7 @@ pub struct ReadDatasource<R, H, D> {
     pub store: R,
     pub history: H,
     pub documents: D,
+    pub maximum_days: u32,
 }
 
 impl<R: DashboardPanelStore + UnitIoStore + GrafanaAccounts, H: SampleHistory, D: DataPipeDocuments>
@@ -124,7 +125,8 @@ impl<R: DashboardPanelStore + UnitIoStore + GrafanaAccounts, H: SampleHistory, D
             order: filter.order,
             ..SampleFilter::latest(uuid, config.policy())
         };
-        let records = read_sample_rows(&self.history, &io, sample_filter, page).await?;
+        let records =
+            read_sample_rows(&self.history, &io, sample_filter, page, self.maximum_days).await?;
         records
             .into_iter()
             .map(|record| {

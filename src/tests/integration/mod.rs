@@ -3,6 +3,7 @@ use super::Case;
 mod api_e2e_setup;
 mod backend_storage;
 mod data_pipe_storage;
+mod http_limits;
 mod http_metrics;
 mod repository_tags;
 mod telegram_transport;
@@ -15,5 +16,6 @@ pub(super) const SUITES: &[&[Case]] = &[
     data_pipe_storage::CASES,
     repository_tags::CASES,
     http_metrics::CASES,
+    http_limits::CASES,
     telegram_transport::CASES,
 ];

@@ -5,14 +5,15 @@ use axum::{
     extract::{
         DefaultBodyLimit, Multipart, Path, RawQuery, Request, State, multipart::MultipartRejection,
     },
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::Response,
     routing::{get, post},
 };
 use tempfile::TempPath;
 
 use super::{
-    ApiError, Query, ValidationIssue, firmware_downloads::serve_download, get_only, session, upload,
+    ApiError, Query, SessionHeaders, ValidationIssue, firmware_downloads::serve_download, get_only,
+    request_session, session, upload,
 };
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::telemetry::{
@@ -57,7 +58,7 @@ where
         Path(uuid): Path<String>,
         request: Request,
     ) -> Result<Response, ApiError> {
-        let identity = session(&api.identity, request.headers()).await?;
+        let identity = request_session(&api.identity, &request).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
         let archive = api.export.execute(&identity.agent, uuid).await?;
         serve_download(archive, request, "application/zip").await
@@ -66,7 +67,7 @@ where
     async fn import(
         State(api): State<Arc<Self>>,
         RawQuery(query): RawQuery,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         form: Result<Multipart, MultipartRejection>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;

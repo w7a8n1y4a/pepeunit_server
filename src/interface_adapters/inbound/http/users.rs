@@ -4,7 +4,6 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
-    http::HeaderMap,
     routing::get,
 };
 use serde::Serialize;
@@ -12,7 +11,8 @@ use uuid::Uuid;
 
 use super::validation::legacy_timestamp;
 use super::{
-    ApiError, PublishedView, Query, ValidationIssue, ValidationResponse, get_only, session,
+    ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
+    session,
 };
 use crate::entities::identity::{UserRole, UserStatus, accounts::UserProfile};
 use crate::use_cases::identity::accounts::{
@@ -80,7 +80,7 @@ impl<R: UserProfiles + AgentAccounts + 'static, T: AgentTokens + 'static> UsersA
 
     async fn read(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Json<UserResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -90,7 +90,7 @@ impl<R: UserProfiles + AgentAccounts + 'static, T: AgentTokens + 'static> UsersA
 
     async fn list(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(query): RawQuery,
     ) -> Result<Json<UsersResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -108,7 +108,7 @@ impl<R: UserProfiles + AgentAccounts + 'static, T: AgentTokens + 'static> UsersA
 
     async fn update(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         bytes: Bytes,
     ) -> Result<Json<UserResponse>, ApiError> {
         let body = ValidationIssue::body(&headers, &bytes)?;

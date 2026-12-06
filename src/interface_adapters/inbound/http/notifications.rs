@@ -7,7 +7,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
-    http::{HeaderMap, HeaderValue},
+    http::HeaderValue,
     response::{
         IntoResponse, Response,
         sse::{Event, Sse},
@@ -22,7 +22,8 @@ use uuid::Uuid;
 
 use super::validation::legacy_timestamp;
 use super::{
-    ApiError, PublishedView, Query, ValidationIssue, ValidationResponse, get_only, session,
+    ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
+    session,
 };
 use crate::entities::notifications::{NotificationKind, NotificationMessage, NotificationSettings};
 use crate::entities::shared::error_code::ErrorCode;
@@ -130,7 +131,7 @@ where
 
     async fn list(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(query): RawQuery,
     ) -> Result<Json<NotificationsResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -148,7 +149,7 @@ where
 
     async fn read(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Json<NotificationResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -158,7 +159,7 @@ where
 
     async fn mark(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Json<NotificationResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -168,7 +169,7 @@ where
 
     async fn mark_all(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
     ) -> Result<Json<u64>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         Ok(Json(api.mark_all.execute(&identity.agent).await?))
@@ -176,7 +177,7 @@ where
 
     async fn settings(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
     ) -> Result<Json<SettingsResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         Ok(Json(
@@ -186,7 +187,7 @@ where
 
     async fn change(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         bytes: Bytes,
     ) -> Result<Json<SettingsResponse>, ApiError> {
         let body = ValidationIssue::body(&headers, &bytes)?;
@@ -202,7 +203,7 @@ where
 
     async fn events(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
     ) -> Result<Response, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let feed = api.subscribe.execute(&identity.agent).await?;

@@ -111,11 +111,7 @@ impl IconUpload {
         let mut kind = None;
         let mut file = None;
         if let Ok(mut form) = form {
-            while let Some(field) = form
-                .next_field()
-                .await
-                .map_err(|_| ApiError::MalformedBody)?
-            {
+            while let Some(field) = form.next_field().await.map_err(upload::multipart_error)? {
                 match field.name() {
                     Some(Self::ENTITY_UUID) => uuid = Some(Self::text(field).await?),
                     Some(Self::ENTITY_TYPE) => kind = Some(Self::text(field).await?),

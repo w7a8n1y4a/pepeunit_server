@@ -10,6 +10,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
+use super::job_limits::{Job, JobLimits};
 use crate::entities::operations::OperationKind;
 use crate::entities::shared::error_code::ErrorCode;
 use crate::frameworks::settings::{ApiE2eEnvironment, DatabaseEnvironment, MqttLoadEnvironment};
@@ -34,6 +35,7 @@ pub struct ApiE2eJobs {
     tasks: TaskTracker,
     shutdown: CancellationToken,
     publications: Arc<Notify>,
+    limits: JobLimits,
 }
 
 struct SuiteLauncher {
@@ -184,12 +186,13 @@ impl ApiE2eJobs {
         Ok(0)
     }
 
-    pub fn new(
+    pub(super) fn new(
         store: PostgresStore,
         environment: ApiE2eEnvironment,
         tokens: JwtTokens,
         shutdown: CancellationToken,
         publications: Arc<Notify>,
+        limits: JobLimits,
     ) -> Self {
         Self {
             store,
@@ -200,6 +203,7 @@ impl ApiE2eJobs {
             tasks: TaskTracker::new(),
             shutdown,
             publications,
+            limits,
         }
     }
 
@@ -210,7 +214,8 @@ impl ApiE2eJobs {
 }
 
 impl ApiE2eScheduler for ApiE2eJobs {
-    async fn schedule(&self, owner: Uuid) -> Result<Uuid> {
+    async fn schedule(&self, owner: Uuid) -> Result<Uuid, ApplicationError> {
+        let permit = self.limits.enter(Job::ApiE2e)?;
         let uuid = CreateOperation(self.store.clone())
             .execute(owner, OperationKind::IntegrationTests)
             .await?;
@@ -222,7 +227,7 @@ impl ApiE2eScheduler for ApiE2eJobs {
         drop(self.tasks.spawn(async move {
             let outcome = tokio::select! {
                 () = shutdown.cancelled() => Err(Fault::instance_invalid(ErrorCode::InstanceIntegrationTestsFailed, "Instance stopped during API E2E tests").into()),
-                outcome = runner.run(owner) => outcome,
+                outcome = permit.execute(runner.run(owner)) => outcome,
             };
             if let Err(error) = finish.execute(uuid, outcome).await {
                 tracing::error!(%uuid, %error, "Cannot record API E2E results");
@@ -316,6 +321,9 @@ impl SuiteLauncher {
                     .iter()
                     .map(|(name, value)| (*name, value)),
             );
+        if let Some(origin) = &self.environment.metrics_origin {
+            execution.command.arg("--metrics-origin").arg(origin);
+        }
         Ok(execution)
     }
 

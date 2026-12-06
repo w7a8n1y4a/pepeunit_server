@@ -4,14 +4,14 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
 use serde::Serialize;
 use serde_json::Number;
 
-use super::{ApiError, ValidationIssue, get_only, session};
+use super::{ApiError, SessionHeaders, ValidationIssue, get_only, session};
 use crate::entities::identity::Agent;
 use crate::use_cases::devices::environment::{
     EnvironmentStore, FirmwareCredentials, MeasureUnitEnvironment, ReadUnitEnvironment,
@@ -64,7 +64,7 @@ where
 
     async fn read(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Response, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -90,7 +90,7 @@ where
 
     async fn measure(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Json<EnvironmentSizeResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -107,7 +107,7 @@ where
 
     async fn save(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
         bytes: Bytes,
     ) -> Result<StatusCode, ApiError> {
@@ -121,7 +121,7 @@ where
 
     async fn reset(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;

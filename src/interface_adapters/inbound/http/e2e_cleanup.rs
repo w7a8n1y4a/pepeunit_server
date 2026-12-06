@@ -3,12 +3,12 @@ use std::sync::Arc;
 use axum::{
     Router,
     extract::{Path, RawQuery, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::delete,
 };
 use serde_json::Value;
 
-use super::{ApiError, Query, ValidationIssue, session};
+use super::{ApiError, Query, SessionHeaders, ValidationIssue, session};
 use crate::use_cases::devices::unit_management::{ProcessorNotifier, UnitHistory};
 use crate::use_cases::identity::{
     AgentAccounts, AgentTokens, ResolveAgent, registration::GrafanaOrganizations,
@@ -46,7 +46,7 @@ where
 
     async fn remove_account(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
         RawQuery(query): RawQuery,
     ) -> Result<StatusCode, ApiError> {
@@ -64,7 +64,7 @@ where
 
     async fn clear(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(query): RawQuery,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;

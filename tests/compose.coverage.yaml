@@ -20,7 +20,7 @@ services:
   backend:
     <<: *coverage-runtime
     build: !reset null
-    command: [env, LLVM_PROFILE_FILE=/tmp/coverage-target/backend-%m.profraw, /app/bin/pepeunit, serve]
+    command: [env, LLVM_PROFILE_FILE=/tmp/coverage-target/backend-%m.profraw, /app/bin/pepeunit, serve, --mqtt-auth-origin, 'http://backend:5000', --mqtt-management-origin, 'http://emqx:18083']
     environment:
       LLVM_PROFILE_FILE: /tmp/coverage-target/api-cli-%m.profraw
 

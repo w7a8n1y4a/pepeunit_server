@@ -5,15 +5,15 @@ use axum::{
     extract::{
         DefaultBodyLimit, Multipart, Path, RawQuery, Request, State, multipart::MultipartRejection,
     },
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::Response,
     routing::{get, post},
 };
 use tempfile::TempPath;
 
 use super::{
-    ApiError, Query, ValidationIssue, ValidationResponse, firmware_downloads::serve_download,
-    get_only, session, upload,
+    ApiError, Query, SessionHeaders, ValidationIssue, ValidationResponse,
+    firmware_downloads::serve_download, get_only, request_session, session, upload,
 };
 use crate::entities::telemetry::data_pipe::{ConfigIssue, DataPipeOptions};
 use crate::use_cases::devices::unit_management::ProcessorNotifier;
@@ -64,7 +64,7 @@ where
     async fn options(
         State(api): State<Arc<Self>>,
         Path(uuid): Path<String>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
     ) -> Result<Json<DataPipeOptions>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
@@ -74,7 +74,7 @@ where
     async fn preview(
         State(api): State<Arc<Self>>,
         RawQuery(query): RawQuery,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         form: Result<Multipart, MultipartRejection>,
     ) -> Result<Json<Vec<ConfigIssue>>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -92,7 +92,7 @@ where
     async fn save(
         State(api): State<Arc<Self>>,
         RawQuery(query): RawQuery,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         form: Result<Multipart, MultipartRejection>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -109,7 +109,7 @@ where
         Path(uuid): Path<String>,
         request: Request,
     ) -> Result<Response, ApiError> {
-        let identity = session(&api.identity, request.headers()).await?;
+        let identity = request_session(&api.identity, &request).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
         let artifact = api.download.execute(&identity.agent, uuid).await?;
         serve_download(artifact, request, "text/plain; charset=utf-8").await

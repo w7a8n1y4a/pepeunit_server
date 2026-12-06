@@ -55,7 +55,10 @@ struct ScheduledTests {
 }
 
 impl ApiE2eScheduler for ScheduledTests {
-    async fn schedule(&self, owner: Uuid) -> Result<Uuid> {
+    async fn schedule(
+        &self,
+        owner: Uuid,
+    ) -> Result<Uuid, crate::use_cases::errors::ApplicationError> {
         self.users.lock().unwrap().push(owner);
         Ok(self.id)
     }

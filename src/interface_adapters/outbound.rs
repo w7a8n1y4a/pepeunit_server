@@ -4,6 +4,7 @@ pub mod emqx;
 pub mod federation;
 pub mod git;
 pub mod grafana;
+pub(crate) mod http_budget;
 pub mod measurement;
 pub(crate) mod migrations;
 pub mod monitoring;

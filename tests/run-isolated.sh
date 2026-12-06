@@ -2,13 +2,34 @@
 set -euo pipefail
 
 suite="${1:?Specify integration, coverage, api-e2e, or load}"
+shift
 project="pepeunit-tests-$$-$RANDOM"
 compose=(docker compose --project-name "$project" --env-file /dev/null --file tests/compose.yaml)
+network_file=
+if [[ "${1:-}" == --subnet ]]; then
+    subnet="${2:-}"
+    [[ "$subnet" =~ ^[0-9a-fA-F.:]+/[0-9]{1,3}$ ]] || {
+        printf 'Provide a Docker subnet in CIDR notation after --subnet\n' >&2
+        exit 2
+    }
+    shift 2
+    network_file=$(mktemp)
+    printf 'networks:\n  default:\n    ipam:\n      config:\n        - subnet: "%s"\n' "$subnet" > "$network_file"
+    compose+=(--file "$network_file")
+fi
 case "$suite" in
     coverage) compose+=(--file tests/compose.coverage.yaml --profile coverage --profile api-e2e) ;;
     api-e2e|load) compose+=(--profile api-e2e) ;;
 esac
-trap '"${compose[@]}" down --volumes --rmi local --remove-orphans' EXIT
+cleanup() {
+    local status=0
+    "${compose[@]}" down --volumes --rmi local --remove-orphans || status=$?
+    if [[ -n "$network_file" ]]; then
+        rm -f -- "$network_file"
+    fi
+    return "$status"
+}
+trap cleanup EXIT
 
 start_storage() {
     printf '  Services  PostgreSQL, Redis, ClickHouse\n'
@@ -20,7 +41,7 @@ start_api() {
     "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit migration-upgrade
     if [[ "$suite" = load ]]; then
         "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_test --set ON_ERROR_STOP=1 \
-            --command 'UPDATE instance_settings SET pu_ff_grafana_integration_enable = false'
+            --command "UPDATE instance_settings SET pu_ff_grafana_integration_enable = false, pu_http_limit_mode = 'observe'"
     else
         if ! "${compose[@]}" up -d --wait --wait-timeout 120 grafana peer-emqx peer-redis; then
             "${compose[@]}" logs --tail 60 grafana peer-emqx peer-redis
@@ -41,7 +62,8 @@ start_api() {
 }
 
 run_api_e2e() {
-    if ! "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit test-api-e2e --wait --isolated-instance "$@"; then
+    if ! "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit test-api-e2e \
+        --wait --isolated-instance --metrics-origin http://backend:5000 "$@"; then
         "${compose[@]}" logs --tail 150 backend nginx emqx grafana peer peer-emqx
         return 1
     fi
@@ -95,7 +117,11 @@ case "$suite" in
                     load_env+=(--env "$name")
                 fi
             done
-            "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit test-load-rest --users 40 --spawn-rate 10 --duration 15
+            "${compose[@]}" run --rm --no-deps \
+                --env PU_TEST_API_E2E_BASE_URL=http://backend:5000/pepeunit/api/v1 \
+                backend /app/bin/pepeunit test-load-rest \
+                --users "${PU_TEST_LOAD_REST_USERS:-40}" --spawn-rate "${PU_TEST_LOAD_REST_SPAWN_RATE:-10}" \
+                --duration "${PU_TEST_LOAD_REST_DURATION:-15}" --rps 120 "$@"
             if ! "${compose[@]}" run --rm --no-deps --env PEPEUNIT_LOAD_ISOLATED_STORAGE=1 \
                 "${load_env[@]}" backend /app/bin/pepeunit test-load-mqtt; then
                 "${compose[@]}" logs --tail 100 backend nginx emqx
@@ -104,11 +130,11 @@ case "$suite" in
             exit
         fi
         api_args=()
-        if [[ "${2:-}" = isolated ]]; then
+        if [[ "${1:-}" = isolated ]]; then
             api_args+=(--case bulk_firmware)
             shift
         fi
-        api_args+=("${@:2}")
+        api_args+=("$@")
         run_api_e2e "${api_args[@]}"
         ;;
     *)

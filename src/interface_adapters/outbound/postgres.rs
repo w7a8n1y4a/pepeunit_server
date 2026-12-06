@@ -131,6 +131,11 @@ struct ActivePipeRow {
 impl PostgresStore {
     const SETTINGS_UUID: Uuid = uuid::uuid!("00000000-0000-4000-8000-000000000001");
     const CLICKHOUSE_MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"pepeutch");
+    const RUNTIME_TIMEOUTS: [(&str, &str); 3] = [
+        ("statement_timeout", "60s"),
+        ("lock_timeout", "10s"),
+        ("idle_in_transaction_session_timeout", "120s"),
+    ];
 
     pub async fn connect(dsn: &str, maximum_connections: u32) -> Result<Self> {
         let pool = PgPoolOptions::new()
@@ -164,6 +169,19 @@ impl PostgresStore {
             eprintln!("Waiting for PostgreSQL and the configured database");
             tokio::time::sleep(RETRY_INTERVAL).await;
         }
+    }
+
+    pub(crate) async fn connect_runtime(dsn: &str, maximum_connections: u32) -> Result<Self> {
+        let options: PgConnectOptions =
+            dsn.parse().context("Read PostgreSQL connection settings")?;
+        let options = options.options(Self::RUNTIME_TIMEOUTS);
+        let pool = PgPoolOptions::new()
+            .max_connections(maximum_connections)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect_with(options)
+            .await
+            .context("Connect to PostgreSQL with runtime timeouts")?;
+        Ok(Self { pool })
     }
 
     pub(crate) async fn lock_clickhouse_migrations(&self) -> Result<PoolConnection<Postgres>> {

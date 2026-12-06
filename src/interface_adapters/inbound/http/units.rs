@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::{get, post},
 };
 use serde::Serialize;
@@ -13,8 +13,8 @@ use uuid::Uuid;
 use super::unit_io::UnitIoResponse;
 use super::validation::legacy_timestamp;
 use super::{
-    ApiError, PublishedView, Query, ValidationIssue, ValidationResponse, get_only, post_only,
-    session,
+    ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
+    post_only, session,
 };
 use crate::entities::devices::{
     firmware::FirmwareTag,
@@ -184,7 +184,7 @@ where
 
     async fn list(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(query): RawQuery,
     ) -> Result<Json<UnitListResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -202,7 +202,7 @@ where
 
     async fn details(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Json<UnitResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -214,7 +214,7 @@ where
 
     async fn selected_version(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Json<FirmwareTag>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -224,7 +224,7 @@ where
 
     async fn get_state(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Json<String>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -234,7 +234,7 @@ where
 
     async fn update_state(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
         bytes: Bytes,
     ) -> Result<StatusCode, ApiError> {
@@ -248,7 +248,7 @@ where
 
     async fn list_logs(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(query): RawQuery,
     ) -> Result<Json<UnitLogsResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;

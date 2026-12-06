@@ -4,12 +4,12 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::{get, patch, post},
 };
 use url::form_urlencoded;
 
-use super::{ApiError, ValidationIssue, get_only, session, users::UserResponse};
+use super::{ApiError, SessionHeaders, ValidationIssue, get_only, session, users::UserResponse};
 use crate::entities::identity::{UserRole, UserStatus};
 use crate::use_cases::identity::{
     AgentAccounts, AgentTokens, ResolveAgent,
@@ -66,7 +66,7 @@ where
 
     async fn register(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         bytes: Bytes,
     ) -> Result<(StatusCode, Json<UserResponse>), ApiError> {
         let body = ValidationIssue::body(&headers, &bytes)?;
@@ -78,7 +78,7 @@ where
 
     async fn grant(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Json<UserResponse>, ApiError> {
         Ok(Json(
@@ -89,7 +89,7 @@ where
 
     async fn revoke(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Json<UserResponse>, ApiError> {
         Ok(Json(
@@ -100,7 +100,7 @@ where
 
     async fn block(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<StatusCode, ApiError> {
         api.update(&headers, &uuid, AccessChange::Status(UserStatus::Blocked))
@@ -110,7 +110,7 @@ where
 
     async fn unblock(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<StatusCode, ApiError> {
         api.update(&headers, &uuid, AccessChange::Status(UserStatus::Active))
@@ -120,7 +120,7 @@ where
 
     async fn update(
         &self,
-        headers: &HeaderMap,
+        headers: &SessionHeaders,
         uuid: &str,
         change: AccessChange,
     ) -> Result<UserResponse, ApiError> {
@@ -135,7 +135,7 @@ where
 
     async fn verification(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
     ) -> Result<Json<String>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let verification = api.verification.execute(&identity.agent).await?;

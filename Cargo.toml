@@ -20,7 +20,9 @@ dotenvy = "0.15"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hmac = "0.12"
 http-body = "1"
+http-body-util = "0.1"
 indexmap = { version = "2", features = ["serde"] }
+ipnet = "2"
 klickhouse = { version = "0.16", default-features = false, features = ["derive", "compression"] }
 libz-sys = { version = "1.1", features = ["static"] }
 moka = { version = "0.12", features = ["sync"] }

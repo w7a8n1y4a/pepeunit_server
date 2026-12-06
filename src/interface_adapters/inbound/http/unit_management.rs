@@ -4,14 +4,14 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 use serde_json::Value;
 
 use super::units::UnitResponse;
-use super::{ApiError, ValidationIssue, ValidationResponse, get_only, session};
+use super::{ApiError, SessionHeaders, ValidationIssue, ValidationResponse, get_only, session};
 use crate::entities::{devices::unit::UnitId, repositories::RepositoryId};
 use crate::use_cases::devices::unit_management::{
     CreateUnit, ListUnitTopics, NewUnitCommand, ProcessorNotifier, RemoveUnit, UnitHistory,
@@ -55,7 +55,7 @@ where
 
     async fn create(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         bytes: Bytes,
     ) -> Result<(StatusCode, Json<UnitResponse>), ApiError> {
         let body = ValidationIssue::body(&headers, &bytes)?;
@@ -67,7 +67,7 @@ where
 
     async fn remove(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -78,7 +78,7 @@ where
 
     async fn topics(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Response, ApiError> {
         let identity = session(&api.identity, &headers).await?;

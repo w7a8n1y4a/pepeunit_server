@@ -7,10 +7,14 @@ use openssl::{
     rand::rand_bytes,
     sign::Signer,
 };
-use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, multipart};
+use reqwest::{
+    Client, Method, RequestBuilder, Response, StatusCode, header::RETRY_AFTER, multipart,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, sleep_until, timeout_at};
+
+use crate::interface_adapters::inbound::http::rate_limit::MODE_HEADER;
 
 #[derive(Clone)]
 pub(crate) struct Api {
@@ -125,20 +129,46 @@ impl Api {
             .multipart(multipart::Form::new().part(field.to_owned(), file))
     }
 
-    async fn send(request: RequestBuilder) -> Result<(String, Response)> {
+    async fn send(request: RequestBuilder, expected: StatusCode) -> Result<(String, Response)> {
         let (client, request) = request.build_split();
-        let request = request?;
+        let mut request = request?;
         let operation = format!("{} {}", request.method(), request.url().path());
-        let response = client
-            .execute(request)
-            .await
-            .map_err(reqwest::Error::without_url)
-            .with_context(|| operation.clone())?;
-        Ok((operation, response))
+        let deadline = Instant::now() + Self::EVENT_TIMEOUT;
+        loop {
+            let retry = request.try_clone();
+            let response = client
+                .execute(request)
+                .await
+                .map_err(reqwest::Error::without_url)
+                .with_context(|| operation.clone())?;
+            if response.status() != StatusCode::TOO_MANY_REQUESTS
+                || response.status() == expected
+                || response
+                    .headers()
+                    .get(MODE_HEADER)
+                    .is_none_or(|mode| mode != "enforce")
+            {
+                return Ok((operation, response));
+            }
+            let retry_at = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|&seconds| seconds > 0)
+                .and_then(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)))
+                .filter(|&retry_at| retry_at <= deadline);
+            let (Some(next), Some(retry_at)) = (retry, retry_at) else {
+                return Ok((operation, response));
+            };
+            drop(response);
+            sleep_until(retry_at).await;
+            request = next;
+        }
     }
 
     pub async fn expect(request: RequestBuilder, status: StatusCode) -> Result<Response> {
-        let (operation, response) = Self::send(request).await?;
+        let (operation, response) = Self::send(request, status).await?;
         Self::expect_status(operation, response, status).await
     }
 
@@ -149,7 +179,7 @@ impl Api {
             let Some(request) = request.try_clone() else {
                 break;
             };
-            let removal = Self::send(request).await;
+            let removal = Self::send(request, StatusCode::NO_CONTENT).await;
             if !Self::retryable_cleanup(&removal) {
                 let (operation, response) = removal?;
                 return Self::expect_status(operation, response, StatusCode::NO_CONTENT).await;
@@ -203,7 +233,7 @@ impl Api {
         status: StatusCode,
         code: &str,
     ) -> Result<()> {
-        let (operation, response) = Self::send(request).await?;
+        let (operation, response) = Self::send(request, status).await?;
         let actual = response.status();
         let body = response.json::<Value>().await.unwrap_or_default();
         let expected = Self::error_codes()[code]

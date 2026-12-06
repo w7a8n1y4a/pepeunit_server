@@ -66,7 +66,6 @@ struct SampleConditions {
 enum SampleSelection {
     Counted(Page),
     Page(Page),
-    All,
 }
 
 impl StateRow {
@@ -165,7 +164,12 @@ impl SampleHistory for ClickHouseStore {
 }
 
 impl SampleArchiveStore for ClickHouseStore {
-    async fn export_samples(&self, uuid: Uuid, policy: Policy) -> Result<Vec<StoredSample>> {
+    async fn export_samples(
+        &self,
+        uuid: Uuid,
+        policy: Policy,
+        maximum: u32,
+    ) -> Result<Vec<StoredSample>> {
         let filter = SampleFilter {
             uuid,
             policy,
@@ -182,7 +186,14 @@ impl SampleArchiveStore for ClickHouseStore {
             order: SortOrder::Ascending,
         };
         let (_, items) = self
-            .stored_samples(filter, None, SampleSelection::All)
+            .stored_samples(
+                filter,
+                None,
+                SampleSelection::Page(Page {
+                    offset: 0,
+                    limit: i32::try_from(maximum).context("CSV export page limit")?,
+                }),
+            )
             .await?;
         Ok(items)
     }
@@ -330,7 +341,6 @@ impl ClickHouseStore {
             SampleSelection::Counted(page) | SampleSelection::Page(page) => {
                 format!("{select} LIMIT {} OFFSET {}", page.limit, page.offset)
             }
-            SampleSelection::All => select.to_owned(),
         };
         let (count, rows) = self
             .connection
@@ -512,13 +522,9 @@ impl SampleConditions {
 
     fn time(&mut self, predicate: &'static str, value: Option<&SampleTime>) -> Result<()> {
         if let Some(value) = value {
-            let utc = match value.offset {
-                Some(offset) => value
-                    .local
-                    .checked_sub_offset(offset)
-                    .context("DataPipe timestamp is outside the supported range")?,
-                None => value.local,
-            };
+            let utc = value
+                .utc()
+                .context("DataPipe timestamp is outside the supported range")?;
             let pattern = if utc.nanosecond() == 0 {
                 DATE_TIME_FORMAT
             } else {

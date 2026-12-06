@@ -1,7 +1,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
-use super::{FeatureFlags, RuntimePublicSettings};
+use super::{FeatureFlags, RuntimePublicSettings, http_limits::HttpLimits};
 use crate::entities::shared::error_code::ErrorCode;
 
 #[derive(Deserialize, Serialize)]
@@ -11,6 +11,8 @@ pub struct InstanceSettings {
     feature_flags: FeatureFlags,
     #[serde(flatten)]
     public: RuntimePublicSettings,
+    #[serde(flatten, default)]
+    http_limits: HttpLimits,
     pu_datapipe_buffer_flush_interval: i32,
     pu_datapipe_buffer_max_size: i32,
     pu_datapipe_config_sync_interval: i32,
@@ -47,6 +49,10 @@ pub struct InstanceSettings {
 }
 
 impl InstanceSettings {
+    pub fn http_limits(&self) -> &HttpLimits {
+        &self.http_limits
+    }
+
     pub fn grafana_enabled(&self) -> bool {
         self.feature_flags.pu_ff_grafana_integration_enable
     }

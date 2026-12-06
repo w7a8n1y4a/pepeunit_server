@@ -146,7 +146,7 @@ pub trait RepositoryScheduler: Send + Sync {
         &self,
         creator: Uuid,
         job: RepositoryJob,
-    ) -> impl Future<Output = Result<Uuid>> + Send;
+    ) -> impl Future<Output = Result<Uuid, ApplicationError>> + Send;
 }
 
 pub struct RegisterGitRepository<R, P, V, I, D> {
@@ -393,8 +393,7 @@ impl<R: RepositoryCatalog, V: RepositoryCredentialVault, D: RepositoryScheduler>
             .into());
         };
         require_repository_credentials(&self.vault, &repo, user.uuid)?;
-        Ok(self
-            .dispatcher
+        self.dispatcher
             .schedule(
                 user.uuid,
                 RepositoryJob::One {
@@ -402,14 +401,14 @@ impl<R: RepositoryCatalog, V: RepositoryCredentialVault, D: RepositoryScheduler>
                     requester: Some(user.uuid),
                 },
             )
-            .await?)
+            .await
     }
 }
 
 impl<D: RepositoryScheduler> ScheduleRepositoryFleetSync<D> {
     pub async fn execute(&self, agent: &Agent) -> Result<Uuid, ApplicationError> {
         let user = Authorization(agent).user(UserRole::Admin)?;
-        Ok(self.0.schedule(user.uuid, RepositoryJob::Fleet).await?)
+        self.0.schedule(user.uuid, RepositoryJob::Fleet).await
     }
 }
 

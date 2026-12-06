@@ -132,6 +132,7 @@ fn collect_peer(
     response: Result<PeerCollection, CollectionFailure>,
 ) -> CollectPeer<PeerStore, PeerResponse, RepositoryImports> {
     CollectPeer {
+        parallel_scans: 4,
         store: PeerStore {
             peer: Mutex::new(Some(peer)),
             replacement: Mutex::new(replacement),

@@ -164,7 +164,7 @@ async fn recovers_a_data_pipe_batch_after_storage_failure_and_a_lost_acknowledge
         let delete = format!("ALTER TABLE window_entry DELETE WHERE unit_io_uuid = '{archive_io}' SETTINGS mutations_sync = 2");
         reader.execute(delete).await?;
         archives.replace_samples(archive_io, Policy::TimeWindow, archive()).await?;
-        let repeated = archives.export_samples(archive_io, Policy::TimeWindow).await?;
+        let repeated = archives.export_samples(archive_io, Policy::TimeWindow, 1000).await?;
         assert!(
             matches!(repeated.as_slice(), [StoredSample::TimeWindow { record, .. }] if record.state == "9"),
             "Import of the same archive after deletion returned {} samples",

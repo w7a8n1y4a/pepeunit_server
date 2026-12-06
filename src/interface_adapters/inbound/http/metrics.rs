@@ -18,6 +18,7 @@ use axum::{
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
 
+use super::rate_limit::LimitEvent;
 use crate::interface_adapters::inbound::{
     metrics::{Histogram, quoted_label},
     mqtt::metrics::MqttMetrics,
@@ -38,6 +39,7 @@ struct HttpMetrics {
 struct Counters {
     routes: BTreeMap<String, RouteMetrics>,
     total_latency: Histogram<{ HIGH_RES_BOUNDS.len() }>,
+    limits: BTreeMap<(&'static str, &'static str, &'static str), u64>,
 }
 
 #[derive(Clone, Default)]
@@ -121,6 +123,16 @@ impl HttpMetrics {
         let handler = request.extensions().get::<MatchedPath>().cloned();
         let request_size = Self::length(request.headers()).unwrap_or_default();
         let response = next.run(request).await;
+        if let Some(event) = response.extensions().get::<LimitEvent>() {
+            let mut counters = metrics
+                .counts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *counters
+                .limits
+                .entry((event.group, event.reason, event.outcome))
+                .or_default() += 1;
+        }
         let event_stream = response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -227,7 +239,20 @@ impl Counters {
     const ROUTE_DURATION: &str = "http_request_duration_seconds";
 
     fn render(&self) -> String {
+        const LIMITS: &str = "pepeunit_http_limits_total";
         let mut output = String::new();
+        writeln!(
+            output,
+            "# HELP {LIMITS} Observed and enforced HTTP limits.\n# TYPE {LIMITS} counter"
+        )
+        .expect("Write to string");
+        for ((group, reason, outcome), count) in &self.limits {
+            writeln!(
+                output,
+                "{LIMITS}{{group=\"{group}\",reason=\"{reason}\",outcome=\"{outcome}\"}} {count}"
+            )
+            .expect("Write to string");
+        }
         for (name, kind, description) in [
             (
                 Self::REQUESTS,

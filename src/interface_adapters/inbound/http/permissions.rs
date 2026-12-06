@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, RawQuery, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::{delete, get, post},
 };
 use serde::Serialize;
@@ -12,7 +12,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    ApiError, PublishedView, Query, ValidationIssue, ValidationResponse, get_only, session,
+    ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
+    session,
 };
 use crate::entities::identity::permissions::{PermissionEntity, PermissionGrant};
 use crate::use_cases::identity::permissions::{
@@ -75,7 +76,7 @@ impl<R: PermissionStore + AgentAccounts + 'static, T: AgentTokens + 'static> Per
 
     async fn create(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         bytes: Bytes,
     ) -> Result<(StatusCode, Json<PermissionResponse>), ApiError> {
         let body = ValidationIssue::body(&headers, &bytes)?;
@@ -87,7 +88,7 @@ impl<R: PermissionStore + AgentAccounts + 'static, T: AgentTokens + 'static> Per
 
     async fn list(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(raw_query): RawQuery,
     ) -> Result<Json<PermissionsResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -109,7 +110,7 @@ impl<R: PermissionStore + AgentAccounts + 'static, T: AgentTokens + 'static> Per
 
     async fn revoke(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(raw_query): RawQuery,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;

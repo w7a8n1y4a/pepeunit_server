@@ -58,12 +58,29 @@ impl SampleFilter {
         }
     }
 
-    fn relative_cutoff(&self) -> Result<Option<NaiveDateTime>, ApplicationError> {
-        self.relative_time
+    fn cutoff(&self, maximum_days: u32) -> Result<NaiveDateTime, ApplicationError> {
+        let now = Utc::now().naive_utc();
+        let end = self
+            .created_until
+            .as_ref()
+            .or(self.end_aggregation.as_ref())
+            .map(|time| {
+                time.utc()
+                    .context("History end is outside the supported range")
+            })
+            .transpose()?
+            .unwrap_or(now)
+            .min(now);
+        let floor = end
+            .checked_sub_signed(TimeDelta::days(i64::from(maximum_days)))
+            .context("History window is outside the supported range")?;
+        let cutoff = self
+            .relative_time
             .as_deref()
             .filter(|time| !time.is_empty())
-            .map(|time| RelativeTime::cutoff(time, Utc::now().naive_utc()))
-            .transpose()
+            .map(|time| RelativeTime::cutoff(time, now))
+            .transpose()?;
+        Ok(cutoff.map_or(floor, |cutoff| cutoff.max(floor)))
     }
 }
 
@@ -90,6 +107,7 @@ pub trait SampleHistory: Send + Sync {
 pub struct ReadDataPipeSamples<U, H> {
     pub units: U,
     pub history: H,
+    pub maximum_days: u32,
 }
 
 pub struct ClearDataPipeSamples<U, H> {
@@ -120,8 +138,11 @@ impl<U: SampleUnits, H: SampleHistory> ReadDataPipeSamples<U, H> {
                 items,
             });
         }
-        let cutoff = filter.relative_cutoff()?;
-        Ok(self.history.list_samples(filter, cutoff, page).await?)
+        let cutoff = filter.cutoff(self.maximum_days)?;
+        Ok(self
+            .history
+            .list_samples(filter, Some(cutoff), page)
+            .await?)
     }
 }
 
@@ -130,12 +151,13 @@ pub(crate) async fn read_sample_rows(
     unit_io: &UnitIo,
     filter: SampleFilter,
     page: Page,
+    maximum_days: u32,
 ) -> Result<Vec<StoredSample>, ApplicationError> {
     if filter.policy == Policy::LastValue {
         return Ok(last_value(unit_io));
     }
-    let cutoff = filter.relative_cutoff()?;
-    Ok(history.list_sample_rows(filter, cutoff, page).await?)
+    let cutoff = filter.cutoff(maximum_days)?;
+    Ok(history.list_sample_rows(filter, Some(cutoff), page).await?)
 }
 
 fn last_value(unit_io: &UnitIo) -> Vec<StoredSample> {

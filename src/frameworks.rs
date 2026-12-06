@@ -4,6 +4,7 @@ pub mod data_pipe;
 mod federation_jobs;
 mod firmware_jobs;
 mod http;
+mod job_limits;
 pub(crate) mod lifecycle;
 mod logging;
 mod migration_files;

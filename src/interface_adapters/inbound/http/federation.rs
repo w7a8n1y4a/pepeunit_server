@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::{ApiError, ValidationIssue, session};
+use super::{ApiError, SessionHeaders, ValidationIssue, session};
 use crate::entities::federation::{Peer, PeerTrust};
 use crate::use_cases::{
     federation::{
@@ -16,7 +16,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::{patch, post},
 };
 
@@ -52,7 +52,7 @@ where
 
     async fn register(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         body: Bytes,
     ) -> Result<(StatusCode, Json<Peer>), ApiError> {
         let fields = ValidationIssue::body(&headers, &body)?;
@@ -65,7 +65,7 @@ where
 
     async fn change(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
         body: Bytes,
     ) -> Result<Json<Peer>, ApiError> {
@@ -92,7 +92,7 @@ where
 
     async fn remove(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -104,7 +104,7 @@ where
 
     async fn scan_one(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -117,7 +117,7 @@ where
 
     async fn scan_all(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         api.scan.execute(&identity.agent, PeerScan::All).await?;

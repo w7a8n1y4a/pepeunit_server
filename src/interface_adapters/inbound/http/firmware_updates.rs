@@ -4,13 +4,13 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::{patch, post},
 };
 use serde_json::Value;
 
 use super::units::UnitResponse;
-use super::{ApiError, Query, ValidationIssue, ValidationResponse, session};
+use super::{ApiError, Query, SessionHeaders, ValidationIssue, ValidationResponse, session};
 use crate::entities::devices::{firmware::BackendCommand, unit::UnitRevision};
 use crate::use_cases::devices::environment::FirmwareCredentials;
 use crate::use_cases::devices::firmware::{
@@ -68,7 +68,7 @@ where
 
     async fn change(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
         bytes: Bytes,
     ) -> Result<Json<UnitResponse>, ApiError> {
@@ -86,7 +86,7 @@ where
 
     async fn preview(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
         bytes: Bytes,
     ) -> Result<Json<FirmwarePreview>, ApiError> {
@@ -101,7 +101,7 @@ where
 
     async fn command(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
         RawQuery(query): RawQuery,
     ) -> Result<StatusCode, ApiError> {
@@ -119,7 +119,7 @@ where
 
     async fn fleet(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         api.fleet.execute(&identity.agent).await?;

@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::{delete, get, post},
 };
 use serde::Serialize;
@@ -12,8 +12,8 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::{
-    ApiError, PublishedView, Query, ValidationIssue, ValidationResponse, get_only, session,
-    unit_io::UnitIoResponse, validation::legacy_timestamp,
+    ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
+    session, unit_io::UnitIoResponse, validation::legacy_timestamp,
 };
 use crate::entities::{
     dashboards::{
@@ -237,7 +237,7 @@ where
 
     async fn create(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         body: Bytes,
     ) -> Result<(StatusCode, Json<DashboardResponse>), ApiError> {
         let body = ValidationIssue::body(&headers, &body)?;
@@ -250,7 +250,7 @@ where
 
     async fn read(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Json<DashboardResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -260,7 +260,7 @@ where
 
     async fn list(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(raw): RawQuery,
     ) -> Result<Json<DashboardListResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -294,7 +294,7 @@ where
 
     async fn delete(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -306,7 +306,7 @@ where
 
     async fn create_panel(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         body: Bytes,
     ) -> Result<(StatusCode, Json<PanelResponse>), ApiError> {
         let body = ValidationIssue::body(&headers, &body)?;
@@ -337,7 +337,7 @@ where
 
     async fn panels(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Json<PanelsResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -351,7 +351,7 @@ where
 
     async fn delete_panel(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -363,7 +363,7 @@ where
 
     async fn link(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         body: Bytes,
     ) -> Result<(StatusCode, Json<PanelUnitIoResponse>), ApiError> {
         let body = ValidationIssue::body(&headers, &body)?;
@@ -400,7 +400,7 @@ where
 
     async fn unlink(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(raw): RawQuery,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -419,7 +419,7 @@ where
 
     async fn publish(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(raw): RawQuery,
     ) -> Result<Json<DashboardResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -433,7 +433,7 @@ where
 
     async fn datasource(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(raw): RawQuery,
     ) -> Result<Json<Vec<DatasourceResponse>>, ApiError> {
         let identity = session(&api.identity, &headers).await?;

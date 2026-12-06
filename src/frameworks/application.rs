@@ -16,7 +16,9 @@ use crate::frameworks::{
     lifecycle,
     logging::Logging,
     migrations::{Migrations, Target as MigrationTarget},
-    settings::{DataPipeEnvironment, DatabaseEnvironment, HttpEnvironment},
+    settings::{
+        DataPipeEnvironment, DatabaseEnvironment, HttpEnvironment, HttpOverrides, http_origin,
+    },
 };
 use crate::interface_adapters::inbound::mqtt::metrics::MqttMetrics;
 use crate::interface_adapters::outbound::{
@@ -33,7 +35,7 @@ use crate::use_cases::{errors::ApplicationError, identity::accounts::AssignInsta
 pub struct Application;
 
 enum Command {
-    Serve(u16),
+    Serve(u16, HttpOverrides),
     MigrationCreate(String, MigrationTarget),
     MigrationUpgrade(MigrationTarget),
     MigrationRollback(MigrationTarget),
@@ -70,14 +72,17 @@ impl Application {
                         "Usage: pepeunit [serve] [--port <port>]\n",
                         "       pepeunit <command> [options]\n\n",
                         "  serve [--port <port>]                Start the instance (default port {})\n",
+                        "    --trusted-proxy <ip-or-cidr>       Accept X-Real-IP from this proxy (repeatable)\n",
+                        "    --mqtt-management-origin <url>    Reach EMQX at this HTTP origin\n",
+                        "    --mqtt-auth-origin <url>          Advertise this Backend origin to EMQX\n",
                         "  migration-create <name> [target]     Create upgrade and rollback SQL\n",
                         "  migration-upgrade [target]           Apply pending migrations\n",
                         "  migration-rollback [target]          Roll back the latest migration\n",
                         "  set-owner <uuid>                    Assign the instance Owner\n",
                         "  test-module                         Run unit tests\n",
                         "  test-integration --isolated-instance Run tests with disposable databases\n",
-                        "  test-api-e2e                        Exercise the configured instance\n",
-                        "  test-load-rest                      Run HTTP load\n",
+                        "  test-api-e2e [--metrics-origin <url>] Exercise the configured instance\n",
+                        "  test-load-rest [--rps <rate>]        Run HTTP load\n",
                         "  test-load-mqtt                      Run MQTT load\n\n",
                         "Migration targets: both (default), postgres, clickhouse"
                     ),
@@ -100,8 +105,8 @@ impl Application {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
-        let port = match command {
-            Command::Serve(port) => port,
+        let (port, overrides) = match command {
+            Command::Serve(port, overrides) => (port, overrides),
             Command::MigrationUpgrade(target) => {
                 return runtime.block_on(Migrations::upgrade(target));
             }
@@ -126,7 +131,7 @@ impl Application {
             _ => unreachable!("Command handled before runtime initialization"),
         };
         let network = DataPipeEnvironment::load()?;
-        let http = HttpEnvironment::load(&network)?;
+        let http = HttpEnvironment::load(&network, overrides)?;
         let result = runtime.block_on(Self::serve(network, http, port));
         runtime.shutdown_timeout(Self::SHUTDOWN_TIMEOUT);
         result
@@ -150,6 +155,8 @@ impl Application {
             let postgres =
                 PostgresStore::wait_until_ready(&network.postgres_dsn, connections).await?;
             let migrations = Migrations::upgrade_postgres(&postgres, Some(&network.domain)).await?;
+            let postgres =
+                PostgresStore::connect_runtime(&network.postgres_dsn, connections).await?;
             let logger = Logging::install(&postgres).await?;
             if !migrations.is_empty() {
                 tracing::info!(?migrations, "Applied PostgreSQL migrations");
@@ -361,16 +368,40 @@ impl Command {
     }
 
     fn parse_serve(options: &[OsString]) -> Result<Self> {
-        let port = match options {
-            [] => return Ok(Self::Serve(Self::DEFAULT_PORT)),
-            [flag, port] if flag == "--port" => port.to_str(),
-            [flag] => flag.to_str().and_then(|arg| arg.strip_prefix("--port=")),
-            _ => None,
+        let mut port = Self::DEFAULT_PORT;
+        let mut overrides = HttpOverrides::default();
+        let mut options = options.iter();
+        while let Some(option) = options.next() {
+            let option = option.to_str().context("Serve option must be UTF-8")?;
+            let (flag, value) = match option.split_once('=') {
+                Some(parts) => parts,
+                None => (
+                    option,
+                    options
+                        .next()
+                        .and_then(|value| value.to_str())
+                        .with_context(|| format!("Specify the value for {option}"))?,
+                ),
+            };
+            match flag {
+                "--port" => {
+                    port = value
+                        .parse::<NonZeroU16>()
+                        .context("--port must be an integer from 1 to 65535")?
+                        .get();
+                }
+                "--trusted-proxy" => overrides.trust_proxy(value)?,
+                "--mqtt-management-origin" => {
+                    overrides.mqtt_management_origin =
+                        Some(http_origin(value)?.origin().ascii_serialization());
+                }
+                "--mqtt-auth-origin" => {
+                    overrides.mqtt_auth_origin =
+                        Some(http_origin(value)?.origin().ascii_serialization());
+                }
+                _ => bail!("Unknown serve option {flag}"),
+            }
         }
-        .context("Usage: pepeunit [serve] [--port <port>]")?;
-        let port = port
-            .parse::<NonZeroU16>()
-            .context("--port must be an integer from 1 to 65535")?;
-        Ok(Self::Serve(port.get()))
+        Ok(Self::Serve(port, overrides))
     }
 }

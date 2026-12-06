@@ -62,7 +62,10 @@ pub trait FirmwareRevisionStore: FirmwareCommandStore + EnvironmentStore {
 }
 
 pub trait FirmwareScheduler: Send + Sync {
-    fn schedule_firmware_fleet(&self, creator: Uuid) -> impl Future<Output = Result<Uuid>> + Send;
+    fn schedule_firmware_fleet(
+        &self,
+        creator: Uuid,
+    ) -> impl Future<Output = Result<Uuid, ApplicationError>> + Send;
 }
 
 pub struct FirmwareRevisions<R, W, M, C, K, H, P, N> {
@@ -376,6 +379,6 @@ where
 impl<D: FirmwareScheduler> ScheduleFirmwareFleet<D> {
     pub async fn execute(&self, agent: &Agent) -> Result<Uuid, ApplicationError> {
         let creator = Authorization(agent).user(UserRole::Admin)?.uuid;
-        Ok(self.0.schedule_firmware_fleet(creator).await?)
+        self.0.schedule_firmware_fleet(creator).await
     }
 }

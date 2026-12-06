@@ -15,7 +15,10 @@ use serde_json::Value;
 use url::form_urlencoded;
 use uuid::Uuid;
 
-use super::{ApiError, Query, ValidationIssue, ValidationResponse, get_only, session};
+use super::{
+    ApiError, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
+    request_session, session,
+};
 use crate::use_cases::identity::{
     AgentAccounts, AgentTokens, ResolveAgent,
     grafana::{
@@ -101,7 +104,7 @@ where
 
     async fn issue(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         bytes: axum::body::Bytes,
     ) -> Result<(StatusCode, Json<IssuedGrafanaTicket>), ApiError> {
         const PATH: &str = "path";
@@ -139,7 +142,7 @@ where
 
     async fn redeem(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(raw): RawQuery,
     ) -> Result<Response, ApiError> {
         const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
@@ -179,7 +182,7 @@ where
 
     async fn authorize(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(raw): RawQuery,
     ) -> Result<Response, ApiError> {
         let token = GrafanaSessionCookie::read(&headers);
@@ -216,7 +219,7 @@ where
         State(api): State<Arc<Self>>,
         request: Request,
     ) -> Result<Response, ApiError> {
-        session(&api.identity, request.headers()).await?;
+        request_session(&api.identity, &request).await?;
         let code = read_code(request).await?;
         let access = api.token.execute(&code).await?;
         Ok(match access {
@@ -227,7 +230,7 @@ where
 
     async fn profile(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
     ) -> Result<Response, ApiError> {
         session(&api.identity, &headers).await?;
         let token = headers
@@ -266,7 +269,16 @@ async fn read_code(request: Request) -> Result<String, ApiError> {
         "application/x-www-form-urlencoded" => {
             let body = to_bytes(request.into_body(), usize::MAX)
                 .await
-                .map_err(|_| ApiError::MalformedBody)?;
+                .map_err(|error| {
+                    if anyhow::Error::new(error)
+                        .chain()
+                        .any(|cause| cause.is::<http_body_util::LengthLimitError>())
+                    {
+                        ApiError::BodyTooLarge
+                    } else {
+                        ApiError::MalformedBody
+                    }
+                })?;
             code = form_urlencoded::parse(&body)
                 .filter(|(name, _)| name == CODE)
                 .map(|(_, value)| value.into_owned())
@@ -279,10 +291,10 @@ async fn read_code(request: Request) -> Result<String, ApiError> {
             while let Some(field) = form
                 .next_field()
                 .await
-                .map_err(|_| ApiError::MalformedBody)?
+                .map_err(super::upload::multipart_error)?
             {
                 if field.name() == Some(CODE) {
-                    code = Some(field.text().await.map_err(|_| ApiError::MalformedBody)?);
+                    code = Some(field.text().await.map_err(super::upload::multipart_error)?);
                 }
             }
         }

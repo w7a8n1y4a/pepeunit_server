@@ -4,12 +4,11 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, State},
-    http::HeaderMap,
     routing::post,
 };
 use serde::Serialize;
 
-use super::{ApiError, ValidationIssue, post_only, session};
+use super::{ApiError, SessionHeaders, ValidationIssue, post_only, session};
 use crate::use_cases::identity::login::{
     AuthenticateUser, IssueLoginChallenge, LoginAccounts, LoginTokens, PendingChallenges,
     VerifyIdentitySignature,
@@ -55,7 +54,7 @@ where
 
     async fn issue_challenge(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         bytes: Bytes,
     ) -> Result<Json<ChallengeResponse>, ApiError> {
         let body = ValidationIssue::body(&headers, &bytes)?;
@@ -70,7 +69,7 @@ where
 
     async fn authenticate(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         bytes: Bytes,
     ) -> Result<Json<TokenResponse>, ApiError> {
         let body = ValidationIssue::body(&headers, &bytes)?;

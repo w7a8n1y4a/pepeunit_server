@@ -60,6 +60,7 @@ pub struct PublishDashboard<R, G, H, D, T> {
     pub store: R,
     pub grafana: G,
     pub history: H,
+    pub maximum_days: u32,
     pub documents: D,
     pub tokens: T,
 }
@@ -156,6 +157,7 @@ impl<
                 offset: 0,
                 limit: Self::EXAMPLE_SAMPLE_LIMIT,
             },
+            self.maximum_days,
         )
         .await?;
         let example = match records.into_iter().next() {

@@ -2,7 +2,7 @@ use std::future::Future;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{StreamExt, stream};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -78,6 +78,7 @@ pub struct CollectPeer<R, C, D> {
     pub client: C,
     pub discovery: D,
     pub local_address: String,
+    pub parallel_scans: usize,
 }
 
 pub struct ScanPeers<'a, R, C, D>(pub &'a CollectPeer<R, C, D>);
@@ -121,13 +122,11 @@ impl<R: PeerCollections, C: PeerCollector, D: DiscoveredRepositories> ScanPeers<
         self.0.store.federation_settings().await?.enabled()?;
         let peers = self.0.store.trusted_peers().await?;
         let scanned = peers.len();
-        let mut scans: FuturesUnordered<_> = peers
-            .into_iter()
-            .map(|peer| async move {
-                wait().await;
-                (peer.uuid, self.0.execute(peer.uuid).await)
-            })
-            .collect();
+        let mut scans = stream::iter(peers.into_iter().map(|peer| async move {
+            wait().await;
+            (peer.uuid, self.0.execute(peer.uuid).await)
+        }))
+        .buffer_unordered(self.0.parallel_scans);
         let mut failed = 0;
         while let Some((uuid, result)) = scans.next().await {
             match result {

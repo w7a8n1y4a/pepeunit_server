@@ -154,12 +154,14 @@ output:
         minimum_window: PublicSettings::TIME_WINDOW_SIZES[0],
     };
     let import = ImportDataPipeSamples {
+        maximum_rows: 100_000,
         units: database.store.clone(),
         history: history.clone(),
         documents: documents.clone(),
         csv: csv.clone(),
     };
     let export = ExportDataPipeSamples {
+        maximum_rows: 100_000,
         units: database.store.clone(),
         history: history.clone(),
         documents,
@@ -182,6 +184,7 @@ output:
     );
     let source = Agent::Unit(unit);
     let read = ReadDataPipeSamples {
+        maximum_days: 365,
         units: database.store.clone(),
         history: history.clone(),
     };

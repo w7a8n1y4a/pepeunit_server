@@ -1,3 +1,4 @@
+pub mod http_limits;
 pub mod monitoring;
 pub mod settings;
 

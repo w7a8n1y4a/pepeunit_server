@@ -100,7 +100,10 @@ async fn reads_gitlab_branch_tags_manifests_and_uploaded_release_assets() -> Res
         creator_uuid: None,
     };
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
-    let outcome = HostingApi::new(Settings).snapshot(&repo, None).await;
+    let budget = crate::interface_adapters::outbound::http_budget::HttpBudget::new();
+    let outcome = HostingApi::new(Settings, budget)
+        .snapshot(&repo, None)
+        .await;
     server.abort();
     let snapshot = outcome?;
     assert_eq!(snapshot.branches, ["main", "test/unit"]);

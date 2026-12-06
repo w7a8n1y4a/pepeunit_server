@@ -3,7 +3,6 @@ use std::sync::{Arc, atomic::Ordering};
 use axum::{
     Json, Router,
     extract::{Path, RawQuery, State},
-    http::HeaderMap,
     routing::get,
 };
 use chrono::{DateTime, Utc};
@@ -12,7 +11,8 @@ use uuid::Uuid;
 
 use super::validation::legacy_timestamp;
 use super::{
-    ApiError, PublishedView, Query, ValidationIssue, ValidationResponse, get_only, session,
+    ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
+    session,
 };
 use crate::entities::devices::topics::{Direction, UnitIo, Visibility};
 use crate::use_cases::devices::unit_io::{ListUnitIos, UnitIoFilter, UnitIoStore};
@@ -122,7 +122,7 @@ where
 
     async fn list(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(query): RawQuery,
     ) -> Result<Json<UnitIoListResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -144,7 +144,7 @@ where
 
     async fn read(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Json<UnitIoResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -160,7 +160,7 @@ where
 
     async fn resources(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<Json<Vec<TrafficResponse>>, ApiError> {
         let identity = session(&api.identity, &headers).await?;

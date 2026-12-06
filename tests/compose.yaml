@@ -92,6 +92,7 @@ services:
     build:
       context: ..
     depends_on: [postgres, redis, clickhouse, emqx]
+    command: [/app/bin/pepeunit, serve, --mqtt-auth-origin, 'http://backend:5000', --mqtt-management-origin, 'http://emqx:18083']
     ulimits: *mqtt-ulimits
     environment: &backend-environment
       PU_DOMAIN: nginx

@@ -7,6 +7,7 @@ use crate::entities::shared::error_code::ErrorCode;
 #[derive(Debug, Clone, Copy)]
 pub enum FaultKind {
     Forbidden,
+    Overloaded,
     Invalid,
     UserInvalid,
     PermissionInvalid,
@@ -26,7 +27,7 @@ pub enum FaultKind {
     MqttInvalid,
 }
 
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 #[error("{message}")]
 pub struct Fault {
     pub kind: FaultKind,
@@ -52,6 +53,14 @@ impl ApplicationError {
 }
 
 impl Fault {
+    pub fn overloaded(message: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            kind: FaultKind::Overloaded,
+            code: ErrorCode::HttpCapacity,
+            message: message.into(),
+        }
+    }
+
     pub fn mqtt_invalid(code: ErrorCode, message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             kind: FaultKind::MqttInvalid,

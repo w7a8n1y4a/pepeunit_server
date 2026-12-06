@@ -13,6 +13,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::entities::repositories::{FirmwareAsset, GitCredentials, GitPlatform, Repository};
 use crate::entities::shared::error_code::ErrorCode;
+use crate::interface_adapters::outbound::http_budget::{HttpBudget, LimitedResponse};
 use crate::use_cases::devices::manifest::ManifestFile;
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::repositories::mutation::{
@@ -22,7 +23,8 @@ use crate::use_cases::repositories::mutation::{
 #[derive(Clone)]
 pub struct HostingApi<R> {
     runtime: R,
-    clients: Cache<Duration, Client>,
+    clients: Cache<(Duration, Duration), Client>,
+    budget: HttpBudget,
 }
 
 struct Project<'a> {
@@ -33,6 +35,8 @@ struct Project<'a> {
     repository_path: String,
     credentials: Option<&'a GitCredentials>,
     public_github: GitCredentials,
+    budget: HttpBudget,
+    deadline: tokio::time::Instant,
 }
 
 struct Ref {
@@ -115,10 +119,11 @@ impl<R: GitHostingRuntime> HostingApi<R> {
     const COMMIT_REQUESTS: usize = 6;
     const GITHUB_API: &str = "https://api.github.com/repos/";
 
-    pub fn new(runtime: R) -> Self {
+    pub(crate) fn new(runtime: R, budget: HttpBudget) -> Self {
         Self {
             runtime,
             clients: Cache::new(4),
+            budget,
         }
     }
 
@@ -131,9 +136,10 @@ impl<R: GitHostingRuntime> HostingApi<R> {
         let settings = self.runtime.git_hosting_settings().await?;
         let client = self
             .clients
-            .try_get_with(settings.connect_timeout, || {
+            .try_get_with((settings.connect_timeout, settings.timeout), || {
                 Client::builder()
                     .connect_timeout(settings.connect_timeout)
+                    .read_timeout(settings.timeout)
                     .user_agent("pepeunit")
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
@@ -159,6 +165,8 @@ impl<R: GitHostingRuntime> HostingApi<R> {
             repository_path: format!("/{path}"),
             credentials,
             public_github: settings.github,
+            budget: self.budget.clone(),
+            deadline: tokio::time::Instant::now() + self.budget.deadline,
         })
     }
 }
@@ -404,7 +412,7 @@ impl Project<'_> {
     async fn pages<T: DeserializeOwned>(&self, path: &str) -> Result<Vec<T>, ApplicationError> {
         const PAGE_SIZE: usize = 100;
         let mut items = Vec::new();
-        for page in 1.. {
+        for page in 1..=self.budget.maximum_pages {
             let response = self
                 .send(
                     self.request(path, "application/json")
@@ -412,16 +420,20 @@ impl Project<'_> {
                 )
                 .await?;
             if response.status() == StatusCode::CONFLICT && matches!(path, "/branches" | "/tags") {
-                break;
+                return Ok(items);
             }
             let mut next: Vec<T> = Self::decode(response).await?;
             let more = next.len() == PAGE_SIZE;
             items.append(&mut next);
             if !more {
-                break;
+                return Ok(items);
             }
         }
-        Ok(items)
+        Err(Fault::invalid(
+            ErrorCode::HttpResultTooLarge,
+            "Git listing exceeds the instance page limit",
+        )
+        .into())
     }
 
     fn request(&self, suffix: &str, accept: &str) -> RequestBuilder {
@@ -449,16 +461,32 @@ impl Project<'_> {
         }
     }
 
-    async fn send(&self, request: RequestBuilder) -> Result<Response, ApplicationError> {
+    async fn send(&self, request: RequestBuilder) -> Result<LimitedResponse, ApplicationError> {
         let mut request = request.build().map_err(http_error)?;
         for _ in 0..10 {
+            let remaining = self
+                .deadline
+                .saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(Fault::git_platform_invalid(
+                    ErrorCode::GitPlatformTimeout,
+                    "Git hosting operation timed out",
+                )
+                .into());
+            }
+            let timeout = self.timeout.min(remaining);
+            let permit = self.budget.acquire(request.url(), timeout).await?;
+            let remaining = self
+                .deadline
+                .saturating_duration_since(tokio::time::Instant::now());
+            *request.timeout_mut() = Some(timeout.min(remaining));
             let response = self
                 .client
                 .execute(request.try_clone().ok_or_else(request_failed)?)
                 .await
                 .map_err(http_error)?;
             if !response.status().is_redirection() {
-                return Ok(response);
+                return Ok(LimitedResponse::new(response, permit));
             }
             let url = Self::redirect_url(&response)?;
             if url.origin() != self.url.origin() {
@@ -504,7 +532,7 @@ impl Project<'_> {
         }
     }
 
-    fn check(response: Response) -> Result<Response, Fault> {
+    fn check(response: LimitedResponse) -> Result<LimitedResponse, Fault> {
         match response.status() {
             status if status.is_success() => Ok(response),
             StatusCode::TOO_MANY_REQUESTS => Err(Fault::git_platform_invalid(
@@ -534,8 +562,20 @@ impl Project<'_> {
         }
     }
 
-    async fn decode<T: DeserializeOwned>(response: Response) -> Result<T, ApplicationError> {
-        let bytes = Self::check(response)?.bytes().await.map_err(http_error)?;
+    async fn decode<T: DeserializeOwned>(response: LimitedResponse) -> Result<T, ApplicationError> {
+        const MAXIMUM_JSON_BYTES: usize = 8 * 1024 * 1024;
+        let mut response = Self::check(response)?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(http_error)? {
+            if bytes.len().saturating_add(chunk.len()) > MAXIMUM_JSON_BYTES {
+                return Err(Fault::invalid(
+                    ErrorCode::HttpResultTooLarge,
+                    "Git hosting response is too large",
+                )
+                .into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         Ok(serde_json::from_slice(&bytes).context("Decode Git hosting response")?)
     }
 }
@@ -559,7 +599,7 @@ fn http_error(error: reqwest::Error) -> Fault {
 }
 
 pub enum AssetBody {
-    Data(Response),
+    Data(LimitedResponse),
     Redirect(Url),
 }
 
@@ -605,6 +645,7 @@ impl<R: GitHostingRuntime> crate::use_cases::devices::firmware::artifacts::Firmw
                     .get(url.clone())
                     .header(header::ACCEPT, "application/octet-stream"),
             );
+            let permit = project.budget.acquire(&url, project.timeout).await?;
             let response = tokio::time::timeout(project.timeout, request.send())
                 .await
                 .map_err(|_| {
@@ -615,7 +656,9 @@ impl<R: GitHostingRuntime> crate::use_cases::devices::firmware::artifacts::Firmw
                 })?
                 .map_err(http_error)?;
             if !response.status().is_redirection() {
-                return Ok(AssetBody::Data(Project::check(response)?));
+                return Ok(AssetBody::Data(Project::check(LimitedResponse::new(
+                    response, permit,
+                ))?));
             }
             url = Project::redirect_url(&response)?;
         }

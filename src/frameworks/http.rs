@@ -1,6 +1,7 @@
 mod routes;
 
 use std::{
+    net::SocketAddr,
     path::PathBuf,
     sync::{
         Arc,
@@ -15,10 +16,12 @@ use tokio::{net::TcpListener, sync::Notify};
 use tokio_util::sync::CancellationToken;
 
 use self::routes::{DeviceRoutes, HttpRoutes};
+use crate::entities::instances::http_limits::HttpLimits;
 use crate::frameworks::{
     api_e2e_jobs::ApiE2eJobs,
     federation_jobs::FederationJobs,
     firmware_jobs::FirmwareJobs,
+    job_limits::JobLimits,
     lifecycle::{self, RestartRequest},
     monitoring_jobs::MonitoringJobs,
     notification_jobs::NotificationJobs,
@@ -31,7 +34,7 @@ use crate::interface_adapters::inbound::{
         PublishedView, access_log,
         documentation::ApiDocumentation,
         grafana_auth::GrafanaSessionCookie,
-        metrics,
+        metrics, rate_limit,
         telegram_webhook::{TELEGRAM_WEBHOOK_PATH, TelegramWebhook},
     },
     mqtt::{BrokerSettings, metrics::MqttMetrics},
@@ -53,6 +56,7 @@ use crate::interface_adapters::outbound::{
     federation::PeerHttp,
     git::hosting::HostingApi,
     grafana::GrafanaApi,
+    http_budget::HttpBudget,
     postgres::PostgresStore,
     processor_configuration::PostgresDefinitions,
     redis::{
@@ -65,6 +69,7 @@ use crate::interface_adapters::outbound::{
     },
     telegram::{TelegramApi, TelegramMenuRefresh},
 };
+use crate::use_cases::instances::monitoring::InstanceSettingsStore;
 use crate::use_cases::{
     devices::{
         environment::{ReadUnitEnvironment, UnitEnvironments},
@@ -121,13 +126,22 @@ impl HttpServer {
             .context("Read the HTTP listener address")?;
         let started_at = Instant::now();
         tracing::info!(%address, "Preparing HTTP routes and services");
+        let http_limits = self
+            .postgres
+            .settings()
+            .await?
+            .context("Read HTTP limits from instance settings")?
+            .http_limits()
+            .clone();
         let publication_requested = Arc::new(Notify::new());
+        let job_limits = JobLimits::new();
         let e2e_jobs = ApiE2eJobs::new(
             self.postgres.clone(),
-            ApiE2eEnvironment::for_server(&self.environment)?,
+            ApiE2eEnvironment::for_server(&self.environment, address.port())?,
             self.tokens.clone(),
             shutdown.clone(),
             publication_requested.clone(),
+            job_limits.clone(),
         );
         let mqtt_endpoint = self.environment.mqtt_endpoint.clone();
         let swagger = self.environment.descriptor.swagger.clone();
@@ -173,7 +187,8 @@ impl HttpServer {
             .transpose()?;
         let credentials = EncryptedRepositoryVault::new(encryption.clone());
         let definitions = PostgresDefinitions::new(self.postgres.clone())?;
-        let platforms = HostingApi::new(self.postgres.clone());
+        let outbound_http = HttpBudget::new();
+        let platforms = HostingApi::new(self.postgres.clone(), outbound_http.clone());
         let notifier = ProcessorReload::new(&self.redis_dsn)?;
         let refresh_repository = Arc::new(RefreshRepository {
             store: self.postgres.clone(),
@@ -182,14 +197,23 @@ impl HttpServer {
             manifests: manifests.clone(),
             notifier: notifier.clone(),
         });
-        let repository_jobs = RepositoryJobs::new(refresh_repository.clone(), shutdown.clone());
+        let repository_jobs = RepositoryJobs::new(
+            refresh_repository.clone(),
+            shutdown.clone(),
+            job_limits.clone(),
+        );
         let domain = self.environment.domain;
         let frontend = format!("{}://{domain}", self.environment.firmware.http_type);
         let instance_address = format!("{frontend}{}/instances/current", self.environment.prefix);
         let federation_jobs = FederationJobs::new(
             CollectPeer {
+                parallel_scans: HttpLimits::UPSTREAM_MAX_IN_FLIGHT / 3,
                 store: self.postgres.clone(),
-                client: PeerHttp::new(self.postgres.clone(), published.snapshot.clone()),
+                client: PeerHttp::new(
+                    self.postgres.clone(),
+                    published.snapshot.clone(),
+                    outbound_http,
+                ),
                 discovery: ImportPublicRepository {
                     creation: CreateGitRepository {
                         store: self.postgres.clone(),
@@ -203,6 +227,7 @@ impl HttpServer {
             },
             publication_requested.clone(),
             shutdown.clone(),
+            job_limits.clone(),
         );
         let has_grafana_credentials = !self.environment.grafana.admin.is_empty()
             && !self.environment.grafana.password.is_empty();
@@ -275,7 +300,7 @@ impl HttpServer {
             commands: commands.clone(),
             notifier: notifier.clone(),
         });
-        let firmware_jobs = FirmwareJobs::new(revisions.clone(), shutdown.clone());
+        let firmware_jobs = FirmwareJobs::new(revisions.clone(), shutdown.clone(), job_limits);
         let temporary = self.temporary;
         let pipe_documents = YamlDataPipe::new(temporary.clone())?;
         let pipe_configs = Arc::new(PipeConfiguration {
@@ -422,6 +447,13 @@ impl HttpServer {
                 traffic: ClickHouseStore::new(&self.clickhouse_dsn)?,
             }))
             .merge(routes.telemetry(pipe_configs, pipe_documents, sample_csv, self.routing_meter));
+        let router = rate_limit::layer(
+            router,
+            &self.environment.prefix,
+            self.environment.trusted_proxies,
+            http_limits,
+            self.tokens.clone(),
+        );
         let router = if let Some(mqtt_metrics) = self.mqtt_metrics {
             metrics::instrument(router, &app_prefix, mqtt_metrics)
         } else {
@@ -475,7 +507,9 @@ impl HttpServer {
             publication_requested,
             shutdown.clone(),
         ));
-        let result = axum::serve(self.listener, access_log::instrument(router, &app_prefix))
+        let app = access_log::instrument(router, &app_prefix)
+            .into_make_service_with_connect_info::<SocketAddr>();
+        let result = axum::serve(self.listener, app)
             .with_graceful_shutdown(shutdown.clone().cancelled_owned())
             .await;
         shutdown.cancel();

@@ -8,17 +8,22 @@ use axum::{
     response::Response,
     routing::get,
 };
+use http_body_util::Limited;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use tempfile::TempPath;
 use tower_http::services::ServeFile;
 
-use super::{ApiError, Query, ValidationIssue, get_only, session};
+use super::{
+    ApiError, Query, ValidationIssue, asset_token, get_only, request_session, session_token,
+};
+use crate::entities::{instances::http_limits::HttpLimits, shared::error_code::ErrorCode};
 use crate::interface_adapters::outbound::git::hosting::AssetBody;
 use crate::use_cases::devices::firmware::artifacts::{
     DownloadFirmware, FIRMWARE_ASSET_PATH, FirmwareAssets,
 };
 use crate::use_cases::devices::unit::{UnitCatalog, UnitOwners};
 use crate::use_cases::devices::unit_logs::{ExportUnitLogs, UnitLogHistory, UnitLogWriter};
+use crate::use_cases::errors::Fault;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::repositories::{
     RepositoryCatalog, RepositoryCredentialVault, RepositoryTags,
@@ -55,7 +60,7 @@ where
         Path(uuid): Path<String>,
         request: Request,
     ) -> Result<Response, ApiError> {
-        let identity = session(&api.identity, request.headers()).await?;
+        let identity = request_session(&api.identity, &request).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
         let (artifact, name) = api.export.execute(&identity.agent, uuid).await?;
         let mut reply = serve_download(artifact, request, "text/plain; charset=utf-8").await?;
@@ -102,22 +107,12 @@ where
     ) -> Result<Response, ApiError> {
         use axum::http::StatusCode;
 
-        let identity = match request.headers().get(header::AUTHORIZATION) {
-            Some(value) => {
-                let token = value
-                    .to_str()
-                    .ok()
-                    .and_then(|value| {
-                        let (scheme, token) = value.split_once(' ')?;
-                        scheme.eq_ignore_ascii_case("bearer").then_some(token)
-                    })
-                    .ok_or(ApiError::InvalidTokenHeader)?;
-                api.identity
-                    .execute(Some(token), chrono::Utc::now())
-                    .await?
-            }
-            None => session(&api.identity, request.headers()).await?,
-        };
+        let identity = session_token(
+            &api.identity,
+            asset_token(request.headers())?,
+            request.extensions().get(),
+        )
+        .await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
         let query = Query::new(query.as_deref());
         let required = |key| {
@@ -145,6 +140,7 @@ where
                 Body::empty()
             }
             AssetBody::Data(data) => {
+                let maximum = HttpLimits::FILE_MAX_BYTES;
                 reply = reply
                     .header(header::CONTENT_TYPE, "application/octet-stream")
                     .header(
@@ -155,9 +151,15 @@ where
                         ),
                     );
                 if let Some(length) = data.content_length() {
+                    if length > maximum as u64 {
+                        return Err(file_too_large());
+                    }
                     reply = reply.header(header::CONTENT_LENGTH, length);
                 }
-                Body::from_stream(data.bytes_stream())
+                Body::new(Limited::new(
+                    Body::from_stream(data.bytes_stream()),
+                    maximum,
+                ))
             }
         };
         Ok(reply.body(body).map_err(anyhow::Error::from)?)
@@ -169,6 +171,14 @@ pub(super) async fn serve_download(
     request: Request,
     content_type: &'static str,
 ) -> Result<Response, ApiError> {
+    if tokio::fs::metadata(&artifact)
+        .await
+        .map_err(anyhow::Error::from)?
+        .len()
+        > HttpLimits::FILE_MAX_BYTES as u64
+    {
+        return Err(file_too_large());
+    }
     let mut response = ServeFile::new(&artifact)
         .try_call(request)
         .await
@@ -180,4 +190,11 @@ pub(super) async fn serve_download(
             .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     }
     Ok(response)
+}
+
+fn file_too_large() -> ApiError {
+    ApiError::Fault(Fault::invalid(
+        ErrorCode::HttpResultTooLarge,
+        "File exceeds the instance download limit",
+    ))
 }

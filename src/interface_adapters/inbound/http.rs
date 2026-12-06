@@ -15,6 +15,7 @@ pub mod mqtt;
 pub mod notifications;
 pub mod permissions;
 pub mod pipe_configuration;
+pub mod rate_limit;
 pub mod repositories;
 pub mod repository_writes;
 pub mod routing_timing;
@@ -33,12 +34,13 @@ use std::sync::{
     Arc,
     atomic::{AtomicI32, Ordering},
 };
+use std::{convert::Infallible, ops::Deref};
 
 use arc_swap::ArcSwap;
 use axum::{
     Json, Router,
-    extract::{RawQuery, State},
-    http::{HeaderMap, StatusCode},
+    extract::{FromRequestParts, RawQuery, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -103,7 +105,32 @@ enum ApiError {
     Internal(anyhow::Error),
     Request(ValidationResponse),
     MalformedBody,
+    BodyTooLarge,
     InvalidTokenHeader,
+}
+
+struct SessionHeaders {
+    headers: HeaderMap,
+    verified: Option<rate_limit::VerifiedToken>,
+}
+
+impl Deref for SessionHeaders {
+    type Target = HeaderMap;
+
+    fn deref(&self) -> &HeaderMap {
+        &self.headers
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for SessionHeaders {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self {
+            headers: parts.headers.clone(),
+            verified: parts.extensions.get::<rate_limit::VerifiedToken>().cloned(),
+        })
+    }
 }
 
 struct PeerQuery {
@@ -145,7 +172,7 @@ impl<R: PeerStore + AgentAccounts + 'static, T: AgentTokens + 'static> PublicApi
 
     async fn instance(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
     ) -> Result<Response, ApiError> {
         session(&api.identity, &headers).await?;
         let snapshot = api.published.snapshot.load();
@@ -154,7 +181,7 @@ impl<R: PeerStore + AgentAccounts + 'static, T: AgentTokens + 'static> PublicApi
 
     async fn peers(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(query): RawQuery,
     ) -> Result<Json<PeersResponse>, ApiError> {
         session(&api.identity, &headers).await?;
@@ -171,7 +198,7 @@ impl<R: PeerStore + AgentAccounts + 'static, T: AgentTokens + 'static> PublicApi
 
     async fn addresses(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(query): RawQuery,
     ) -> Result<Json<AddressesResponse>, ApiError> {
         session(&api.identity, &headers).await?;
@@ -188,7 +215,7 @@ impl<R: PeerStore + AgentAccounts + 'static, T: AgentTokens + 'static> PublicApi
 
     async fn repositories(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         RawQuery(query): RawQuery,
     ) -> Result<Json<RepositoriesResponse>, ApiError> {
         session(&api.identity, &headers).await?;
@@ -237,11 +264,46 @@ async fn post_only() -> impl IntoResponse {
 
 async fn session<R: AgentAccounts, T: AgentTokens>(
     identity: &ResolveAgent<T, R>,
-    headers: &HeaderMap,
+    headers: &SessionHeaders,
 ) -> Result<crate::use_cases::identity::Session, ApiError> {
-    Ok(identity
-        .execute(request_token(headers)?, Utc::now())
-        .await?)
+    session_token(identity, request_token(headers)?, headers.verified.as_ref()).await
+}
+
+fn request_session<'a, R: AgentAccounts, T: AgentTokens>(
+    identity: &'a ResolveAgent<T, R>,
+    request: &'a Request,
+) -> impl Future<Output = Result<crate::use_cases::identity::Session, ApiError>> + Send + 'a {
+    let token = request_token(request.headers());
+    let verified = request.extensions().get();
+    async move { session_token(identity, token?, verified).await }
+}
+
+async fn session_token<R: AgentAccounts, T: AgentTokens>(
+    identity: &ResolveAgent<T, R>,
+    token: Option<&str>,
+    verified: Option<&rate_limit::VerifiedToken>,
+) -> Result<crate::use_cases::identity::Session, ApiError> {
+    let at = Utc::now();
+    if let Some(claims) = token.and_then(|token| verified?.verified(token, at)) {
+        return Ok(identity
+            .execute_verified(claims.map_err(ApiError::Fault)?)
+            .await?);
+    }
+    Ok(identity.execute(token, at).await?)
+}
+
+fn asset_token(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
+    match headers.get(header::AUTHORIZATION) {
+        Some(value) => value
+            .to_str()
+            .ok()
+            .and_then(|value| {
+                let (scheme, token) = value.split_once(' ')?;
+                scheme.eq_ignore_ascii_case("bearer").then_some(Some(token))
+            })
+            .ok_or(ApiError::InvalidTokenHeader),
+        None => request_token(headers),
+    }
 }
 
 fn request_token(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
@@ -315,9 +377,13 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
             Self::Fault(fault) => {
+                if matches!(fault.kind, FaultKind::Overloaded) {
+                    return capacity_response(fault.message);
+                }
                 let (status, kind) = match fault.kind {
                     FaultKind::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "Validation Error"),
                     FaultKind::Forbidden => (StatusCode::FORBIDDEN, "No Access"),
+                    FaultKind::Overloaded => unreachable!(),
                     FaultKind::UserInvalid => {
                         (StatusCode::UNPROCESSABLE_ENTITY, "User Validation Error")
                     }
@@ -386,6 +452,12 @@ impl IntoResponse for ApiError {
                 }),
             )
                 .into_response(),
+            Self::BodyTooLarge => FaultResponse::respond(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Payload Too Large",
+                ErrorCode::HttpBodyTooLarge,
+                "Request body exceeds the instance limit".into(),
+            ),
             Self::InvalidTokenHeader => FaultResponse::respond(
                 StatusCode::FORBIDDEN,
                 "No Access",
@@ -398,6 +470,19 @@ impl IntoResponse for ApiError {
             }
         }
     }
+}
+
+fn capacity_response(message: impl Into<Cow<'static, str>>) -> Response {
+    let mut response = FaultResponse::respond(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Service Unavailable",
+        ErrorCode::HttpCapacity,
+        message.into(),
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
 }
 pub mod account_writes;
 pub mod e2e_cleanup;

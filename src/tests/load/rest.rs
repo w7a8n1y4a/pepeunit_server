@@ -19,6 +19,7 @@ use tokio::{
 
 use super::{LOAD_REPORT_INTERVAL, client::Api};
 use crate::frameworks::lifecycle;
+use crate::interface_adapters::inbound::http::rate_limit::MODE_HEADER;
 
 pub(crate) struct RestLoad;
 
@@ -26,12 +27,14 @@ struct Profile {
     users: usize,
     spawn_rate: u64,
     duration: u64,
+    rps: Option<u64>,
 }
 
 struct ClientWindow {
     start: Instant,
     steady: Instant,
     end: Instant,
+    interval: Duration,
 }
 
 type Routes = [Requests; RestLoad::ROUTES.len()];
@@ -40,11 +43,20 @@ type Routes = [Requests; RestLoad::ROUTES.len()];
 struct Requests {
     requests: u64,
     errors: u64,
+    throttled: u64,
+    overloaded: u64,
     cancelled: u64,
     latency: Duration,
     minimum: Option<Duration>,
     maximum: Duration,
     buckets: [u64; Requests::BOUNDS_MS.len() + 1],
+}
+
+enum RequestResult {
+    Valid,
+    Invalid,
+    Throttled,
+    Overloaded,
 }
 
 #[derive(Default)]
@@ -56,7 +68,6 @@ struct Metrics {
 }
 
 impl RestLoad {
-    const REQUEST_INTERVAL: Duration = Duration::from_secs(1);
     const MAX_IN_FLIGHT_PER_USER: usize = 4;
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
     const ROUTES: [(&str, Option<&str>); 8] = [
@@ -73,20 +84,26 @@ impl RestLoad {
     pub async fn execute(args: &[OsString]) -> Result<()> {
         let profile = Profile::parse(args)?;
         let api = Api::from_env()?;
-        let duration = Duration::from_secs(profile.duration);
         let delays = (0..profile.users)
             .map(|index| Duration::from_secs_f64(index as f64 / profile.spawn_rate as f64))
-            .take_while(|delay| *delay < duration)
             .collect::<Vec<_>>();
         let clients = delays.len();
-        let ramp = if clients == profile.users {
-            delays.last().copied().unwrap_or_default()
-        } else {
-            duration
-        };
+        let ramp = delays.last().copied().unwrap_or_default();
+        let duration = ramp + Duration::from_secs(profile.duration);
+        let interval_nanos = (1_000_000_000 * profile.users as u64).div_ceil(profile.rps());
+        let interval = Duration::from_nanos(interval_nanos);
         profile.print(&api, clients, ramp);
-        println!("[setup] Reading the instance pagination limit");
-        let instance = api.get(Api::CURRENT, None).await?;
+        println!("[setup] Checking HTTP limiter mode and reading the instance pagination limit");
+        let current =
+            Api::expect(api.request(Method::GET, Api::CURRENT, None), StatusCode::OK).await?;
+        ensure!(
+            current
+                .headers()
+                .get(MODE_HEADER)
+                .is_some_and(|mode| mode == "observe"),
+            "Capacity tests require pu_http_limit_mode=observe on the test instance. Restart it after changing the setting and target the backend directly."
+        );
+        let instance: Value = current.json().await?;
         let maximum = instance["settings"]["pu_instance_max_pagination_size"]
             .as_u64()
             .filter(|&limit| limit > 0)
@@ -108,6 +125,7 @@ impl RestLoad {
                     start: start + delay,
                     steady,
                     end,
+                    interval,
                 },
                 maximum,
                 metrics.clone(),
@@ -139,7 +157,7 @@ impl RestLoad {
                     println!("\nREST load progress | {phase} | {active}/{clients} clients active | {rate:.2} req/s sent in the last {:.1}s", elapsed.as_secs_f64());
                     let steady_only = observed_at > steady;
                     let measured_from = if steady_only { steady } else { start };
-                    Metrics::print(&metrics.snapshot(steady_only), observed_at - measured_from);
+                    Metrics::print(&metrics.snapshot(steady_only), observed_at.min(end) - measured_from);
                     last_report = (observed_at, sent);
                 }
             }
@@ -170,10 +188,12 @@ impl RestLoad {
             drain.as_secs_f64()
         );
         println!(
-            "Full window: {sent} sent ({:.2} req/s), {} completed, {} failed, {} cut off, {skipped} slots skipped",
+            "Full window: {sent} sent ({:.2} req/s), {} succeeded, {} failed, {} rate limited, {} overloaded, {} cut off, {skipped} slots missed",
             sent as f64 / publishing.as_secs_f64().max(0.001),
             total.requests,
             total.errors,
+            total.throttled,
+            total.overloaded,
             total.cancelled
         );
         if steady_only {
@@ -183,6 +203,8 @@ impl RestLoad {
         let status = if result.is_ok()
             && total.requests > 0
             && total.errors == 0
+            && total.throttled == 0
+            && total.overloaded == 0
             && total.cancelled == 0
             && skipped == 0
         {
@@ -193,6 +215,16 @@ impl RestLoad {
         println!("REST load {status}");
         result?;
         ensure!(total.requests > 0, "REST load made no HTTP requests");
+        ensure!(
+            total.throttled == 0,
+            "Received {} HTTP 429 responses. Check the ingress and use the backend listener for capacity tests.",
+            total.throttled
+        );
+        ensure!(
+            total.overloaded == 0,
+            "Received {} HTTP 503 responses from the backend limiter.",
+            total.overloaded
+        );
         ensure!(total.errors == 0, "The REST load produced HTTP errors");
         ensure!(
             total.cancelled == 0,
@@ -201,7 +233,7 @@ impl RestLoad {
         );
         ensure!(
             skipped == 0,
-            "REST load skipped {skipped} request slots while clients were at their in-flight limit"
+            "REST load missed {skipped} planned requests. Check the client scheduler and in-flight capacity."
         );
         Ok(())
     }
@@ -215,7 +247,7 @@ impl RestLoad {
     ) {
         sleep_until(window.start).await;
         metrics.active_users.fetch_add(1, Ordering::Relaxed);
-        let mut ticker = interval_at(window.start, Self::REQUEST_INTERVAL);
+        let mut ticker = interval_at(window.start, window.interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut pending = FuturesUnordered::new();
         let mut requests = 0;
@@ -228,7 +260,6 @@ impl RestLoad {
                 Some(()) = pending.next(), if !pending.is_empty() => {}
                 slot = ticker.tick() => {
                     if pending.len() == Self::MAX_IN_FLIGHT_PER_USER {
-                        metrics.skipped.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     pending.push(Self::measure(&api, &metrics, &window, slot, index, requests, maximum));
@@ -237,6 +268,12 @@ impl RestLoad {
                 }
             }
         }
+        let planned = (window.end - window.start)
+            .as_nanos()
+            .div_ceil(window.interval.as_nanos()) as u64;
+        metrics
+            .skipped
+            .fetch_add(planned.saturating_sub(requests as u64), Ordering::Relaxed);
         metrics.active_users.fetch_sub(1, Ordering::Relaxed);
         while pending.next().await.is_some() {}
     }
@@ -264,8 +301,28 @@ impl RestLoad {
             return;
         };
         let latency = started.elapsed();
-        let first_failure = metrics.routes.lock().expect("REST metrics lock")[phase][position]
-            .record(latency, matches!(result, Ok(true)));
+        let first_failure = {
+            let mut rows = metrics.routes.lock().expect("REST metrics lock");
+            let requests = &mut rows[phase][position];
+            match result {
+                Ok(RequestResult::Valid) => {
+                    requests.record(latency);
+                    false
+                }
+                Ok(RequestResult::Throttled) => {
+                    requests.throttled += 1;
+                    false
+                }
+                Ok(RequestResult::Overloaded) => {
+                    requests.overloaded += 1;
+                    false
+                }
+                _ => {
+                    requests.errors += 1;
+                    requests.errors == 1
+                }
+            }
+        };
         if first_failure {
             if let Err(error) = result {
                 eprintln!("GET {path} failed: {error:#}");
@@ -275,29 +332,44 @@ impl RestLoad {
         }
     }
 
-    async fn request(api: &Api, index: usize, requests: usize, maximum: u64) -> Result<bool> {
+    async fn request(
+        api: &Api,
+        index: usize,
+        requests: usize,
+        maximum: u64,
+    ) -> Result<RequestResult> {
         let (path, collection) = Self::ROUTES[(index + requests) % Self::ROUTES.len()];
-        match collection {
-            None if path == Api::CURRENT => api.get(path, None).await.map(|value| {
-                value["settings"]["pu_instance_max_pagination_size"]
-                    .as_u64()
-                    .is_some_and(|limit| limit > 0)
-            }),
-            None => api.get(path, None).await.map(|catalog| catalog.is_object()),
-            Some(collection) => {
-                let limit = 1 + ((index + requests) as u64 % maximum.min(100));
-                let mut request = api
-                    .request(Method::GET, path, None)
-                    .query(&[("limit", limit), ("offset", requests as u64 % 31)]);
-                if path.starts_with("/peers") && requests.is_multiple_of(2) {
-                    request =
-                        request.query(&[("trust_status", "Trust"), ("trust_status", "Pending")]);
-                }
-                Api::json(request, StatusCode::OK)
-                    .await
-                    .map(|page| Self::valid_page(&page, path, collection, limit))
+        let mut request = api.request(Method::GET, path, None);
+        let limit = 1 + ((index + requests) as u64 % maximum.min(100));
+        if collection.is_some() {
+            request = request.query(&[("limit", limit), ("offset", requests as u64 % 31)]);
+            if path.starts_with("/peers") && requests.is_multiple_of(2) {
+                request = request.query(&[("trust_status", "Trust"), ("trust_status", "Pending")]);
             }
         }
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        let status = response.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Ok(RequestResult::Throttled);
+        }
+        if status == StatusCode::SERVICE_UNAVAILABLE && response.headers().contains_key(MODE_HEADER)
+        {
+            return Ok(RequestResult::Overloaded);
+        }
+        ensure!(status == StatusCode::OK, "HTTP {status}");
+        let value: Value = response.json().await?;
+        let valid = match collection {
+            None if path == Api::CURRENT => value["settings"]["pu_instance_max_pagination_size"]
+                .as_u64()
+                .is_some_and(|limit| limit > 0),
+            None => value.is_object(),
+            Some(collection) => Self::valid_page(&value, path, collection, limit),
+        };
+        Ok(if valid {
+            RequestResult::Valid
+        } else {
+            RequestResult::Invalid
+        })
     }
 
     fn valid_page(page: &Value, path: &str, key: &str, limit: u64) -> bool {
@@ -326,12 +398,14 @@ impl Metrics {
 
     fn print(rows: &Routes, elapsed: Duration) {
         println!(
-            "{:<25} {:>9} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
+            "{:<25} {:>9} {:>7} {:>7} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
             "Request",
-            "Requests",
+            "Success",
             "Fails",
+            "429",
+            "503",
             "Cut off",
-            "Req/s",
+            "OK/s",
             "Avg ms",
             "Min ms",
             "p50 ms",
@@ -353,21 +427,21 @@ impl Requests {
         2_000, 3_000, 5_000, 8_000, 15_000, 25_000,
     ];
 
-    fn record(&mut self, latency: Duration, success: bool) -> bool {
+    fn record(&mut self, latency: Duration) {
         self.requests += 1;
-        self.errors += u64::from(!success);
         self.latency += latency;
         self.minimum = Some(self.minimum.unwrap_or(latency).min(latency));
         self.maximum = self.maximum.max(latency);
         let bucket =
             Self::BOUNDS_MS.partition_point(|&limit| latency > Duration::from_millis(limit));
         self.buckets[bucket] += 1;
-        !success && self.errors == 1
     }
 
     fn add(&mut self, row: Self) {
         self.requests += row.requests;
         self.errors += row.errors;
+        self.throttled += row.throttled;
+        self.overloaded += row.overloaded;
         self.cancelled += row.cancelled;
         self.latency += row.latency;
         self.minimum = self.minimum.into_iter().chain(row.minimum).min();
@@ -390,9 +464,11 @@ impl Requests {
 
     fn print(&self, name: &str, elapsed: Duration) {
         println!(
-            "{name:<25} {:>9} {:>7} {:>9} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2}",
+            "{name:<25} {:>9} {:>7} {:>7} {:>7} {:>9} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2}",
             self.requests,
             self.errors,
+            self.throttled,
+            self.overloaded,
             self.cancelled,
             self.requests as f64 / elapsed.as_secs_f64().max(0.001),
             self.latency.as_secs_f64() * 1000.0 / self.requests.max(1) as f64,
@@ -405,17 +481,18 @@ impl Requests {
 }
 
 impl Profile {
+    fn rps(&self) -> u64 {
+        self.rps.unwrap_or(self.users as u64)
+    }
+
     fn print(&self, api: &Api, clients: usize, ramp: Duration) {
         println!("\nREST load profile");
         println!("  API                {}", api.target());
         println!("  Peak clients       {clients}/{}", self.users);
         println!("  Client ramp rate   {}/s", self.spawn_rate);
         println!("  Ramp up            {:.2}s", ramp.as_secs_f64());
-        println!("  Duration           {}s", self.duration);
-        println!(
-            "  Request interval   {:.0}s per client",
-            RestLoad::REQUEST_INTERVAL.as_secs_f64()
-        );
+        println!("  Steady duration    {}s", self.duration);
+        println!("  Offered rate       {} req/s", self.rps());
         let routes = RestLoad::ROUTES.map(|(path, _)| path);
         println!("  GET routes         {}", routes.join(", "));
     }
@@ -425,6 +502,7 @@ impl Profile {
             users: setting("PU_TEST_LOAD_REST_USERS", 400)?,
             spawn_rate: setting("PU_TEST_LOAD_REST_SPAWN_RATE", 10)?,
             duration: setting("PU_TEST_LOAD_REST_DURATION", 120)?,
+            rps: None,
         };
         let mut args = args.iter();
         while let Some(option) = args.next() {
@@ -432,6 +510,7 @@ impl Profile {
                 Some("--headless") => {}
                 Some("--users" | "-u") => profile.users = number(args.next())?.parse()?,
                 Some("--spawn-rate" | "-r") => profile.spawn_rate = number(args.next())?.parse()?,
+                Some("--rps") => profile.rps = Some(number(args.next())?.parse()?),
                 Some("--duration" | "-t") => {
                     let value = number(args.next())?;
                     profile.duration = value.strip_suffix('s').unwrap_or(value).parse()?;
@@ -441,7 +520,8 @@ impl Profile {
         }
         ensure!(
             (1..=4096).contains(&profile.users)
-                && profile.spawn_rate > 0
+                && (1..=100_000).contains(&profile.spawn_rate)
+                && (1..=100_000).contains(&profile.rps())
                 && (1..=3600).contains(&profile.duration),
             "Invalid REST load profile"
         );

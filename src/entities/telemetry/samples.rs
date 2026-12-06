@@ -8,6 +8,15 @@ pub struct SampleTime {
     pub offset: Option<FixedOffset>,
 }
 
+impl SampleTime {
+    pub fn utc(&self) -> Option<NaiveDateTime> {
+        match self.offset {
+            Some(offset) => self.local.checked_sub_offset(offset),
+            None => Some(self.local),
+        }
+    }
+}
+
 pub struct StoredState {
     pub unit_io_uuid: Uuid,
     pub state: String,

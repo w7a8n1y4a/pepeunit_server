@@ -20,6 +20,7 @@ pub trait SampleArchiveStore: Send + Sync {
         &self,
         uuid: Uuid,
         policy: Policy,
+        maximum: u32,
     ) -> impl Future<Output = Result<Vec<StoredSample>>> + Send;
     fn replace_samples(
         &self,
@@ -37,6 +38,7 @@ pub trait SampleCsv: Send + Sync {
         uuid: Uuid,
         config: DataPipeConfig,
         bytes: Vec<u8>,
+        maximum: u32,
     ) -> impl Future<Output = Result<Vec<StoredSample>, ApplicationError>> + Send;
     fn archive(
         &self,
@@ -49,6 +51,7 @@ pub struct ExportDataPipeSamples<U, H, D, C> {
     pub history: H,
     pub documents: D,
     pub csv: C,
+    pub maximum_rows: u32,
 }
 
 pub struct ImportDataPipeSamples<U, H, D, C> {
@@ -56,6 +59,7 @@ pub struct ImportDataPipeSamples<U, H, D, C> {
     pub history: H,
     pub documents: D,
     pub csv: C,
+    pub maximum_rows: u32,
 }
 
 impl<U: SampleUnits, H: SampleArchiveStore, D: DataPipeDocuments, C: SampleCsv>
@@ -76,8 +80,15 @@ impl<U: SampleUnits, H: SampleArchiveStore, D: DataPipeDocuments, C: SampleCsv>
         let config = load_history_config(&io, &self.documents)?;
         let samples = self
             .history
-            .export_samples(io.uuid, config.policy())
+            .export_samples(io.uuid, config.policy(), self.maximum_rows + 1)
             .await?;
+        if samples.len() > self.maximum_rows as usize {
+            return Err(Fault::invalid(
+                ErrorCode::HttpResultTooLarge,
+                "CSV export exceeds the instance row limit",
+            )
+            .into());
+        }
         if samples.is_empty() {
             return Err(
                 Fault::data_pipe_invalid(ErrorCode::DatapipeNoData, "No data found").into(),
@@ -99,7 +110,10 @@ impl<U: SampleUnits, H: SampleArchiveStore, D: DataPipeDocuments, C: SampleCsv>
         let io = sample_owner(&self.units, agent, uuid, &[AgentType::User]).await?;
         let config = load_history_config(&io, &self.documents)?;
         let policy = config.policy();
-        let samples = self.csv.read(io.uuid, config, bytes).await?;
+        let samples = self
+            .csv
+            .read(io.uuid, config, bytes, self.maximum_rows)
+            .await?;
         self.history
             .replace_samples(io.uuid, policy, samples)
             .await?;

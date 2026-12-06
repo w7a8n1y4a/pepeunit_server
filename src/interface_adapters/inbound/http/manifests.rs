@@ -4,12 +4,12 @@ use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Multipart, State, multipart::MultipartRejection},
-    http::{HeaderMap, header},
+    http::header,
     response::{IntoResponse, Response},
     routing::post,
 };
 
-use super::{ApiError, session, upload};
+use super::{ApiError, SessionHeaders, session, upload};
 use crate::use_cases::{
     devices::manifest::{
         ManifestDocumentation, ManifestDocuments, ManifestFile, ManifestIssue, PreviewManifest,
@@ -46,7 +46,7 @@ where
 
     async fn validate(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         form: Result<Multipart, MultipartRejection>,
     ) -> Result<Json<Vec<ManifestIssue>>, ApiError> {
         session(&api.identity, &headers).await?;
@@ -56,7 +56,7 @@ where
 
     async fn readme(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         form: Result<Multipart, MultipartRejection>,
     ) -> Result<Response, ApiError> {
         let identity = session(&api.identity, &headers).await?;

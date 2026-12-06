@@ -211,6 +211,13 @@ impl InstanceSettingsPatch for SettingsDocuments {
 impl SettingField {
     pub const ALL: &[Self] = &[
         Self::required(
+            "pu_http_limit_mode",
+            SettingKind::Choice(crate::entities::instances::http_limits::HttpLimitMode::VALUES),
+        ),
+        Self::required("pu_http_global_rps", SettingKind::Integer(1, 100000)),
+        Self::required("pu_http_anonymous_rps", SettingKind::Integer(1, 100000)),
+        Self::required("pu_http_agent_rps", SettingKind::Integer(1, 100000)),
+        Self::required(
             "pu_datapipe_buffer_flush_interval",
             SettingKind::Integer(1, 3600),
         ),

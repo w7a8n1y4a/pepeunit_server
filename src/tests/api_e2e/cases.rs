@@ -7,9 +7,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{Case, Cleanup, Outcome, Run, UserKey, client::Api};
+use crate::entities::instances::http_limits::HttpLimits;
 
 impl Run {
-    pub(super) async fn check_instance(&self) -> Result<()> {
+    pub(super) async fn check_instance(&self, isolated: bool) -> Result<()> {
         ensure!(
             self.instance["schema_version"] == "v1",
             "Unexpected instance schema version"
@@ -82,6 +83,7 @@ impl Run {
         for field in [
             "pu_instance_max_pagination_size",
             "pu_instance_user_max_count",
+            "pu_http_global_rps",
         ] {
             Api::expect_error(
                 self.api
@@ -91,6 +93,39 @@ impl Run {
                 "INSTANCE_SETTINGS_INVALID",
             )
             .await?;
+        }
+        let mode = Api::field(&current, "pu_http_limit_mode")?;
+        ensure!(
+            matches!(mode, "observe" | "enforce"),
+            "Invalid HTTP limiter mode"
+        );
+        if isolated {
+            let original = current["pu_http_anonymous_rps"]
+                .as_u64()
+                .context("Missing per-IP limit")?;
+            let value = if original == 31 { 32 } else { 31 };
+            let patch = |value| {
+                Api::json(
+                    self.api
+                        .request(Method::PATCH, settings, Some(&self.owner))
+                        .json(&json!({"pu_http_anonymous_rps": value})),
+                    StatusCode::OK,
+                )
+            };
+            let changed = async {
+                let updated = patch(value).await?;
+                let persisted = self.api.get(settings, Some(&self.owner)).await?;
+                ensure!(
+                    updated["pu_http_anonymous_rps"] == value
+                        && persisted["pu_http_anonymous_rps"] == value
+                        && persisted["pu_http_limit_mode"] == mode,
+                    "HTTP limit did not persist"
+                );
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            patch(original).await?;
+            changed?;
         }
         let now = Utc::now();
         let history = Api::json(
@@ -194,6 +229,9 @@ impl Run {
         )
         .await?;
         let challenge = self.api.challenge(&user.key).await?;
+        let refill_for_two =
+            Duration::from_secs((2 * 60_u64).div_ceil(u64::from(HttpLimits::AUTH_RPM)));
+        tokio::time::sleep(refill_for_two).await;
         let (first, second) = tokio::join!(
             self.api.authenticate(&user.key, &challenge)?.send(),
             self.api.authenticate(&user.key, &challenge)?.send(),

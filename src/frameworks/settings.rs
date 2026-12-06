@@ -1,6 +1,7 @@
-use std::{env, time::Duration};
+use std::{env, net::IpAddr, time::Duration};
 
 use anyhow::{Context, Result, ensure};
+use ipnet::IpNet;
 
 use crate::interface_adapters::outbound::emqx::{EmqxEnvironment, EmqxManagement};
 use crate::interface_adapters::outbound::grafana::GrafanaEnvironment;
@@ -184,6 +185,7 @@ impl PipeRuntimeSettings {
 #[derive(Clone)]
 pub struct HttpEnvironment {
     pub prefix: String,
+    pub trusted_proxies: Vec<IpNet>,
     pub domain: String,
     pub encryption_key: Option<String>,
     pub descriptor: crate::use_cases::instances::InstanceDescriptor,
@@ -192,6 +194,46 @@ pub struct HttpEnvironment {
     pub grafana: GrafanaEnvironment,
     pub emqx: EmqxEnvironment,
     pub monitoring: MonitoringEnvironment,
+}
+
+#[derive(Default)]
+pub(super) struct HttpOverrides {
+    pub trusted_proxies: Vec<IpNet>,
+    pub mqtt_management_origin: Option<String>,
+    pub mqtt_auth_origin: Option<String>,
+}
+
+impl HttpOverrides {
+    pub fn trust_proxy(&mut self, value: &str) -> Result<()> {
+        let network = if let Ok(address) = value.parse::<IpAddr>() {
+            IpNet::from(address.to_canonical())
+        } else {
+            value
+                .parse::<IpNet>()
+                .context("Invalid trusted proxy address or subnet")?
+        };
+        ensure!(
+            network.prefix_len() > 0,
+            "--trusted-proxy requires a specific address or subnet"
+        );
+        self.trusted_proxies.push(network);
+        Ok(())
+    }
+}
+
+pub(crate) fn http_origin(value: &str) -> Result<url::Url> {
+    let url = url::Url::parse(value).context("Parse HTTP origin")?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "Expected an HTTP or HTTPS origin"
+    );
+    Ok(url)
 }
 
 #[derive(Clone)]
@@ -225,6 +267,7 @@ impl MonitoringEnvironment {
 pub struct ApiE2eEnvironment {
     pub domain: String,
     pub base_url: String,
+    pub metrics_origin: Option<String>,
     pub clear_after: bool,
     pub repositories: [(&'static str, String); 5],
 }
@@ -263,6 +306,7 @@ impl MqttLoadEnvironment {
             HttpEnvironment::mqtt_management(
                 &host,
                 HttpEnvironment::secure(HttpEnvironment::MQTT_SECURE)?,
+                None,
             )
         })();
         Ok(Self {
@@ -298,12 +342,14 @@ impl ApiE2eEnvironment {
         "PU_TEST_API_E2E_ASSET_REPO_JSON",
     ];
 
-    pub fn for_server(server: &HttpEnvironment) -> Result<Self> {
+    pub fn for_server(server: &HttpEnvironment, port: u16) -> Result<Self> {
         let base_url = format!(
             "{}://{}{}",
             server.firmware.http_type, server.domain, server.prefix
         );
-        Self::load(server.domain.clone(), base_url)
+        let mut settings = Self::load(server.domain.clone(), base_url)?;
+        settings.metrics_origin = Some(format!("http://127.0.0.1:{port}"));
+        Ok(settings)
     }
 
     pub fn for_command() -> Result<(Self, String)> {
@@ -338,6 +384,7 @@ impl ApiE2eEnvironment {
         Ok(Self {
             domain,
             base_url,
+            metrics_origin: None,
             clear_after: HttpEnvironment::secure(clear_flag)?,
             repositories: Self::REPOSITORIES.map(|name| (name, env::var(name).unwrap_or_default())),
         })
@@ -358,7 +405,7 @@ impl HttpEnvironment {
     const GRAFANA_USER: &str = "PU_GRAFANA_ADMIN_USER";
     const GRAFANA_PASSWORD: &str = "PU_GRAFANA_ADMIN_PASSWORD";
 
-    pub fn load(network: &DataPipeEnvironment) -> Result<Self> {
+    pub(super) fn load(network: &DataPipeEnvironment, overrides: HttpOverrides) -> Result<Self> {
         let app = Self::prefix(Self::APP_PREFIX, "/pepeunit")?;
         let api = Self::prefix(Self::API_PREFIX, "/api/v1")?;
         let protocol = if Self::secure(Self::SECURE)? {
@@ -367,8 +414,13 @@ impl HttpEnvironment {
             "http"
         };
         let origin = format!("{protocol}://{}", network.domain);
+        let auth_origin = overrides.mqtt_auth_origin.unwrap_or_else(|| origin.clone());
         let mqtt_secure = Self::secure(Self::MQTT_SECURE)?;
-        let mqtt_management = Self::mqtt_management(&network.mqtt_host, mqtt_secure)?;
+        let mqtt_management = Self::mqtt_management(
+            &network.mqtt_host,
+            mqtt_secure,
+            overrides.mqtt_management_origin,
+        )?;
         let descriptor = crate::use_cases::instances::InstanceDescriptor {
             name: "pepeunit-backend",
             version: env!("CARGO_PKG_VERSION"),
@@ -382,6 +434,7 @@ impl HttpEnvironment {
         };
         Ok(Self {
             prefix: format!("{app}{api}"),
+            trusted_proxies: overrides.trusted_proxies,
             domain: network.domain.clone(),
             encryption_key: env::var(Self::ENCRYPT_KEY).ok(),
             descriptor,
@@ -389,8 +442,8 @@ impl HttpEnvironment {
             monitoring: MonitoringEnvironment::load()?,
             emqx: EmqxEnvironment {
                 management: mqtt_management,
-                auth_endpoint: format!("{origin}{app}{api}/units/auth?action=${{action}}"),
-                secure_auth: protocol == "https",
+                auth_endpoint: format!("{auth_origin}{app}{api}/units/auth?action=${{action}}"),
+                secure_auth: auth_origin.starts_with("https://"),
                 redis_url: env::var(Self::MQTT_REDIS_AUTH)
                     .ok()
                     .filter(|url| !url.is_empty())
@@ -414,9 +467,12 @@ impl HttpEnvironment {
         })
     }
 
-    fn mqtt_management(host: &str, secure: bool) -> Result<EmqxManagement> {
+    fn mqtt_management(host: &str, secure: bool, origin: Option<String>) -> Result<EmqxManagement> {
         Ok(EmqxManagement {
-            origin: Self::mqtt_origin(host, secure)?,
+            origin: match origin {
+                Some(origin) => origin,
+                None => Self::mqtt_origin(host, secure)?,
+            },
             username: DataPipeEnvironment::required(Self::MQTT_USERNAME)?,
             password: DataPipeEnvironment::required(Self::MQTT_PASSWORD)?,
         })

@@ -3,12 +3,12 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     routing::put,
 };
 use uuid::Uuid;
 
-use super::{ApiError, ValidationIssue, session};
+use super::{ApiError, SessionHeaders, ValidationIssue, session};
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::telemetry::routing_timing::{
     ReadRoutingTiming, RemoveRoutingTiming, RoutingTiming, RoutingTimings, StartRoutingTiming,
@@ -44,7 +44,7 @@ where
 
     async fn start(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(run): Path<String>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -55,7 +55,7 @@ where
 
     async fn read(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(run): Path<String>,
     ) -> Result<Json<Option<RoutingTiming>>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
@@ -67,7 +67,7 @@ where
 
     async fn remove(
         State(api): State<Arc<Self>>,
-        headers: HeaderMap,
+        headers: SessionHeaders,
         Path(run): Path<String>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;

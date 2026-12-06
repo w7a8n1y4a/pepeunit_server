@@ -6,11 +6,10 @@ use anyhow::Result;
 use chrono::{NaiveDateTime, Utc};
 use uuid::Uuid;
 
-use super::firmware::{select_version, validate_pin, validate_unit_firmware};
-use super::manifest::ManifestFile;
+use super::firmware::{find_asset, select_tag, selected_tag, validate_tag_branch};
 use super::unit::{UnitCatalog, UnitOwners, owned_unit, unit_not_found};
 use crate::entities::devices::{
-    firmware::{FirmwareRevision, FirmwareVersion},
+    firmware::{FirmwareRevision, FirmwareTag},
     manifest::Manifest,
     payload::Declaration,
     topics::{Direction, UnitIo, Visibility},
@@ -18,13 +17,13 @@ use crate::entities::devices::{
 };
 use crate::entities::identity::icons::IconContent;
 use crate::entities::identity::{Agent, AgentType, UserId, UserRole};
-use crate::entities::repositories::{Repository, RepositoryId};
+use crate::entities::repositories::{RepositoryId, RepositoryTag};
 use crate::entities::shared::{error_code::ErrorCode, name::NamePolicy};
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::{authorization::Authorization, icons::IconImages};
-use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
+use crate::use_cases::repositories::mutation::TaggedManifestReader;
 use crate::use_cases::repositories::{
-    RepositoryCatalog, RepositoryCredentialVault, RepositoryWorktrees, repository_not_found,
+    RepositoryCatalog, RepositoryCredentialVault, RepositoryTags, repository_not_found,
     require_repository_credentials,
 };
 
@@ -34,16 +33,15 @@ pub struct NewUnitCommand {
     pub name: String,
     pub target_branch: String,
     pub is_auto_update_unit: bool,
-    pub is_only_tag_update: bool,
-    pub target_firmware_platform: Option<String>,
-    pub target_commit: Option<String>,
+    pub target_firmware_asset: Option<String>,
+    pub repository_tag_uuid: Option<Uuid>,
 }
 
 pub struct CreateUnitRecord {
     pub unit: UnitId,
     pub creator: UserId,
     pub data: NewUnitCommand,
-    pub compiled: bool,
+    pub selected_tag: FirmwareTag,
     pub created: NaiveDateTime,
     pub topics: Vec<NewTopic>,
 }
@@ -102,7 +100,7 @@ pub trait PendingUnitRemoval: Send {
 
 #[derive(Clone)]
 pub struct ReadSelectedManifest<W, M> {
-    pub worktrees: W,
+    pub tags: W,
     pub documents: M,
 }
 
@@ -126,21 +124,19 @@ pub struct ListUnitTopics<R, W, M> {
     pub domain: String,
 }
 
-impl<W: RepositoryWorktrees + RepositoryFiles, M: CommittedManifestReader>
-    ReadSelectedManifest<W, M>
-{
+impl<W: RepositoryTags, M: TaggedManifestReader> ReadSelectedManifest<W, M> {
     pub(crate) async fn for_uuid(
         &self,
-        store: &(impl UnitCatalog + RepositoryCatalog),
+        store: &impl UnitCatalog,
         uuid: Uuid,
-    ) -> Result<(FirmwareVersion, Manifest), ApplicationError> {
+    ) -> Result<(FirmwareTag, Manifest), ApplicationError> {
         let unit = store.unit(uuid).await?.ok_or_else(unit_not_found)?;
-        self.for_unit(store, &unit).await
+        self.for_unit(&unit).await
     }
 
     pub(crate) async fn field_for_io(
         &self,
-        store: &(impl UnitCatalog + RepositoryCatalog),
+        store: &impl UnitCatalog,
         io: &UnitIo,
     ) -> Result<Arc<Declaration>, ApplicationError> {
         let (version, manifest) = self.for_uuid(store, io.unit_uuid).await?;
@@ -149,43 +145,21 @@ impl<W: RepositoryWorktrees + RepositoryFiles, M: CommittedManifestReader>
 
     pub(super) async fn for_unit(
         &self,
-        catalog: &impl RepositoryCatalog,
         unit: &Unit,
-    ) -> Result<(FirmwareVersion, Manifest), ApplicationError> {
-        let row = catalog
-            .find(unit.repo_uuid)
-            .await?
-            .ok_or_else(repository_not_found)?;
-        self.execute(&row.repository, &unit.revision()).await
+    ) -> Result<(FirmwareTag, Manifest), ApplicationError> {
+        let tag = selected_tag(&self.tags, unit).await?;
+        let manifest = self.read(&tag).await?;
+        Ok((FirmwareTag::from(&tag), manifest))
     }
 
-    pub async fn execute(
-        &self,
-        repo: &Repository,
-        revision: &FirmwareRevision<'_>,
-    ) -> Result<(FirmwareVersion, Manifest), ApplicationError> {
-        let version = select_version(&self.worktrees, repo, revision).await?;
-        let manifest = self.read_commit(repo, &version.commit).await?;
-        Ok((version, manifest))
-    }
-
-    pub(super) async fn read_commit(
-        &self,
-        repo: &Repository,
-        commit: &str,
-    ) -> Result<Manifest, ApplicationError> {
-        let content = self
-            .worktrees
-            .read_at(repo, commit, ManifestFile::NAME)
-            .await?;
-        ManifestFile::validate_size(content.len())?;
-        self.documents.parse(content).await
+    pub(super) async fn read(&self, tag: &RepositoryTag) -> Result<Manifest, ApplicationError> {
+        self.documents.parse(tag.unit_yml_file.clone()).await
     }
 }
 
 pub(crate) fn manifest_field<'a>(
     io: &UnitIo,
-    version: &FirmwareVersion,
+    version: &FirmwareTag,
     manifest: &'a Manifest,
 ) -> Result<&'a Arc<Declaration>, Fault> {
     manifest
@@ -195,10 +169,10 @@ pub(crate) fn manifest_field<'a>(
             Fault::unit_io_invalid(
                 ErrorCode::UnitIoNotFound,
                 format!(
-                    "UnitIO {} '{}' is missing for commit {}",
+                    "UnitIO {} '{}' is missing for tag {}",
                     io.direction.as_wire(),
                     io.topic_name,
-                    version.commit
+                    version.tag_name
                 ),
             )
         })
@@ -207,8 +181,8 @@ pub(crate) fn manifest_field<'a>(
 impl<R, W, M, I, V, P> CreateUnit<R, W, M, I, V, P>
 where
     R: UnitManagementStore,
-    W: RepositoryWorktrees + RepositoryFiles,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     I: IconImages,
     V: RepositoryCredentialVault,
     P: ProcessorNotifier,
@@ -227,20 +201,23 @@ where
             .ok_or_else(repository_not_found)?;
         require_repository_credentials(&self.vault, &row.repository, creator.0)?;
         let created = Utc::now().naive_utc();
-        let revision = data.revision();
-        validate_pin(&revision)?;
-        let (version, manifest) = self.selected.execute(&row.repository, &revision).await?;
-        let compiled = validate_unit_firmware(
-            &self.store,
-            &row,
-            &revision,
-            &version,
-            &manifest,
-            data.target_firmware_platform.as_deref(),
-        )?;
         if data.is_auto_update_unit {
-            data.target_commit = None;
+            data.repository_tag_uuid = None;
         }
+        let selection = FirmwareRevision {
+            branch: &data.target_branch,
+            automatic: data.is_auto_update_unit,
+            target_repository_tag_uuid: data.repository_tag_uuid,
+            asset_name: data.target_firmware_asset.as_deref(),
+        };
+        let tag = select_tag(&self.selected.tags, &row.repository, &selection).await?;
+        if !data.is_auto_update_unit {
+            validate_tag_branch(&row.repository, &data.target_branch, &tag)?;
+        }
+        if let Some(asset_name) = &data.target_firmware_asset {
+            find_asset(&tag, asset_name)?;
+        }
+        let manifest = self.selected.read(&tag).await?;
         let unit = UnitId(Uuid::new_v4());
         let icon = self.images.generate(unit.0.to_string()).await?;
         let defaults = self.store.default_last_value_enabled().await?;
@@ -252,7 +229,7 @@ where
                     unit,
                     creator,
                     data,
-                    compiled,
+                    selected_tag: FirmwareTag::from(&tag),
                     created,
                     topics,
                 },
@@ -285,9 +262,7 @@ impl<R: UnitRemovalStore, H: UnitHistory, P: ProcessorNotifier> RemoveUnit<R, H,
     }
 }
 
-impl<R: UnitManagementStore, W: RepositoryWorktrees + RepositoryFiles, M: CommittedManifestReader>
-    ListUnitTopics<R, W, M>
-{
+impl<R: UnitManagementStore, W: RepositoryTags, M: TaggedManifestReader> ListUnitTopics<R, W, M> {
     pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<UnitTopics, ApplicationError> {
         let unit = owned_unit(
             &self.store,
@@ -296,7 +271,7 @@ impl<R: UnitManagementStore, W: RepositoryWorktrees + RepositoryFiles, M: Commit
             &[AgentType::User, AgentType::Unit],
         )
         .await?;
-        let (version, manifest) = self.selected.for_unit(&self.store, &unit).await?;
+        let (version, manifest) = self.selected.for_unit(&unit).await?;
         let addresses = self.store.topic_uuids(uuid).await?;
         let [input, output] = Direction::ALL.map(|direction| {
             manifest
@@ -307,9 +282,9 @@ impl<R: UnitManagementStore, W: RepositoryWorktrees + RepositoryFiles, M: Commit
                         Fault::unit_io_invalid(
                             ErrorCode::UnitIoNotFound,
                             format!(
-                                "UnitIO {} '{name}' is missing for commit {}",
+                                "UnitIO {} '{name}' is missing for tag {}",
                                 direction.as_wire(),
-                                version.commit
+                                version.tag_name
                             ),
                         )
                     })?;
@@ -330,18 +305,6 @@ impl<R: UnitManagementStore, W: RepositoryWorktrees + RepositoryFiles, M: Commit
     }
 }
 
-impl NewUnitCommand {
-    fn revision(&self) -> FirmwareRevision<'_> {
-        FirmwareRevision::new(
-            &self.target_branch,
-            self.target_commit.as_deref(),
-            self.is_auto_update_unit,
-            self.is_only_tag_update,
-            false,
-        )
-    }
-}
-
 pub(super) fn validate_name(name: &str) -> Result<(), Fault> {
     if NamePolicy::allows(name) {
         return Ok(());
@@ -352,7 +315,7 @@ pub(super) fn validate_name(name: &str) -> Result<(), Fault> {
     ))
 }
 
-pub(super) fn new_topics(manifest: &Manifest, defaults: bool) -> Vec<NewTopic> {
+pub(crate) fn new_topics(manifest: &Manifest, defaults: bool) -> Vec<NewTopic> {
     let mut topics = Vec::new();
     for direction in Direction::ALL {
         let mut names: Vec<_> = manifest.topics(direction).keys().collect();

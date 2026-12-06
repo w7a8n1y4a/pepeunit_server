@@ -18,7 +18,7 @@ use crate::use_cases::devices::manifest::{
     InvalidManifest, ManifestDocumentation, ManifestDocuments, ManifestIssue,
 };
 use crate::use_cases::errors::ApplicationError;
-use crate::use_cases::repositories::mutation::CommittedManifestReader;
+use crate::use_cases::repositories::mutation::TaggedManifestReader;
 
 use self::presentation::DocumentationFields;
 use self::structure::StructureErrors;
@@ -208,7 +208,7 @@ impl ManifestDocuments for Arc<UnitManifestRepository> {
     }
 }
 
-impl CommittedManifestReader for Arc<UnitManifestRepository> {
+impl TaggedManifestReader for Arc<UnitManifestRepository> {
     async fn parse(&self, bytes: Vec<u8>) -> Result<Manifest, ApplicationError> {
         let repository = self.clone();
         let manifest = tokio::task::spawn_blocking(move || repository.read_validated(&bytes))

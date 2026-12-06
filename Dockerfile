@@ -19,10 +19,10 @@ FROM alpine:${ALPINE_VERSION} AS runtime
 ARG APK_REFRESH=local
 WORKDIR /app
 RUN apk upgrade --no-cache \
- && apk add --no-cache ca-certificates git libgcc libssl3 \
+ && apk add --no-cache ca-certificates libgcc libssl3 \
  && addgroup -S -g 10001 pepeunit \
  && adduser -S -D -u 10001 -G pepeunit pepeunit \
- && install -d -o 10001 -g 10001 tmp/rust repo_cache
+ && install -d -o 10001 -g 10001 tmp/rust
 COPY --from=builder /out/pepeunit /app/bin/pepeunit
 COPY --chmod=0755 entrypoint.sh ./
 USER 10001:10001

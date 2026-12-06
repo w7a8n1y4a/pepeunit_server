@@ -23,7 +23,7 @@ pub struct UnitTelemetry {
     pub mem_alloc: Option<f64>,
     pub freq: Option<f64>,
     pub statvfs: Vec<Value>,
-    pub pu_commit_version: Option<String>,
+    pub pu_tag_version: Option<String>,
 }
 
 #[derive(Clone)]
@@ -34,13 +34,16 @@ pub struct Unit {
     pub name: String,
     pub create_datetime: NaiveDateTime,
     pub is_auto_update_unit: bool,
-    pub is_compilable_unit: bool,
-    pub is_only_tag_update: bool,
-    pub target_firmware_platform: Option<String>,
+    pub target_firmware_asset: Option<String>,
     pub target_branch: String,
-    pub target_commit: Option<String>,
+    pub target_repository_tag_uuid: Option<Uuid>,
+    pub selected_repository_tag_uuid: Option<Uuid>,
+    pub selected_tag_name: Option<String>,
+    pub selected_tag_revision: Option<String>,
+    pub selected_asset_available: bool,
     pub unit_state: Option<UnitTelemetry>,
-    pub current_commit_version: Option<String>,
+    pub current_repository_tag_uuid: Option<Uuid>,
+    pub current_tag_name: Option<String>,
     pub last_update_datetime: NaiveDateTime,
     pub creator_uuid: Uuid,
     pub repo_uuid: Uuid,
@@ -56,9 +59,8 @@ pub struct UnitRevision {
     pub name: Option<String>,
     pub target_branch: Option<String>,
     pub is_auto_update_unit: Option<bool>,
-    pub is_only_tag_update: Option<bool>,
-    pub target_firmware_platform: Option<String>,
-    pub target_commit: Option<String>,
+    pub target_firmware_asset: Option<Option<String>>,
+    pub repository_tag_uuid: Option<Uuid>,
 }
 
 impl Unit {
@@ -73,19 +75,15 @@ impl Unit {
             self.target_branch = branch;
         }
         if let Some(auto) = change.is_auto_update_unit {
-            if self.is_auto_update_unit && !auto {
-                self.target_commit = None;
-            }
             self.is_auto_update_unit = auto;
         }
-        if let Some(commit) = change.target_commit {
-            self.target_commit = Some(commit);
+        if self.is_auto_update_unit {
+            self.target_repository_tag_uuid = None;
+        } else if let Some(uuid) = change.repository_tag_uuid {
+            self.target_repository_tag_uuid = Some(uuid);
         }
-        if let Some(tagged) = change.is_only_tag_update {
-            self.is_only_tag_update = tagged;
-        }
-        if let Some(platform) = change.target_firmware_platform {
-            self.target_firmware_platform = Some(platform);
+        if let Some(asset) = change.target_firmware_asset {
+            self.target_firmware_asset = asset;
         }
     }
 
@@ -93,22 +91,19 @@ impl Unit {
         self.visibility_level == previous.visibility_level
             && self.name == previous.name
             && self.target_branch == previous.target_branch
-            && self.target_commit == previous.target_commit
-            && self.target_firmware_platform == previous.target_firmware_platform
+            && self.target_repository_tag_uuid == previous.target_repository_tag_uuid
+            && self.target_firmware_asset == previous.target_firmware_asset
             && self.is_auto_update_unit == previous.is_auto_update_unit
-            && self.is_only_tag_update == previous.is_only_tag_update
-            && self.is_compilable_unit == previous.is_compilable_unit
             && self.cipher_env_dict == previous.cipher_env_dict
     }
 
-    pub fn revision(&self) -> FirmwareRevision<'_> {
-        FirmwareRevision::new(
-            &self.target_branch,
-            self.target_commit.as_deref(),
-            self.is_auto_update_unit,
-            self.is_only_tag_update,
-            self.is_compilable_unit,
-        )
+    pub fn selection(&self) -> FirmwareRevision<'_> {
+        FirmwareRevision {
+            branch: &self.target_branch,
+            target_repository_tag_uuid: self.target_repository_tag_uuid,
+            asset_name: self.target_firmware_asset.as_deref(),
+            automatic: self.is_auto_update_unit,
+        }
     }
 }
 

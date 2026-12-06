@@ -1,8 +1,11 @@
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use chrono::{NaiveDateTime, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use uuid::Uuid;
 
 use super::{
@@ -14,11 +17,12 @@ use crate::entities::identity::icons::IconContent;
 use crate::entities::identity::{Agent, AgentType, UserRole};
 use crate::entities::instances::PublicRepository;
 use crate::entities::repositories::{
-    CredentialStatus, FirmwareReleases, GitCredentials, GitPlatform, RepoStatus, Repository,
-    RepositoryCredential, RepositoryCredentials,
+    CredentialStatus, FirmwareAsset, GitCredentials, GitPlatform, RepoStatus, Repository,
+    RepositoryCredential, RepositoryCredentials, RepositoryReleaseSummary,
 };
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::devices::manifest::ManifestFile;
+use crate::use_cases::devices::unit_management::{NewTopic, ProcessorNotifier, new_topics};
 use crate::use_cases::errors::{ApplicationError, Fault, FaultKind};
 use crate::use_cases::federation::collection::DiscoveredRepositories;
 use crate::use_cases::identity::{OwnerAccount, authorization::Authorization, icons::IconImages};
@@ -40,11 +44,6 @@ pub struct NewRepository {
     pub at: NaiveDateTime,
 }
 
-pub struct RepositorySyncLimits {
-    pub minimum_seconds: i64,
-    pub maximum_mebibytes: i32,
-}
-
 pub struct GitHostingSettings {
     pub timeout: Duration,
     pub connect_timeout: Duration,
@@ -55,15 +54,32 @@ pub trait GitHostingRuntime: Send + Sync {
     fn git_hosting_settings(&self) -> impl Future<Output = Result<GitHostingSettings>> + Send;
 }
 
+pub struct RepositorySnapshot {
+    pub branches: Vec<String>,
+    pub tag_groups: Vec<RepositoryTagGroup>,
+}
+
+pub struct RepositoryTagGroup {
+    pub available_branches: Vec<String>,
+    pub unit_yml_file: Option<Vec<u8>>,
+    pub tags: Vec<SyncedTag>,
+}
+
+pub struct SyncedTag {
+    pub tag_name: String,
+    pub release_publish_datetime: Option<DateTime<Utc>>,
+    pub assets: Option<Vec<FirmwareAsset>>,
+}
+
 pub struct RepositorySyncUpdate {
-    pub fetched_releases: Option<FirmwareReleases>,
-    pub local_size: i32,
-    pub has_manifest: bool,
+    pub snapshot: RepositorySnapshot,
     pub search: Option<ManifestSearch>,
+    pub latest_release: Option<RepositoryReleaseSummary>,
+    pub topics_by_tag: HashMap<String, Arc<[NewTopic]>>,
 }
 
 pub enum SyncClaim {
-    Started,
+    Started(Box<Repository>),
     Busy(NaiveDateTime),
     Missing,
 }
@@ -81,7 +97,7 @@ pub trait RepositoryMutations: RepositoryCatalog {
         before: Option<&str>,
         after: &str,
     ) -> impl Future<Output = Result<bool>> + Send;
-    fn repository_sync_limits(&self) -> impl Future<Output = Result<RepositorySyncLimits>> + Send;
+    fn minimum_sync_interval(&self) -> impl Future<Output = Result<i64>> + Send;
     fn claim_repository_sync(
         &self,
         uuid: Uuid,
@@ -92,9 +108,9 @@ pub trait RepositoryMutations: RepositoryCatalog {
         &self,
         uuid: Uuid,
         started: NaiveDateTime,
-        update: RepositorySyncUpdate,
+        update: Option<RepositorySyncUpdate>,
         error: Option<String>,
-    ) -> impl Future<Output = Result<()>> + Send;
+    ) -> impl Future<Output = Result<bool>> + Send;
     fn repository_ids(&self) -> impl Future<Output = Result<Vec<Uuid>>> + Send;
 }
 
@@ -105,40 +121,14 @@ pub trait GitHosting: Send + Sync {
         url: &str,
         credentials: &GitCredentials,
     ) -> impl Future<Output = bool> + Send;
-    fn remote_size(
+    fn snapshot(
         &self,
         repo: &Repository,
         credentials: Option<&GitCredentials>,
-    ) -> impl Future<Output = Result<i64, ApplicationError>> + Send;
-    fn releases(
-        &self,
-        repo: &Repository,
-        credentials: Option<&GitCredentials>,
-    ) -> impl Future<Output = Result<FirmwareReleases, ApplicationError>> + Send;
+    ) -> impl Future<Output = Result<RepositorySnapshot, ApplicationError>> + Send;
 }
 
-pub trait RepositoryFiles: Send + Sync {
-    fn synchronize(
-        &self,
-        repo: &Repository,
-        credentials: Option<&GitCredentials>,
-    ) -> impl Future<Output = Result<(), ApplicationError>> + Send;
-    fn has_cache(&self, uuid: Uuid) -> impl Future<Output = Result<bool>> + Send;
-    fn cached_size(&self, repo: &Repository) -> impl Future<Output = Result<i64>> + Send;
-    fn discard_cache(&self, uuid: Uuid) -> impl Future<Output = Result<()>> + Send;
-    fn front_commit(
-        &self,
-        repo: &Repository,
-    ) -> impl Future<Output = Result<Option<String>, ApplicationError>> + Send;
-    fn read_at(
-        &self,
-        repo: &Repository,
-        commit: &str,
-        path: &str,
-    ) -> impl Future<Output = Result<Vec<u8>, ApplicationError>> + Send;
-}
-
-pub trait CommittedManifestReader: Send + Sync {
+pub trait TaggedManifestReader: Send + Sync {
     fn parse(
         &self,
         bytes: Vec<u8>,
@@ -171,9 +161,9 @@ pub struct CreateGitRepository<R, P, V, I> {
     pub images: I,
 }
 
-pub struct ImportPublicRepository<R, P, W, V, I, M> {
+pub struct ImportPublicRepository<R, P, V, I, M, N> {
     pub creation: CreateGitRepository<R, P, V, I>,
-    pub refresh: std::sync::Arc<RefreshRepository<R, P, W, V, M>>,
+    pub refresh: Arc<RefreshRepository<R, P, V, M, N>>,
 }
 
 pub struct SaveRepositoryCredentials<R, P, V> {
@@ -190,12 +180,12 @@ pub struct ScheduleRepositorySync<R, V, D> {
 
 pub struct ScheduleRepositoryFleetSync<D>(pub D);
 
-pub struct RefreshRepository<R, P, W, V, M> {
+pub struct RefreshRepository<R, P, V, M, N> {
     pub store: R,
     pub platforms: P,
-    pub worktree: W,
     pub vault: V,
     pub manifests: M,
+    pub notifier: N,
 }
 
 impl<
@@ -224,7 +214,6 @@ impl<
             .await?;
         Ok(CatalogRow {
             repository,
-            releases_data: None,
             child_unit_count: 0,
         })
     }
@@ -307,14 +296,14 @@ where
     }
 }
 
-impl<R, P, W, V, I, M> DiscoveredRepositories for ImportPublicRepository<R, P, W, V, I, M>
+impl<R, P, V, I, M, N> DiscoveredRepositories for ImportPublicRepository<R, P, V, I, M, N>
 where
     R: RepositoryMutations + OwnerAccount,
     P: GitHosting,
-    W: RepositoryFiles,
     V: RepositoryCredentialVault,
     I: IconImages,
-    M: CommittedManifestReader,
+    M: TaggedManifestReader,
+    N: ProcessorNotifier,
 {
     async fn import(&self, repository: PublicRepository) -> Result<(), ApplicationError> {
         if self.creation.store.url_is_used(&repository.url).await? {
@@ -424,13 +413,13 @@ impl<D: RepositoryScheduler> ScheduleRepositoryFleetSync<D> {
     }
 }
 
-impl<
+impl<R, P, V, M, N> RefreshRepository<R, P, V, M, N>
+where
     R: RepositoryMutations,
     P: GitHosting,
-    W: RepositoryFiles,
     V: RepositoryCredentialVault,
-    M: CommittedManifestReader,
-> RefreshRepository<R, P, W, V, M>
+    M: TaggedManifestReader,
+    N: ProcessorNotifier,
 {
     pub async fn run_job(&self, job: RepositoryJob) -> Result<String, ApplicationError> {
         match job {
@@ -446,35 +435,14 @@ impl<
         }
     }
 
-    pub async fn missing_worktrees(&self) -> Result<Vec<Uuid>> {
-        let mut missing = Vec::new();
-        for uuid in self.store.repository_ids().await? {
-            if !self.worktree.has_cache(uuid).await? {
-                missing.push(uuid);
-            }
-        }
-        Ok(missing)
-    }
-
-    pub async fn restore_missing_worktree(&self, uuid: Uuid) -> Result<bool, ApplicationError> {
-        if self.worktree.has_cache(uuid).await? {
-            return Ok(false);
-        }
-        self.run_job(RepositoryJob::One {
-            uuid,
-            requester: None,
-        })
-        .await?;
-        Ok(true)
-    }
-
     pub async fn sync_fleet(&self) -> Result<String, ApplicationError> {
         let uuids = self.store.repository_ids().await?;
+        let minimum_seconds = self.store.minimum_sync_interval().await?;
         let mut synced = 0;
         let mut failed = 0;
         let mut skipped = 0;
         for &uuid in &uuids {
-            match self.execute(uuid, None).await {
+            match self.sync(uuid, None, minimum_seconds).await {
                 Ok(RepoStatus::Error) => failed += 1,
                 Ok(_) => synced += 1,
                 Err(ApplicationError::Fault(fault)) if fault.code == ErrorCode::RepoNotFound => {
@@ -497,46 +465,64 @@ impl<
         uuid: Uuid,
         requester: Option<Uuid>,
     ) -> Result<RepoStatus, ApplicationError> {
-        let repository = CatalogRow::found(self.store.find(uuid).await?)?.repository;
-        let limits = self.store.repository_sync_limits().await?;
+        let minimum_seconds = self.store.minimum_sync_interval().await?;
+        self.sync(uuid, requester, minimum_seconds).await
+    }
+
+    async fn sync(
+        &self,
+        uuid: Uuid,
+        requester: Option<Uuid>,
+        minimum_seconds: i64,
+    ) -> Result<RepoStatus, ApplicationError> {
         let now = Utc::now().naive_utc();
-        let cutoff = now - TimeDelta::seconds(limits.minimum_seconds);
-        match self.store.claim_repository_sync(uuid, now, cutoff).await? {
-            SyncClaim::Started => {}
+        let cutoff = now - TimeDelta::seconds(minimum_seconds);
+        let repository = match self.store.claim_repository_sync(uuid, now, cutoff).await? {
+            SyncClaim::Started(repository) => repository,
             SyncClaim::Busy(since) => {
                 let elapsed = (now - since).as_seconds_f64();
                 return Err(Fault::repo_invalid(ErrorCode::RepoSyncTooSoon,
-                    format!("Sync is not available, last sync was {elapsed} s ago, but it should have taken at least {} s", limits.minimum_seconds)).into());
+                    format!("Sync is not available, last sync was {elapsed} s ago, but it should have taken at least {} s", minimum_seconds)).into());
             }
             SyncClaim::Missing => {
                 return Err(Fault::invalid(ErrorCode::RepoNotFound, "Repo does not exist").into());
             }
-        }
-        let mut update = RepositorySyncUpdate::from(&repository);
-        let outcome = self
-            .refresh(&repository, requester, &limits, &mut update)
-            .await;
-        let error = match &outcome {
-            Ok(()) => None,
-            Err(ApplicationError::Fault(fault)) => Some(sync_error(fault)),
-            Err(ApplicationError::Internal(_)) => {
-                update = RepositorySyncUpdate::from(&repository);
+        };
+        let outcome = self.refresh(&repository, requester).await;
+        let (update, error) = match &outcome {
+            Ok(_) => (true, None),
+            Err(ApplicationError::Fault(fault)) => (false, Some(sync_error(fault))),
+            Err(ApplicationError::Internal(_)) => (
+                false,
                 Some(sync_error(&Fault::repo_invalid(
                     ErrorCode::RepoSyncFailed,
                     "Repo sync failed",
-                )))
-            }
+                ))),
+            ),
         };
-        let status = if error.is_some() {
-            RepoStatus::Error
-        } else {
+        let status = if update {
             RepoStatus::Updated
+        } else {
+            RepoStatus::Error
         };
-        self.store
-            .finish_repository_sync(uuid, now, update, error)
-            .await?;
-        if let Err(error @ ApplicationError::Internal(_)) = outcome {
-            return Err(error);
+        match outcome {
+            Ok(update) => {
+                if self
+                    .store
+                    .finish_repository_sync(uuid, now, Some(update), None)
+                    .await?
+                {
+                    self.notifier.reload().await;
+                }
+            }
+            Err(failure) => {
+                self.store
+                    .finish_repository_sync(uuid, now, None, error)
+                    .await?;
+                if matches!(failure, ApplicationError::Internal(_)) {
+                    return Err(failure);
+                }
+            }
         }
         Ok(status)
     }
@@ -545,71 +531,67 @@ impl<
         &self,
         repo: &Repository,
         requester: Option<Uuid>,
-        limits: &RepositorySyncLimits,
-        update: &mut RepositorySyncUpdate,
-    ) -> Result<(), ApplicationError> {
+    ) -> Result<RepositorySyncUpdate, ApplicationError> {
         let entries = self
             .vault
             .open(repo.cipher_credentials_private_repository.as_deref())?;
         let credentials = sync_credentials(repo, requester, &entries)?;
-        let remote_size = self.platforms.remote_size(repo, credentials).await?;
-        limits.check(remote_size)?;
-        self.worktree.synchronize(repo, credentials).await?;
-        update.fetched_releases = Some(self.platforms.releases(repo, credentials).await?);
-        let size = self.worktree.cached_size(repo).await?;
-        if let Err(error) = limits.check(size) {
-            self.worktree.discard_cache(repo.uuid).await?;
-            return Err(error.into());
-        }
-        update.local_size = i32::try_from(size).context("Store local repository size")?;
-        update.has_manifest = false;
-        update.search = None;
-        let Some(commit) = self.worktree.front_commit(repo).await? else {
-            return Ok(());
-        };
-        let bytes = match self
-            .worktree
-            .read_at(repo, &commit, ManifestFile::NAME)
-            .await
-        {
-            Ok(bytes) => bytes,
-            Err(ApplicationError::Fault(fault)) if fault.code == ErrorCode::GitRepoFileNotFound => {
-                return Ok(());
+        let mut snapshot = self.platforms.snapshot(repo, credentials).await?;
+        let mut front_tag = None;
+        let mut topics_by_tag = HashMap::new();
+        let now = Utc::now();
+        for group in &mut snapshot.tag_groups {
+            let Some(bytes) = group.unit_yml_file.take() else {
+                continue;
+            };
+            let parsed = match ManifestFile::validate_size(bytes.len()) {
+                Ok(()) => self.manifests.parse(bytes.clone()).await,
+                Err(fault) => Err(fault.into()),
+            };
+            match parsed {
+                Ok(manifest) => {
+                    let topics: Arc<[NewTopic]> = new_topics(&manifest, true).into();
+                    for tag in &group.tags {
+                        topics_by_tag.insert(tag.tag_name.clone(), Arc::clone(&topics));
+                        let published_at = tag.release_publish_datetime.filter(|date| *date <= now);
+                        let asset_count = tag.assets.as_ref().map_or(0, Vec::len);
+                        let can_update = published_at.is_some()
+                            && asset_count > 0
+                            && !group.available_branches.is_empty();
+                        let order = (can_update, published_at, Reverse(tag.tag_name.as_str()));
+                        if front_tag
+                            .as_ref()
+                            .is_none_or(|(current, _, _)| order > *current)
+                        {
+                            front_tag = Some((order, asset_count, manifest.search().cloned()));
+                        }
+                    }
+                    group.unit_yml_file = Some(bytes);
+                }
+                Err(ApplicationError::Fault(error)) => {
+                    tracing::warn!(repo_uuid = %repo.uuid, tag_name = %group.tags[0].tag_name, %error, "Invalid tagged Unit manifest");
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
-        };
-        update.has_manifest = true;
-        ManifestFile::validate_size(bytes.len())?;
-        update.search = self.manifests.parse(bytes).await?.search().cloned();
-        Ok(())
-    }
-}
-
-impl From<&Repository> for RepositorySyncUpdate {
-    fn from(repository: &Repository) -> Self {
-        Self {
-            fetched_releases: None,
-            local_size: repository.local_repository_size,
-            has_manifest: repository.is_have_front_unit_yml,
-            search: repository.front_unit_yml_search.clone(),
         }
-    }
-}
-
-impl RepositorySyncLimits {
-    fn check(&self, bytes: i64) -> Result<(), Fault> {
-        const MEBIBYTE: i64 = 1024 * 1024;
-        if (0..=i64::from(self.maximum_mebibytes) * MEBIBYTE).contains(&bytes) {
-            return Ok(());
-        }
-        let megabytes = (bytes as f64 / MEBIBYTE as f64 * 100.0).round_ties_even() / 100.0;
-        Err(Fault::git_invalid(
-            ErrorCode::GitRepoTooLarge,
-            format!(
-                "No valid external repo size {megabytes:?} MB, max {} MB",
-                self.maximum_mebibytes
-            ),
-        ))
+        let (search, latest_release) = front_tag.map_or(
+            (None, None),
+            |((can_update, _, Reverse(tag_name)), asset_count, search)| {
+                (
+                    search,
+                    can_update.then(|| RepositoryReleaseSummary {
+                        tag_name: tag_name.to_owned(),
+                        asset_count,
+                    }),
+                )
+            },
+        );
+        Ok(RepositorySyncUpdate {
+            snapshot,
+            search,
+            latest_release,
+            topics_by_tag,
+        })
     }
 }
 

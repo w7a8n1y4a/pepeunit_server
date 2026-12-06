@@ -72,8 +72,8 @@ enum Case {
     Repositories,
     PrivateRepository,
     Units,
-    FirmwareClient,
-    CompiledFirmware,
+    ReleaseDelivery,
+    FirmwareAsset,
     Permissions,
     Device,
     DataPipe,
@@ -425,32 +425,35 @@ impl Run {
                 .as_str()
                 .unwrap_or("Unknown sync error")
         );
-        let branch = synced["branches"][0]
-            .as_str()
-            .context("Missing repository branch")?
-            .to_owned();
-        let commits = Api::json(
+        let tags = Api::json(
             self.api
-                .request(
-                    Method::GET,
-                    &format!("/repo/branch_commits/{uuid}"),
-                    Some(token),
-                )
-                .query(&[("repo_branch", branch.as_str()), ("limit", "1")]),
+                .request(Method::GET, &format!("/repo/tags/{uuid}"), Some(token))
+                .query(&[("releases_only", "true"), ("limit", "20")]),
             StatusCode::OK,
         )
         .await?;
-        let commit = Api::field(&commits["commits"][0], "commit")?.to_owned();
-        ensure!(
-            commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "Invalid commit hash"
-        );
-        Ok(Repo {
+        let tagged = tags["tags"].as_array().into_iter().flatten().find(|item| {
+            item["asset_count"].as_u64().unwrap_or_default() > 0
+                && item["available_branches"][0].is_string()
+        });
+        let branch = tagged
+            .and_then(|item| item["available_branches"][0].as_str())
+            .or_else(|| synced["branches"][0].as_str())
+            .unwrap_or_default()
+            .into();
+        let mut repo = Repo {
             uuid,
             branch,
-            commit,
+            tag: String::new(),
+            tag_uuid: String::new(),
+            asset: String::new(),
             created,
-        })
+        };
+        if let Some(tag) = tagged {
+            repo.take_tag(tag)?;
+            repo.asset = self.fixture_asset(token, &repo).await?;
+        }
+        Ok(repo)
     }
 
     async fn save_repo_credentials(
@@ -494,7 +497,12 @@ impl Run {
             "PU_TEST_API_E2E_UNIVERSAL_REPO_URL",
             "https://git.pepemoss.com/pepe/pepeunit/units/universal_test_unit.git",
         );
-        self.repo(token, &url, "Gitlab", None).await
+        let repo = self.repo(token, &url, "Gitlab", None).await?;
+        ensure!(
+            !repo.tag.is_empty(),
+            "The universal fixture needs a tagged unit.yml and a published release asset on a branch"
+        );
+        Ok(repo)
     }
 
     fn repository_url(setting: &str, default: &str) -> String {
@@ -507,8 +515,8 @@ impl Run {
     fn unit_body(repo: &Repo, name: &str, visibility: &str) -> Value {
         json!({
             "name": name, "repo_uuid": repo.uuid, "target_branch": repo.branch,
-            "target_commit": repo.commit, "visibility_level": visibility,
-            "is_auto_update_unit": false, "is_only_tag_update": false,
+            "repository_tag_uuid": repo.tag_uuid, "target_firmware_asset": repo.asset, "visibility_level": visibility,
+            "is_auto_update_unit": false,
         })
     }
 
@@ -622,8 +630,8 @@ impl Case {
         Self::Repositories,
         Self::PrivateRepository,
         Self::Units,
-        Self::FirmwareClient,
-        Self::CompiledFirmware,
+        Self::ReleaseDelivery,
+        Self::FirmwareAsset,
         Self::Permissions,
         Self::Device,
         Self::DataPipe,
@@ -649,11 +657,11 @@ impl Case {
             Self::Account => "accounts_keys_challenges_and_pagination",
             Self::Roles => "owner_controls_admin_role",
             Self::Manifest => "manifest_validation_and_readme",
-            Self::Repositories => "real_git_repositories_commits_and_pagination",
+            Self::Repositories => "git_repositories_tags_and_pagination",
             Self::PrivateRepository => "private_repository_credentials",
-            Self::Units => "unit_lifecycle_and_firmware_archives",
-            Self::FirmwareClient => "firmware_installed_by_pepeunit_client",
-            Self::CompiledFirmware => "compiled_firmware_release_and_mqtt_command",
+            Self::Units => "unit_lifecycle_and_configuration_files",
+            Self::ReleaseDelivery => "firmware_release_delivery",
+            Self::FirmwareAsset => "firmware_asset_and_mqtt_command",
             Self::Permissions => "unit_and_io_permissions",
             Self::Device => "mqtt_device_workflow",
             Self::DataPipe => "mqtt_to_data_pipe_storage",
@@ -683,8 +691,8 @@ impl Case {
             Self::Repositories => run.check_repositories().await?,
             Self::PrivateRepository => return run.check_private_repository().await,
             Self::Units => run.check_units().await?,
-            Self::FirmwareClient => return run.check_firmware_client().await,
-            Self::CompiledFirmware => return run.check_compiled_firmware().await,
+            Self::ReleaseDelivery => return run.check_firmware_release().await,
+            Self::FirmwareAsset => return run.check_firmware_asset().await,
             Self::Permissions => run.check_permissions().await?,
             Self::Device => run.check_device().await?,
             Self::DataPipe | Self::LastValue | Self::DataPipeCsv

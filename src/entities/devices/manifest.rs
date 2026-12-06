@@ -85,7 +85,6 @@ pub enum ManifestKey {
     Input,
     Output,
     Type,
-    ExecutionType,
     Name,
     Platforms,
     Description,
@@ -122,7 +121,6 @@ impl ManifestKey {
             Self::Input => "input",
             Self::Output => "output",
             Self::Type => "type",
-            Self::ExecutionType => "execution_type",
             Self::Name => "name",
             Self::Platforms => "platforms",
             Self::Description => "description",
@@ -190,7 +188,6 @@ pub struct UnitDefinition {
 pub struct ManifestSearch {
     #[serde(rename = "type")]
     pub unit_type: String,
-    pub execution_type: String,
     pub name: String,
     pub platforms: Vec<String>,
     pub description: String,
@@ -232,7 +229,6 @@ pub struct ManifestLink {
 pub struct ManifestDictionary {
     contract_version: ManifestVersion,
     unit_types: Vec<String>,
-    execution_types: Vec<String>,
     types: Vec<FieldKind>,
     pub(super) formats: Vec<String>,
     pub(super) routing: Vec<Routing>,
@@ -326,12 +322,6 @@ impl Manifest {
     }
 }
 
-impl ManifestSearch {
-    pub fn is_compiled(&self) -> bool {
-        self.execution_type == "compiled"
-    }
-}
-
 impl ManifestContract {
     pub fn reserved_inputs(&self) -> impl Iterator<Item = &str> {
         self.dictionary.input.keys().map(String::as_str)
@@ -377,20 +367,11 @@ impl ManifestContract {
                     .into(),
             );
         }
-        for (value, choices, key) in [
-            (&search.unit_type, &dictionary.unit_types, ManifestKey::Type),
-            (
-                &search.execution_type,
-                &dictionary.execution_types,
-                ManifestKey::ExecutionType,
-            ),
-        ] {
-            if !choices.contains(value) {
-                return Err(ManifestRuleError::choice(choices)
-                    .at(key)
-                    .at(ManifestKey::Search)
-                    .into());
-            }
+        if !dictionary.unit_types.contains(&search.unit_type) {
+            return Err(ManifestRuleError::choice(&dictionary.unit_types)
+                .at(ManifestKey::Type)
+                .at(ManifestKey::Search)
+                .into());
         }
         for (index, platform) in search.platforms.iter().enumerate() {
             if !dictionary.platforms.contains(platform) {

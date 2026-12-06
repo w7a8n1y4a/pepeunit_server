@@ -49,8 +49,9 @@ Do not add new blocks to `README.md`.
 - For byte-limited uploads, buffer the limit plus one byte in the shared HTTP
   upload adapter. Use cases check size before decoding or storing uploads and
   individually selected manifests. Apply character limits to decoded text.
-- Let use cases select the commit and Git adapters return its bytes. Use the
-  same byte limit for uploaded and committed `unit.yml`. Bound bulk reads.
+- Let use cases select a tag from repository versions. Fetch branches, tags,
+  manifests and release assets through Git hosting APIs. Use the same byte
+  limit for uploaded and tagged `unit.yml`. Bound bulk reads.
 - Decode documents and translate format errors in
   `src/interface_adapters/outbound/documents/`. Decode each `unit.yml` once,
   check its structure and `contract_version`, and call the shared domain

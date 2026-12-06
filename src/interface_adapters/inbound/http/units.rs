@@ -17,12 +17,12 @@ use super::{
     session,
 };
 use crate::entities::devices::{
-    firmware::FirmwareVersion,
+    firmware::FirmwareTag,
     topics::{Direction, Visibility},
     unit::{FirmwareUpdateStatus, Unit, UnitTelemetry},
 };
 use crate::entities::telemetry::logs::{LogLevel, UnitLog};
-use crate::use_cases::devices::firmware::ReadFirmwareVersion;
+use crate::use_cases::devices::firmware::ReadFirmwareTag;
 use crate::use_cases::devices::unit::{
     ReadUnit, ReadUnitState, SetUnitState, UnitCatalog, UnitStateCipher, UnitStateStore,
 };
@@ -32,16 +32,16 @@ use crate::use_cases::devices::unit_list::{
 use crate::use_cases::devices::unit_logs::{ListUnitLogs, UnitLogFilter, UnitLogHistory};
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::pagination::{PageRequest, SortOrder};
-use crate::use_cases::repositories::{RepositoryCatalog, RepositoryWorktrees};
+use crate::use_cases::repositories::RepositoryCatalog;
 
-pub struct UnitsApi<R, T, C, H, W> {
+pub struct UnitsApi<R, T, C, H> {
     pub identity: ResolveAgent<T, R>,
     pub details: ReadUnit<R>,
     pub list: ListUnits<R>,
     pub read_state: ReadUnitState<R, C>,
     pub set_state: SetUnitState<R, C>,
     pub logs: ListUnitLogs<R, H>,
-    pub firmware: ReadFirmwareVersion<R, W>,
+    pub firmware: ReadFirmwareTag<R>,
     pub instance: Arc<PublishedView>,
 }
 
@@ -88,13 +88,15 @@ pub(super) struct UnitResponse {
     name: String,
     create_datetime: String,
     is_auto_update_unit: bool,
-    is_compilable_unit: bool,
-    is_only_tag_update: bool,
-    target_firmware_platform: Option<String>,
+    target_firmware_asset: Option<String>,
     target_branch: String,
-    target_commit: Option<String>,
+    target_repository_tag_uuid: Option<Uuid>,
+    selected_repository_tag_uuid: Option<Uuid>,
+    selected_tag_name: Option<String>,
+    selected_asset_available: bool,
     unit_state: Option<UnitTelemetry>,
-    current_commit_version: Option<String>,
+    current_repository_tag_uuid: Option<Uuid>,
+    current_tag_name: Option<String>,
     last_update_datetime: String,
     creator_uuid: Uuid,
     repo_uuid: Uuid,
@@ -106,11 +108,6 @@ pub(super) struct UnitResponse {
 
 impl From<Unit> for UnitResponse {
     fn from(unit: Unit) -> Self {
-        let target_commit = if unit.is_auto_update_unit {
-            None
-        } else {
-            unit.target_commit
-        };
         Self {
             uuid: unit.uuid,
             icon_uuid: unit.icon_uuid,
@@ -118,13 +115,15 @@ impl From<Unit> for UnitResponse {
             name: unit.name,
             create_datetime: legacy_timestamp(unit.create_datetime),
             is_auto_update_unit: unit.is_auto_update_unit,
-            is_compilable_unit: unit.is_compilable_unit,
-            is_only_tag_update: unit.is_only_tag_update,
-            target_firmware_platform: unit.target_firmware_platform,
+            target_firmware_asset: unit.target_firmware_asset,
             target_branch: unit.target_branch,
-            target_commit,
+            target_repository_tag_uuid: unit.target_repository_tag_uuid,
+            selected_repository_tag_uuid: unit.selected_repository_tag_uuid,
+            selected_tag_name: unit.selected_tag_name,
+            selected_asset_available: unit.selected_asset_available,
             unit_state: unit.unit_state,
-            current_commit_version: unit.current_commit_version,
+            current_repository_tag_uuid: unit.current_repository_tag_uuid,
+            current_tag_name: unit.current_tag_name,
             last_update_datetime: legacy_timestamp(unit.last_update_datetime),
             creator_uuid: unit.creator_uuid,
             repo_uuid: unit.repo_uuid,
@@ -145,13 +144,12 @@ impl From<UnitWithIo> for UnitResponse {
     }
 }
 
-impl<R, T, C, H, W> UnitsApi<R, T, C, H, W>
+impl<R, T, C, H> UnitsApi<R, T, C, H>
 where
     R: AgentAccounts + UnitCatalog + UnitStateStore + RepositoryCatalog + UnitListStore + 'static,
     T: AgentTokens + 'static,
     C: UnitStateCipher + 'static,
     H: UnitLogHistory + 'static,
-    W: RepositoryWorktrees + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
         Router::new()
@@ -218,7 +216,7 @@ where
         State(api): State<Arc<Self>>,
         headers: HeaderMap,
         Path(uuid): Path<String>,
-    ) -> Result<Json<FirmwareVersion>, ApiError> {
+    ) -> Result<Json<FirmwareTag>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
         Ok(Json(api.firmware.execute(&identity.agent, uuid).await?))

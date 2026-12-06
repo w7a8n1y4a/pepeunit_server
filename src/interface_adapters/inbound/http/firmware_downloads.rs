@@ -12,22 +12,21 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use tempfile::TempPath;
 use tower_http::services::ServeFile;
 
-use super::{ApiError, Query, ValidationIssue, ValidationResponse, get_only, session};
-use crate::entities::devices::firmware::FirmwareArchive;
-use crate::use_cases::devices::environment::{EnvironmentStore, FirmwareCredentials};
+use super::{ApiError, Query, ValidationIssue, get_only, session};
+use crate::interface_adapters::outbound::git::hosting::AssetBody;
 use crate::use_cases::devices::firmware::artifacts::{
-    DownloadFirmware, FirmwareArchiveRequest, FirmwareArchives,
+    DownloadFirmware, FIRMWARE_ASSET_PATH, FirmwareAssets,
 };
-use crate::use_cases::devices::unit::UnitOwners;
-use crate::use_cases::devices::unit::UnitStateCipher;
+use crate::use_cases::devices::unit::{UnitCatalog, UnitOwners};
 use crate::use_cases::devices::unit_logs::{ExportUnitLogs, UnitLogHistory, UnitLogWriter};
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
-use crate::use_cases::repositories::RepositoryWorktrees;
-use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
+use crate::use_cases::repositories::{
+    RepositoryCatalog, RepositoryCredentialVault, RepositoryTags,
+};
 
-pub struct FirmwareDownloadsApi<R, T, W, M, C, K, A> {
+pub struct FirmwareDownloadsApi<R, T, V, A> {
     pub identity: ResolveAgent<T, R>,
-    pub download: DownloadFirmware<R, W, M, C, K, A>,
+    pub download: DownloadFirmware<R, V, A>,
 }
 
 pub struct UnitLogDownloadsApi<R, T, H, F> {
@@ -79,87 +78,89 @@ where
     }
 }
 
-impl<R, T, W, M, C, K, A> FirmwareDownloadsApi<R, T, W, M, C, K, A>
+impl<R, T, V, A> FirmwareDownloadsApi<R, T, V, A>
 where
-    R: EnvironmentStore + AgentAccounts + 'static,
+    R: UnitCatalog + UnitOwners + RepositoryCatalog + RepositoryTags + AgentAccounts + 'static,
     T: AgentTokens + 'static,
-    W: RepositoryFiles + RepositoryWorktrees + 'static,
-    M: CommittedManifestReader + 'static,
-    C: UnitStateCipher + 'static,
-    K: FirmwareCredentials + 'static,
-    A: FirmwareArchives<Artifact = TempPath> + 'static,
+    V: RepositoryCredentialVault + 'static,
+    A: FirmwareAssets<Body = AssetBody> + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
-        let base = format!("{prefix}/units/firmware");
         Router::new()
             .route(
-                &format!("{base}/zip/{{uuid}}"),
-                get(Self::zip).head(get_only),
-            )
-            .route(
-                &format!("{base}/tar/{{uuid}}"),
-                get(Self::tar).head(get_only),
-            )
-            .route(
-                &format!("{base}/tgz/{{uuid}}"),
-                get(Self::tgz).head(get_only),
+                &format!("{prefix}{FIRMWARE_ASSET_PATH}/{{uuid}}"),
+                get(Self::asset).head(get_only),
             )
             .with_state(Arc::new(self))
     }
 
-    async fn zip(
-        State(api): State<Arc<Self>>,
-        Path(uuid): Path<String>,
-        request: Request,
-    ) -> Result<Response, ApiError> {
-        let identity = session(&api.identity, request.headers()).await?;
-        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        let (archive, _) = api
-            .download
-            .execute(&identity.agent, uuid, FirmwareArchiveRequest::Zip)
-            .await?;
-        serve_download(archive, request, "application/zip").await
-    }
-
-    async fn tar(
-        State(api): State<Arc<Self>>,
-        Path(uuid): Path<String>,
-        request: Request,
-    ) -> Result<Response, ApiError> {
-        let identity = session(&api.identity, request.headers()).await?;
-        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        let (archive, _) = api
-            .download
-            .execute(&identity.agent, uuid, FirmwareArchiveRequest::Tar)
-            .await?;
-        serve_download(archive, request, "application/x-tar").await
-    }
-
-    async fn tgz(
+    async fn asset(
         State(api): State<Arc<Self>>,
         Path(uuid): Path<String>,
         RawQuery(query): RawQuery,
         request: Request,
     ) -> Result<Response, ApiError> {
-        let identity = session(&api.identity, request.headers()).await?;
-        let mut detail = Vec::new();
-        let uuid = ValidationIssue::uuid("path", "uuid", &uuid).map_err(|issue| detail.push(issue));
-        let query = Query::new(query.as_deref());
-        let window_bits = query
-            .integer("wbits", &mut detail)
-            .unwrap_or_else(|| FirmwareArchive::DEFAULT_WINDOW.into());
-        let level = query
-            .integer("level", &mut detail)
-            .unwrap_or_else(|| FirmwareArchive::DEFAULT_LEVEL.into());
-        let Ok(uuid) = uuid else {
-            return Err(ApiError::Request(ValidationResponse { detail }));
+        use axum::http::StatusCode;
+
+        let identity = match request.headers().get(header::AUTHORIZATION) {
+            Some(value) => {
+                let token = value
+                    .to_str()
+                    .ok()
+                    .and_then(|value| {
+                        let (scheme, token) = value.split_once(' ')?;
+                        scheme.eq_ignore_ascii_case("bearer").then_some(token)
+                    })
+                    .ok_or(ApiError::InvalidTokenHeader)?;
+                api.identity
+                    .execute(Some(token), chrono::Utc::now())
+                    .await?
+            }
+            None => session(&api.identity, request.headers()).await?,
         };
-        if !detail.is_empty() {
-            return Err(ApiError::Request(ValidationResponse { detail }));
-        }
-        let format = FirmwareArchiveRequest::Tgz { window_bits, level };
-        let (archive, _) = api.download.execute(&identity.agent, uuid, format).await?;
-        serve_download(archive, request, "application/x-tar").await
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        let query = Query::new(query.as_deref());
+        let required = |key| {
+            query.one(key).ok_or_else(|| {
+                ValidationIssue::missing(["query", key], serde_json::Value::Null).into_request()
+            })
+        };
+        let tag_uuid = ValidationIssue::uuid(
+            "query",
+            "repository_tag_uuid",
+            required("repository_tag_uuid")?,
+        )
+        .map_err(ValidationIssue::into_request)?;
+        let name = required("asset_name")?;
+        let asset = api
+            .download
+            .execute(&identity.agent, uuid, tag_uuid, name)
+            .await?;
+        let mut reply = Response::builder().header(header::CACHE_CONTROL, "private, no-store");
+        let body = match asset {
+            AssetBody::Redirect(url) => {
+                reply = reply
+                    .status(StatusCode::TEMPORARY_REDIRECT)
+                    .header(header::LOCATION, url.as_str());
+                Body::empty()
+            }
+            AssetBody::Data(data) => {
+                reply = reply
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(
+                        header::CONTENT_DISPOSITION,
+                        format!(
+                            "attachment; filename*=utf-8''{}",
+                            utf8_percent_encode(name, NON_ALPHANUMERIC)
+                        ),
+                    );
+                if let Some(length) = data.content_length() {
+                    reply = reply.header(header::CONTENT_LENGTH, length);
+                }
+                Body::from_stream(data.bytes_stream())
+            }
+        };
+        Ok(reply.body(body).map_err(anyhow::Error::from)?)
     }
 }
 

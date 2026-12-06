@@ -13,4 +13,3 @@ pub mod redis;
 pub mod routing_meter;
 pub mod security;
 pub mod telegram;
-pub mod telemetry_spool;

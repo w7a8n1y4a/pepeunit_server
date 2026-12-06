@@ -469,10 +469,6 @@ where
                         "Sync error",
                         repository.sync_error.as_deref().unwrap_or("-"),
                     ),
-                    row(
-                        "Local size",
-                        display_bytes(f64::from(repository.local_repository_size)),
-                    ),
                 ];
                 if let Some(credential) = &credentials {
                     rows.push(row("Credentials", credential.status.as_ref()));

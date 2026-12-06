@@ -26,7 +26,7 @@ help:
 		'install           Fetch locked Rust dependencies' \
 		'update-deps       Update the Cargo lockfile' \
 		'build             Build bin/pepeunit in release mode' \
-		'start             Build and run the server on port 5291 by default' \
+		'start             Build and run the server on port 5000' \
 		'stop              Stop the server started from this checkout' \
 		'clean             Stop the local server and clean Cargo artifacts' \
 		'migration-create    Create SQL files with NAME=lowercase_name' \
@@ -57,7 +57,7 @@ build:
 
 start: build
 	@$(MAKE) --no-print-directory stop
-	PU_LISTEN_ADDR=$${PU_LISTEN_ADDR:-0.0.0.0:5291} $(BINARY) serve
+	$(BINARY) serve
 
 stop:
 	@local_server_running() { \
@@ -71,7 +71,7 @@ stop:
 		local_server_running "$$proc" || continue; \
 		pid=$${proc#/proc/}; \
 		command=$$(tr '\0' '\n' 2>/dev/null < "$$proc/cmdline" | sed -n '2p'); \
-		case "$$command" in serve|'') ;; *) continue ;; esac; \
+		case "$$command" in serve|--port|--port=*|'') ;; *) continue ;; esac; \
 		if ! kill -TERM "$$pid" 2>/dev/null; then \
 			local_server_running "$$proc" || continue; \
 			printf 'Cannot send SIGTERM to server PID %s\n' "$$pid" >&2; exit 1; \

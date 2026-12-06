@@ -1,4 +1,4 @@
-use std::{env, path::PathBuf, time::Duration};
+use std::{env, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 
@@ -12,7 +12,6 @@ use crate::use_cases::telemetry::process_message::ProcessingOptions;
 pub struct DataPipeEnvironment {
     pub domain: String,
     pub secret: String,
-    pub repo_cache: PathBuf,
     pub postgres_dsn: String,
     pub clickhouse_dsn: String,
     pub redis_dsn: String,
@@ -45,7 +44,6 @@ impl DataPipeEnvironment {
     const DOMAIN: &str = "PU_DOMAIN";
     const SECRET: &str = "PU_SECRET_KEY";
     const REDIS: &str = "PU_REDIS_URL";
-    const CACHE: &str = "PU_SAVE_REPO_PATH";
     const MQTT_HOST: &str = "PU_MQTT_HOST";
     const MQTT_PORT: &str = "PU_MQTT_PORT";
     const MQTT_INTERNAL_HOST: &str = "PU_MQTT_INTERNAL_HOST";
@@ -53,7 +51,6 @@ impl DataPipeEnvironment {
     const DEFAULT_MQTT_PORT: u16 = 1883;
     const DEFAULT_MQTT_INTERNAL_HOST: &str = "emqx";
     const DEFAULT_REDIS: &str = "redis://redis:6379/0";
-    const DEFAULT_CACHE: &str = "repo_cache";
 
     pub fn load() -> Result<Self> {
         let mqtt_port = Self::mqtt_port()?;
@@ -63,8 +60,6 @@ impl DataPipeEnvironment {
         Ok(Self {
             domain: Self::required(Self::DOMAIN)?,
             secret: Self::required(Self::SECRET)?,
-            repo_cache: env::var_os(Self::CACHE)
-                .map_or_else(|| PathBuf::from(Self::DEFAULT_CACHE), PathBuf::from),
             postgres_dsn: databases.postgres_dsn,
             clickhouse_dsn: databases.clickhouse_dsn,
             redis_dsn: env::var(Self::REDIS).unwrap_or_else(|_| Self::DEFAULT_REDIS.into()),
@@ -188,10 +183,8 @@ impl PipeRuntimeSettings {
 
 #[derive(Clone)]
 pub struct HttpEnvironment {
-    pub bind: std::net::SocketAddr,
     pub prefix: String,
     pub domain: String,
-    pub repo_cache: PathBuf,
     pub encryption_key: Option<String>,
     pub descriptor: crate::use_cases::instances::InstanceDescriptor,
     pub mqtt_endpoint: MqttEndpoint,
@@ -302,7 +295,7 @@ impl ApiE2eEnvironment {
         "PU_TEST_API_E2E_GITHUB_PUBLIC_REPO_URL",
         "PU_TEST_API_E2E_GITLAB_PUBLIC_REPO_URL",
         "PU_TEST_API_E2E_PRIVATE_REPO_JSON",
-        "PU_TEST_API_E2E_COMPILED_REPO_JSON",
+        "PU_TEST_API_E2E_ASSET_REPO_JSON",
     ];
 
     pub fn for_server(server: &HttpEnvironment) -> Result<Self> {
@@ -352,7 +345,6 @@ impl ApiE2eEnvironment {
 }
 
 impl HttpEnvironment {
-    const BIND: &str = "PU_LISTEN_ADDR";
     const APP_PREFIX: &str = "PU_APP_PREFIX";
     const API_PREFIX: &str = "PU_API_V1_PREFIX";
     const SECURE: &str = "PU_SECURE";
@@ -367,10 +359,6 @@ impl HttpEnvironment {
     const GRAFANA_PASSWORD: &str = "PU_GRAFANA_ADMIN_PASSWORD";
 
     pub fn load(network: &DataPipeEnvironment) -> Result<Self> {
-        let bind = env::var(Self::BIND)
-            .unwrap_or_else(|_| "0.0.0.0:5000".to_owned())
-            .parse()
-            .with_context(|| format!("Parse {}", Self::BIND))?;
         let app = Self::prefix(Self::APP_PREFIX, "/pepeunit")?;
         let api = Self::prefix(Self::API_PREFIX, "/api/v1")?;
         let protocol = if Self::secure(Self::SECURE)? {
@@ -393,10 +381,8 @@ impl HttpEnvironment {
             mqtt_secure,
         };
         Ok(Self {
-            bind,
             prefix: format!("{app}{api}"),
             domain: network.domain.clone(),
-            repo_cache: network.repo_cache.clone(),
             encryption_key: env::var(Self::ENCRYPT_KEY).ok(),
             descriptor,
             mqtt_endpoint: network.mqtt_endpoint.clone(),

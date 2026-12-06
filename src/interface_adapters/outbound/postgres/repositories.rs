@@ -1,8 +1,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use chrono::NaiveDateTime;
-use indexmap::IndexMap;
+use chrono::{NaiveDateTime, Utc};
 use serde::{Deserialize, de::value::StrDeserializer};
 use sqlx::{Postgres, QueryBuilder, Transaction, types::Json};
 use uuid::Uuid;
@@ -11,25 +10,24 @@ use super::{
     PostgresStore,
     icons::stage_icon,
     listing::{append_page, search_patterns, sort_direction},
+    unit_management::sync_replaced_tag_topics,
 };
 use crate::entities::devices::manifest::ManifestSearch;
 use crate::entities::identity::icons::IconContent;
 use crate::entities::repositories::{
-    FirmwarePlatform, FirmwareReleases, GitCredentials, GitPlatform, RepoStatus, Repository,
+    FirmwareAsset, GitCredentials, GitPlatform, RepoStatus, Repository, RepositoryReleaseSummary,
+    RepositoryTag, TagSummary,
 };
-use crate::entities::shared::error_code::ErrorCode;
-use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::pagination::{Page, Paged};
 use crate::use_cases::repositories::mutation::{
     GitHostingRuntime, GitHostingSettings, NewRepository, RepositoryMutations,
-    RepositorySyncLimits, RepositorySyncUpdate, SyncClaim,
+    RepositorySyncUpdate, SyncClaim,
 };
 use crate::use_cases::repositories::{
-    CatalogRow, GitRuntime, PendingRepositoryRemoval, RepositoryCatalog, RepositoryFilter,
-    RepositoryRemovals,
+    CatalogRow, GitRuntime, PendingRepositoryRemoval, RepositoryBranchRead, RepositoryCatalog,
+    RepositoryFilter, RepositoryRemovals, RepositoryTags, TagFilter,
 };
-
-type StoredFirmwareReleases = IndexMap<String, Vec<(String, String)>>;
+use crate::use_cases::telemetry::configuration::TagManifestKey;
 
 impl RepositoryMutations for PostgresStore {
     async fn url_is_used(&self, url: &str) -> Result<bool> {
@@ -49,12 +47,22 @@ impl RepositoryMutations for PostgresStore {
         let icon = stage_icon(&mut transaction, icon, chrono::Utc::now().naive_utc()).await?;
         let inserted = sqlx::query(
             "INSERT INTO repo (uuid, icon_uuid, platform, repository_url, is_public_repository,
-                          cipher_credentials_private_repository, local_repository_size, is_have_front_unit_yml,
+                          cipher_credentials_private_repository, is_have_front_unit_yml,
                           create_datetime, last_update_datetime, creator_uuid)
-             VALUES ($1, $2, $3, $4, $5, $6, 0, false, $7, $7, $8)
+             VALUES ($1, $2, $3, $4, $5, $6, false, $7, $7, $8)
              ON CONFLICT (repository_url) DO NOTHING",
-        ).bind(repo.uuid).bind(icon.uuid).bind(repo.platform.as_wire()).bind(&repo.url).bind(repo.public)
-            .bind(&repo.credentials).bind(repo.at).bind(repo.creator).execute(&mut *transaction).await.context("Register Git repository")?;
+        )
+        .bind(repo.uuid)
+        .bind(icon.uuid)
+        .bind(repo.platform.as_wire())
+        .bind(&repo.url)
+        .bind(repo.public)
+        .bind(&repo.credentials)
+        .bind(repo.at)
+        .bind(repo.creator)
+        .execute(&mut *transaction)
+        .await
+        .context("Register Git repository")?;
         if inserted.rows_affected() == 0 {
             transaction.rollback().await?;
             return Ok(None);
@@ -67,9 +75,10 @@ impl RepositoryMutations for PostgresStore {
             repository_url: repo.url,
             is_public_repository: repo.public,
             cipher_credentials_private_repository: repo.credentials,
-            local_repository_size: 0,
+            branches: Vec::new(),
             is_have_front_unit_yml: false,
             front_unit_yml_search: None,
+            latest_release: None,
             sync_status: None,
             sync_error: None,
             sync_last_datetime: None,
@@ -93,14 +102,15 @@ impl RepositoryMutations for PostgresStore {
         Ok(result.rows_affected() == 1)
     }
 
-    async fn repository_sync_limits(&self) -> Result<RepositorySyncLimits> {
-        let (interval, maximum_mebibytes): (i32, i32) = sqlx::query_as(
-            "SELECT pu_instance_repo_min_interval_sync, pu_instance_repo_max_size FROM instance_settings WHERE uuid = $1",
-        ).bind(Self::SETTINGS_UUID).fetch_one(&self.pool).await.context("Read repository sync limits")?;
-        Ok(RepositorySyncLimits {
-            minimum_seconds: interval.into(),
-            maximum_mebibytes,
-        })
+    async fn minimum_sync_interval(&self) -> Result<i64> {
+        let seconds: i32 = sqlx::query_scalar(
+            "SELECT pu_instance_repo_min_interval_sync FROM instance_settings WHERE uuid = $1",
+        )
+        .bind(Self::SETTINGS_UUID)
+        .fetch_one(&self.pool)
+        .await
+        .context("Read repository sync interval")?;
+        Ok(seconds.into())
     }
 
     async fn claim_repository_sync(
@@ -109,90 +119,183 @@ impl RepositoryMutations for PostgresStore {
         now: NaiveDateTime,
         cutoff: NaiveDateTime,
     ) -> Result<SyncClaim> {
-        let mut transaction = self.pool.begin().await?;
-        let current: Option<(Option<String>, Option<NaiveDateTime>)> = sqlx::query_as(
-            "SELECT sync_status, sync_last_datetime FROM repo WHERE uuid = $1 FOR UPDATE",
+        let current: Option<SyncClaimRow> = sqlx::query_as(
+            "WITH current AS MATERIALIZED (
+                 SELECT * FROM repo WHERE uuid = $1 FOR UPDATE
+             ), claimed AS (
+                 UPDATE repo SET sync_status = $2, sync_last_datetime = $3, sync_error = NULL
+                 FROM current WHERE repo.uuid = current.uuid
+                   AND (current.sync_status IS DISTINCT FROM $2 OR current.sync_last_datetime IS NULL
+                        OR current.sync_last_datetime < $4)
+                 RETURNING repo.uuid
+             )
+             SELECT current.*, 0::bigint AS child_unit_count, EXISTS (SELECT 1 FROM claimed) AS claimed
+             FROM current",
         )
         .bind(uuid)
-        .fetch_optional(&mut *transaction)
+        .bind(RepoStatus::Processing.as_wire())
+        .bind(now)
+        .bind(cutoff)
+        .fetch_optional(&self.pool)
         .await
-        .context("Lock repository sync status")?;
-        let status = RepoStatus::Processing.as_wire();
-        let Some((current, started)) = current else {
-            transaction.rollback().await?;
+        .context("Claim repository synchronization")?;
+        let Some(row) = current else {
             return Ok(SyncClaim::Missing);
         };
-        if current.as_deref() == Some(status)
-            && let Some(started) = started.filter(|started| *started >= cutoff)
-        {
-            transaction.rollback().await?;
-            return Ok(SyncClaim::Busy(started));
+        if !row.claimed {
+            return Ok(SyncClaim::Busy(
+                row.repository
+                    .sync_last_datetime
+                    .context("Read active repository sync time")?,
+            ));
         }
-        sqlx::query("UPDATE repo SET sync_status = $2, sync_last_datetime = $3, sync_error = NULL WHERE uuid = $1")
-            .bind(uuid).bind(status).bind(now).execute(&mut *transaction).await.context("Start repository sync")?;
-        transaction.commit().await?;
-        Ok(SyncClaim::Started)
+        Ok(SyncClaim::Started(Box::new(
+            CatalogRow::try_from(row.repository)?.repository,
+        )))
     }
 
     async fn finish_repository_sync(
         &self,
         uuid: Uuid,
         started: NaiveDateTime,
-        update: RepositorySyncUpdate,
+        update: Option<RepositorySyncUpdate>,
         error: Option<String>,
-    ) -> Result<()> {
-        let status = if error.is_some() {
-            RepoStatus::Error
-        } else {
+    ) -> Result<bool> {
+        let mut transaction = self.pool.begin().await?;
+        let status = if update.is_some() {
             RepoStatus::Updated
+        } else {
+            RepoStatus::Error
         };
-        let replace_releases = update.fetched_releases.is_some();
-        let releases_data = update
-            .fetched_releases
-            .filter(|releases| !releases.is_empty())
-            .map(encode_firmware_releases)
-            .transpose()?;
-        sqlx::query(
-            "UPDATE repo SET releases_data = CASE WHEN $3 THEN $4 ELSE releases_data END,
-                    local_repository_size = $5, is_have_front_unit_yml = $6,
-                    front_unit_yml_search = $7, sync_status = $8, sync_error = $9
+        let matched = sqlx::query(
+            "UPDATE repo SET sync_status = $3, sync_error = $4
              WHERE uuid = $1 AND sync_last_datetime = $2",
         )
         .bind(uuid)
         .bind(started)
-        .bind(replace_releases)
-        .bind(releases_data)
-        .bind(update.local_size)
-        .bind(update.has_manifest)
-        .bind(update.search.map(Json))
         .bind(status.as_wire())
         .bind(error)
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await
         .context("Complete repository sync")?;
-        Ok(())
+        let mut reload = false;
+        if matched.rows_affected() != 0
+            && let Some(update) = update
+        {
+            let tags: Vec<_> = update
+                .snapshot
+                .tag_groups
+                .iter()
+                .filter_map(|group| Some((group.unit_yml_file.as_deref()?, group)))
+                .flat_map(|(manifest, group)| {
+                    group
+                        .tags
+                        .iter()
+                        .map(move |tag| (manifest, &group.available_branches, tag))
+                })
+                .collect();
+            let has_units: bool = sqlx::query_scalar(
+                "UPDATE repo SET branches = $2, front_unit_yml_search = $3,
+                    is_have_front_unit_yml = $4, latest_release = $5 WHERE uuid = $1
+                 RETURNING EXISTS (SELECT 1 FROM units WHERE repo_uuid = $1)",
+            )
+            .bind(uuid)
+            .bind(update.snapshot.branches)
+            .bind(update.search.as_ref().map(Json))
+            .bind(!tags.is_empty())
+            .bind(update.latest_release.as_ref().map(Json))
+            .fetch_one(&mut *transaction)
+            .await?;
+            let tag_names: Vec<_> = tags
+                .iter()
+                .map(|(_, _, tag)| tag.tag_name.as_str())
+                .collect();
+            if has_units {
+                sqlx::query(
+                "UPDATE units AS unit SET target_firmware_asset = NULL,
+                     firmware_update_status = CASE WHEN unit.firmware_update_status = 'RequestSent'
+                                                   THEN NULL ELSE unit.firmware_update_status END,
+                     last_firmware_update_datetime = CASE WHEN unit.firmware_update_status = 'RequestSent'
+                                                         THEN NULL ELSE unit.last_firmware_update_datetime END
+                 FROM repository_tags AS tag
+                 WHERE unit.repo_uuid = $1 AND unit.target_repository_tag_uuid = tag.uuid
+                   AND tag.repo_uuid = unit.repo_uuid AND NOT (tag.tag_name = ANY($2))
+                   AND (unit.target_firmware_asset IS NOT NULL OR unit.firmware_update_status = 'RequestSent')",
+            )
+            .bind(uuid)
+            .bind(&tag_names)
+            .execute(&mut *transaction)
+                .await?;
+            }
+            let removed = sqlx::query(
+                "DELETE FROM repository_tags WHERE repo_uuid = $1 AND NOT (tag_name = ANY($2))",
+            )
+            .bind(uuid)
+            .bind(tag_names)
+            .execute(&mut *transaction)
+            .await?;
+            reload = has_units && removed.rows_affected() > 0;
+            let mut replaced_manifests = Vec::new();
+            for tags in tags.chunks(100) {
+                let mut insert = QueryBuilder::new(
+                    "INSERT INTO repository_tags
+                     (repo_uuid, tag_name, available_branches, unit_yml_file, release_publish_datetime, assets) ",
+                );
+                insert.push_values(tags, |mut row, (manifest, branches, tag)| {
+                    row.push_bind(uuid)
+                        .push_bind(&tag.tag_name)
+                        .push_bind(branches)
+                        .push_bind(manifest)
+                        .push_bind(tag.release_publish_datetime)
+                        .push_bind(tag.assets.as_ref().map(Json));
+                });
+                insert.push(
+                    " ON CONFLICT (repo_uuid, tag_name) DO UPDATE
+                      SET available_branches = excluded.available_branches,
+                          unit_yml_file = excluded.unit_yml_file,
+                          release_publish_datetime = excluded.release_publish_datetime, assets = excluded.assets
+                      WHERE (repository_tags.available_branches, repository_tags.unit_yml_file,
+                             repository_tags.release_publish_datetime, repository_tags.assets) IS DISTINCT FROM
+                            (excluded.available_branches, excluded.unit_yml_file,
+                             excluded.release_publish_datetime, excluded.assets)",
+                );
+                if has_units {
+                    insert.push(" RETURNING WITH (OLD AS previous, NEW AS synced) synced.uuid, synced.tag_name,
+                        previous.uuid IS NOT NULL AND previous.unit_yml_file IS DISTINCT FROM synced.unit_yml_file");
+                    let written = insert
+                        .build_query_as::<(Uuid, String, bool)>()
+                        .fetch_all(&mut *transaction)
+                        .await?;
+                    reload |= !written.is_empty();
+                    replaced_manifests.extend(written.into_iter().filter_map(
+                        |(uuid, tag_name, replaced)| replaced.then_some((uuid, tag_name)),
+                    ));
+                } else {
+                    insert.build().execute(&mut *transaction).await?;
+                }
+            }
+            sync_replaced_tag_topics(
+                &mut transaction,
+                uuid,
+                &replaced_manifests,
+                &update.topics_by_tag,
+                started,
+            )
+            .await?;
+        }
+        transaction
+            .commit()
+            .await
+            .context("Publish repository versions")?;
+        Ok(reload)
     }
 
     async fn repository_ids(&self) -> Result<Vec<Uuid>> {
-        sqlx::query_scalar("SELECT uuid FROM repo")
+        sqlx::query_scalar("SELECT uuid FROM repo ORDER BY uuid")
             .fetch_all(&self.pool)
             .await
             .context("Read repository IDs")
     }
-}
-
-fn encode_firmware_releases(releases: FirmwareReleases) -> Result<String> {
-    let stored: StoredFirmwareReleases = releases
-        .into_iter()
-        .map(|(tag, platforms)| {
-            let platforms = platforms
-                .into_iter()
-                .map(|platform| (platform.name, platform.link))
-                .collect();
-            (tag, platforms)
-        })
-        .collect();
-    serde_json::to_string(&stored).context("Encode repository releases")
 }
 
 impl GitHostingRuntime for PostgresStore {
@@ -217,7 +320,7 @@ impl GitHostingRuntime for PostgresStore {
     }
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Deserialize, sqlx::FromRow)]
 struct RepositoryRow {
     uuid: Uuid,
     icon_uuid: Uuid,
@@ -225,10 +328,10 @@ struct RepositoryRow {
     repository_url: String,
     is_public_repository: bool,
     cipher_credentials_private_repository: Option<String>,
-    releases_data: Option<String>,
-    local_repository_size: i32,
+    branches: Vec<String>,
     is_have_front_unit_yml: bool,
     front_unit_yml_search: Option<Json<Option<ManifestSearch>>>,
+    latest_release: Option<Json<RepositoryReleaseSummary>>,
     sync_status: Option<String>,
     sync_error: Option<String>,
     sync_last_datetime: Option<NaiveDateTime>,
@@ -238,11 +341,18 @@ struct RepositoryRow {
     child_unit_count: i64,
 }
 
+#[derive(sqlx::FromRow)]
+struct SyncClaimRow {
+    #[sqlx(flatten)]
+    repository: RepositoryRow,
+    claimed: bool,
+}
+
 impl RepositoryRow {
     const SELECT: &str = "SELECT repo.uuid, repo.icon_uuid, repo.platform, repo.repository_url,
             repo.is_public_repository, repo.cipher_credentials_private_repository,
-            repo.releases_data, repo.local_repository_size, repo.is_have_front_unit_yml,
-            repo.front_unit_yml_search, repo.sync_status, repo.sync_error, repo.sync_last_datetime,
+            repo.branches, repo.is_have_front_unit_yml,
+            repo.front_unit_yml_search, repo.latest_release, repo.sync_status, repo.sync_error, repo.sync_last_datetime,
             repo.create_datetime, repo.last_update_datetime, repo.creator_uuid,
             (SELECT count(*) FROM units WHERE units.repo_uuid = repo.uuid) AS child_unit_count
         FROM repo";
@@ -271,7 +381,6 @@ impl RepositoryRow {
                 "::text[]) AS term(pattern) WHERE (
                 repo.repository_url ILIKE term.pattern
                 OR repo.front_unit_yml_search->>'type' ILIKE term.pattern
-                OR repo.front_unit_yml_search->>'execution_type' ILIKE term.pattern
                 OR repo.front_unit_yml_search->>'name' ILIKE term.pattern
                 OR repo.front_unit_yml_search->>'platforms' ILIKE term.pattern
                 OR repo.front_unit_yml_search->>'description' ILIKE term.pattern
@@ -290,6 +399,7 @@ impl RepositoryRow {
                 .push(", repo.repository_url ")
                 .push(sort_direction(order));
         }
+        query.push(", repo.uuid");
     }
 }
 
@@ -317,9 +427,10 @@ impl TryFrom<RepositoryRow> for CatalogRow {
                 repository_url: row.repository_url,
                 is_public_repository: row.is_public_repository,
                 cipher_credentials_private_repository: row.cipher_credentials_private_repository,
-                local_repository_size: row.local_repository_size,
+                branches: row.branches,
                 is_have_front_unit_yml: row.is_have_front_unit_yml,
                 front_unit_yml_search: row.front_unit_yml_search.and_then(|value| value.0),
+                latest_release: row.latest_release.map(|value| value.0),
                 sync_status,
                 sync_error: row.sync_error,
                 sync_last_datetime: row.sync_last_datetime,
@@ -327,7 +438,6 @@ impl TryFrom<RepositoryRow> for CatalogRow {
                 last_update_datetime: row.last_update_datetime,
                 creator_uuid: row.creator_uuid,
             },
-            releases_data: row.releases_data,
             child_unit_count: row.child_unit_count,
         })
     }
@@ -347,64 +457,203 @@ impl RepositoryCatalog for PostgresStore {
 
     async fn list(&self, filter: &RepositoryFilter, page: Page) -> Result<Paged<CatalogRow>> {
         let search = search_patterns(&filter.search);
-        let mut transaction = self.read_snapshot().await?;
-        let mut count = QueryBuilder::new("SELECT count(*) FROM repo");
-        RepositoryRow::filter(&mut count, filter, &search);
-        let total_count = count
-            .build_query_scalar()
-            .fetch_one(&mut *transaction)
-            .await
-            .context("Count filtered repositories")?;
-        let mut query = QueryBuilder::new(RepositoryRow::SELECT);
+        let mut query = QueryBuilder::new(
+            "WITH filtered AS MATERIALIZED (
+                SELECT repo.uuid, repo.create_datetime, repo.last_update_datetime, repo.repository_url
+                FROM repo",
+        );
         RepositoryRow::filter(&mut query, filter, &search);
+        query.push("), page AS (SELECT uuid FROM filtered AS repo");
         RepositoryRow::order(&mut query, filter);
         append_page(&mut query, page);
-        let rows = query
-            .build_query_as::<RepositoryRow>()
-            .fetch_all(&mut *transaction)
+        query
+            .push(") SELECT (SELECT count(*) FROM filtered), COALESCE((SELECT jsonb_agg(listed_repo) FROM (")
+            .push(RepositoryRow::SELECT)
+            .push(" JOIN page ON page.uuid = repo.uuid");
+        RepositoryRow::order(&mut query, filter);
+        query.push(") AS listed_repo), '[]'::jsonb)");
+        let (total_count, Json(rows)) = query
+            .build_query_as::<(i64, Json<Vec<RepositoryRow>>)>()
+            .fetch_one(&self.pool)
             .await
             .context("List repositories")?;
-        transaction.commit().await?;
         let items = rows
             .into_iter()
             .map(CatalogRow::try_from)
             .collect::<Result<_>>()?;
         Ok(Paged { total_count, items })
     }
+}
 
-    fn firmware_releases(
+#[derive(sqlx::FromRow)]
+struct TagDetailsRow {
+    uuid: Uuid,
+    tag_name: String,
+    available_branches: Vec<String>,
+    unit_yml_file: Vec<u8>,
+    release_publish_datetime: Option<chrono::DateTime<Utc>>,
+    assets: Option<Json<Vec<FirmwareAsset>>>,
+    revision: String,
+}
+
+impl From<TagDetailsRow> for RepositoryTag {
+    fn from(row: TagDetailsRow) -> Self {
+        Self {
+            uuid: row.uuid,
+            tag_name: row.tag_name,
+            available_branches: row.available_branches,
+            unit_yml_file: row.unit_yml_file,
+            release_publish_datetime: row.release_publish_datetime,
+            assets: row.assets.map_or_else(Vec::new, |assets| assets.0),
+            revision: row.revision,
+        }
+    }
+}
+
+impl PostgresStore {
+    pub(crate) async fn tagged_manifests(
         &self,
-        row: &CatalogRow,
-    ) -> Result<Option<FirmwareReleases>, ApplicationError> {
-        let Some(text) = row.releases_data.as_deref().filter(|text| !text.is_empty()) else {
-            return Ok(None);
-        };
-        let stored: StoredFirmwareReleases = match serde_json::from_str(text) {
-            Ok(releases) => releases,
-            Err(error) if error.is_syntax() || error.is_eof() => {
-                return Err(Fault::json_invalid(
-                    ErrorCode::RepoReleasesJsonInvalid,
-                    "Data releases for compile repo is invalid",
-                )
-                .into());
-            }
-            Err(error) => {
-                return Err(anyhow::Error::new(error)
-                    .context("Decode firmware release platforms")
-                    .into());
-            }
-        };
-        let releases = stored
+        keys: &[TagManifestKey],
+    ) -> Result<Vec<(TagManifestKey, Vec<u8>)>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let repositories: Vec<_> = keys.iter().map(|key| key.repo_uuid).collect();
+        let tags: Vec<_> = keys.iter().map(|key| key.tag_uuid).collect();
+        let revisions: Vec<_> = keys.iter().map(|key| key.revision.as_str()).collect();
+        let rows: Vec<(Uuid, Uuid, String, Vec<u8>)> = sqlx::query_as(
+            "SELECT wanted.repo_uuid, wanted.tag_uuid, wanted.revision, tag.unit_yml_file
+             FROM unnest($1::uuid[], $2::uuid[], $3::text[]) AS wanted(repo_uuid, tag_uuid, revision)
+             JOIN repository_tags AS tag ON tag.repo_uuid = wanted.repo_uuid
+                AND tag.uuid = wanted.tag_uuid AND tag.xmin::text = wanted.revision",
+        )
+        .bind(repositories)
+        .bind(tags)
+        .bind(revisions)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
             .into_iter()
-            .map(|(tag, platforms)| {
-                let platforms = platforms
-                    .into_iter()
-                    .map(|(name, link)| FirmwarePlatform { name, link })
-                    .collect();
-                (tag, platforms)
+            .map(|(repo_uuid, tag_uuid, revision, content)| {
+                (
+                    TagManifestKey {
+                        repo_uuid,
+                        tag_uuid,
+                        revision,
+                    },
+                    content,
+                )
             })
-            .collect();
-        Ok(Some(releases))
+            .collect())
+    }
+}
+
+impl RepositoryTags for PostgresStore {
+    async fn tags(
+        &self,
+        uuid: Uuid,
+        filter: &TagFilter,
+        page: Page,
+    ) -> Result<Option<RepositoryBranchRead<Paged<TagSummary>>>> {
+        let result: Option<(bool, i64, Json<Vec<TagSummary>>)> = sqlx::query_as(
+            "WITH filtered AS MATERIALIZED (
+                 SELECT uuid, tag_name, release_publish_datetime,
+                        COALESCE(release_publish_datetime <= now(), false) AS has_release
+                 FROM repository_tags
+                 WHERE repo_uuid = $1
+                   AND ($2::text IS NULL OR $2 = ANY(available_branches))
+                   AND (NOT $3 OR release_publish_datetime <= now())
+                   AND tag_name ILIKE ALL($4::text[])
+             ), page AS MATERIALIZED (
+                 SELECT * FROM filtered
+                 ORDER BY has_release DESC, release_publish_datetime DESC NULLS LAST, tag_name COLLATE \"C\"
+                 OFFSET $5 LIMIT $6
+             ), summaries AS (
+                 SELECT page.*, tag.available_branches,
+                        CASE WHEN page.has_release
+                             THEN COALESCE(jsonb_array_length(tag.assets), 0) ELSE 0 END AS asset_count
+                 FROM page JOIN repository_tags AS tag ON tag.repo_uuid = $1 AND tag.uuid = page.uuid
+             )
+             SELECT ($2::text IS NULL OR $2 = ANY(repo.branches)),
+                    (SELECT count(*) FROM filtered),
+                    COALESCE((SELECT jsonb_agg(summaries ORDER BY has_release DESC,
+                                release_publish_datetime DESC NULLS LAST, tag_name COLLATE \"C\") FROM summaries), '[]'::jsonb)
+             FROM repo WHERE uuid = $1",
+        )
+        .bind(uuid)
+        .bind(filter.branch.as_deref())
+        .bind(filter.releases_only)
+        .bind(search_patterns(&filter.search))
+        .bind(page.offset)
+        .bind(page.limit)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(result.map(
+            |(branch_exists, total_count, Json(items))| RepositoryBranchRead {
+                branch_exists,
+                data: Paged { total_count, items },
+            },
+        ))
+    }
+
+    async fn tag(&self, repo_uuid: Uuid, tag_uuid: Uuid) -> Result<Option<RepositoryTag>> {
+        let row: Option<TagDetailsRow> = sqlx::query_as(
+            "SELECT uuid, tag_name, available_branches, unit_yml_file,
+                    release_publish_datetime, assets, xmin::text AS revision
+             FROM repository_tags WHERE repo_uuid = $1 AND uuid = $2",
+        )
+        .bind(repo_uuid)
+        .bind(tag_uuid)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(RepositoryTag::from))
+    }
+
+    async fn latest_release(
+        &self,
+        repo_uuid: Uuid,
+        branch: &str,
+        asset_name: &str,
+    ) -> Result<Option<RepositoryTag>> {
+        let row: Option<TagDetailsRow> = sqlx::query_as(concat!(
+            "SELECT uuid, tag_name, available_branches, unit_yml_file, release_publish_datetime,
+                    assets, xmin::text AS revision
+             FROM repository_tags WHERE repo_uuid = $1
+               AND uuid = ",
+            latest_release_tag_uuid!("$1", "$2", "$3")
+        ))
+        .bind(repo_uuid)
+        .bind(branch)
+        .bind(asset_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(RepositoryTag::from))
+    }
+
+    async fn asset_names(
+        &self,
+        repo_uuid: Uuid,
+        branch: &str,
+        tag_uuid: Option<Uuid>,
+    ) -> Result<Option<RepositoryBranchRead<Vec<String>>>> {
+        let result: Option<(bool, Vec<String>)> = sqlx::query_as(
+            "SELECT $2 = ANY(repo.branches), ARRAY(
+                SELECT DISTINCT asset->>'name' AS name FROM repository_tags
+                CROSS JOIN LATERAL jsonb_array_elements(assets) AS asset
+                WHERE repo_uuid = $1 AND $2 = ANY(available_branches)
+                  AND ($3::uuid IS NULL OR uuid = $3) AND release_publish_datetime <= now()
+                ORDER BY name
+             ) FROM repo WHERE uuid = $1",
+        )
+        .bind(repo_uuid)
+        .bind(branch)
+        .bind(tag_uuid)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(result.map(|(branch_exists, data)| RepositoryBranchRead {
+            branch_exists,
+            data,
+        }))
     }
 }
 

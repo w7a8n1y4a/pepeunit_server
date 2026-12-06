@@ -1,3 +1,34 @@
+macro_rules! latest_release_tag_uuid {
+    ($repo_uuid:literal, $branch:literal, $asset_name:literal) => {
+        concat!(
+            "(SELECT candidate.uuid FROM repository_tags AS candidate
+              WHERE candidate.repo_uuid = ", $repo_uuid, "
+                AND ", $branch, " = ANY(candidate.available_branches)
+                AND candidate.release_publish_datetime <= now()
+                AND EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(candidate.assets) AS asset
+                    WHERE asset->>'name' = ", $asset_name, "
+                )
+              ORDER BY candidate.release_publish_datetime DESC NULLS LAST, candidate.tag_name COLLATE \"C\"
+              LIMIT 1)"
+        )
+    };
+}
+
+macro_rules! selected_unit_tag_uuid {
+    () => {
+        concat!(
+            "(CASE WHEN unit.is_auto_update_unit THEN ",
+            latest_release_tag_uuid!(
+                "unit.repo_uuid",
+                "unit.target_branch",
+                "unit.target_firmware_asset"
+            ),
+            " ELSE unit.target_repository_tag_uuid END)"
+        )
+    };
+}
+
 mod agents;
 mod device_visibility;
 mod e2e_cleanup;
@@ -38,8 +69,8 @@ use crate::entities::notifications::ActivityNotice;
 use crate::entities::telemetry::data_pipe::{Alert, AlertTarget};
 use crate::use_cases::telemetry::buffers::LastValue;
 use crate::use_cases::telemetry::configuration::{
-    ConfigurationRepository, ConfigurationRows, ConfiguredPipe, Link, PipeConfiguration, UnitIo,
-    VersionSelection,
+    ConfigurationRepository, ConfigurationRows, ConfiguredPipe, Link, PipeConfiguration,
+    TagSelection, UnitIo,
 };
 use crate::use_cases::telemetry::process_message::UnitState;
 
@@ -64,14 +95,11 @@ pub struct DataPipeSettingsRow {
 pub(crate) use settings::LoggingSettingsRow;
 
 #[derive(sqlx::FromRow)]
-struct UnitVersionRow {
+struct UnitTagRow {
     unit_uuid: Uuid,
     repo_uuid: Uuid,
-    target_branch: String,
-    target_commit: Option<String>,
-    is_auto_update_unit: bool,
-    is_compilable_unit: bool,
-    is_only_tag_update: bool,
+    tag_uuid: Uuid,
+    revision: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -201,27 +229,33 @@ impl PostgresStore {
 
     pub async fn update_unit_state(&self, state: UnitState<'_>) -> Result<()> {
         let timeout = MessageTimeout::new(state.firmware_wait.num_seconds());
-        sqlx::query(
-            "UPDATE units SET
+        sqlx::query(concat!(
+            "UPDATE units AS unit SET
                 unit_state_dict = $2,
-                current_commit_version = $3,
-                last_update_datetime = GREATEST(last_update_datetime, $5),
+                current_repository_tag_uuid = reported.tag_uuid,
+                last_update_datetime = GREATEST(last_update_datetime, $4),
                 (firmware_update_status, firmware_update_error, last_firmware_update_datetime) = (
                     SELECT COALESCE(status, firmware_update_status),
-                        CASE status WHEN 'Success' THEN NULL WHEN 'Error' THEN $7::text ELSE firmware_update_error END,
+                        CASE status WHEN 'Success' THEN NULL WHEN 'Error' THEN $6::text ELSE firmware_update_error END,
                         CASE WHEN status IS NULL THEN last_firmware_update_datetime END
                     FROM (SELECT CASE
                         WHEN firmware_update_status IS DISTINCT FROM 'RequestSent' THEN NULL
-                        WHEN $4::boolean THEN 'Success'
-                        WHEN last_firmware_update_datetime < $6 THEN 'Error'
+                        WHEN reported.tag_uuid = ", selected_unit_tag_uuid!(), "
+                            AND $4 >= last_firmware_update_datetime THEN 'Success'
+                        WHEN last_firmware_update_datetime < $5 THEN 'Error'
                     END AS status) AS firmware
                 )
-            WHERE uuid = $1",
-        )
+            FROM (
+                SELECT tag.uuid AS tag_uuid FROM units AS source
+                LEFT JOIN repository_tags AS tag
+                    ON tag.repo_uuid = source.repo_uuid AND tag.tag_name = $3
+                WHERE source.uuid = $1
+            ) AS reported
+            WHERE unit.uuid = $1",
+        ))
             .bind(state.unit_uuid)
             .bind(state.json)
-            .bind(state.device_commit)
-            .bind(state.confirmed)
+            .bind(state.tag_name)
             .bind(state.at.naive_utc())
             .bind((state.at - state.firmware_wait).naive_utc())
             .bind(timeout.reason())
@@ -307,10 +341,16 @@ impl ConfigurationRepository for PostgresStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *transaction)
             .await?;
-        let units: Vec<UnitVersionRow> = sqlx::query_as(
-            "SELECT uuid AS unit_uuid, repo_uuid, target_branch, target_commit, is_auto_update_unit,
-                    is_compilable_unit, is_only_tag_update FROM units",
-        ).fetch_all(&mut *transaction).await.context("Read Unit versions")?;
+        let units: Vec<UnitTagRow> = sqlx::query_as(concat!(
+            "SELECT unit.uuid AS unit_uuid, unit.repo_uuid, tag.uuid AS tag_uuid, tag.xmin::text AS revision
+             FROM units AS unit
+             JOIN repository_tags AS tag
+                 ON tag.repo_uuid = unit.repo_uuid
+                 AND tag.uuid = ", selected_unit_tag_uuid!()
+        ))
+        .fetch_all(&mut *transaction)
+        .await
+        .context("Read Unit versions")?;
         let nodes: Vec<UnitIoRow> = sqlx::query_as(
             "SELECT uuid, unit_uuid, creator_uuid, type AS direction, topic_name FROM units_io WHERE unit_uuid IS NOT NULL",
         ).fetch_all(&mut *transaction).await.context("Read UnitIOs")?;
@@ -322,14 +362,13 @@ impl ConfigurationRepository for PostgresStore {
         transaction.commit().await?;
         let units = units
             .into_iter()
-            .map(|unit| VersionSelection {
+            .map(|unit| TagSelection {
                 unit_uuid: unit.unit_uuid,
-                repo_uuid: unit.repo_uuid,
-                target_branch: unit.target_branch,
-                target_commit: unit.target_commit,
-                is_auto_update_unit: unit.is_auto_update_unit,
-                is_compilable_unit: unit.is_compilable_unit,
-                is_only_tag_update: unit.is_only_tag_update,
+                tag: crate::use_cases::telemetry::configuration::TagManifestKey {
+                    repo_uuid: unit.repo_uuid,
+                    tag_uuid: unit.tag_uuid,
+                    revision: unit.revision,
+                },
             })
             .collect();
         let nodes = nodes

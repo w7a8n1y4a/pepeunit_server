@@ -25,8 +25,8 @@ use crate::use_cases::devices::unit::UnitStateCipher;
 use crate::use_cases::devices::unit_logs::UnitLogHistory;
 use crate::use_cases::devices::unit_management::ProcessorNotifier;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
-use crate::use_cases::repositories::RepositoryWorktrees;
-use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
+use crate::use_cases::repositories::RepositoryTags;
+use crate::use_cases::repositories::mutation::TaggedManifestReader;
 
 pub struct FirmwareUpdatesApi<R, T, W, M, C, K, H, P, N, D> {
     pub identity: ResolveAgent<T, R>,
@@ -40,8 +40,8 @@ impl<R, T, W, M, C, K, H, P, N, D> FirmwareUpdatesApi<R, T, W, M, C, K, H, P, N,
 where
     R: AgentAccounts + FirmwareRevisionStore + 'static,
     T: AgentTokens + 'static,
-    W: RepositoryWorktrees + RepositoryFiles + 'static,
-    M: CommittedManifestReader + 'static,
+    W: RepositoryTags + 'static,
+    M: TaggedManifestReader + 'static,
     C: UnitStateCipher + 'static,
     K: FirmwareCredentials + 'static,
     H: UnitLogHistory + 'static,
@@ -149,25 +149,22 @@ impl RevisionBody {
             .map_err(|issue| detail.push(issue))
             .ok()
             .flatten();
-        let _ = ValidationIssue::optional_boolean(&fields, "is_compilable_unit")
-            .map_err(|issue| detail.push(issue));
         let is_auto_update_unit = ValidationIssue::optional_boolean(&fields, "is_auto_update_unit")
             .map_err(|issue| detail.push(issue))
             .ok()
             .flatten();
-        let is_only_tag_update = ValidationIssue::optional_boolean(&fields, "is_only_tag_update")
+        let target_firmware_asset = fields
+            .contains_key("target_firmware_asset")
+            .then(|| ValidationIssue::optional_text(&fields, "target_firmware_asset"))
+            .transpose()
             .map_err(|issue| detail.push(issue))
             .ok()
             .flatten();
-        let target_firmware_platform =
-            ValidationIssue::optional_text(&fields, "target_firmware_platform")
+        let repository_tag_uuid =
+            ValidationIssue::optional_body_uuid(&fields, "repository_tag_uuid")
                 .map_err(|issue| detail.push(issue))
                 .ok()
                 .flatten();
-        let target_commit = ValidationIssue::optional_text(&fields, "target_commit")
-            .map_err(|issue| detail.push(issue))
-            .ok()
-            .flatten();
         if !detail.is_empty() {
             return Err(ApiError::Request(ValidationResponse { detail }));
         }
@@ -176,9 +173,8 @@ impl RevisionBody {
             name,
             target_branch,
             is_auto_update_unit,
-            is_only_tag_update,
-            target_firmware_platform,
-            target_commit,
+            target_firmware_asset,
+            repository_tag_uuid,
         })
     }
 

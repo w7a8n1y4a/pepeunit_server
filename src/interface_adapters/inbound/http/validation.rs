@@ -516,6 +516,16 @@ impl ValidationIssue {
         Self::uuid("body", name, value)
     }
 
+    pub fn optional_body_uuid(
+        fields: &Map<String, Value>,
+        name: &'static str,
+    ) -> Result<Option<Uuid>, Self> {
+        match fields.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(_) => Self::body_uuid(fields, name).map(Some),
+        }
+    }
+
     fn string_type(name: &'static str, value: Value) -> Self {
         Self::new(
             "string_type",

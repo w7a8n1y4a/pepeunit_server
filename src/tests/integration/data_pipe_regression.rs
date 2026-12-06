@@ -13,8 +13,6 @@ use crate::interface_adapters::outbound::{
         data_pipe_config::YamlDataPipe, sample_csv::DataPipeCsv,
         unit_manifest::UnitManifestRepository,
     },
-    git::GitWorktrees,
-    security::repository_vault::EncryptedRepositoryVault,
 };
 use crate::use_cases::{
     devices::{
@@ -35,7 +33,7 @@ use crate::use_cases::{
 use anyhow::{Context, Result};
 use chrono::{TimeDelta, Timelike, Utc};
 
-use super::{NoProcessor, TestDatabase, commit_manifest, init_worktree};
+use super::{NoProcessor, TestDatabase};
 
 async fn invalid_data_pipe_config_and_csv_keep_the_previous_configuration_and_history() -> Result<()>
 {
@@ -52,34 +50,30 @@ async fn invalid_data_pipe_config_and_csv_keep_the_previous_configuration_and_hi
     let io = database
         .local_io(unit, "reading", Direction::Output, Visibility::Public, 0)
         .await?;
-    let cache = tempfile::tempdir()?;
-    let worktree = init_worktree(cache.path(), repo)?;
-    commit_manifest(
-        &worktree,
-        "Numeric output fixture",
-        r#"
+    database
+        .repository_tag(
+            repo,
+            "fixture",
+            r#"
 contract_version: v1
 search:
   name: pipe-fixture
   description: Test DataPipe history
   type: sensor
-  execution_type: interpreted
   platforms: [linux]
 output:
   reading: {type: int, min: 0, max: 100}
 "#,
-    )?;
+            &[],
+        )
+        .await?;
     let directory = tempfile::tempdir()?;
     let documents = YamlDataPipe::new(directory.path().to_path_buf())?;
     let configs = Arc::new(PipeConfiguration {
         store: database.store.clone(),
         read: ReadUnitIo(database.store.clone()),
         selected: ReadSelectedManifest {
-            worktrees: GitWorktrees::new(
-                cache.path().to_path_buf(),
-                database.store.clone(),
-                EncryptedRepositoryVault::new(None),
-            ),
+            tags: database.store.clone(),
             documents: Arc::new(UnitManifestRepository::new()?),
         },
         documents: documents.clone(),

@@ -34,8 +34,19 @@ pub(super) struct Account {
 pub(super) struct Repo {
     pub uuid: String,
     pub branch: String,
-    pub commit: String,
+    pub tag: String,
+    pub tag_uuid: String,
+    pub asset: String,
     pub created: bool,
+}
+
+impl Repo {
+    pub fn take_tag(&mut self, row: &Value) -> Result<()> {
+        self.tag = Api::field(row, "tag_name")?.to_owned();
+        self.tag_uuid = Api::field(row, "uuid")?.to_owned();
+        self.asset.clear();
+        Ok(())
+    }
 }
 
 impl Api {

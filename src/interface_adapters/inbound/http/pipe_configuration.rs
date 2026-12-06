@@ -18,10 +18,7 @@ use super::{
 use crate::entities::telemetry::data_pipe::{ConfigIssue, DataPipeOptions};
 use crate::use_cases::devices::unit_management::ProcessorNotifier;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
-use crate::use_cases::repositories::{
-    RepositoryWorktrees,
-    mutation::{CommittedManifestReader, RepositoryFiles},
-};
+use crate::use_cases::repositories::{RepositoryTags, mutation::TaggedManifestReader};
 use crate::use_cases::telemetry::pipe_documents::{
     DataPipeDocuments, DownloadDataPipeConfig, PipeSettingsStore, PreviewDataPipeConfig,
     ReadDataPipeOptions, SaveDataPipeConfig,
@@ -39,8 +36,8 @@ impl<R, T, W, M, D, P> DataPipeConfigApi<R, T, W, M, D, P>
 where
     R: PipeSettingsStore + AgentAccounts + 'static,
     T: AgentTokens + 'static,
-    W: RepositoryWorktrees + RepositoryFiles + 'static,
-    M: CommittedManifestReader + 'static,
+    W: RepositoryTags + 'static,
+    M: TaggedManifestReader + 'static,
     D: DataPipeDocuments<Artifact = TempPath> + 'static,
     P: ProcessorNotifier + 'static,
 {

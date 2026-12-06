@@ -1,14 +1,9 @@
-use std::{
-    collections::BTreeMap,
-    io::{Cursor, Read},
-    time::Duration,
-};
+use std::{collections::BTreeMap, io::Cursor, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use chrono::{TimeDelta, Timelike, Utc};
-use flate2::read::ZlibDecoder;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -19,8 +14,6 @@ use super::{
     client::{Account, Api},
     mqtt::{Topic, UnitConnection},
 };
-
-pub(super) const PREVIOUS_FIRMWARE: &str = "33f1f77f31a60d108611608deb8b51f448f66aa4";
 
 pub(super) struct Device {
     pub uuid: String,
@@ -57,64 +50,38 @@ impl Device {
             .with_context(|| format!("Read {direction} topic {name}"))
     }
 
-    pub async fn install(
-        api: &Api,
-        owner: &str,
-        uuid: &str,
-        format: &str,
-    ) -> Result<BTreeMap<String, String>> {
-        let archive = Api::expect(
-            api.request(
-                Method::GET,
-                &format!("/units/firmware/{format}/{uuid}"),
-                Some(owner),
-            ),
+    pub async fn dotenv(api: &Api, token: &str, uuid: &str) -> Result<BTreeMap<String, String>> {
+        let response = Api::expect(
+            api.request(Method::GET, &format!("/units/env/{uuid}"), Some(token))
+                .header("accept", "text/plain"),
             StatusCode::OK,
         )
-        .await?
-        .bytes()
         .await?;
-        let mut manifest = false;
-        let mut environment = Vec::new();
-        if format == "zip" {
-            let mut zip = zip::ZipArchive::new(Cursor::new(archive))?;
-            for index in 0..zip.len() {
-                let mut file = zip.by_index(index)?;
-                let name = file
-                    .enclosed_name()
-                    .and_then(|path| path.file_name().map(|name| name.to_os_string()));
-                match name.as_deref().and_then(|name| name.to_str()) {
-                    Some("unit.yml") => manifest = true,
-                    Some(".env") => {
-                        file.read_to_end(&mut environment)?;
-                    }
-                    _ => {}
-                }
-            }
-        } else {
-            let source = Cursor::new(archive);
-            let reader: Box<dyn Read> = if format == "tgz" {
-                Box::new(ZlibDecoder::new(source))
-            } else {
-                Box::new(source)
-            };
-            let mut tar = tar::Archive::new(reader);
-            for entry in tar.entries()? {
-                let mut file = entry?;
-                match file.path()?.file_name().and_then(|name| name.to_str()) {
-                    Some("unit.yml") => manifest = true,
-                    Some(".env") => {
-                        file.read_to_end(&mut environment)?;
-                    }
-                    _ => {}
-                }
-            }
+        Ok(
+            dotenvy::from_read_iter(Cursor::new(response.bytes().await?))
+                .collect::<Result<_, _>>()?,
+        )
+    }
+
+    pub async fn asset(token: &str, asset_url: &str) -> Result<Bytes> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let mut response = client.get(asset_url).bearer_auth(token).send().await?;
+        if response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .context("Missing firmware redirect URL")?
+                .to_str()?;
+            response = reqwest::get(response.url().join(location)?).await?;
         }
         ensure!(
-            manifest && !environment.is_empty(),
-            "Firmware archive is missing unit.yml or .env"
+            response.status() == StatusCode::OK,
+            "Release asset download failed with {}",
+            response.status()
         );
-        Ok(dotenvy::from_read_iter(Cursor::new(environment)).collect::<Result<_, _>>()?)
+        Ok(response.bytes().await?)
     }
 
     pub(super) async fn command(&self, api: &Api, user: &str, command: &str) -> Result<()> {
@@ -131,16 +98,16 @@ impl Device {
         Ok(())
     }
 
-    async fn update(
+    pub(super) async fn update(
         &self,
         api: &Api,
         connection: &UnitConnection,
-        device_commit: &str,
+        tag_name: &str,
         expected: &str,
     ) -> Result<()> {
         let state = self.topic("output", "state")?;
         let payload = Bytes::from(serde_json::to_vec(
-            &json!({"pu_commit_version": device_commit, "millis": 1000}),
+            &json!({"pu_tag_version": tag_name, "millis": 1000}),
         )?);
         Api::wait(
             Api::EVENT_TIMEOUT,
@@ -150,7 +117,7 @@ impl Device {
                 api.get(&format!("/units/{}", self.uuid), Some(self.token()?))
                     .await
             },
-            |row| row["current_commit_version"] == expected,
+            |row| row["unit_state"]["pu_tag_version"] == expected,
         )
         .await?;
         Ok(())
@@ -207,8 +174,12 @@ impl Run {
         for (updates, code) in [
             (json!({"name": "bad unit"}), "UNIT_NAME_INVALID"),
             (
-                json!({"target_commit": ""}),
-                "UNIT_MANUAL_UPDATE_BRANCH_COMMIT",
+                json!({"target_firmware_asset": ""}),
+                "GIT_REPO_ASSET_NOT_FOUND",
+            ),
+            (
+                json!({"repository_tag_uuid": null}),
+                "GIT_REPO_VERSION_MISSING",
             ),
         ] {
             let mut invalid = body.clone();
@@ -225,33 +196,31 @@ impl Run {
             )
             .await?;
         }
-        for archive in ["tgz", "tar", "zip"] {
-            let installed = Device::install(&self.api, &user.token, uuid, archive).await?;
-            ensure!(
-                installed.get("PU_COMMIT_VERSION") == Some(&repo.commit)
-                    && installed
-                        .get("PU_AUTH_TOKEN")
-                        .is_some_and(|value| !value.is_empty()),
-                "Invalid archived firmware environment"
-            );
-        }
-        for (parameter, code) in [
-            ("wbits", "UNIT_WBITS_INVALID"),
-            ("level", "UNIT_LEVEL_INVALID"),
-        ] {
-            Api::expect_error(
-                self.api
-                    .request(
-                        Method::GET,
-                        &format!("/units/firmware/tgz/{uuid}"),
-                        Some(&user.token),
-                    )
-                    .query(&[(parameter, 99)]),
-                StatusCode::UNPROCESSABLE_ENTITY,
-                code,
-            )
-            .await?;
-        }
+        let installed = Device::dotenv(&self.api, &user.token, uuid).await?;
+        ensure!(
+            installed.get("PU_TAG_VERSION") == Some(&repo.tag)
+                && installed
+                    .get("PU_AUTH_TOKEN")
+                    .is_some_and(|value| !value.is_empty()),
+            "Invalid environment for the selected tag"
+        );
+        let device = Device::configure(&self.api, &user.token, &row).await?;
+        device.topic("input", "update")?;
+        Api::expect_error(
+            self.api
+                .request(
+                    Method::GET,
+                    &format!("/units/firmware/asset/{uuid}"),
+                    Some(&user.token),
+                )
+                .query(&[
+                    ("repository_tag_uuid", repo.tag_uuid.as_str()),
+                    ("asset_name", "missing.zip"),
+                ]),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "GIT_REPO_ASSET_NOT_FOUND",
+        )
+        .await?;
         let env_path = format!("/units/env/{uuid}");
         let original = self.api.get(&env_path, Some(&user.token)).await?;
         ensure!(
@@ -511,7 +480,7 @@ impl Run {
             );
         }
         device
-            .update(&self.api, &connection, &repo.commit, &repo.commit)
+            .update(&self.api, &connection, &repo.tag, &repo.tag)
             .await?;
         let state = format!("/units/get_state_storage/{}", device.uuid);
         let write = format!("/units/set_state_storage/{}", device.uuid);
@@ -1157,49 +1126,34 @@ impl Run {
     }
 
     pub(super) async fn check_fleet(&self) -> Result<()> {
-        const PRIOR: &str = PREVIOUS_FIRMWARE;
         let user = self.account('f').await?;
         let admin = self.admin().await?;
-        let mut repo = self.universal(&user.token).await?;
-        repo.commit = PRIOR.into();
+        let repo = self.universal(&user.token).await?;
+        let asset = &repo.asset;
         let mut devices = Vec::new();
-        for only_tags in [false, true] {
-            let row = self.unit(&user, &repo, "Private").await?;
+        for name in [self.name('f'), self.name('v')] {
+            let mut body = Self::unit_body(&repo, &name, "Private");
+            body["is_auto_update_unit"] = json!(true);
+            body["target_firmware_asset"] = json!(asset);
+            let row = self.create("/units", &user.token, &body).await?;
             let device = Device::configure(&self.api, &user.token, &row).await?;
-            let path = format!("/units/{}", device.uuid);
-            let installed = Device::install(&self.api, &user.token, &device.uuid, "tgz").await?;
-            ensure!(
-                installed
-                    .get("PU_COMMIT_VERSION")
-                    .is_some_and(|commit| commit == PRIOR),
-                "The fleet fixture did not install the previous commit"
-            );
-            Api::json(
-                self.api
-                    .request(Method::PATCH, &path, Some(&user.token))
-                    .json(&json!({
-                        "is_auto_update_unit": true, "is_only_tag_update": only_tags,
-                    })),
+            let selected = Api::json(
+                self.api.request(
+                    Method::GET,
+                    &format!("/units/get_selected_version/{}", device.uuid),
+                    Some(&user.token),
+                ),
                 StatusCode::OK,
             )
             .await?;
-            let version = self
-                .api
-                .get(
-                    &format!("/units/get_selected_version/{}", device.uuid),
-                    Some(&user.token),
-                )
-                .await?;
-            let commit = Api::field(&version, "commit")?.to_owned();
-            ensure!(
-                commit != PRIOR && (!only_tags || version["tag"].is_string()),
-                "Fleet selected an invalid firmware version"
-            );
+            let tag_name = Api::field(&selected, "tag_name")?.to_owned();
             let connection = UnitConnection::connect(&device.environment).await?;
             let update = device.topic("input", "update")?;
             connection.subscribe(&update).await?;
-            device.update(&self.api, &connection, PRIOR, PRIOR).await?;
-            devices.push((device, connection, update, commit));
+            device
+                .update(&self.api, &connection, "previous", "previous")
+                .await?;
+            devices.push((device, connection, update, tag_name));
         }
         Api::expect(
             self.api
@@ -1207,28 +1161,53 @@ impl Run {
             StatusCode::NO_CONTENT,
         )
         .await?;
-        for (device, mut connection, update, commit) in devices {
+        for (device, mut connection, update, tag_name) in devices {
             self.receive_after(
                 &mut connection,
                 &update,
                 || async { Ok(()) },
                 |payload| {
-                    serde_json::from_slice::<Value>(payload)
-                        .is_ok_and(|message| message["pu_commit_version"] == commit)
+                    serde_json::from_slice::<Value>(payload).is_ok_and(|message| {
+                        message["pu_tag_version"] == tag_name
+                            && message["asset_name"] == *asset
+                            && message["asset_url"].is_string()
+                    })
                 },
             )
             .await?;
-            let installed = Device::install(&self.api, &user.token, &device.uuid, "tgz").await?;
             ensure!(
-                installed.get("PU_COMMIT_VERSION") == Some(&commit),
-                "Fleet firmware archive contains the wrong commit"
+                Device::dotenv(&self.api, &user.token, &device.uuid)
+                    .await?
+                    .get("PU_TAG_VERSION")
+                    == Some(&tag_name),
+                "Fleet selected the wrong tag"
             );
             device
-                .update(&self.api, &connection, &commit, &commit)
+                .update(&self.api, &connection, &tag_name, &tag_name)
                 .await?;
             connection.disconnect().await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn fixture_asset(
+        &self,
+        token: &str,
+        repo: &super::client::Repo,
+    ) -> Result<String> {
+        let path = format!("/repo/available_assets/{}", repo.uuid);
+        let assets = Api::json(
+            self.api.request(Method::GET, &path, Some(token)).query(&[
+                ("repo_branch", &repo.branch),
+                ("repository_tag_uuid", &repo.tag_uuid),
+            ]),
+            StatusCode::OK,
+        )
+        .await?;
+        Ok(assets[0]
+            .as_str()
+            .context("Publish a release asset for the test tag")?
+            .to_owned())
     }
 
     pub(super) async fn receive_after<F, Fut>(
@@ -1249,17 +1228,17 @@ impl Run {
 }
 
 impl Run {
-    pub(super) async fn check_compiled_firmware(&self) -> Result<super::Outcome> {
-        let raw = std::env::var("PU_TEST_API_E2E_COMPILED_REPO_JSON").unwrap_or_default();
+    pub(super) async fn check_firmware_asset(&self) -> Result<super::Outcome> {
+        let raw = std::env::var("PU_TEST_API_E2E_ASSET_REPO_JSON").unwrap_or_default();
         if raw.trim().is_empty() {
             return Ok(super::Outcome::Skipped(
-                "compiled firmware fixture is not configured",
+                "firmware asset fixture is not configured",
             ));
         }
-        let spec: Value = serde_json::from_str(&raw).context("Read compiled firmware fixture")?;
+        let spec: Value = serde_json::from_str(&raw).context("Read firmware asset fixture")?;
         let spec: Value = match spec.as_str() {
             Some(encoded) => {
-                serde_json::from_str(encoded).context("Read compiled firmware fixture")?
+                serde_json::from_str(encoded).context("Read firmware asset fixture")?
             }
             None => spec,
         };
@@ -1272,110 +1251,118 @@ impl Run {
                 None,
             )
             .await?;
-        repo.commit = Api::field(&spec, "tagged_commit")?.to_owned();
+        let tag_name = Api::field(&spec, "tag")?;
         repo.branch = Api::field(&spec, "branch")?.to_owned();
-        let tag = Api::field(&spec, "tag")?;
-        let platform = Api::field(&spec, "firmware_platform")?;
-        let asset = Api::field(&spec, "asset_url")?;
-        let platforms = Api::json(
+        let tags = Api::json(
             self.api
                 .request(
                     Method::GET,
-                    &format!("/repo/available_platforms/{}", repo.uuid),
+                    &format!("/repo/tags/{}", repo.uuid),
                     Some(&user.token),
                 )
-                .query(&[("branch", repo.branch.as_str()), ("target_tag", tag)]),
+                .query(&[
+                    ("repo_branch", repo.branch.as_str()),
+                    ("search_string", tag_name),
+                ]),
+            StatusCode::OK,
+        )
+        .await?;
+        let tag = tags["tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|tag| tag["tag_name"] == tag_name)
+            .context("Missing configured test tag")?;
+        repo.take_tag(tag)?;
+        let asset = Api::field(&spec, "asset")?;
+        let assets = Api::json(
+            self.api
+                .request(
+                    Method::GET,
+                    &format!("/repo/available_assets/{}", repo.uuid),
+                    Some(&user.token),
+                )
+                .query(&[
+                    ("repo_branch", repo.branch.as_str()),
+                    ("repository_tag_uuid", &repo.tag_uuid),
+                ]),
             StatusCode::OK,
         )
         .await?;
         ensure!(
-            platforms
+            assets
                 .as_array()
-                .is_some_and(|values| values.contains(&json!({"name": platform, "link": asset}))),
-            "Compiled release is missing its platform asset"
+                .is_some_and(|values| values.contains(&json!(asset))),
+            "The release asset is missing"
         );
-
         let mut body = Self::unit_body(&repo, &self.name('c'), "Private");
-        body["target_firmware_platform"] = json!("missing-platform");
+        body["target_firmware_asset"] = json!("missing-asset");
         Api::expect_error(
             self.api
                 .request(Method::POST, "/units", Some(&user.token))
                 .json(&body),
             StatusCode::UNPROCESSABLE_ENTITY,
-            "GIT_REPO_PLATFORM_NOT_FOUND",
+            "GIT_REPO_ASSET_NOT_FOUND",
         )
         .await?;
-        body["target_firmware_platform"] = json!(platform);
-        body["target_commit"] = spec["untagged_commit"].clone();
+        body["target_firmware_asset"] = json!(asset);
+        body["repository_tag_uuid"] = json!(uuid::Uuid::new_v4());
         Api::expect_error(
             self.api
                 .request(Method::POST, "/units", Some(&user.token))
                 .json(&body),
             StatusCode::UNPROCESSABLE_ENTITY,
-            "GIT_REPO_COMMIT_WITHOUT_TAG",
+            "GIT_REPO_TAG_NOT_FOUND",
         )
         .await?;
-        body["target_commit"] = json!(repo.commit);
+        body["repository_tag_uuid"] = json!(repo.tag_uuid);
         let unit = self.create("/units", &user.token, &body).await?;
         ensure!(
-            unit["is_compilable_unit"] == true && unit["target_firmware_platform"] == platform,
-            "Compiled unit stored the wrong platform"
+            unit["target_firmware_asset"] == asset,
+            "Unit stored the wrong asset"
         );
         let uuid = Api::field(&unit, "uuid")?;
-        let zip_path = format!("/units/firmware/zip/{uuid}");
-        Api::expect_error(
-            self.api.request(Method::GET, &zip_path, Some(&user.token)),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "GIT_REPO_ENV_UNRESOLVED",
-        )
-        .await?;
+        let env_path = format!("/units/env/{uuid}");
         let required = spec["required_env"]
             .as_object()
-            .context("Missing required_env in compiled fixture")?;
+            .context("Missing required_env in asset fixture")?;
         Api::expect(
             self.api
-                .request(
-                    Method::PATCH,
-                    &format!("/units/env/{uuid}"),
-                    Some(&user.token),
-                )
+                .request(Method::PATCH, &env_path, Some(&user.token))
                 .json(&json!({"env_json_string": serde_json::to_string(required)?})),
             StatusCode::NO_CONTENT,
         )
         .await?;
-        let archive = Api::expect(
-            self.api.request(Method::GET, &zip_path, Some(&user.token)),
-            StatusCode::OK,
-        )
-        .await?
-        .bytes()
-        .await?;
-        let mut archive = zip::ZipArchive::new(Cursor::new(archive))?;
         ensure!(
-            archive.len() == 1,
-            "Compiled firmware archive must only contain its environment"
-        );
-        let mut file = archive.by_name(".env")?;
-        let mut env = Vec::new();
-        file.read_to_end(&mut env)?;
-        let environment: BTreeMap<_, _> =
-            dotenvy::from_read_iter(Cursor::new(env)).collect::<Result<_, _>>()?;
-        ensure!(
-            environment.get("PU_COMMIT_VERSION") == Some(&repo.commit),
-            "Compiled firmware environment has the wrong commit"
+            Device::dotenv(&self.api, &user.token, uuid)
+                .await?
+                .get("PU_TAG_VERSION")
+                == Some(&repo.tag),
+            "Firmware environment has the wrong tag"
         );
         let device = Device::configure(&self.api, &user.token, &unit).await?;
         let mut connection = UnitConnection::connect(&device.environment).await?;
         let update = device.topic("input", "update")?;
         connection.subscribe(&update).await?;
-        let expected = json!({"command": "Update", "pu_commit_version": repo.commit, "compiled_firmware_link": asset});
-        self.receive_after(
-            &mut connection,
-            &update,
-            || device.command(&self.api, &user.token, "Update"),
-            |data| serde_json::from_slice::<Value>(data).is_ok_and(|value| value == expected),
-        )
-        .await?;
+        device.command(&self.api, &user.token, "Update").await?;
+        let command = connection
+            .expect_message(&update, |data| {
+                serde_json::from_slice::<Value>(data).is_ok_and(|value| {
+                    value["command"] == "Update"
+                        && value["pu_tag_version"] == repo.tag
+                        && value["asset_name"] == asset
+                        && value["asset_url"].is_string()
+                        && value.as_object().is_some_and(|object| object.len() == 4)
+                })
+            })
+            .await?;
+        let command: Value = serde_json::from_slice(&command)?;
+        ensure!(
+            !Device::asset(device.token()?, Api::field(&command, "asset_url")?)
+                .await?
+                .is_empty(),
+            "Firmware asset is empty"
+        );
         connection.disconnect().await?;
         Ok(super::Outcome::Passed)
     }

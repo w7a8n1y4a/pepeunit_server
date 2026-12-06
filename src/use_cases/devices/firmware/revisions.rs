@@ -1,4 +1,8 @@
-use std::{future::Future, sync::Arc};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    future::Future,
+    sync::Arc,
+};
 
 use anyhow::Result;
 use chrono::Utc;
@@ -6,9 +10,9 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::commands::{FirmwareCommandStore, SendUnitCommand};
-use super::{select_version, validate_pin, validate_unit_firmware};
+use super::{find_asset, no_selected_tag, select_tag, unit_firmware_tag, validate_tag_branch};
 use crate::entities::devices::{
-    firmware::{FirmwareRevision, FirmwareVersion},
+    firmware::FirmwareTag,
     manifest::Manifest,
     manifest_diff::SchemaWarning,
     unit::{Unit, UnitRevision},
@@ -16,7 +20,7 @@ use crate::entities::devices::{
 use crate::entities::identity::{Agent, AgentType, UserRole};
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::devices::environment::{
-    EnvironmentStore, FirmwareCredentials, UnitEnvironments,
+    EnvironmentStore, FirmwareCredentials, FirmwareIntervals, UnitEnvironments,
 };
 use crate::use_cases::devices::messages::SendDeviceMessage;
 use crate::use_cases::devices::unit::{UnitStateCipher, owned_unit};
@@ -26,13 +30,23 @@ use crate::use_cases::devices::unit_management::{
 };
 use crate::use_cases::errors::{ApplicationError, Fault, FaultKind};
 use crate::use_cases::identity::authorization::Authorization;
-use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
-use crate::use_cases::repositories::{CatalogRow, RepositoryWorktrees, repository_not_found};
+use crate::use_cases::repositories::mutation::TaggedManifestReader;
+use crate::use_cases::repositories::{CatalogRow, RepositoryTags, repository_not_found};
 
 pub enum RevisionResult {
-    Saved,
+    Saved(Box<Unit>),
     ConcurrentChange,
     NameConflict,
+}
+
+pub struct AutomaticRevisions {
+    pub units: Vec<Unit>,
+    pub manifests: HashMap<Uuid, Vec<u8>>,
+}
+
+pub struct RevisionSettings {
+    pub default_last_value: bool,
+    pub intervals: FirmwareIntervals,
 }
 
 pub trait FirmwareRevisionStore: FirmwareCommandStore + EnvironmentStore {
@@ -40,9 +54,11 @@ pub trait FirmwareRevisionStore: FirmwareCommandStore + EnvironmentStore {
         &self,
         previous: &Unit,
         updated: &Unit,
+        tag: &FirmwareTag,
         topics: Vec<NewTopic>,
     ) -> impl Future<Output = Result<RevisionResult>> + Send;
-    fn automatic_units(&self) -> impl Future<Output = Result<Vec<Uuid>>> + Send;
+    fn automatic_revisions(&self) -> impl Future<Output = Result<AutomaticRevisions>> + Send;
+    fn revision_settings(&self) -> impl Future<Output = Result<RevisionSettings>> + Send;
 }
 
 pub trait FirmwareScheduler: Send + Sync {
@@ -71,16 +87,16 @@ pub struct ScheduleFirmwareFleet<D>(pub D);
 
 #[derive(Serialize)]
 pub struct FirmwarePreview {
-    pub selected_commit: String,
-    pub target_commit: String,
+    pub selected_tag_name: Option<String>,
+    pub target_tag_name: String,
     pub warnings: Vec<SchemaWarning>,
 }
 
 impl<R, W, M, C, K, H, P, N> FirmwareRevisions<R, W, M, C, K, H, P, N>
 where
     R: FirmwareRevisionStore,
-    W: RepositoryWorktrees + RepositoryFiles,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     C: UnitStateCipher,
     K: FirmwareCredentials,
     H: UnitLogHistory,
@@ -90,64 +106,72 @@ where
     async fn resolve(
         &self,
         row: &CatalogRow,
-        target: &mut Unit,
-    ) -> Result<(FirmwareVersion, Manifest), ApplicationError> {
-        let revision = FirmwareRevision::new(
-            &target.target_branch,
-            target.target_commit.as_deref(),
-            target.is_auto_update_unit,
-            target.is_only_tag_update,
-            false,
-        );
-        validate_pin(&revision)?;
-        let (version, manifest) = self
-            .environments
-            .selected
-            .execute(&row.repository, &revision)
-            .await?;
-        target.is_compilable_unit = validate_unit_firmware(
-            &self.environments.store,
-            row,
-            &revision,
-            &version,
-            &manifest,
-            target.target_firmware_platform.as_deref(),
-        )?;
-        if target.is_auto_update_unit {
-            target.target_commit = None;
+        target: &Unit,
+        validate_branch: bool,
+    ) -> Result<(FirmwareTag, Manifest), ApplicationError> {
+        let selected = &self.environments.selected;
+        let tag = select_tag(&selected.tags, &row.repository, &target.selection()).await?;
+        if !target.is_auto_update_unit && validate_branch {
+            validate_tag_branch(&row.repository, &target.target_branch, &tag)?;
         }
-        Ok((version, manifest))
+        if let Some(name) = &target.target_firmware_asset {
+            find_asset(&tag, name)?;
+        }
+        let manifest = selected.read(&tag).await?;
+        Ok((FirmwareTag::from(&tag), manifest))
     }
 
     async fn save(
         &self,
         previous: &Unit,
-        mut updated: Unit,
-    ) -> Result<Option<(Unit, FirmwareVersion, Manifest)>, ApplicationError> {
+        updated: Unit,
+        select_tag: bool,
+    ) -> Result<Option<(Unit, FirmwareTag, Manifest)>, ApplicationError> {
         let store = &self.environments.store;
         let row = store
             .find(updated.repo_uuid)
             .await?
             .ok_or_else(repository_not_found)?;
-        let (version, manifest) = self.resolve(&row, &mut updated).await?;
+        let validate_branch = select_tag || previous.target_branch != updated.target_branch;
+        let (version, manifest) = self.resolve(&row, &updated, validate_branch).await?;
+        let settings = store.revision_settings().await?;
+        Ok(self
+            .save_resolved(previous, updated, &version, &manifest, &settings)
+            .await?
+            .map(|unit| (unit, version, manifest)))
+    }
+
+    async fn save_resolved(
+        &self,
+        previous: &Unit,
+        mut updated: Unit,
+        version: &FirmwareTag,
+        manifest: &Manifest,
+        settings: &RevisionSettings,
+    ) -> Result<Option<Unit>, ApplicationError> {
         if updated
             .cipher_env_dict
             .as_ref()
             .is_some_and(|value| !value.is_empty())
         {
-            let environment = self
-                .environments
-                .assemble(&updated, &manifest, &version.commit, Default::default())
-                .await?;
-            updated.cipher_env_dict = Some(self.environments.encode(environment, &manifest)?);
+            let environment = self.environments.assemble_with_intervals(
+                &updated,
+                manifest,
+                &version.tag_name,
+                Default::default(),
+                &settings.intervals,
+            )?;
+            updated.cipher_env_dict = Some(self.environments.encode(environment, manifest)?);
         }
-        let topics = new_topics(&manifest, store.default_last_value_enabled().await?);
+        let topics = new_topics(manifest, settings.default_last_value);
         updated.last_update_datetime = Utc::now().naive_utc();
-        match store
-            .save_firmware_revision(previous, &updated, topics)
+        match self
+            .environments
+            .store
+            .save_firmware_revision(previous, &updated, version, topics)
             .await?
         {
-            RevisionResult::Saved => Ok(Some((updated, version, manifest))),
+            RevisionResult::Saved(unit) => Ok(Some(*unit)),
             RevisionResult::ConcurrentChange => Ok(None),
             RevisionResult::NameConflict => {
                 Err(Fault::unit_invalid(ErrorCode::UnitNameNotUnique, "Name is not unique").into())
@@ -159,8 +183,8 @@ where
 impl<R, W, M, C, K, H, P, N> ChangeFirmware<R, W, M, C, K, H, P, N>
 where
     R: FirmwareRevisionStore,
-    W: RepositoryWorktrees + RepositoryFiles,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     C: UnitStateCipher,
     K: FirmwareCredentials,
     H: UnitLogHistory,
@@ -179,19 +203,26 @@ where
             validate_name(data.name.as_deref().unwrap_or(&previous.name))?;
             let mut updated = previous.clone();
             updated.revise(data.clone());
-            let Some((updated, version, manifest)) = self.0.save(&previous, updated).await? else {
+            let Some((updated, version, manifest)) = self
+                .0
+                .save(&previous, updated, data.repository_tag_uuid.is_some())
+                .await?
+            else {
                 continue;
             };
             self.0.notifier.reload().await;
-            match self.0.commands.update(uuid, &version, &manifest).await {
-                Ok(()) => {}
-                Err(ApplicationError::Fault(Fault {
-                    kind: FaultKind::MqttInvalid,
-                    ..
-                })) => {}
-                Err(error) => return Err(error),
+            if updated.target_firmware_asset.is_some() {
+                match self.0.commands.update(&updated, &version, &manifest).await {
+                    Ok(()) => {}
+                    Err(ApplicationError::Fault(Fault {
+                        kind: FaultKind::MqttInvalid,
+                        ..
+                    })) => {}
+                    Err(error) => return Err(error),
+                }
+                return Ok(store.unit(uuid).await?.unwrap_or(updated));
             }
-            return Ok(store.unit(uuid).await?.unwrap_or(updated));
+            return Ok(updated);
         }
     }
 }
@@ -199,8 +230,8 @@ where
 impl<R, W, M, C, K, H, P, N> PreviewFirmwareChange<R, W, M, C, K, H, P, N>
 where
     R: FirmwareRevisionStore,
-    W: RepositoryWorktrees + RepositoryFiles,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     C: UnitStateCipher,
     K: FirmwareCredentials,
     H: UnitLogHistory,
@@ -216,8 +247,8 @@ where
         let store = &self.0.environments.store;
         let before = owned_unit(store, agent, uuid, &[AgentType::User]).await?;
         let mut target = before.clone();
+        let select_tag = data.repository_tag_uuid.is_some();
         target.revise(data);
-        validate_pin(&target.revision())?;
         if target.is_auto_update_unit {
             return Err(Fault::unit_invalid(
                 ErrorCode::UnitUpdatePreviewManualOnly,
@@ -230,17 +261,19 @@ where
             .await?
             .ok_or_else(repository_not_found)?;
         let selected = &self.0.environments.selected;
-        let from = select_version(&selected.worktrees, &row.repository, &before.revision()).await?;
-        let (to, target_manifest) = self.0.resolve(&row, &mut target).await?;
-        let warnings = if from.commit == to.commit {
-            Vec::new()
-        } else {
-            let before_manifest = selected.read_commit(&row.repository, &from.commit).await?;
-            SchemaWarning::compare(&before_manifest, &target_manifest)
-        };
+        let validate_branch = select_tag || before.target_branch != target.target_branch;
+        let (to, target_manifest) = self.0.resolve(&row, &target, validate_branch).await?;
+        let mut warnings = Vec::new();
+        if let Some(uuid) = before
+            .selected_repository_tag_uuid
+            .filter(|uuid| *uuid != to.uuid)
+            && let Some(previous) = selected.tags.tag(before.repo_uuid, uuid).await?
+        {
+            warnings = SchemaWarning::compare(&selected.read(&previous).await?, &target_manifest);
+        }
         Ok(FirmwarePreview {
-            selected_commit: from.commit,
-            target_commit: to.commit,
+            selected_tag_name: before.selected_tag_name,
+            target_tag_name: to.tag_name,
             warnings,
         })
     }
@@ -249,8 +282,8 @@ where
 impl<R, W, M, C, K, H, P, N> UpdateUnitFleet<R, W, M, C, K, H, P, N>
 where
     R: FirmwareRevisionStore,
-    W: RepositoryWorktrees + RepositoryFiles,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     C: UnitStateCipher,
     K: FirmwareCredentials,
     H: UnitLogHistory,
@@ -258,10 +291,36 @@ where
     N: ProcessorNotifier,
 {
     pub async fn execute(&self) -> Result<String, ApplicationError> {
-        let units = self.0.environments.store.automatic_units().await?;
+        let AutomaticRevisions { units, manifests } =
+            self.0.environments.store.automatic_revisions().await?;
+        if units.is_empty() {
+            return Ok("Updated 0, failed 0".into());
+        }
+        let settings = self.0.environments.store.revision_settings().await?;
+        let mut parsed = HashMap::new();
         let (mut updated, mut failed) = (0, 0);
-        for uuid in units {
-            match self.update_unit(uuid).await {
+        for unit in units {
+            let uuid = unit.uuid;
+            let result = async {
+                let version = unit_firmware_tag(&unit)?;
+                let manifest = match parsed.entry(version.uuid) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let bytes = manifests.get(&version.uuid).ok_or_else(no_selected_tag)?;
+                        entry.insert(
+                            self.0
+                                .environments
+                                .selected
+                                .documents
+                                .parse(bytes.clone())
+                                .await?,
+                        )
+                    }
+                };
+                self.update_unit(unit, &version, manifest, &settings).await
+            }
+            .await;
+            match result {
                 Ok(true) => updated += 1,
                 Ok(false) => {}
                 Err(error) => {
@@ -273,18 +332,43 @@ where
         Ok(format!("Updated {updated}, failed {failed}"))
     }
 
-    async fn update_unit(&self, uuid: Uuid) -> Result<bool, ApplicationError> {
+    async fn update_unit(
+        &self,
+        mut unit: Unit,
+        initial_tag: &FirmwareTag,
+        initial_manifest: &Manifest,
+        settings: &RevisionSettings,
+    ) -> Result<bool, ApplicationError> {
+        let mut refreshed = None;
         loop {
-            let unit = self.0.environments.store.unit(uuid).await?;
-            let Some(unit) = unit.filter(|unit| unit.is_auto_update_unit) else {
+            let (version, manifest) = refreshed
+                .as_ref()
+                .map_or((initial_tag, initial_manifest), |(tag, manifest)| {
+                    (tag, manifest)
+                });
+            if let Some(updated) = self
+                .0
+                .save_resolved(&unit, unit.clone(), version, manifest, settings)
+                .await?
+            {
+                self.0.notifier.reload().await;
+                if unit.current_repository_tag_uuid != Some(version.uuid) {
+                    self.0.commands.update(&updated, version, manifest).await?;
+                }
+                return Ok(true);
+            }
+            let Some(current) = self
+                .0
+                .environments
+                .store
+                .unit(unit.uuid)
+                .await?
+                .filter(|unit| unit.is_auto_update_unit)
+            else {
                 return Ok(false);
             };
-            let Some((_, version, manifest)) = self.0.save(&unit, unit.clone()).await? else {
-                continue;
-            };
-            self.0.notifier.reload().await;
-            self.0.commands.update(uuid, &version, &manifest).await?;
-            return Ok(true);
+            refreshed = Some(self.0.environments.selected.for_unit(&current).await?);
+            unit = current;
         }
     }
 }

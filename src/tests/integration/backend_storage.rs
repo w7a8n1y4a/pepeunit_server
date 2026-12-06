@@ -1,9 +1,4 @@
-use std::{
-    env,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{env, sync::Arc, time::Duration};
 
 use crate::entities::{
     dashboards::{PanelType, PanelUnitIoOptions},
@@ -16,17 +11,16 @@ use crate::entities::{
     identity::{Agent, UserAgent, UserRole, accounts::UserProfile},
     notifications::{ActivityNotice, activity::BackendErrorGroup},
     operations::{OperationKind, OperationStatus},
-    repositories::{FirmwareReleases, GitCredentials, GitPlatform, RepoStatus, Repository},
+    repositories::{FirmwareAsset, GitCredentials, GitPlatform, RepoStatus, Repository},
     shared::error_code::ErrorCode,
 };
 use crate::interface_adapters::{
     inbound::presentation::notifications::RenderNotification,
     outbound::{
         documents::{images::PngIcons, unit_manifest::UnitManifestRepository},
-        git::GitWorktrees,
         grafana::{GrafanaApi, GrafanaEnvironment},
         postgres::PostgresStore,
-        processor_configuration::CachedGitDefinitions,
+        processor_configuration::PostgresDefinitions,
         redis::{
             RedisChallenges, RedisTelegramLinks, grafana::RedisGrafanaAccess,
             notifications::RedisNotifications,
@@ -74,10 +68,10 @@ use crate::use_cases::{
     },
     pagination::{PageRequest, SortOrder},
     repositories::mutation::{
-        CommittedManifestReader, GitHosting, NewRepository, RefreshRepository, RepositoryJob,
-        RepositoryMutations,
+        GitHosting, NewRepository, RefreshRepository, RepositoryJob, RepositoryMutations,
+        RepositorySnapshot, TaggedManifestReader,
     },
-    repositories::{DescribeRepository, ListFirmwarePlatforms, ReleaseSelection},
+    repositories::{ListFirmwareAssets, ReadRepository, RepositoryTags},
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -97,8 +91,6 @@ use uuid::Uuid;
 pub(super) mod data_pipe_regression;
 #[path = "firmware_regression.rs"]
 pub(super) mod firmware_regression;
-
-use super::fixture_git::git;
 
 struct TestDatabase {
     store: PostgresStore,
@@ -204,9 +196,9 @@ impl TestDatabase {
     async fn local_repo(&self, creator: Uuid) -> Result<Uuid> {
         let repo = Uuid::new_v4();
         sqlx::query("INSERT INTO repo (uuid, icon_uuid, platform, repository_url, is_public_repository,
-                     local_repository_size, is_have_front_unit_yml, create_datetime, last_update_datetime, creator_uuid)
+                     branches, is_have_front_unit_yml, create_datetime, last_update_datetime, creator_uuid)
                      VALUES ($1, (SELECT icon_uuid FROM users WHERE uuid = $2), 'Github', $3,
-                     true, 0, false, now(), now(), $2)")
+                     true, ARRAY['main'], false, now(), now(), $2)")
             .bind(repo).bind(creator).bind("https://github.com/w7a8n1y4a/github_unit_pub_test.git")
             .execute(&self.sql).await?;
         Ok(repo)
@@ -219,14 +211,42 @@ impl TestDatabase {
         name: &str,
         visibility: Visibility,
     ) -> Result<Uuid> {
+        const MANIFEST: &[u8] = b"contract_version: v1\nsearch: {name: fixture, type: sensor, description: Test Unit, platforms: [linux]}\n";
         let unit = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO repository_tags (repo_uuid, tag_name, available_branches, unit_yml_file)
+                     VALUES ($1, 'fixture', ARRAY['main'], $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(repo)
+        .bind(MANIFEST)
+        .execute(&self.sql)
+        .await?;
         sqlx::query("INSERT INTO units (uuid, icon_uuid, visibility_level, name, create_datetime,
-                     is_auto_update_unit, is_compilable_unit, is_only_tag_update, target_branch, last_update_datetime, creator_uuid, repo_uuid)
-                     VALUES ($1, (SELECT icon_uuid FROM users WHERE uuid = $2), $3, $4, now(),
-                     true, false, false, 'main', now(), $2, $5)")
+                     is_auto_update_unit, target_branch, target_repository_tag_uuid, target_firmware_asset,
+                     last_update_datetime, creator_uuid, repo_uuid)
+                     VALUES ($1, (SELECT icon_uuid FROM users WHERE uuid = $2), $3, $4, now(), false, 'main',
+                     (SELECT uuid FROM repository_tags WHERE repo_uuid = $5 AND tag_name = 'fixture'),
+                     NULL, now(), $2, $5)")
             .bind(unit).bind(creator).bind(visibility.as_wire()).bind(name).bind(repo)
             .execute(&self.sql).await?;
         Ok(unit)
+    }
+
+    async fn repository_tag(
+        &self,
+        repo: Uuid,
+        tag: &str,
+        content: &str,
+        assets: &[FirmwareAsset],
+    ) -> Result<Uuid> {
+        Ok(sqlx::query_scalar(
+            "INSERT INTO repository_tags (repo_uuid, tag_name, available_branches, unit_yml_file,
+                                          release_publish_datetime, assets)
+             VALUES ($1, $2, ARRAY['main'], $3, now(), $4) ON CONFLICT (repo_uuid, tag_name)
+             DO UPDATE SET unit_yml_file = excluded.unit_yml_file, available_branches = excluded.available_branches,
+                           release_publish_datetime = excluded.release_publish_datetime, assets = excluded.assets
+             RETURNING uuid",
+        ).bind(repo).bind(tag).bind(content.as_bytes()).bind(sqlx::types::Json(assets)).fetch_one(&self.sql).await?)
     }
 
     async fn local_io(
@@ -506,7 +526,6 @@ async fn api_e2e_cleanup_removes_previous_run_data_and_preserves_ordinary_resour
     .bind([PROBE, OLDER_PROBE, OTHER_RUN, CURRENT, ORDINARY].as_slice())
     .execute(&database.sql)
     .await?;
-    let cache = tempfile::tempdir()?;
     let cleanup = ClearApiE2eData::new(Arc::new(TestAccountCleanup {
         store: database.store.clone(),
         history: UnitHistoryProbe {
@@ -514,11 +533,6 @@ async fn api_e2e_cleanup_removes_previous_run_data_and_preserves_ordinary_resour
             topics: vec![topic, other_topic],
             available: true,
         },
-        worktrees: GitWorktrees::new(
-            cache.path().into(),
-            database.store.clone(),
-            EncryptedRepositoryVault::new(None),
-        ),
         grafana: GrafanaApi::new(
             GrafanaEnvironment {
                 url: String::new(),
@@ -728,27 +742,12 @@ struct RacingManifests {
     contenders: Barrier,
 }
 
-impl CommittedManifestReader for RacingManifests {
+impl TaggedManifestReader for RacingManifests {
     async fn parse(&self, bytes: Vec<u8>) -> Result<Manifest, ApplicationError> {
         let manifest = self.reader.parse(bytes).await?;
         self.contenders.wait().await;
         Ok(manifest)
     }
-}
-
-fn init_worktree(cache: &Path, repo: Uuid) -> Result<PathBuf> {
-    let path = cache.join(repo.to_string());
-    std::fs::create_dir(&path)?;
-    git(&path, &["init", "--initial-branch=main"])?;
-    Ok(path)
-}
-
-fn commit_manifest(path: &Path, message: &str, content: &str) -> Result<String> {
-    std::fs::write(path.join("unit.yml"), content)?;
-    git(path, &["add", "unit.yml"])?;
-    git(path, &["commit", "-m", message])?;
-    git(path, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
-    git(path, &["rev-parse", "HEAD"])
 }
 
 async fn concurrent_links_share_the_last_input_or_output_slot_atomically() -> Result<()> {
@@ -762,18 +761,16 @@ async fn concurrent_links_share_the_last_input_or_output_slot_atomically() -> Re
     let unit = database
         .local_unit(creator, repo, "test-unit", Visibility::Private)
         .await?;
-    let cache = tempfile::tempdir()?;
-    let worktree = init_worktree(cache.path(), repo)?;
-    commit_manifest(
-        &worktree,
-        "Describe two inputs and outputs",
-        r#"
+    database
+        .repository_tag(
+            repo,
+            "fixture",
+            r#"
 contract_version: v1
 search:
   name: link-fixture
   description: Test link limits
   type: sensor
-  execution_type: interpreted
   platforms: [linux]
 input:
   first_input: {type: int}
@@ -782,7 +779,9 @@ output:
   first_output: {type: int}
   second_output: {type: int}
 "#,
-    )?;
+            &[],
+        )
+        .await?;
     let settings = ChangeUnitIoSettings {
         store: database.store.clone(),
         notifier: NoProcessor,
@@ -820,17 +819,13 @@ output:
         compare: Arc::new(CompareLinkContracts {
             store: database.store.clone(),
             selected: ReadSelectedManifest {
-                worktrees: GitWorktrees::new(
-                    cache.path().to_path_buf(),
-                    database.store.clone(),
-                    EncryptedRepositoryVault::new(None),
-                ),
+                tags: database.store.clone(),
                 documents: RacingManifests {
                     reader: Arc::new(UnitManifestRepository::new()?),
                     contenders: Barrier::new(2),
                 },
             },
-            definitions: CachedGitDefinitions::new(cache.path().to_path_buf())?,
+            definitions: PostgresDefinitions::new(database.store.clone())?,
         }),
         notifier: NoProcessor,
     };
@@ -1241,15 +1236,15 @@ async fn dashboards_apply_creator_uniqueness_and_the_persisted_panel_limit() -> 
     );
     let mut transaction = database.sql.begin().await?;
     sqlx::query("INSERT INTO repo (uuid, icon_uuid, platform, repository_url, is_public_repository,
-                 local_repository_size, is_have_front_unit_yml, create_datetime, last_update_datetime, creator_uuid)
+                 branches, is_have_front_unit_yml, create_datetime, last_update_datetime, creator_uuid)
                  VALUES ($1, (SELECT icon_uuid FROM users WHERE uuid = $2), 'Github', $3,
-                 true, 0, false, now(), now(), $2)")
+                 true, ARRAY['main'], false, now(), now(), $2)")
         .bind(repo).bind(creator).bind("https://github.com/w7a8n1y4a/github_unit_pub_test.git")
         .execute(&mut *transaction).await?;
     sqlx::query("INSERT INTO units (uuid, icon_uuid, visibility_level, name, create_datetime,
-                 is_auto_update_unit, is_compilable_unit, is_only_tag_update, target_branch, last_update_datetime, creator_uuid, repo_uuid)
+                 is_auto_update_unit, target_branch, target_firmware_asset, last_update_datetime, creator_uuid, repo_uuid)
                  VALUES ($1, (SELECT icon_uuid FROM users WHERE uuid = $2), 'Private', 'controller', now(),
-                 true, false, false, 'main', now(), $2, $3)")
+                 true, 'main', 'fixture.zip', now(), $2, $3)")
         .bind(unit).bind(creator).bind(repo).execute(&mut *transaction).await?;
     for (io, name) in [(first, "first"), (second, "second")] {
         sqlx::query("INSERT INTO units_io (uuid, type, topic_name, is_data_pipe_active,
@@ -1427,7 +1422,479 @@ async fn auth_challenges_grafana_tickets_and_telegram_codes_are_consumed_once() 
     Ok(())
 }
 
+async fn repository_snapshot_selects_releases_by_publication_and_confirms_reported_tags()
+-> Result<()> {
+    use crate::use_cases::devices::unit::UnitCatalog;
+    use crate::use_cases::devices::unit_management::{ListUnitTopics, new_topics};
+    use crate::use_cases::pagination::Page;
+    use crate::use_cases::repositories::TagFilter;
+    use crate::use_cases::repositories::mutation::{
+        RepositorySyncUpdate, RepositoryTagGroup, SyncClaim, SyncedTag,
+    };
+    use crate::use_cases::telemetry::process_message::UnitState;
+
+    let database = TestDatabase::new().await?;
+    let user = database.register(&TestDatabase::key()?).await?;
+    let repo = database.local_repo(user.uuid).await?;
+    let now = Utc::now();
+    let release = |tag_name: &str, hours: i64, asset_name: &str, url: &str| SyncedTag {
+        tag_name: tag_name.into(),
+        release_publish_datetime: Some(now + TimeDelta::hours(hours)),
+        assets: Some(vec![FirmwareAsset {
+            name: asset_name.into(),
+            url: url.into(),
+        }]),
+    };
+    let group = |branch: &str, unit_yml_file: &[u8], tags| RepositoryTagGroup {
+        available_branches: vec![branch.into()],
+        unit_yml_file: Some(unit_yml_file.to_vec()),
+        tags,
+    };
+    let update = RepositorySyncUpdate {
+        snapshot: RepositorySnapshot {
+            branches: vec!["main".into(), "test".into()],
+            tag_groups: vec![
+                group(
+                    "main",
+                    b"fixture",
+                    vec![
+                        release("v2-rc", -3, "linux.zip", "https://example.test/rc.zip"),
+                        release("v2", -2, "linux.zip", "https://example.test/stable.zip"),
+                        release(
+                            "v2-alias",
+                            -2,
+                            "linux.zip",
+                            "https://example.test/alias.zip",
+                        ),
+                        release("future", 1, "linux.zip", "https://example.test/future.zip"),
+                    ],
+                ),
+                group(
+                    "test",
+                    b"fixture",
+                    vec![release(
+                        "test/v3",
+                        -1,
+                        "linux.zip",
+                        "https://example.test/side.zip",
+                    )],
+                ),
+                group(
+                    "main",
+                    b"fixture",
+                    vec![release("v3", -1, "arm.zip", "https://example.test/arm.zip")],
+                ),
+                group(
+                    "main",
+                    b"fixture",
+                    vec![SyncedTag {
+                        tag_name: "dev".into(),
+                        release_publish_datetime: None,
+                        assets: None,
+                    }],
+                ),
+                RepositoryTagGroup {
+                    available_branches: vec!["main".into()],
+                    unit_yml_file: None,
+                    tags: vec![release(
+                        "invalid",
+                        -1,
+                        "linux.zip",
+                        "https://example.test/invalid.zip",
+                    )],
+                },
+            ],
+        },
+        search: None,
+        latest_release: None,
+        topics_by_tag: Default::default(),
+    };
+    let started = now.naive_utc();
+    assert!(matches!(
+        database
+            .store
+            .claim_repository_sync(repo, started, started)
+            .await?,
+        SyncClaim::Started(_)
+    ));
+    database
+        .store
+        .finish_repository_sync(repo, started, Some(update), None)
+        .await?;
+
+    let selected = database
+        .store
+        .latest_release(repo, "main", "linux.zip")
+        .await?
+        .context("Latest published tag")?;
+    assert_eq!(selected.tag_name, "v2");
+    assert_eq!(selected.assets[0].url, "https://example.test/stable.zip");
+    let listing = database
+        .store
+        .tags(
+            repo,
+            &TagFilter {
+                branch: Some("main".into()),
+                releases_only: false,
+                search: "v2".into(),
+            },
+            Page {
+                offset: 0,
+                limit: 5,
+            },
+        )
+        .await?
+        .context("Existing repo")?
+        .data;
+    assert_eq!(listing.total_count, 3);
+    assert_eq!(listing.items[0].tag_name, "v2");
+    let candidate = listing
+        .items
+        .iter()
+        .find(|tag| tag.tag_name == "v2-rc")
+        .unwrap();
+    let pinned = database
+        .store
+        .tag(repo, candidate.uuid)
+        .await?
+        .context("Manually selected tag")?;
+    assert_eq!(pinned.assets[0].url, "https://example.test/rc.zip");
+    let catalogue = TagFilter {
+        branch: Some("main".into()),
+        releases_only: false,
+        search: String::new(),
+    };
+    let all = database
+        .store
+        .tags(
+            repo,
+            &catalogue,
+            Page {
+                offset: 0,
+                limit: 10,
+            },
+        )
+        .await?
+        .context("Existing repo")?
+        .data;
+    assert_eq!(all.total_count, 6);
+    assert!(
+        all.items
+            .iter()
+            .any(|tag| tag.tag_name == "dev" && !tag.has_release)
+    );
+    assert!(!all.items.iter().any(|tag| tag.tag_name == "invalid"));
+    let releases = database
+        .store
+        .tags(
+            repo,
+            &TagFilter {
+                releases_only: true,
+                ..catalogue
+            },
+            Page {
+                offset: 10,
+                limit: 1,
+            },
+        )
+        .await?
+        .context("Existing repo")?
+        .data;
+    assert_eq!(releases.total_count, 4);
+    assert!(releases.items.is_empty());
+    assert!(
+        database
+            .store
+            .latest_release(Uuid::new_v4(), "main", "linux.zip")
+            .await?
+            .is_none()
+    );
+
+    let unit = database
+        .local_unit(user.uuid, repo, "pinned-unit", Visibility::Private)
+        .await?;
+    let reading = database
+        .local_io(unit, "reading", Direction::Output, Visibility::Private, 1)
+        .await?;
+    let removed = database
+        .local_io(unit, "old_input", Direction::Input, Visibility::Private, 2)
+        .await?;
+    sqlx::query(
+        "UPDATE units SET target_repository_tag_uuid = $2,
+                   target_firmware_asset = 'linux.zip', firmware_update_status = 'RequestSent',
+                   last_firmware_update_datetime = $3 WHERE uuid = $1",
+    )
+    .bind(unit)
+    .bind(selected.uuid)
+    .bind(started)
+    .execute(&database.sql)
+    .await?;
+    for (tag, tag_uuid, status) in [
+        ("v2-rc", candidate.uuid, "RequestSent"),
+        ("v2", selected.uuid, "Success"),
+    ] {
+        database
+            .store
+            .update_unit_state(UnitState {
+                unit_uuid: unit,
+                json: &serde_json::json!({"pu_tag_version": tag}).to_string(),
+                tag_name: tag,
+                at: now,
+                firmware_wait: TimeDelta::minutes(1),
+            })
+            .await?;
+        let current = database.store.unit(unit).await?.context("Existing Unit")?;
+        assert_eq!(current.current_repository_tag_uuid, Some(tag_uuid));
+        assert_eq!(current.current_tag_name.as_deref(), Some(tag));
+        assert_eq!(current.selected_repository_tag_uuid, Some(selected.uuid));
+        assert_eq!(current.firmware_update_status.unwrap().as_wire(), status);
+    }
+
+    const MOVED_YAML: &str = "contract_version: v1\nsearch: {name: moved, type: sensor, description: New contract, platforms: [linux]}\ninput:\n  new_input: {type: int}\noutput:\n  reading: {type: int}\n";
+    let documents = Arc::new(UnitManifestRepository::new()?);
+    let manifest = documents.read(MOVED_YAML.as_bytes())?;
+    let moved = RepositorySyncUpdate {
+        snapshot: RepositorySnapshot {
+            branches: vec!["test".into()],
+            tag_groups: vec![group(
+                "test",
+                MOVED_YAML.as_bytes(),
+                vec![release(
+                    "v2",
+                    -2,
+                    "linux.zip",
+                    "https://example.test/replacement.zip",
+                )],
+            )],
+        },
+        search: None,
+        latest_release: None,
+        topics_by_tag: [("v2".into(), new_topics(&manifest, true).into())].into(),
+    };
+    let retag_at = started + TimeDelta::minutes(1);
+    assert!(matches!(
+        database
+            .store
+            .claim_repository_sync(repo, retag_at, retag_at)
+            .await?,
+        SyncClaim::Started(_)
+    ));
+    database
+        .store
+        .finish_repository_sync(repo, retag_at, Some(moved), None)
+        .await?;
+    let updated = database
+        .store
+        .tag(repo, selected.uuid)
+        .await?
+        .context("Existing tag")?;
+    assert_ne!(updated.revision, selected.revision);
+    assert_eq!(updated.unit_yml_file, MOVED_YAML.as_bytes());
+    assert_eq!(updated.available_branches, ["test"]);
+    assert_eq!(
+        updated.assets[0].url,
+        "https://example.test/replacement.zip"
+    );
+    assert!(database.store.tag(repo, candidate.uuid).await?.is_none());
+    let agent = Agent::User(UserAgent {
+        uuid: user.uuid,
+        role: UserRole::User,
+    });
+    let unit_topics = ListUnitTopics {
+        store: database.store.clone(),
+        selected: ReadSelectedManifest {
+            tags: database.store.clone(),
+            documents,
+        },
+        domain: TestDatabase::DOMAIN.into(),
+    };
+    let topics = unit_topics.execute(&agent, unit).await?;
+    assert_eq!(
+        topics.output["reading"].topic,
+        format!("{}/{reading}", TestDatabase::DOMAIN)
+    );
+    assert!(topics.input.contains_key("new_input"));
+    assert!(!topics.input.contains_key("old_input"));
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM units_io WHERE uuid = $1)")
+            .bind(removed)
+            .fetch_one(&database.sql)
+            .await?
+    );
+
+    sqlx::query("UPDATE units SET firmware_update_status = 'RequestSent', last_firmware_update_datetime = $2 WHERE uuid = $1")
+        .bind(unit).bind(retag_at).execute(&database.sql).await?;
+
+    let new_snapshot = RepositorySyncUpdate {
+        snapshot: RepositorySnapshot {
+            branches: vec!["main".into()],
+            tag_groups: Vec::new(),
+        },
+        search: None,
+        latest_release: None,
+        topics_by_tag: Default::default(),
+    };
+    let next = retag_at + TimeDelta::minutes(1);
+    assert!(matches!(
+        database
+            .store
+            .claim_repository_sync(repo, next, next)
+            .await?,
+        SyncClaim::Started(_)
+    ));
+    database
+        .store
+        .finish_repository_sync(repo, next, Some(new_snapshot), None)
+        .await?;
+    assert!(
+        database
+            .store
+            .latest_release(repo, "main", "linux.zip")
+            .await?
+            .is_none()
+    );
+    let current = database.store.unit(unit).await?.unwrap();
+    assert_eq!(current.target_repository_tag_uuid, None);
+    assert_eq!(current.current_repository_tag_uuid, None);
+    assert_eq!(current.selected_repository_tag_uuid, None);
+    assert_eq!(current.target_firmware_asset, None);
+    assert!(current.firmware_update_status.is_none());
+    assert!(!current.selected_asset_available);
+    assert!(database.store.tag(repo, selected.uuid).await?.is_none());
+    assert!(
+        matches!(unit_topics.execute(&agent, unit).await, Err(ApplicationError::Fault(fault))
+        if fault.code == ErrorCode::GitRepoVersionMissing)
+    );
+    Ok(())
+}
+
 struct UnavailableGitHost;
+
+struct VersionCatalogFixture;
+
+impl GitHosting for VersionCatalogFixture {
+    async fn validate_credentials(&self, _: GitPlatform, _: &str, _: &GitCredentials) -> bool {
+        unreachable!("The fixture repository is public");
+    }
+
+    async fn snapshot(
+        &self,
+        _: &Repository,
+        _: Option<&GitCredentials>,
+    ) -> Result<RepositorySnapshot, ApplicationError> {
+        use crate::use_cases::repositories::mutation::{RepositoryTagGroup, SyncedTag};
+        let now = Utc::now();
+        let group = |name: &str, hours: Option<i64>, asset_count: usize, unit_yml_file| {
+            RepositoryTagGroup {
+                available_branches: vec!["main".into()],
+                unit_yml_file,
+                tags: vec![SyncedTag {
+                    tag_name: name.into(),
+                    release_publish_datetime: hours.map(|hours| now + TimeDelta::hours(hours)),
+                    assets: hours.map(|_| {
+                        (0..asset_count)
+                            .map(|index| FirmwareAsset {
+                                name: format!("program-{index}.zip"),
+                                url: format!("https://example.test/{name}/{index}"),
+                            })
+                            .collect()
+                    }),
+                }],
+            }
+        };
+        let manifest = |name: &str| {
+            Some(format!(
+            "contract_version: v1\nsearch: {{name: {name}, type: sensor, description: Test firmware, platforms: [linux]}}\n"
+        ).into_bytes())
+        };
+        Ok(RepositorySnapshot {
+            branches: vec!["main".into()],
+            tag_groups: vec![
+                group("v3-bad", Some(-1), 1, Some(b"not a manifest".to_vec())),
+                group("v2-empty", Some(-2), 0, manifest("empty-release")),
+                group("dev", None, 0, manifest("development")),
+                group("v1-good", Some(-3), 2, manifest("published-firmware")),
+                group("missing", None, 0, None),
+            ],
+        })
+    }
+}
+
+async fn repository_catalog_versions_use_the_same_manifest_for_search_and_the_release_summary()
+-> Result<()> {
+    use crate::use_cases::pagination::Page;
+    use crate::use_cases::repositories::{RepositoryCatalog, RepositoryFilter};
+
+    let database = TestDatabase::new().await?;
+    let user = database.register(&TestDatabase::key()?).await?;
+    let repo = database.local_repo(user.uuid).await?;
+    let refresh = RefreshRepository {
+        store: database.store.clone(),
+        platforms: VersionCatalogFixture,
+        vault: EncryptedRepositoryVault::new(None),
+        manifests: Arc::new(UnitManifestRepository::new()?),
+        notifier: NoProcessor,
+    };
+    assert!(matches!(
+        refresh.execute(repo, Some(user.uuid)).await?,
+        RepoStatus::Updated
+    ));
+    let filter = RepositoryFilter {
+        uuids: vec![repo],
+        creator_uuid: None,
+        public: None,
+        has_manifest: Some(true),
+        search: "published-firmware".into(),
+        creation: SortOrder::Descending,
+        update: SortOrder::Descending,
+        url: None,
+    };
+    let page = database
+        .store
+        .list(
+            &filter,
+            Page {
+                offset: 0,
+                limit: 1,
+            },
+        )
+        .await?;
+    assert_eq!(page.total_count, 1);
+    let details = &page.items[0].repository;
+    let release = details
+        .latest_release
+        .as_ref()
+        .context("Repo release summary")?;
+    assert_eq!(release.tag_name, "v1-good");
+    assert_eq!(release.asset_count, 2);
+    assert_eq!(
+        details.front_unit_yml_search.as_ref().unwrap().name,
+        "published-firmware"
+    );
+    let other = RepositoryFilter {
+        search: "development".into(),
+        ..filter
+    };
+    let page = database
+        .store
+        .list(
+            &other,
+            Page {
+                offset: 0,
+                limit: 1,
+            },
+        )
+        .await?;
+    assert_eq!(page.total_count, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM repository_tags WHERE repo_uuid = $1")
+            .bind(repo)
+            .fetch_one(&database.sql)
+            .await?,
+        3
+    );
+    Ok(())
+}
 
 impl UnavailableGitHost {
     const TIMEOUT: &str = "External Git platform request timed out";
@@ -1438,26 +1905,17 @@ impl GitHosting for UnavailableGitHost {
         unreachable!("Public repository synchronization does not validate credentials");
     }
 
-    async fn remote_size(
+    async fn snapshot(
         &self,
         _: &Repository,
         _: Option<&GitCredentials>,
-    ) -> Result<i64, ApplicationError> {
+    ) -> Result<RepositorySnapshot, ApplicationError> {
         Err(Fault::git_platform_invalid(ErrorCode::GitPlatformTimeout, Self::TIMEOUT).into())
-    }
-
-    async fn releases(
-        &self,
-        _: &Repository,
-        _: Option<&GitCredentials>,
-    ) -> Result<FirmwareReleases, ApplicationError> {
-        unreachable!("Synchronization stopped at the unavailable Git platform");
     }
 }
 
 async fn repository_sync_failure_persists_the_error_and_terminal_notice() -> Result<()> {
     const URL: &str = "https://git.pepemoss.com/pepe/pepeunit/units/gitlab_unit_pub_test.git";
-    const RELEASES: &str = r#"{ "v2": [["linux", "https://example.test/v2/linux"]], "v1": [] }"#;
     let database = TestDatabase::new().await?;
     let user = database.register(&TestDatabase::key()?).await?;
     let repo = database
@@ -1476,20 +1934,27 @@ async fn repository_sync_failure_persists_the_error_and_terminal_notice() -> Res
         )
         .await?
         .context("Insert the firmware repository")?;
-    sqlx::query("UPDATE repo SET releases_data = $2 WHERE uuid = $1")
+    sqlx::query("UPDATE repo SET branches = ARRAY['main'] WHERE uuid = $1")
         .bind(repo.uuid)
-        .bind(RELEASES)
         .execute(&database.sql)
         .await?;
-    let cache = tempfile::tempdir()?;
-    let vault = EncryptedRepositoryVault::new(None);
-    let worktrees = GitWorktrees::new(cache.path().into(), database.store.clone(), vault.clone());
+    let tag_uuid = database
+        .repository_tag(
+            repo.uuid,
+            "v2",
+            "retained manifest",
+            &[FirmwareAsset {
+                name: "linux".into(),
+                url: "https://example.test/v2/linux".into(),
+            }],
+        )
+        .await?;
     let refresh = RefreshRepository {
         store: database.store.clone(),
         platforms: UnavailableGitHost,
-        worktree: worktrees.clone(),
-        vault,
+        vault: EncryptedRepositoryVault::new(None),
         manifests: Arc::new(UnitManifestRepository::new()?),
+        notifier: NoProcessor,
     };
     let kind = OperationKind::UpdateRepo;
     let task = CreateOperation(database.store.clone())
@@ -1520,30 +1985,21 @@ async fn repository_sync_failure_persists_the_error_and_terminal_notice() -> Res
         uuid: user.uuid,
         role: UserRole::User,
     });
-    let details = DescribeRepository {
-        catalog: database.store.clone(),
-        worktrees: worktrees.clone(),
-    }
-    .execute(&agent, repo.uuid)
-    .await?;
-    assert_eq!(details.releases_data.as_deref(), Some(RELEASES));
-    let platforms = ListFirmwarePlatforms {
-        catalog: database.store.clone(),
-        worktrees,
-    }
-    .execute(
-        &agent,
-        repo.uuid,
-        ReleaseSelection {
-            tag: Some("v2"),
-            commit: None,
-            branch: None,
-        },
-    )
-    .await?;
-    assert_eq!(platforms.len(), 1);
-    assert_eq!(platforms[0].name, "linux");
-    assert_eq!(platforms[0].link, "https://example.test/v2/linux");
+    let details = ReadRepository(database.store.clone())
+        .execute(&agent, repo.uuid)
+        .await?;
+    assert_eq!(details.repository.branches, ["main"]);
+    let assets = ListFirmwareAssets(database.store.clone())
+        .execute(&agent, repo.uuid, "main", Some(tag_uuid))
+        .await?;
+    assert_eq!(assets, ["linux"]);
+    let saved = database
+        .store
+        .tag(repo.uuid, tag_uuid)
+        .await?
+        .context("Existing tag")?;
+    assert_eq!(saved.unit_yml_file, b"retained manifest");
+    assert_eq!(saved.assets[0].url, "https://example.test/v2/linux");
     let notice: String = sqlx::query_scalar(
         "SELECT data->>'result' FROM notifications
          WHERE user_uuid = $1 AND type = $2 AND data->>'status' = $3",
@@ -1665,6 +2121,8 @@ cases! {
     async dashboards_apply_creator_uniqueness_and_the_persisted_panel_limit,
     async registration_quota_serializes_writes_and_owner_assignment_is_atomic,
     async auth_challenges_grafana_tickets_and_telegram_codes_are_consumed_once,
+    async repository_snapshot_selects_releases_by_publication_and_confirms_reported_tags,
+    async repository_catalog_versions_use_the_same_manifest_for_search_and_the_release_summary,
     async repository_sync_failure_persists_the_error_and_terminal_notice,
     async pending_notifications_skip_locked_rows_and_keep_terminal_reports,
 }

@@ -6,6 +6,5 @@ connections.json
 prometheus_metrics
 bin
 tmp
-repo_cache
 tests
 target

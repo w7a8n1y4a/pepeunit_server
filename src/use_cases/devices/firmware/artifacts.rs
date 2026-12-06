@@ -1,116 +1,111 @@
-use std::{future::Future, path::Path, sync::Arc};
+use std::future::Future;
 
-use num_bigint::BigInt;
 use uuid::Uuid;
 
-use crate::entities::devices::environment::DeviceEnvironment;
-use crate::entities::devices::firmware::{FirmwareArchive, InvalidTgzOption};
+use super::{find_asset, selected_tag};
 use crate::entities::identity::{Agent, AgentType};
-use crate::entities::repositories::Repository;
+use crate::entities::repositories::{FirmwareAsset, GitCredentials, Repository};
 use crate::entities::shared::error_code::ErrorCode;
-use crate::use_cases::devices::environment::{
-    EnvironmentStore, FirmwareCredentials, UnitEnvironments, UnitSources,
-};
-use crate::use_cases::devices::unit::UnitStateCipher;
+use crate::use_cases::devices::unit::{UnitCatalog, UnitOwners, owned_unit};
 use crate::use_cases::errors::{ApplicationError, Fault};
-use crate::use_cases::repositories::RepositoryWorktrees;
-use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
+use crate::use_cases::repositories::{
+    RepositoryCatalog, RepositoryCredentialVault, RepositoryTags, repository_not_found,
+};
 
-pub trait FirmwareSources: Send + Sync {
-    fn checkout_sources(
+pub const FIRMWARE_ASSET_PATH: &str = "/units/firmware/asset";
+
+pub(super) fn asset_url(
+    api_base: &str,
+    unit_uuid: Uuid,
+    tag_uuid: Uuid,
+    name: &str,
+) -> anyhow::Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(&format!("{api_base}{FIRMWARE_ASSET_PATH}/{unit_uuid}"))?;
+    url.query_pairs_mut()
+        .append_pair("repository_tag_uuid", &tag_uuid.to_string())
+        .append_pair("asset_name", name);
+    anyhow::ensure!(
+        url.as_str().len() <= 2048,
+        "Firmware asset URL exceeds 2048 bytes"
+    );
+    Ok(url)
+}
+
+pub trait FirmwareAssets: Send + Sync {
+    type Body: Send + 'static;
+
+    fn download(
         &self,
-        repository: &Repository,
-        commit: &str,
-        destination: &Path,
-        index: &Path,
-    ) -> impl Future<Output = Result<(), ApplicationError>> + Send;
+        repo: &Repository,
+        asset: &FirmwareAsset,
+        credentials: Option<&GitCredentials>,
+    ) -> impl Future<Output = Result<Self::Body, ApplicationError>> + Send;
 }
 
-pub trait FirmwareArchives: Send + Sync {
-    type Artifact: Send + 'static;
-
-    fn create_archive(
-        &self,
-        source: Option<&Repository>,
-        commit: &str,
-        environment: DeviceEnvironment,
-        format: FirmwareArchive,
-    ) -> impl Future<Output = Result<Self::Artifact, ApplicationError>> + Send;
+pub struct DownloadFirmware<R, V, A> {
+    pub catalog: R,
+    pub vault: V,
+    pub assets: A,
 }
 
-pub struct DownloadFirmware<R, W, M, C, T, A> {
-    pub environments: Arc<UnitEnvironments<R, W, M, C, T>>,
-    pub archives: A,
-}
-
-pub enum FirmwareArchiveRequest {
-    Zip,
-    Tar,
-    Tgz { window_bits: BigInt, level: BigInt },
-}
-
-impl FirmwareArchiveRequest {
-    fn resolve(self) -> Result<FirmwareArchive, Fault> {
-        match self {
-            Self::Zip => Ok(FirmwareArchive::Zip),
-            Self::Tar => Ok(FirmwareArchive::Tar),
-            Self::Tgz { window_bits, level } => {
-                FirmwareArchive::tgz(window_bits, level).map_err(|error| match error {
-                    InvalidTgzOption::WindowBits(value) => Fault::unit_invalid(
-                        ErrorCode::UnitWbitsInvalid,
-                        format!(
-                            "Wbits {value} is not valid, available {:?}",
-                            FirmwareArchive::WINDOWS
-                        ),
-                    ),
-                    InvalidTgzOption::Level(value) => Fault::unit_invalid(
-                        ErrorCode::UnitLevelInvalid,
-                        format!(
-                            "Level {value} is not valid, available {:?}",
-                            FirmwareArchive::LEVELS
-                        ),
-                    ),
-                })
-            }
-        }
-    }
-}
-
-impl<R, W, M, C, T, A> DownloadFirmware<R, W, M, C, T, A>
+impl<R, V, A> DownloadFirmware<R, V, A>
 where
-    R: EnvironmentStore,
-    W: RepositoryFiles + RepositoryWorktrees,
-    M: CommittedManifestReader,
-    C: UnitStateCipher,
-    T: FirmwareCredentials,
-    A: FirmwareArchives,
+    R: UnitCatalog + UnitOwners + RepositoryCatalog + RepositoryTags,
+    V: RepositoryCredentialVault,
+    A: FirmwareAssets,
 {
     pub async fn execute(
         &self,
         agent: &Agent,
         uuid: Uuid,
-        request: FirmwareArchiveRequest,
-    ) -> Result<(A::Artifact, FirmwareArchive), ApplicationError> {
-        let format = request.resolve()?;
-        let UnitSources {
-            unit,
-            repository,
-            version,
-            manifest,
-        } = self
-            .environments
-            .owned_sources(agent, uuid, &[AgentType::User, AgentType::Unit])
-            .await?;
-        let environment = self
-            .environments
-            .assemble(&unit, &manifest, &version.commit, Default::default())
-            .await?;
-        UnitEnvironments::<R, W, M, C, T>::validate(&environment, &manifest)?;
-        let source = (!unit.is_compilable_unit).then_some(&repository);
-        let artifact = self
-            .archives
-            .create_archive(source, &version.commit, environment, format)
-            .await?;
-        Ok((artifact, format))
+        tag_uuid: Uuid,
+        name: &str,
+    ) -> Result<A::Body, ApplicationError> {
+        let unit = owned_unit(
+            &self.catalog,
+            agent,
+            uuid,
+            &[AgentType::User, AgentType::Unit],
+        )
+        .await?;
+        if unit.target_firmware_asset.as_deref() != Some(name) {
+            return Err(Fault::git_invalid(
+                ErrorCode::GitRepoAssetNotFound,
+                "The selected firmware asset has changed",
+            )
+            .into());
+        }
+        let row = self
+            .catalog
+            .find(unit.repo_uuid)
+            .await?
+            .ok_or_else(repository_not_found)?;
+        let tag = selected_tag(&self.catalog, &unit).await?;
+        if tag.uuid != tag_uuid {
+            return Err(Fault::git_invalid(
+                ErrorCode::GitRepoTagNotFound,
+                "The selected firmware tag has changed",
+            )
+            .into());
+        }
+        let asset = find_asset(&tag, name)?;
+        let entries = self.vault.open(
+            row.repository
+                .cipher_credentials_private_repository
+                .as_deref(),
+        )?;
+        let credentials = if row.repository.is_public_repository {
+            None
+        } else {
+            Some(entries.first_valid().ok_or_else(|| {
+                Fault::repo_invalid(
+                    ErrorCode::RepoNoValidCredentials,
+                    "No valid credentials for this repository",
+                )
+            })?)
+        };
+        self.assets
+            .download(&row.repository, asset, credentials)
+            .await
     }
 }

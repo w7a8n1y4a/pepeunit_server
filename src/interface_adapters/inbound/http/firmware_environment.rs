@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -19,8 +19,8 @@ use crate::use_cases::devices::environment::{
 };
 use crate::use_cases::devices::unit::UnitStateCipher;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
-use crate::use_cases::repositories::RepositoryWorktrees;
-use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
+use crate::use_cases::repositories::RepositoryTags;
+use crate::use_cases::repositories::mutation::TaggedManifestReader;
 
 pub struct FirmwareEnvironmentApi<R, T, W, M, C, K> {
     pub identity: ResolveAgent<T, R>,
@@ -39,8 +39,8 @@ impl<R, T, W, M, C, K> FirmwareEnvironmentApi<R, T, W, M, C, K>
 where
     R: AgentAccounts + EnvironmentStore + 'static,
     T: AgentTokens + 'static,
-    W: RepositoryWorktrees + RepositoryFiles + 'static,
-    M: CommittedManifestReader + 'static,
+    W: RepositoryTags + 'static,
+    M: TaggedManifestReader + 'static,
     C: UnitStateCipher + 'static,
     K: FirmwareCredentials + 'static,
 {
@@ -69,10 +69,22 @@ where
     ) -> Result<Response, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        let environment = api.read.execute(&identity.agent, uuid).await?;
-        if matches!(identity.agent, Agent::Unit(_)) {
-            return Ok(environment.to_string().into_response());
+        let dotenv = headers
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.split(',').any(|item| item.trim() == "text/plain"));
+        if dotenv || matches!(identity.agent, Agent::Unit(_)) {
+            let environment = api.read.execute_file(&identity.agent, uuid).await?;
+            return Ok((
+                [
+                    (header::CACHE_CONTROL, "private, no-store"),
+                    (header::CONTENT_DISPOSITION, "attachment; filename=\".env\""),
+                ],
+                environment.to_string(),
+            )
+                .into_response());
         }
+        let environment = api.read.execute(&identity.agent, uuid).await?;
         Ok(Json(environment.0).into_response())
     }
 

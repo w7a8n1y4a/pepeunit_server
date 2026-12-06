@@ -3,7 +3,6 @@ use std::future::Future;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
@@ -14,27 +13,23 @@ use crate::entities::telemetry::data_pipe::{
     Aggregate, AggregatedPoint, Alert, Sample, StatePoint,
 };
 
-#[derive(Deserialize, Serialize)]
 pub struct LastValue {
     pub value: String,
     pub at: DateTime<Utc>,
 }
 
-#[derive(Deserialize, Serialize)]
 pub struct Record {
     pub unit_io_uuid: Uuid,
     pub point: StatePoint,
     pub max_count: u32,
 }
 
-#[derive(Deserialize, Serialize)]
 pub struct WindowRecord {
     pub unit_io_uuid: Uuid,
     pub point: StatePoint,
     pub expires_at: DateTime<Utc>,
 }
 
-#[derive(Deserialize, Serialize)]
 pub struct AggregationRecord {
     pub unit_io_uuid: Uuid,
     pub point: AggregatedPoint,
@@ -66,7 +61,6 @@ pub struct FlushTelemetry<S, M> {
     committed: ClickHouseWrites,
 }
 
-#[derive(Deserialize, Serialize)]
 struct PendingBatch<T> {
     rows: Vec<T>,
     token: Option<Uuid>,
@@ -100,7 +94,7 @@ struct ClickHouseWrites {
     batches: usize,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy)]
 pub enum FlushMode {
     Batch(usize),
     Periodic,
@@ -115,38 +109,15 @@ impl FlushMode {
     }
 }
 
-type OpenAggregates = BTreeMap<(DateTime<Utc>, Uuid), Aggregate>;
-
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default)]
 pub struct PendingTelemetry {
     values: HashMap<Uuid, LastValue>,
     records: PendingBatch<Record>,
     window: PendingBatch<WindowRecord>,
-    #[serde(with = "aggregate_entries")]
-    aggregates: OpenAggregates,
+    aggregates: BTreeMap<(DateTime<Utc>, Uuid), Aggregate>,
     aggregation: PendingBatch<AggregationRecord>,
     alerts: Vec<Alert>,
     mode: Option<FlushMode>,
-}
-
-mod aggregate_entries {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    use super::{Aggregate, DateTime, OpenAggregates, Utc, Uuid};
-
-    pub fn serialize<S: Serializer>(
-        value: &OpenAggregates,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(value)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<OpenAggregates, D::Error> {
-        let entries = Vec::<((DateTime<Utc>, Uuid), Aggregate)>::deserialize(deserializer)?;
-        Ok(entries.into_iter().collect())
-    }
 }
 
 impl PendingTelemetry {
@@ -180,12 +151,8 @@ impl PendingTelemetry {
         }
     }
 
-    pub fn prepared(&self) -> bool {
-        self.mode.is_some()
-    }
-
     pub fn prepare(&mut self, mode: FlushMode) -> bool {
-        if self.prepared() {
+        if self.mode.is_some() {
             return false;
         }
         if matches!(mode, FlushMode::Periodic) {
@@ -232,11 +199,11 @@ impl PendingTelemetry {
 impl<S: TelemetryStorage, M: RecordTraffic> FlushTelemetry<S, M> {
     const AGGREGATION_RECORD_BYTES: u64 = 53;
 
-    pub fn new(storage: S, traffic: M, pending: PendingTelemetry) -> Self {
+    pub fn new(storage: S, traffic: M) -> Self {
         Self {
             storage,
             traffic,
-            pending,
+            pending: PendingTelemetry::default(),
             committed: ClickHouseWrites::default(),
         }
     }

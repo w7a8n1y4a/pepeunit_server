@@ -1,22 +1,30 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chrono::{NaiveDateTime, Utc};
-use sqlx::{Postgres, Transaction};
+use serde::Serialize;
+use sqlx::{Postgres, QueryBuilder, Transaction, types::Json};
 use uuid::Uuid;
 
 use super::{PostgresStore, icons::stage_icon, units::UnitRow};
 use crate::entities::devices::{
+    firmware::FirmwareTag,
     topics::{Direction, Visibility},
     unit::{FirmwareUpdateStatus, Unit, UnitId},
 };
 use crate::entities::identity::{UserId, icons::IconContent};
 use crate::entities::telemetry::data_pipe::DataPipeConfig;
+use crate::use_cases::devices::environment::FirmwareIntervals;
 use crate::use_cases::devices::firmware::commands::FirmwareCommandStore;
-use crate::use_cases::devices::firmware::revisions::{FirmwareRevisionStore, RevisionResult};
+use crate::use_cases::devices::firmware::revisions::{
+    AutomaticRevisions, FirmwareRevisionStore, RevisionResult, RevisionSettings,
+};
 use crate::use_cases::devices::unit_management::{
     CreateUnitRecord, NewTopic, PendingUnitRemoval, UnitManagementStore, UnitRemovalStore,
 };
+
+const DEFAULT_TOPIC_CONNECTIONS: i32 = 10;
 
 impl UnitManagementStore for PostgresStore {
     async fn default_last_value_enabled(&self) -> Result<bool> {
@@ -35,17 +43,20 @@ impl UnitManagementStore for PostgresStore {
         icon: IconContent,
     ) -> Result<Option<Unit>> {
         let mut transaction = self.pool.begin().await?;
+        sqlx::query("SELECT uuid FROM repo WHERE uuid = $1 FOR SHARE")
+            .bind(record.data.repository.0)
+            .execute(&mut *transaction)
+            .await?;
         let icon = stage_icon(&mut transaction, icon, Utc::now().naive_utc()).await?;
         let updated = Utc::now().naive_utc();
         let data = record.data;
-        let inserted: Option<UnitRow> = sqlx::query_as(
+        let inserted: Option<Uuid> = sqlx::query_scalar(
             "INSERT INTO units (uuid, icon_uuid, visibility_level, name, create_datetime,
-                                is_auto_update_unit, is_compilable_unit, is_only_tag_update,
-                                target_firmware_platform, target_branch, target_commit,
-                                last_update_datetime, creator_uuid, repo_uuid)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                                is_auto_update_unit,
+                                target_firmware_asset, target_branch, target_repository_tag_uuid, last_update_datetime, creator_uuid, repo_uuid)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              ON CONFLICT ON CONSTRAINT units_creator_name_key DO NOTHING
-             RETURNING *",
+             RETURNING uuid",
         )
         .bind(record.unit.0)
         .bind(icon.uuid)
@@ -53,18 +64,16 @@ impl UnitManagementStore for PostgresStore {
         .bind(data.name)
         .bind(record.created)
         .bind(data.is_auto_update_unit)
-        .bind(record.compiled)
-        .bind(data.is_only_tag_update)
-        .bind(data.target_firmware_platform)
+        .bind(data.target_firmware_asset)
         .bind(data.target_branch)
-        .bind(data.target_commit)
+        .bind(data.repository_tag_uuid)
         .bind(updated)
         .bind(record.creator.0)
         .bind(data.repository.0)
         .fetch_optional(&mut *transaction)
         .await
         .context("Create Unit")?;
-        let Some(unit) = inserted else {
+        let Some(uuid) = inserted else {
             transaction.rollback().await?;
             return Ok(None);
         };
@@ -78,7 +87,15 @@ impl UnitManagementStore for PostgresStore {
             updated,
         )
         .await?;
-        let unit = Unit::try_from(unit)?;
+        let unit = UnitRow::for_uuid(&mut *transaction, uuid, false)
+            .await?
+            .context("Read the created Unit")?;
+        anyhow::ensure!(
+            unit.selected_repository_tag_uuid == Some(record.selected_tag.uuid)
+                && unit.selected_tag_revision.as_deref() == Some(&record.selected_tag.revision)
+                && (unit.target_firmware_asset.is_none() || unit.selected_asset_available),
+            "Repository selection changed during Unit creation",
+        );
         transaction
             .commit()
             .await
@@ -156,25 +173,83 @@ impl PendingUnitRemoval for LockedUnit {
 }
 
 impl FirmwareCommandStore for PostgresStore {
-    async fn record_firmware_request(
+    async fn start_firmware_request(
+        &self,
+        unit: &Unit,
+        tag: &FirmwareTag,
+        requested_at: NaiveDateTime,
+    ) -> Result<bool> {
+        let result = sqlx::query(concat!(
+            "UPDATE units AS unit SET firmware_update_status = $2, firmware_update_error = NULL,
+                 last_firmware_update_datetime = $3
+             FROM repository_tags AS tag
+             WHERE unit.uuid = $1 AND unit.target_firmware_asset = $4
+               AND tag.repo_uuid = unit.repo_uuid AND tag.uuid = $5 AND tag.xmin::text = $6
+               AND tag.uuid = ", selected_unit_tag_uuid!(), "
+               AND tag.release_publish_datetime <= now()
+               AND EXISTS (SELECT 1 FROM jsonb_array_elements(tag.assets) AS asset
+                           WHERE asset->>'name' = unit.target_firmware_asset)
+               AND (unit.last_firmware_update_datetime IS NULL OR unit.last_firmware_update_datetime <= $3)",
+        ))
+        .bind(unit.uuid)
+        .bind(FirmwareUpdateStatus::RequestSent.as_wire())
+        .bind(requested_at)
+        .bind(&unit.target_firmware_asset)
+        .bind(tag.uuid)
+        .bind(&tag.revision)
+        .execute(&self.pool)
+        .await
+        .context("Record Unit firmware request")?;
+        Ok(result.rows_affected() != 0)
+    }
+
+    async fn fail_firmware_request(
         &self,
         unit: Uuid,
-        status: FirmwareUpdateStatus,
-        error: Option<&str>,
-        requested_at: Option<NaiveDateTime>,
+        requested_at: NaiveDateTime,
+        error: &str,
     ) -> Result<()> {
-        sqlx::query("UPDATE units SET firmware_update_status = $2, firmware_update_error = $3, last_firmware_update_datetime = $4 WHERE uuid = $1")
-            .bind(unit).bind(status.as_wire()).bind(error).bind(requested_at)
-            .execute(&self.pool).await.context("Record Unit firmware request")?;
+        sqlx::query(
+            "UPDATE units SET firmware_update_status = $2, firmware_update_error = $3,
+                 last_firmware_update_datetime = NULL
+             WHERE uuid = $1 AND last_firmware_update_datetime = $4 AND firmware_update_status = $5",
+        )
+        .bind(unit)
+        .bind(FirmwareUpdateStatus::Error.as_wire())
+        .bind(error)
+        .bind(requested_at)
+        .bind(FirmwareUpdateStatus::RequestSent.as_wire())
+        .execute(&self.pool)
+        .await
+        .context("Record Unit firmware publish failure")?;
         Ok(())
     }
 }
 
 impl FirmwareRevisionStore for PostgresStore {
+    async fn revision_settings(&self) -> Result<RevisionSettings> {
+        let (default_last_value, mqtt_keepalive, state_send_interval) = sqlx::query_as(
+            "SELECT pu_datapipe_default_last_value_enable, pu_mqtt_keepalive,
+                    pu_instance_unit_state_send_interval FROM instance_settings WHERE uuid = $1",
+        )
+        .bind(Self::SETTINGS_UUID)
+        .fetch_one(&self.pool)
+        .await
+        .context("Read firmware revision settings")?;
+        Ok(RevisionSettings {
+            default_last_value,
+            intervals: FirmwareIntervals {
+                mqtt_keepalive,
+                state_send_interval,
+            },
+        })
+    }
+
     async fn save_firmware_revision(
         &self,
         previous: &Unit,
         updated: &Unit,
+        tag: &FirmwareTag,
         topics: Vec<NewTopic>,
     ) -> Result<RevisionResult> {
         let mut transaction = self
@@ -182,6 +257,10 @@ impl FirmwareRevisionStore for PostgresStore {
             .begin()
             .await
             .context("Begin Unit firmware change")?;
+        sqlx::query("SELECT uuid FROM repo WHERE uuid = $1 FOR SHARE")
+            .bind(previous.repo_uuid)
+            .execute(&mut *transaction)
+            .await?;
         let current = UnitRow::for_uuid(&mut *transaction, previous.uuid, true).await?;
         if current
             .as_ref()
@@ -191,13 +270,23 @@ impl FirmwareRevisionStore for PostgresStore {
         }
         let write = sqlx::query(
             "UPDATE units SET visibility_level = $2, name = $3, is_auto_update_unit = $4,
-             is_compilable_unit = $5, is_only_tag_update = $6, target_firmware_platform = $7,
-             target_branch = $8, target_commit = $9, cipher_env_dict = $10, last_update_datetime = $11 WHERE uuid = $1",
+             target_firmware_asset = $5, target_branch = $6, target_repository_tag_uuid = $7,
+             cipher_env_dict = $8, last_update_datetime = $9,
+             firmware_update_status = CASE WHEN $5::text IS NULL AND firmware_update_status = 'RequestSent'
+                                           THEN NULL ELSE firmware_update_status END,
+             last_firmware_update_datetime = CASE WHEN $5::text IS NULL AND firmware_update_status = 'RequestSent'
+                                                  THEN NULL ELSE last_firmware_update_datetime END
+             WHERE uuid = $1",
         )
-        .bind(updated.uuid).bind(updated.visibility_level.as_wire()).bind(&updated.name)
-        .bind(updated.is_auto_update_unit).bind(updated.is_compilable_unit).bind(updated.is_only_tag_update)
-        .bind(updated.target_firmware_platform.as_deref()).bind(&updated.target_branch).bind(updated.target_commit.as_deref())
-        .bind(updated.cipher_env_dict.as_deref()).bind(updated.last_update_datetime)
+        .bind(updated.uuid)
+        .bind(updated.visibility_level.as_wire())
+        .bind(&updated.name)
+        .bind(updated.is_auto_update_unit)
+        .bind(&updated.target_firmware_asset)
+        .bind(&updated.target_branch)
+        .bind(updated.target_repository_tag_uuid)
+        .bind(updated.cipher_env_dict.as_deref())
+        .bind(updated.last_update_datetime)
         .execute(&mut *transaction)
         .await;
         match write {
@@ -208,21 +297,51 @@ impl FirmwareRevisionStore for PostgresStore {
             }
             other => other.context("Update Unit firmware selection")?,
         };
+        let actual = UnitRow::for_uuid(&mut *transaction, updated.uuid, false).await?;
+        let Some(actual) = actual.filter(|current| {
+            current.selected_repository_tag_uuid == Some(tag.uuid)
+                && current.selected_tag_revision.as_deref() == Some(&tag.revision)
+                && (current.target_firmware_asset.is_none() || current.selected_asset_available)
+        }) else {
+            return Ok(RevisionResult::ConcurrentChange);
+        };
         sync_topics(&mut transaction, updated, topics).await?;
         transaction
             .commit()
             .await
             .context("Commit Unit firmware and topics")?;
-        Ok(RevisionResult::Saved)
+        Ok(RevisionResult::Saved(Box::new(actual)))
     }
 
-    async fn automatic_units(&self) -> Result<Vec<Uuid>> {
-        sqlx::query_scalar(
-            "SELECT uuid FROM units WHERE is_auto_update_unit ORDER BY create_datetime DESC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .context("Read Units with automatic firmware updates")
+    async fn automatic_revisions(&self) -> Result<AutomaticRevisions> {
+        let mut snapshot = self.read_snapshot().await?;
+        let mut query = QueryBuilder::new(UnitRow::DETAIL_SELECT);
+        query.push(" WHERE unit.is_auto_update_unit ORDER BY unit.create_datetime DESC, unit.uuid");
+        let units = query
+            .build_query_as::<UnitRow>()
+            .fetch_all(&mut *snapshot)
+            .await?
+            .into_iter()
+            .map(Unit::try_from)
+            .collect::<Result<Vec<_>>>()?;
+        let tag_uuids: Vec<_> = units
+            .iter()
+            .filter_map(|unit| unit.selected_repository_tag_uuid)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let manifests = if tag_uuids.is_empty() {
+            HashMap::new()
+        } else {
+            sqlx::query_as("SELECT uuid, unit_yml_file FROM repository_tags WHERE uuid = ANY($1)")
+                .bind(tag_uuids)
+                .fetch_all(&mut *snapshot)
+                .await?
+                .into_iter()
+                .collect()
+        };
+        snapshot.commit().await?;
+        Ok(AutomaticRevisions { units, manifests })
     }
 }
 
@@ -290,7 +409,6 @@ async fn insert_topics(
     topics: Vec<NewTopic>,
     at: NaiveDateTime,
 ) -> Result<()> {
-    const DEFAULT_CONNECTIONS: i32 = 10;
     if topics.is_empty() {
         return Ok(());
     }
@@ -313,7 +431,101 @@ async fn insert_topics(
          SELECT uuid, direction, name, pipe IS NOT NULL, pipe, $5, false, $6, $7, $7, $8, $9, $10
          FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[]) AS topics(uuid, direction, name, pipe)",
     ).bind(uuids).bind(directions).bind(names).bind(pipes).bind(visibility.as_wire())
-        .bind(DEFAULT_CONNECTIONS).bind(at).bind("Inactive").bind(creator).bind(unit)
+        .bind(DEFAULT_TOPIC_CONNECTIONS).bind(at).bind("Inactive").bind(creator).bind(unit)
         .execute(&mut **transaction).await.context("Insert UnitIOs")?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct TagTopic<'a> {
+    tag_uuid: Uuid,
+    name: &'a str,
+    direction: &'static str,
+    default_last_value: bool,
+}
+
+pub(super) async fn sync_replaced_tag_topics(
+    transaction: &mut Transaction<'_, Postgres>,
+    repo_uuid: Uuid,
+    replaced_manifests: &[(Uuid, String)],
+    topics_by_tag: &HashMap<String, Arc<[NewTopic]>>,
+    at: NaiveDateTime,
+) -> Result<()> {
+    let mut tag_uuids = Vec::new();
+    let mut declarations = Vec::new();
+    for (tag_uuid, tag_name) in replaced_manifests {
+        let Some(topics) = topics_by_tag.get(tag_name) else {
+            continue;
+        };
+        tag_uuids.push(*tag_uuid);
+        declarations.extend(topics.iter().map(|topic| TagTopic {
+            tag_uuid: *tag_uuid,
+            name: &topic.name,
+            direction: topic.direction.as_wire(),
+            default_last_value: topic.default_last_value,
+        }));
+    }
+    if tag_uuids.is_empty() {
+        return Ok(());
+    }
+
+    const TOPICS: &str = concat!(
+        "WITH affected_units AS MATERIALIZED (
+            SELECT unit.uuid, unit.creator_uuid, unit.visibility_level, tag.uuid AS tag_uuid
+            FROM units AS unit JOIN repository_tags AS tag
+                ON tag.repo_uuid = unit.repo_uuid AND tag.uuid = ",
+        selected_unit_tag_uuid!(),
+        "
+            WHERE unit.repo_uuid = $1 AND tag.uuid = ANY($2::uuid[])
+            ORDER BY unit.uuid FOR UPDATE OF unit
+         ), declarations AS (
+            SELECT * FROM jsonb_to_recordset($3::jsonb) AS topic(
+                tag_uuid uuid, name text, direction text, default_last_value boolean
+            )
+         ) "
+    );
+    let mut delete = QueryBuilder::new(TOPICS);
+    delete
+        .push(
+            "DELETE FROM units_io AS io USING affected_units AS unit
+         WHERE io.unit_uuid = unit.uuid AND NOT EXISTS (
+            SELECT 1 FROM declarations AS topic WHERE topic.tag_uuid = unit.tag_uuid
+                AND topic.name = io.topic_name AND topic.direction = io.type
+         )",
+        )
+        .build()
+        .bind(repo_uuid)
+        .bind(&tag_uuids)
+        .bind(Json(&declarations))
+        .execute(&mut **transaction)
+        .await
+        .context("Remove obsolete topics from replaced manifests")?;
+
+    let last_value = serde_json::to_string(&DataPipeConfig::default_last_value())
+        .context("Encode default DataPipe configuration")?;
+    let mut insert = QueryBuilder::new(TOPICS);
+    insert.push(
+        "INSERT INTO units_io (uuid, type, topic_name, is_data_pipe_active, data_pipe_yml,
+             visibility_level, is_rewritable_input, max_connections, create_datetime,
+             last_update_datetime, data_pipe_status, creator_uuid, unit_uuid)
+         SELECT gen_random_uuid(), topic.direction, topic.name,
+             settings.pu_datapipe_default_last_value_enable AND topic.default_last_value,
+             CASE WHEN settings.pu_datapipe_default_last_value_enable AND topic.default_last_value THEN $4 END,
+             unit.visibility_level, false, $5, $6, $6, 'Inactive', unit.creator_uuid, unit.uuid
+         FROM affected_units AS unit JOIN declarations AS topic ON topic.tag_uuid = unit.tag_uuid
+         JOIN instance_settings AS settings ON settings.uuid = $7
+         WHERE NOT EXISTS (SELECT 1 FROM units_io AS io WHERE io.unit_uuid = unit.uuid AND io.topic_name = topic.name)",
+    )
+    .build()
+    .bind(repo_uuid)
+    .bind(tag_uuids)
+    .bind(Json(declarations))
+    .bind(last_value)
+    .bind(DEFAULT_TOPIC_CONNECTIONS)
+    .bind(at)
+    .bind(PostgresStore::SETTINGS_UUID)
+    .execute(&mut **transaction)
+    .await
+    .context("Insert new topics from replaced manifests")?;
     Ok(())
 }

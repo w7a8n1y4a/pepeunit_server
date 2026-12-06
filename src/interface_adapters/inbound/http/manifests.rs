@@ -90,7 +90,6 @@ impl ManifestReadme {
             "Parameter | Implementation".into(),
             "-- | --".into(),
             format!("Type | {}", search.unit_type),
-            format!("Execution type | {}", search.execution_type),
             format!("Platforms | {}", search.platforms.join(", ")),
             format!("Contract version | {}", document.version.as_wire()),
             String::new(),

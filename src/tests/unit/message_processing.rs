@@ -25,8 +25,8 @@ use crate::interface_adapters::outbound::documents::unit_manifest::UnitManifestR
 use crate::use_cases::telemetry::{
     configuration::{
         ConfigurationRepository, ConfigurationRows, ConfiguredPipe, Link, PipeConfiguration,
-        RefreshConfiguration, RepositoryDefinitions, RepositoryVersion, Snapshot, UnitIo,
-        VersionSelection,
+        RefreshConfiguration, RepositoryDefinitions, Snapshot, TagManifestKey, TagSelection,
+        UnitIo,
     },
     process_message::{
         IncomingMessage, MessageEffect, MessagePorts, OutgoingMessage, ProcessMessage,
@@ -35,7 +35,7 @@ use crate::use_cases::telemetry::{
     routing_timing::RoutingTimestamp,
 };
 
-const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const TAG: &str = "v1.6.0";
 
 struct Rows(Mutex<Option<ConfigurationRows>>);
 
@@ -57,17 +57,10 @@ impl ConfigurationRepository for Rows {
 struct Definitions(Arc<Manifest>);
 
 impl RepositoryDefinitions for Definitions {
-    async fn selected_commits(&self, units: &[VersionSelection]) -> Result<HashMap<Uuid, String>> {
-        Ok(units
-            .iter()
-            .map(|unit| (unit.unit_uuid, COMMIT.to_owned()))
-            .collect())
-    }
-
     async fn manifests(
         &self,
-        versions: Vec<RepositoryVersion>,
-    ) -> Result<HashMap<RepositoryVersion, Arc<Manifest>>> {
+        versions: Vec<TagManifestKey>,
+    ) -> Result<HashMap<TagManifestKey, Arc<Manifest>>> {
         assert_eq!(versions.len(), 1);
         Ok(versions
             .into_iter()
@@ -97,7 +90,6 @@ search:
   name: processor-fixture
   description: Test processing of typed MQTT messages
   type: sensor
-  execution_type: interpreted
   platforms: [linux]
 input:
   a: {type: int, min: 0, max: 10, qos: 1}
@@ -138,14 +130,13 @@ output:
             .into();
         let snapshot = RefreshConfiguration {
             database: Rows(Mutex::new(Some(ConfigurationRows {
-                units: vec![VersionSelection {
+                units: vec![TagSelection {
                     unit_uuid,
-                    repo_uuid: Uuid::new_v4(),
-                    target_branch: "main".into(),
-                    target_commit: Some(COMMIT.into()),
-                    is_auto_update_unit: false,
-                    is_compilable_unit: false,
-                    is_only_tag_update: false,
+                    tag: TagManifestKey {
+                        repo_uuid: Uuid::new_v4(),
+                        tag_uuid: Uuid::new_v4(),
+                        revision: "1".into(),
+                    },
                 }],
                 nodes,
                 links,
@@ -177,7 +168,7 @@ struct RecordedMessages {
     effects: Mutex<Vec<MessageEffect>>,
     publications: Mutex<Vec<OutgoingMessage>>,
     rejected: Mutex<Vec<(Uuid, String)>>,
-    states: Mutex<Vec<(Uuid, String, bool)>>,
+    states: Mutex<Vec<(Uuid, String)>>,
     logs: Mutex<Vec<UnitLog>>,
     touched: Mutex<Vec<Uuid>>,
 }
@@ -202,11 +193,10 @@ impl MessagePorts for RecordedMessages {
     }
 
     async fn update_state(&self, state: UnitState<'_>) -> Result<()> {
-        self.states.lock().unwrap().push((
-            state.unit_uuid,
-            state.device_commit.to_owned(),
-            state.confirmed,
-        ));
+        self.states
+            .lock()
+            .unwrap()
+            .push((state.unit_uuid, state.tag_name.to_owned()));
         Ok(())
     }
 
@@ -370,18 +360,18 @@ async fn mqtt_processing_persists_transformed_samples_independently_of_alerts() 
     Ok(())
 }
 
-async fn mqtt_state_confirms_only_the_selected_commit_and_bad_logs_leave_no_partial_batch()
+async fn mqtt_state_confirms_only_the_selected_tag_and_bad_logs_leave_no_partial_batch()
 -> Result<()> {
     let fixture = ProcessorFixture::new().await?;
     let ports = RecordedMessages::default();
     let options = options();
     let mut process = ProcessMessage::new(&ports, &options);
-    for version in ["previous", COMMIT] {
+    for version in ["previous", TAG] {
         process
             .execute(
                 &fixture.snapshot,
                 None,
-                fixture.message("state", json!({"pu_commit_version": version}).to_string()),
+                fixture.message("state", json!({"pu_tag_version": version}).to_string()),
             )
             .await?;
     }
@@ -409,8 +399,8 @@ async fn mqtt_state_confirms_only_the_selected_commit_and_bad_logs_leave_no_part
     assert_eq!(
         *ports.states.lock().unwrap(),
         [
-            (fixture.unit_uuid, "previous".into(), false),
-            (fixture.unit_uuid, COMMIT.into(), true),
+            (fixture.unit_uuid, "previous".into()),
+            (fixture.unit_uuid, TAG.into()),
         ]
     );
     assert_eq!(*ports.touched.lock().unwrap(), [fixture.unit_uuid]);
@@ -432,5 +422,5 @@ async fn mqtt_state_confirms_only_the_selected_commit_and_bad_logs_leave_no_part
 unit_cases! {
     async mqtt_processing_preserves_payload_qos_and_the_selected_recipient,
     async mqtt_processing_persists_transformed_samples_independently_of_alerts,
-    async mqtt_state_confirms_only_the_selected_commit_and_bad_logs_leave_no_partial_batch,
+    async mqtt_state_confirms_only_the_selected_tag_and_bad_logs_leave_no_partial_batch,
 }

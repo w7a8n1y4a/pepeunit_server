@@ -86,9 +86,6 @@ pub enum Decree {
     UpdateAllRepos,
     UpdateAllUnitsFirmware,
     GetEnv,
-    Tar,
-    Tgz,
-    Zip,
 }
 
 impl Decree {

@@ -4,7 +4,7 @@ use std::future::Future;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -34,8 +34,7 @@ pub struct OutgoingMessage {
 pub struct UnitState<'a> {
     pub unit_uuid: Uuid,
     pub json: &'a str,
-    pub device_commit: &'a str,
-    pub confirmed: bool,
+    pub tag_name: &'a str,
     pub at: DateTime<Utc>,
     pub firmware_wait: Duration,
 }
@@ -61,7 +60,7 @@ pub enum MessageEffect {
     Persist(TelemetryWrite),
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 pub enum TelemetryWrite {
     Sample(Uuid, Sample),
     Alert(Alert),
@@ -137,8 +136,7 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
 
         let mut routing_error = None;
         if source.unit_io.direction == Direction::Output {
-            self.standard_output(snapshot, source, &value, &wire)
-                .await?;
+            self.standard_output(source, &value, &wire).await?;
             match source.declaration.routing {
                 Some(Routing::Broadcast) => {
                     for input in snapshot.links.get(&unit_io_uuid).into_iter().flatten() {
@@ -269,35 +267,24 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
         anyhow::Error::new(reason).context(format!("UnitIO {uuid}"))
     }
 
-    async fn standard_output(
-        &self,
-        snapshot: &Snapshot,
-        source: &Node,
-        value: &Payload,
-        wire: &Bytes,
-    ) -> Result<()> {
+    async fn standard_output(&self, source: &Node, value: &Payload, wire: &Bytes) -> Result<()> {
         let unit_uuid = source.unit_io.unit_uuid;
         let now = Utc::now();
         match StandardOutput::from_topic(&source.unit_io.topic_name) {
             Some(StandardOutput::State) => {
-                let Some(device_commit) = DeviceState::commit(value) else {
+                let Some(tag_name) = DeviceState::tag_name(value) else {
                     return Err(self
                         .reject(
                             source,
-                            Rejection("state requires a non-empty pu_commit_version".into()),
+                            Rejection("state requires a non-empty pu_tag_version".into()),
                         )
                         .await);
                 };
-                let selected = snapshot
-                    .commits
-                    .get(&unit_uuid)
-                    .context("selected commit is unavailable")?;
                 self.ports
                     .update_state(UnitState {
                         unit_uuid,
                         json: std::str::from_utf8(wire)?,
-                        device_commit,
-                        confirmed: device_commit == selected,
+                        tag_name,
                         at: now,
                         firmware_wait: self.options.firmware_wait,
                     })
@@ -320,16 +307,16 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
 struct DeviceState;
 
 impl DeviceState {
-    const COMMIT: &str = "pu_commit_version";
+    const TAG_VERSION: &str = "pu_tag_version";
 
-    fn commit(value: &Payload) -> Option<&str> {
+    fn tag_name(value: &Payload) -> Option<&str> {
         let Payload::Json(value) = value else {
             return None;
         };
         value
-            .get(Self::COMMIT)?
+            .get(Self::TAG_VERSION)?
             .as_str()
-            .filter(|commit| !commit.is_empty())
+            .filter(|tag| !tag.is_empty())
     }
 }
 

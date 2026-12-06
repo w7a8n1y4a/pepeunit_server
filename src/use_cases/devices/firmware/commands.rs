@@ -6,30 +6,37 @@ use chrono::{NaiveDateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::{release_asset, select_version};
+use super::artifacts::asset_url;
 use crate::entities::devices::{
-    firmware::{BackendCommand, FirmwareVersion},
+    firmware::{BackendCommand, FirmwareTag},
     manifest::Manifest,
     topics::Direction,
-    unit::{FirmwareUpdateStatus, Unit},
+    unit::Unit,
 };
 use crate::entities::identity::{Agent, AgentType};
+use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::devices::messages::SendDeviceMessage;
-use crate::use_cases::devices::unit::{owned_unit, unit_not_found};
+use crate::use_cases::devices::unit::owned_unit;
 use crate::use_cases::devices::unit_io::unit_io_not_found;
 use crate::use_cases::devices::unit_logs::UnitLogHistory;
 use crate::use_cases::devices::unit_management::{ReadSelectedManifest, UnitManagementStore};
-use crate::use_cases::errors::ApplicationError;
-use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
-use crate::use_cases::repositories::{CatalogRow, RepositoryWorktrees, repository_not_found};
+use crate::use_cases::errors::{ApplicationError, Fault};
+use crate::use_cases::repositories::RepositoryTags;
+use crate::use_cases::repositories::mutation::TaggedManifestReader;
 
 pub trait FirmwareCommandStore: UnitManagementStore {
-    fn record_firmware_request(
+    fn start_firmware_request(
+        &self,
+        unit: &Unit,
+        tag: &FirmwareTag,
+        requested_at: NaiveDateTime,
+    ) -> impl Future<Output = Result<bool>> + Send;
+
+    fn fail_firmware_request(
         &self,
         unit: Uuid,
-        status: FirmwareUpdateStatus,
-        error: Option<&str>,
-        requested_at: Option<NaiveDateTime>,
+        requested_at: NaiveDateTime,
+        error: &str,
     ) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -39,6 +46,7 @@ pub struct SendUnitCommand<R, W, M, H, P> {
     pub logs: H,
     pub publisher: P,
     pub domain: String,
+    pub api_base_url: String,
 }
 
 pub struct ListUnitCommands<R>(pub R);
@@ -46,27 +54,37 @@ pub struct ListUnitCommands<R>(pub R);
 impl<R: UnitManagementStore> ListUnitCommands<R> {
     pub async fn execute(&self, unit: Uuid) -> Result<Vec<BackendCommand>> {
         let topics = self.0.topic_uuids(unit).await?;
+        let has_asset = self
+            .0
+            .unit(unit)
+            .await?
+            .is_some_and(|unit| unit.selected_asset_available);
         Ok(BackendCommand::ALL
             .into_iter()
+            .filter(|command| *command != BackendCommand::Update || has_asset)
             .filter(|command| topics.contains_key(&(Direction::Input, command.topic().into())))
             .collect())
     }
 }
 
 #[derive(Serialize)]
-struct CommandPayload<'a> {
+struct CommandPayload {
     command: BackendCommand,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pu_commit_version: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    compiled_firmware_link: Option<String>,
+}
+
+#[derive(Serialize)]
+struct UpdatePayload<'a> {
+    command: BackendCommand,
+    pu_tag_version: &'a str,
+    asset_url: &'a str,
+    asset_name: &'a str,
 }
 
 impl<R, W, M, H, P> SendUnitCommand<R, W, M, H, P>
 where
     R: FirmwareCommandStore,
-    W: RepositoryWorktrees + RepositoryFiles,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     H: UnitLogHistory,
     P: SendDeviceMessage,
 {
@@ -83,37 +101,30 @@ where
             &[AgentType::User, AgentType::Unit],
         )
         .await?;
-        let row = self
-            .store
-            .find(unit.repo_uuid)
-            .await?
-            .ok_or_else(repository_not_found)?;
-        let (version, manifest) = self
-            .selected
-            .execute(&row.repository, &unit.revision())
-            .await?;
-        self.publish(&unit, &row, &version, &manifest, command)
-            .await
+        if command == BackendCommand::Update && !unit.selected_asset_available {
+            return Err(Fault::git_invalid(
+                ErrorCode::GitRepoAssetNotFound,
+                "The selected tag has no published firmware asset",
+            )
+            .into());
+        }
+        let (tag, manifest) = self.selected.for_unit(&unit).await?;
+        self.publish(&unit, &tag, &manifest, command).await
     }
 
     pub(super) async fn update(
         &self,
-        uuid: Uuid,
-        expected: &FirmwareVersion,
+        unit: &Unit,
+        expected: &FirmwareTag,
         manifest: &Manifest,
     ) -> Result<(), ApplicationError> {
-        let unit = self.store.unit(uuid).await?.ok_or_else(unit_not_found)?;
-        let row = self
-            .store
-            .find(unit.repo_uuid)
-            .await?
-            .ok_or_else(repository_not_found)?;
-        let actual =
-            select_version(&self.selected.worktrees, &row.repository, &unit.revision()).await?;
-        if actual.commit != expected.commit {
+        if unit.selected_repository_tag_uuid != Some(expected.uuid)
+            || unit.selected_tag_revision.as_deref() != Some(&expected.revision)
+            || !unit.selected_asset_available
+        {
             return Ok(());
         }
-        self.publish(&unit, &row, expected, manifest, BackendCommand::Update)
+        self.publish(unit, expected, manifest, BackendCommand::Update)
             .await
             .map(|_| ())
     }
@@ -121,8 +132,7 @@ where
     async fn publish(
         &self,
         unit: &Unit,
-        row: &CatalogRow,
-        version: &FirmwareVersion,
+        tag: &FirmwareTag,
         manifest: &Manifest,
         command: BackendCommand,
     ) -> Result<bool, ApplicationError> {
@@ -135,27 +145,20 @@ where
             .get(&(Direction::Input, name.into()))
             .ok_or_else(unit_io_not_found)?;
         let updates = command == BackendCommand::Update;
-        let compiled_firmware_link = if updates && unit.is_compilable_unit {
-            Some(
-                release_asset(
-                    &self.store,
-                    row,
-                    version,
-                    unit.target_firmware_platform.as_deref(),
-                )?
-                .link,
-            )
-        } else {
-            None
-        };
-        let payload = Bytes::from(
-            serde_json::to_vec(&CommandPayload {
+        let payload = if updates {
+            let asset_name = super::require_asset_name(unit.target_firmware_asset.as_deref())?;
+            let url = asset_url(&self.api_base_url, unit.uuid, tag.uuid, asset_name)?;
+            serde_json::to_vec(&UpdatePayload {
                 command,
-                pu_commit_version: updates.then_some(version.commit.as_str()),
-                compiled_firmware_link,
+                pu_tag_version: &tag.tag_name,
+                asset_url: url.as_str(),
+                asset_name,
             })
-            .context("Encode a Unit command")?,
-        );
+        } else {
+            serde_json::to_vec(&CommandPayload { command })
+        }
+        .context("Encode a Unit command")?;
+        let payload = Bytes::from(payload);
         if command == BackendCommand::LogSync {
             self.logs.clear_logs(unit.uuid).await?;
         }
@@ -165,30 +168,20 @@ where
             .try_into()
             .context("Invalid command QoS")?;
         let topic = format!("{}/{uuid}", self.domain);
+        let requested_at = Utc::now().naive_utc();
+        if updates
+            && !self
+                .store
+                .start_firmware_request(unit, tag, requested_at)
+                .await?
+        {
+            return Ok(false);
+        }
         let published = self.publisher.send(&topic, payload, qos).await;
-        if updates {
-            match &published {
-                Ok(()) => {
-                    self.store
-                        .record_firmware_request(
-                            unit.uuid,
-                            FirmwareUpdateStatus::RequestSent,
-                            None,
-                            Some(Utc::now().naive_utc()),
-                        )
-                        .await?
-                }
-                Err(error) => {
-                    self.store
-                        .record_firmware_request(
-                            unit.uuid,
-                            FirmwareUpdateStatus::Error,
-                            Some(&format!("MQTT Error: {error}")),
-                            None,
-                        )
-                        .await?
-                }
-            }
+        if updates && let Err(error) = &published {
+            self.store
+                .fail_firmware_request(unit.uuid, requested_at, &format!("MQTT Error: {error}"))
+                .await?;
         }
         published.map(|()| true).map_err(Into::into)
     }

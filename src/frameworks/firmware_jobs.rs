@@ -10,7 +10,6 @@ use crate::interface_adapters::inbound::mqtt::MqttPublisher;
 use crate::interface_adapters::outbound::{
     clickhouse::ClickHouseStore,
     documents::unit_manifest::UnitManifestRepository,
-    git::GitWorktrees,
     postgres::PostgresStore,
     redis::ProcessorReload,
     security::{jwt::JwtTokens, text_cipher::AesGcmTextCipher},
@@ -22,7 +21,7 @@ use crate::use_cases::operations::{CreateOperation, FinishOperation};
 
 pub(super) type RevisionWorkflow = FirmwareRevisions<
     PostgresStore,
-    GitWorktrees<PostgresStore>,
+    PostgresStore,
     Arc<UnitManifestRepository>,
     Option<AesGcmTextCipher>,
     JwtTokens,

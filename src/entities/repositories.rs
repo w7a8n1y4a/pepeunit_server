@@ -1,4 +1,4 @@
-use chrono::NaiveDateTime;
+use chrono::{DateTime, NaiveDateTime, Utc};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -103,9 +103,10 @@ pub struct Repository {
     pub repository_url: String,
     pub is_public_repository: bool,
     pub cipher_credentials_private_repository: Option<String>,
-    pub local_repository_size: i32,
+    pub branches: Vec<String>,
     pub is_have_front_unit_yml: bool,
     pub front_unit_yml_search: Option<ManifestSearch>,
+    pub latest_release: Option<RepositoryReleaseSummary>,
     pub sync_status: Option<RepoStatus>,
     pub sync_error: Option<String>,
     pub sync_last_datetime: Option<NaiveDateTime>,
@@ -113,10 +114,34 @@ pub struct Repository {
     pub last_update_datetime: NaiveDateTime,
     pub creator_uuid: Option<Uuid>,
 }
-#[derive(Serialize)]
-pub struct FirmwarePlatform {
+#[derive(Clone, Deserialize, Serialize)]
+pub struct FirmwareAsset {
     pub name: String,
-    pub link: String,
+    pub url: String,
 }
 
-pub type FirmwareReleases = IndexMap<String, Vec<FirmwarePlatform>>;
+pub struct RepositoryTag {
+    pub uuid: Uuid,
+    pub tag_name: String,
+    pub available_branches: Vec<String>,
+    pub unit_yml_file: Vec<u8>,
+    pub release_publish_datetime: Option<DateTime<Utc>>,
+    pub assets: Vec<FirmwareAsset>,
+    pub revision: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct RepositoryReleaseSummary {
+    pub tag_name: String,
+    pub asset_count: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct TagSummary {
+    pub uuid: Uuid,
+    pub tag_name: String,
+    pub release_publish_datetime: Option<DateTime<Utc>>,
+    pub available_branches: Vec<String>,
+    pub has_release: bool,
+    pub asset_count: usize,
+}

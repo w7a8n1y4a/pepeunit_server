@@ -304,7 +304,6 @@ impl SettingField {
             "pu_instance_owner_tg",
             SettingKind::Text(128, TextRule::Plain),
         ),
-        Self::required("pu_instance_repo_max_size", SettingKind::Integer(1, 1024)),
         Self::required(
             "pu_instance_repo_min_interval_sync",
             SettingKind::Integer(1, 1800),

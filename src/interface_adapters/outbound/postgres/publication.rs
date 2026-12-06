@@ -98,7 +98,7 @@ impl PublicationStore for PostgresStore {
                     (SELECT to_jsonb(settings) FROM (SELECT
                         pu_datapipe_default_last_value_enable, pu_datapipe_limit_unit_io_per_one_panel,
                         pu_instance_cipher_max_length, pu_instance_http_connect_timeout, pu_instance_http_timeout,
-                        pu_instance_max_pagination_size, pu_instance_max_state_size, pu_instance_repo_max_size,
+                        pu_instance_max_pagination_size, pu_instance_max_state_size,
                         pu_instance_repo_min_interval_sync, pu_instance_retention_days, pu_instance_unit_log_expiration,
                         pu_instance_unit_state_send_interval, pu_instance_user_auth_token_expiration,
                         pu_instance_user_max_count, pu_mqtt_client_max_bytes_rate, pu_mqtt_client_max_messages_rate,

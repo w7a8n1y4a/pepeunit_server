@@ -20,13 +20,16 @@ pub(super) struct UnitRow {
     name: String,
     create_datetime: NaiveDateTime,
     is_auto_update_unit: bool,
-    is_compilable_unit: bool,
-    is_only_tag_update: bool,
-    target_firmware_platform: Option<String>,
+    target_firmware_asset: Option<String>,
     target_branch: String,
-    target_commit: Option<String>,
+    target_repository_tag_uuid: Option<Uuid>,
+    selected_repository_tag_uuid: Option<Uuid>,
+    selected_tag_name: Option<String>,
+    selected_tag_revision: Option<String>,
+    selected_asset_available: bool,
     unit_state_dict: Option<String>,
-    current_commit_version: Option<String>,
+    current_repository_tag_uuid: Option<Uuid>,
+    current_tag_name: Option<String>,
     last_update_datetime: NaiveDateTime,
     creator_uuid: Uuid,
     repo_uuid: Uuid,
@@ -37,12 +40,23 @@ pub(super) struct UnitRow {
 }
 
 impl UnitRow {
-    pub const DETAIL_SELECT: &str = "SELECT unit.uuid, unit.icon_uuid, unit.visibility_level, unit.name,
-        unit.create_datetime, unit.is_auto_update_unit, unit.is_compilable_unit, unit.is_only_tag_update,
-        unit.target_firmware_platform, unit.target_branch, unit.target_commit, unit.unit_state_dict,
-        unit.current_commit_version, unit.last_update_datetime, unit.creator_uuid, unit.repo_uuid, unit.cipher_env_dict,
-        unit.firmware_update_status, unit.firmware_update_error, unit.last_firmware_update_datetime
-        FROM units AS unit";
+    pub const DETAIL_SELECT: &str = concat!("SELECT unit.uuid, unit.icon_uuid, unit.visibility_level, unit.name,
+        unit.create_datetime, unit.is_auto_update_unit, unit.target_firmware_asset, unit.target_branch,
+        unit.target_repository_tag_uuid, unit.unit_state_dict,
+        unit.current_repository_tag_uuid, unit.last_update_datetime, unit.creator_uuid, unit.repo_uuid,
+        unit.cipher_env_dict, unit.firmware_update_status, unit.firmware_update_error, unit.last_firmware_update_datetime,
+        selected_tag.uuid AS selected_repository_tag_uuid, selected_tag.tag_name AS selected_tag_name,
+        selected_tag.xmin::text AS selected_tag_revision,
+        COALESCE(selected_tag.release_publish_datetime <= now()
+            AND EXISTS (SELECT 1 FROM jsonb_array_elements(selected_tag.assets) AS asset
+                        WHERE asset->>'name' = unit.target_firmware_asset), false) AS selected_asset_available,
+        installed_tag.tag_name AS current_tag_name
+        FROM units AS unit
+        LEFT JOIN repository_tags AS selected_tag
+            ON selected_tag.repo_uuid = unit.repo_uuid
+            AND selected_tag.uuid = ", selected_unit_tag_uuid!(), "
+        LEFT JOIN repository_tags AS installed_tag
+            ON installed_tag.repo_uuid = unit.repo_uuid AND installed_tag.uuid = unit.current_repository_tag_uuid");
 
     pub fn uuid(&self) -> Uuid {
         self.uuid
@@ -56,7 +70,7 @@ impl UnitRow {
         let mut query = QueryBuilder::new(Self::DETAIL_SELECT);
         query.push(" WHERE unit.uuid = ").push_bind(uuid);
         if lock {
-            query.push(" FOR UPDATE");
+            query.push(" FOR UPDATE OF unit");
         }
         let row = query
             .build_query_as::<Self>()
@@ -76,7 +90,7 @@ struct UnitStateFields {
     mem_alloc: Value,
     freq: Value,
     statvfs: Value,
-    pu_commit_version: Value,
+    pu_tag_version: Value,
 }
 
 impl TryFrom<UnitRow> for Unit {
@@ -102,16 +116,19 @@ impl TryFrom<UnitRow> for Unit {
             name: row.name,
             create_datetime: row.create_datetime,
             is_auto_update_unit: row.is_auto_update_unit,
-            is_compilable_unit: row.is_compilable_unit,
-            is_only_tag_update: row.is_only_tag_update,
-            target_firmware_platform: row.target_firmware_platform,
+            target_firmware_asset: row.target_firmware_asset,
             target_branch: row.target_branch,
-            target_commit: row.target_commit,
+            target_repository_tag_uuid: row.target_repository_tag_uuid,
+            selected_repository_tag_uuid: row.selected_repository_tag_uuid,
+            selected_tag_name: row.selected_tag_name,
+            selected_tag_revision: row.selected_tag_revision,
+            selected_asset_available: row.selected_asset_available,
             unit_state: row
                 .unit_state_dict
                 .as_deref()
                 .and_then(UnitStateFields::decode),
-            current_commit_version: row.current_commit_version,
+            current_repository_tag_uuid: row.current_repository_tag_uuid,
+            current_tag_name: row.current_tag_name,
             last_update_datetime: row.last_update_datetime,
             creator_uuid: row.creator_uuid,
             repo_uuid: row.repo_uuid,
@@ -136,7 +153,7 @@ impl UnitStateFields {
             mem_alloc: Self::number(&fields.mem_alloc),
             freq: Self::number(&fields.freq),
             statvfs: Self::array(fields.statvfs),
-            pu_commit_version: match fields.pu_commit_version {
+            pu_tag_version: match fields.pu_tag_version {
                 Value::String(version) => Some(version),
                 _ => None,
             },

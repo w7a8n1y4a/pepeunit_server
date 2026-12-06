@@ -55,7 +55,7 @@ variables:
     SEMGREP_IMAGE: semgrep/semgrep:1.184.0
     SEMGREP_SEVERITY_GATE: ERROR
     SEMGREP_EXCLUDES: >-
-      --exclude repo_cache --exclude tmp --exclude .git --exclude target
+      --exclude tmp --exclude .git --exclude target
   tags:
     - shell-build-runer
   before_script:
@@ -91,7 +91,7 @@ security:trivy_repo:
       trivy fs
       --scanners vuln,secret,misconfig
       --detection-priority comprehensive
-      --skip-dirs repo_cache,tmp,target,.git
+      --skip-dirs tmp,target,.git
       --format json --output trivy-repo.json
       --exit-code 0 .
     - >
@@ -99,7 +99,7 @@ security:trivy_repo:
       --scanners vuln,secret,misconfig
       --detection-priority comprehensive
       --dependency-tree
-      --skip-dirs repo_cache,tmp,target,.git
+      --skip-dirs tmp,target,.git
       --severity "$TRIVY_SEVERITY_GATE"
       --exit-code 1 .
   artifacts:
@@ -253,14 +253,9 @@ deploy:image:master:
   script:
     - previous_image=$(docker inspect --type container --format '{{.Config.Image}}' "$PROJ" 2>/dev/null || true)
     - docker pull $DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG
-    - >
-      docker run --rm --user 0:0 --read-only --network none
-      -v /root/pepeunit/repo_cache:/app/repo_cache
-      "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
-      /bin/chown -R -h -P 10001:10001 /app/repo_cache
     - docker stop $PROJ || echo $?
     - docker rm $PROJ || echo $?
-    - docker run -d --name=$PROJ -p 5401:5000 --restart=always -v /root/pepeunit/repo_cache:/app/repo_cache --env-file $ENV_FILE $DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG
+    - docker run -d --name=$PROJ -p 5401:5000 --restart=always --env-file $ENV_FILE $DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG
     - |
       if [[ "$previous_image" == "$DOCKER_IMAGE_NAME:"* && "$previous_image" != "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" ]]; then
         docker image rm "$previous_image" || true
@@ -317,7 +312,7 @@ api_e2e_test:image:master:
         PU_TEST_API_E2E_GITLAB_PUBLIC_REPO_URL \
         PU_TEST_API_E2E_UNIVERSAL_REPO_URL \
         PU_TEST_API_E2E_PRIVATE_REPO_JSON \
-        PU_TEST_API_E2E_COMPILED_REPO_JSON; do
+        PU_TEST_API_E2E_ASSET_REPO_JSON; do
         if [[ -v "$name" ]]; then
           test_env+=(--env "$name")
         fi
@@ -331,8 +326,8 @@ api_e2e_test:image:master:
         if [[ -n "${PU_TEST_API_E2E_PRIVATE_REPO_JSON:-}" ]]; then
           test_args+=(--require-case private_repository_credentials)
         fi
-        if [[ -n "${PU_TEST_API_E2E_COMPILED_REPO_JSON:-}" ]]; then
-          test_args+=(--require-case compiled_firmware_release_and_mqtt_command)
+        if [[ -n "${PU_TEST_API_E2E_ASSET_REPO_JSON:-}" ]]; then
+          test_args+=(--require-case firmware_asset_and_mqtt_command)
         fi
       fi
       docker exec "${test_env[@]}" "$container_id" /app/bin/pepeunit test-api-e2e "${test_args[@]}"

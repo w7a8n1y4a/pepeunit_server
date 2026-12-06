@@ -9,13 +9,12 @@ use crate::entities::{
         unit::UnitRevision,
     },
     identity::{Agent, UserAgent, UserRole},
-    repositories::RepositoryId,
+    repositories::{FirmwareAsset, RepositoryId},
     shared::error_code::ErrorCode,
 };
 use crate::interface_adapters::outbound::{
     clickhouse::ClickHouseStore,
     documents::{images::PngIcons, unit_manifest::UnitManifestRepository},
-    git::GitWorktrees,
     security::{
         jwt::JwtTokens, repository_vault::EncryptedRepositoryVault, text_cipher::AesGcmTextCipher,
     },
@@ -28,11 +27,15 @@ use crate::use_cases::{
         },
         firmware::{
             commands::SendUnitCommand,
-            revisions::{ChangeFirmware, FirmwareRevisions, PreviewFirmwareChange},
+            revisions::{
+                ChangeFirmware, FirmwareRevisions, PreviewFirmwareChange, UpdateUnitFleet,
+            },
         },
         messages::SendDeviceMessage,
         unit::UnitCatalog,
-        unit_management::{CreateUnit, NewUnitCommand, ReadSelectedManifest, UnitManagementStore},
+        unit_management::{
+            CreateUnit, ListUnitTopics, NewUnitCommand, ReadSelectedManifest, UnitManagementStore,
+        },
     },
     errors::{ApplicationError, Fault},
 };
@@ -41,7 +44,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use serde_json::{Value, json};
 
-use super::{NoProcessor, TestDatabase, commit_manifest, init_worktree};
+use super::{NoProcessor, TestDatabase};
 
 #[derive(Default)]
 struct FirmwareMessages(Mutex<Vec<(String, Bytes, MqttQos)>>);
@@ -63,7 +66,6 @@ search:
   name: firmware-fixture
   description: Test firmware revision
   type: sensor
-  execution_type: interpreted
   platforms: [linux]
 env:
   LIMIT: {type: int, min: 0, max: 10, default: 4}
@@ -79,23 +81,33 @@ output:
         role: UserRole::User,
     });
     let repo = database.local_repo(creator).await?;
-    let cache = tempfile::tempdir()?;
-    let worktree = init_worktree(cache.path(), repo)?;
-    let initial = commit_manifest(&worktree, "Initial firmware", MANIFEST)?;
-    let target = commit_manifest(
-        &worktree,
-        "Replace the input",
-        &MANIFEST.replace("old_input", "new_input"),
-    )?;
+    let initial = String::from("v1");
+    let target = String::from("v2");
+    let initial_tag = database
+        .repository_tag(repo, &initial, MANIFEST, &[])
+        .await?;
+    sqlx::query(
+        "UPDATE repository_tags SET release_publish_datetime = NULL, assets = NULL WHERE uuid = $1",
+    )
+    .bind(initial_tag)
+    .execute(&database.sql)
+    .await?;
+    let target_tag = database
+        .repository_tag(
+            repo,
+            &target,
+            &MANIFEST.replace("old_input", "new_input"),
+            &[FirmwareAsset {
+                name: "linux".into(),
+                url: "https://example.test/linux".into(),
+            }],
+        )
+        .await?;
     let cipher = Some(AesGcmTextCipher::new(&STANDARD.encode([7u8; 32]))?);
     let vault = EncryptedRepositoryVault::new(cipher.clone());
     let manifests = Arc::new(UnitManifestRepository::new()?);
     let selected = || ReadSelectedManifest {
-        worktrees: GitWorktrees::new(
-            cache.path().to_path_buf(),
-            database.store.clone(),
-            vault.clone(),
-        ),
+        tags: database.store.clone(),
         documents: manifests.clone(),
     };
     let creation = CreateUnit {
@@ -110,12 +122,14 @@ output:
         visibility_level: Visibility::Public,
         name: "original".into(),
         target_branch: "main".into(),
-        target_commit: Some(initial.clone()),
+        repository_tag_uuid: Some(initial_tag),
         is_auto_update_unit: false,
-        is_only_tag_update: false,
-        target_firmware_platform: None,
+        target_firmware_asset: None,
     };
-    let unit = creation.execute(&agent, data()).await?.uuid;
+    let created = creation.execute(&agent, data()).await?;
+    assert!(!created.selected_asset_available);
+    assert_eq!(created.selected_repository_tag_uuid, Some(initial_tag));
+    let unit = created.uuid;
     let duplicate = creation.execute(&agent, data()).await;
     assert!(
         matches!(duplicate, Err(ApplicationError::Fault(error)) if error.code == ErrorCode::UnitNameNotUnique)
@@ -123,6 +137,17 @@ output:
 
     let topics = database.store.topic_uuids(unit).await?;
     let output = topics[&(Direction::Output, "reading".into())];
+    let io_topics = ListUnitTopics {
+        store: database.store.clone(),
+        selected: selected(),
+        domain: TestDatabase::DOMAIN.into(),
+    }
+    .execute(&agent, unit)
+    .await?;
+    assert_eq!(
+        io_topics.output["reading"].topic,
+        format!("{}/{output}", TestDatabase::DOMAIN)
+    );
     let input = topics[&(Direction::Input, "old_input".into())];
     database.local_link(creator, output, input).await?;
     let environments = Arc::new(UnitEnvironments {
@@ -140,6 +165,10 @@ output:
         },
     });
     let save = SaveUnitEnvironment(environments.clone());
+    let env = ReadUnitEnvironment(environments.clone())
+        .execute_file(&agent, unit)
+        .await?;
+    assert_eq!(env.0["PU_TAG_VERSION"], initial);
     save.execute(&agent, unit, r#"{"LIMIT":7}"#).await?;
     let before = database.store.unit(unit).await?.context("Test Unit")?;
     let invalid = save.execute(&agent, unit, r#"{"LIMIT":11}"#).await;
@@ -159,20 +188,22 @@ output:
             logs: ClickHouseStore::new(&env::var("PEPEUNIT_TEST_CLICKHOUSE_URL")?)?,
             publisher: FirmwareMessages::default(),
             domain: TestDatabase::DOMAIN.into(),
+            api_base_url: format!("https://{}/pepeunit/api/v1", TestDatabase::DOMAIN),
         }),
         notifier: NoProcessor,
     });
     let change = ChangeFirmware(revisions.clone());
     let requested = UnitRevision {
-        target_commit: Some(target.clone()),
+        repository_tag_uuid: Some(target_tag),
+        target_firmware_asset: Some(Some("linux".into())),
         visibility_level: Some(Visibility::Private),
         ..Default::default()
     };
     let preview = PreviewFirmwareChange(revisions.clone())
         .execute(&agent, unit, requested.clone())
         .await?;
-    assert_eq!(preview.selected_commit, initial);
-    assert_eq!(preview.target_commit, target);
+    assert_eq!(preview.selected_tag_name.as_deref(), Some(initial.as_str()));
+    assert_eq!(preview.target_tag_name, target);
     assert_eq!(
         serde_json::to_value(preview.warnings)?,
         json!([{"kind": "removed", "path": ["input", "old_input"]}])
@@ -185,7 +216,7 @@ output:
         matches!(&rejected, Err(ApplicationError::Internal(error)) if format!("{error:#}").contains("fixture_reject_input"))
     );
     let rollback = database.store.unit(unit).await?.unwrap();
-    assert_eq!(rollback.target_commit.as_deref(), Some(initial.as_str()));
+    assert_eq!(rollback.target_repository_tag_uuid, Some(initial_tag));
     assert_eq!(rollback.visibility_level.as_wire(), "Public");
     assert_eq!(rollback.cipher_env_dict, before.cipher_env_dict);
     assert!(database.store.topic_uuids(unit).await? == topics);
@@ -201,7 +232,7 @@ output:
         .execute(&database.sql)
         .await?;
     let updated = change.execute(&agent, unit, requested).await?;
-    assert_eq!(updated.target_commit.as_deref(), Some(target.as_str()));
+    assert_eq!(updated.target_repository_tag_uuid, Some(target_tag));
     assert_eq!(updated.visibility_level.as_wire(), "Private");
     assert_eq!(
         serde_json::to_value(updated.firmware_update_status)?,
@@ -232,20 +263,49 @@ output:
         );
         assert_eq!(
             serde_json::from_slice::<Value>(payload)?,
-            json!({"command": "Update", "pu_commit_version": target})
+            json!({"command": "Update", "pu_tag_version": target, "asset_name": "linux",
+                "asset_url": format!("https://{}/pepeunit/api/v1/units/firmware/asset/{unit}?repository_tag_uuid={target_tag}&asset_name=linux", TestDatabase::DOMAIN)})
         );
     }
     let read = ReadUnitEnvironment(environments);
     let saved = read.execute(&agent, unit).await?.0;
     assert_eq!(saved["LIMIT"], 7);
-    assert_eq!(saved["PU_COMMIT_VERSION"], target);
+    assert_eq!(saved["PU_TAG_VERSION"], target);
     ResetUnitEnvironment(database.store.clone())
         .execute(&agent, unit)
         .await?;
     let reset = read.execute(&agent, unit).await?.0;
     assert_eq!(reset["LIMIT"], 4);
     assert_ne!(reset["PU_SECRET_KEY"], saved["PU_SECRET_KEY"]);
-    assert_eq!(reset["PU_COMMIT_VERSION"], target);
+    assert_eq!(reset["PU_TAG_VERSION"], target);
+
+    let no_asset = UnitRevision {
+        repository_tag_uuid: Some(initial_tag),
+        target_firmware_asset: Some(None),
+        ..Default::default()
+    };
+    let local = change.execute(&agent, unit, no_asset).await?;
+    assert_eq!(local.selected_repository_tag_uuid, Some(initial_tag));
+    assert_eq!(local.target_firmware_asset, None);
+    assert!(local.firmware_update_status.is_none());
+    assert_eq!(revisions.commands.publisher.0.lock().unwrap().len(), 1);
+
+    let mut automatic = data();
+    automatic.name = "automatic".into();
+    automatic.is_auto_update_unit = true;
+    assert!(matches!(creation.execute(&agent, automatic).await,
+        Err(ApplicationError::Fault(error)) if error.code == ErrorCode::GitRepoAssetNotFound));
+    let mut automatic = data();
+    automatic.name = "automatic".into();
+    automatic.is_auto_update_unit = true;
+    automatic.target_firmware_asset = Some("linux".into());
+    let automatic = creation.execute(&agent, automatic).await?;
+    assert_eq!(automatic.selected_repository_tag_uuid, Some(target_tag));
+    assert_eq!(
+        UpdateUnitFleet(revisions.clone()).execute().await?,
+        "Updated 1, failed 0"
+    );
+    assert_eq!(revisions.commands.publisher.0.lock().unwrap().len(), 2);
     Ok(())
 }
 

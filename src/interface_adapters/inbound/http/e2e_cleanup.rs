@@ -16,20 +16,18 @@ use crate::use_cases::identity::{
 use crate::use_cases::operations::api_e2e_cleanup::{
     ApiE2eNames, ClearApiE2eData, E2eCleanupStore, RemoveTestAccount,
 };
-use crate::use_cases::repositories::RepositoryWorktrees;
 
-pub struct ApiE2eCleanupApi<R, T, H, W, G, P> {
+pub struct ApiE2eCleanupApi<R, T, H, G, P> {
     pub identity: ResolveAgent<T, R>,
-    pub remove_account: RemoveTestAccount<R, H, W, G, P>,
-    pub clear: ClearApiE2eData<R, H, W, G, P>,
+    pub remove_account: RemoveTestAccount<R, H, G, P>,
+    pub clear: ClearApiE2eData<R, H, G, P>,
 }
 
-impl<R, T, H, W, G, P> ApiE2eCleanupApi<R, T, H, W, G, P>
+impl<R, T, H, G, P> ApiE2eCleanupApi<R, T, H, G, P>
 where
     R: E2eCleanupStore + AgentAccounts + 'static,
     T: AgentTokens + 'static,
     H: UnitHistory + 'static,
-    W: RepositoryWorktrees + 'static,
     G: GrafanaOrganizations + 'static,
     P: ProcessorNotifier + 'static,
 {

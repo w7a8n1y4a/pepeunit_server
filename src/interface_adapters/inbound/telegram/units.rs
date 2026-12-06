@@ -4,7 +4,6 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
-use tempfile::TempPath;
 use uuid::Uuid;
 
 use super::{
@@ -15,7 +14,7 @@ use super::{
 };
 use crate::entities::{
     devices::{
-        firmware::{BackendCommand, FirmwareArchive, FirmwareVersion},
+        firmware::{BackendCommand, FirmwareTag},
         unit::{FirmwareUpdateStatus, Unit, UnitTelemetry},
     },
     identity::Agent,
@@ -25,8 +24,7 @@ use crate::use_cases::{
     devices::{
         environment::{EnvironmentStore, FirmwareCredentials, ReadUnitEnvironment},
         firmware::{
-            ReadFirmwareVersion,
-            artifacts::{DownloadFirmware, FirmwareArchiveRequest, FirmwareArchives},
+            ReadFirmwareTag,
             commands::{FirmwareCommandStore, ListUnitCommands, SendUnitCommand},
         },
         messages::SendDeviceMessage,
@@ -35,10 +33,7 @@ use crate::use_cases::{
     },
     errors::{ApplicationError, FaultKind},
     identity::{authorization::Authorization, telegram::TelegramSettings},
-    repositories::{
-        RepositoryWorktrees,
-        mutation::{CommittedManifestReader, RepositoryFiles},
-    },
+    repositories::{RepositoryTags, mutation::TaggedManifestReader},
 };
 
 pub trait UnitBotOperations: Send + Sync {
@@ -57,32 +52,30 @@ pub trait UnitBotOperations: Send + Sync {
     ) -> impl Future<Output = Result<BotOutcome, ApplicationError>> + Send;
 }
 
-pub struct UnitOperations<R, W, M, C, T, A, H, P> {
+pub struct UnitOperations<R, W, M, C, T, H, P> {
     pub read: ReadUnit<R>,
-    pub version: ReadFirmwareVersion<R, W>,
+    pub version: ReadFirmwareTag<R>,
     pub list_commands: ListUnitCommands<R>,
     pub commands: Arc<SendUnitCommand<R, W, M, H, P>>,
     pub environment: ReadUnitEnvironment<R, W, M, C, T>,
-    pub firmware: DownloadFirmware<R, W, M, C, T, A>,
     pub presentation: Arc<BotPresentation>,
 }
 
 struct UnitCard {
     unit: Unit,
     creator: bool,
-    selected: Option<FirmwareVersion>,
+    selected: Option<FirmwareTag>,
     version_error: Option<String>,
     commands: Vec<BackendCommand>,
 }
 
-impl<R, W, M, C, T, A, H, P> UnitBotOperations for UnitOperations<R, W, M, C, T, A, H, P>
+impl<R, W, M, C, T, H, P> UnitBotOperations for UnitOperations<R, W, M, C, T, H, P>
 where
     R: EnvironmentStore + FirmwareCommandStore,
-    W: RepositoryFiles + RepositoryWorktrees,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     C: UnitStateCipher,
     T: FirmwareCredentials,
-    A: FirmwareArchives<Artifact = TempPath>,
     H: UnitLogHistory,
     P: SendDeviceMessage,
 {
@@ -124,12 +117,7 @@ where
             .collect();
         let title = format!("{name} · {}", card.unit.visibility_level.as_wire());
         let keyboard = card.keyboard(page, &self.presentation);
-        Ok(detail(
-            title,
-            card.body(settings.commit_chars),
-            keyboard,
-            None,
-        ))
+        Ok(detail(title, card.body(), keyboard, None))
     }
 
     async fn action(
@@ -164,23 +152,6 @@ where
                     caption: None,
                 }))
             }
-            Ok(archive @ (Decree::Tar | Decree::Tgz | Decree::Zip)) => {
-                let unit = self.read.execute(agent, uuid).await?;
-                let format = match archive {
-                    Decree::Tar => FirmwareArchiveRequest::Tar,
-                    Decree::Zip => FirmwareArchiveRequest::Zip,
-                    _ => FirmwareArchiveRequest::Tgz {
-                        window_bits: FirmwareArchive::DEFAULT_WINDOW.into(),
-                        level: FirmwareArchive::DEFAULT_LEVEL.into(),
-                    },
-                };
-                let (artifact, format) = self.firmware.execute(agent, uuid, format).await?;
-                Ok(BotOutcome::Document(BotDocument {
-                    filename: format!("{}.{}", unit.name, format.extension()),
-                    content: DocumentContent::File(artifact),
-                    caption: None,
-                }))
-            }
             _ => {
                 let Some(command) = BackendCommand::from_wire(action) else {
                     return Ok(BotOutcome::Expired);
@@ -203,29 +174,19 @@ where
 impl UnitCard {
     const NETWORK_FIELDS: [&str; 4] = ["IP", "Subnet", "Gateway", "DNS"];
 
-    fn body(&self, length: usize) -> String {
+    fn body(&self) -> String {
         let unit = &self.unit;
-        let mut rows = vec![
+        let rows = vec![
             row("Auto-update", display_bool(unit.is_auto_update_unit)),
-            row("Tags only", display_bool(unit.is_only_tag_update)),
             row("Branch", &unit.target_branch),
-            row("Compiled firmware", display_bool(unit.is_compilable_unit)),
+            row(
+                "Release asset",
+                unit.target_firmware_asset.as_deref().unwrap_or("—"),
+            ),
         ];
-        if !unit.is_auto_update_unit {
-            rows.push(row(
-                "Pinned commit",
-                Self::short_commit(unit.target_commit.as_deref(), length),
-            ));
-        }
-        if unit.is_compilable_unit {
-            rows.push(row(
-                "Platform",
-                unit.target_firmware_platform.as_deref().unwrap_or("-"),
-            ));
-        }
         let mut sections = vec![MonospaceTable::render(&rows, "Unit", [Some(18), Some(38)])];
         if self.selected.is_some() || self.version_error.is_some() {
-            sections.push(self.version(length));
+            sections.push(self.version());
         }
         if let Some(state) = &unit.unit_state {
             let body = Self::state(state);
@@ -236,32 +197,31 @@ impl UnitCard {
         sections.join("\n")
     }
 
-    fn version(&self, length: usize) -> String {
+    fn version(&self) -> String {
         let unit = &self.unit;
-        let current = unit.current_commit_version.as_deref();
+        let current = unit
+            .current_tag_name
+            .as_deref()
+            .or_else(|| unit.unit_state.as_ref()?.pu_tag_version.as_deref());
         let target = self
             .selected
             .as_ref()
-            .map(|version| version.commit.as_str());
-        let status = match (unit.firmware_update_status, current, target) {
+            .map(|version| version.tag_name.as_str());
+        let status = match (
+            unit.firmware_update_status,
+            unit.current_repository_tag_uuid,
+            unit.selected_repository_tag_uuid,
+        ) {
             (Some(status), _, _) => status.as_wire(),
             (None, Some(current), Some(target)) if current == target => "Up to date",
             (None, Some(_), Some(_)) => "Update available",
             _ => "Unknown",
         };
         let mut rows = vec![
-            row("Device commit", Self::short_commit(current, length)),
-            row("Selected commit", Self::short_commit(target, length)),
+            row("Device tag", current.unwrap_or("-")),
+            row("Selected tag", target.unwrap_or("-")),
             row("Update status", status),
         ];
-        if let Some(tag) = self
-            .selected
-            .as_ref()
-            .and_then(|version| version.tag.as_deref())
-            .filter(|tag| !tag.is_empty())
-        {
-            rows.push(row("Selected tag", tag));
-        }
         if let Some(error) = self
             .version_error
             .as_deref()
@@ -286,13 +246,6 @@ impl UnitCard {
             _ => {}
         }
         rows_table(&rows, "Firmware")
-    }
-
-    fn short_commit(commit: Option<&str>, length: usize) -> String {
-        commit.map_or_else(
-            || "-".into(),
-            |commit| commit.chars().take(length).collect(),
-        )
     }
 
     fn state(state: &UnitTelemetry) -> String {
@@ -390,13 +343,6 @@ impl UnitCard {
                             )
                         })
                         .collect(),
-                );
-            }
-            if self.selected.is_some() {
-                keyboard.push(
-                    [Decree::Tgz, Decree::Tar, Decree::Zip]
-                        .map(|format| format.button(view, format.as_ref(), Some(uuid)))
-                        .into(),
                 );
             }
         }

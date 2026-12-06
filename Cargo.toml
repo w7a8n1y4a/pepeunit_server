@@ -18,10 +18,8 @@ crc32fast = "1"
 csv = "1"
 dotenvy = "0.15"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-flate2 = "1"
 hmac = "0.12"
 http-body = "1"
-ignore = "0.4"
 indexmap = { version = "2", features = ["serde"] }
 klickhouse = { version = "0.16", default-features = false, features = ["derive", "compression"] }
 libz-sys = { version = "1.1", features = ["static"] }
@@ -30,7 +28,6 @@ num-bigint = "0.4"
 num-rational = "0.4"
 num-traits = "0.2"
 openssl = "0.10"
-pepeunit-client = { git = "https://git.pepemoss.com/pepe/pepeunit/libs/pepeunit_rust_client.git", rev = "6b6bd809855da61d58c95539da4d941f9a3313ef", version = "=1.5.3" }
 percent-encoding = "2"
 png = "0.18"
 redis = { version = "1", features = ["tokio-native-tls-comp", "streams"] }
@@ -44,7 +41,6 @@ sha2 = "0.10"
 speedate = "0.18"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "derive", "uuid", "chrono", "json"] }
 strum = "0.28"
-tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "signal", "sync", "time", "fs"] }
@@ -54,7 +50,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
 uuid = { version = "1", features = ["serde", "v4", "v5"] }
-walkdir = "2"
 yaml-rust2 = { version = "0.13", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 

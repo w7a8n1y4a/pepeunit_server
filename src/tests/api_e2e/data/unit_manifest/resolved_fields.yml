@@ -2,7 +2,6 @@ contract_version: v1
 
 search:
   type: controller
-  execution_type: interpreted
   name: resolved-controller
   platforms: [linux]
   description: Demonstrates reserved IO and defaults across nested schemas.

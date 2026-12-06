@@ -2,7 +2,6 @@ contract_version: v1
 
 search:
   type: gateway
-  execution_type: interpreted
   name: typed-gateway
   platforms: [linux]
   description: Demonstrates field constraints and MQTT payload encodings.

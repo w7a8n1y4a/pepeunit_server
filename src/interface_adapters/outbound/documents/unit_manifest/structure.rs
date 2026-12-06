@@ -66,7 +66,6 @@ impl Schema {
         name: "ManifestSearch",
         fields: &[
             Member::required(Key::Type, Shape::Text),
-            Member::required(Key::ExecutionType, Shape::Text),
             Member::required(Key::Name, Shape::NonEmptyText),
             Member::required(Key::Platforms, Shape::List(&Shape::Text)),
             Member::required(Key::Description, Shape::Text),

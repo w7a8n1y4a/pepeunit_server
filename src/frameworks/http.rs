@@ -47,14 +47,14 @@ use crate::interface_adapters::inbound::{
 use crate::interface_adapters::outbound::{
     clickhouse::ClickHouseStore,
     documents::{
-        data_pipe_config::YamlDataPipe, firmware_archives::LocalFirmwareArchives, images::PngIcons,
-        sample_csv::DataPipeCsv, unit_manifest::UnitManifestRepository,
+        data_pipe_config::YamlDataPipe, images::PngIcons, sample_csv::DataPipeCsv,
+        unit_manifest::UnitManifestRepository,
     },
     federation::PeerHttp,
-    git::{GitWorktrees, hosting::HostingApi},
+    git::hosting::HostingApi,
     grafana::GrafanaApi,
     postgres::PostgresStore,
-    processor_configuration::CachedGitDefinitions,
+    processor_configuration::PostgresDefinitions,
     redis::{
         ProcessorReload, RedisChallenges, RedisTelegramLinks, grafana::RedisGrafanaAccess,
         notifications::RedisNotifications, telegram_state::RedisTelegramState,
@@ -69,8 +69,7 @@ use crate::use_cases::{
     devices::{
         environment::{ReadUnitEnvironment, UnitEnvironments},
         firmware::{
-            ReadFirmwareVersion,
-            artifacts::DownloadFirmware,
+            ReadFirmwareTag,
             commands::{ListUnitCommands, SendUnitCommand},
             revisions::{FirmwareRevisions, ScheduleFirmwareFleet},
         },
@@ -173,28 +172,17 @@ impl HttpServer {
             .map(AesGcmTextCipher::new)
             .transpose()?;
         let credentials = EncryptedRepositoryVault::new(encryption.clone());
-        let definitions = CachedGitDefinitions::new(self.environment.repo_cache.clone())?;
-        let worktrees = GitWorktrees::new(
-            self.environment.repo_cache,
-            self.postgres.clone(),
-            credentials.clone(),
-        );
+        let definitions = PostgresDefinitions::new(self.postgres.clone())?;
         let platforms = HostingApi::new(self.postgres.clone());
+        let notifier = ProcessorReload::new(&self.redis_dsn)?;
         let refresh_repository = Arc::new(RefreshRepository {
             store: self.postgres.clone(),
             platforms: platforms.clone(),
-            worktree: worktrees.clone(),
             vault: credentials.clone(),
             manifests: manifests.clone(),
+            notifier: notifier.clone(),
         });
         let repository_jobs = RepositoryJobs::new(refresh_repository.clone(), shutdown.clone());
-        repository_jobs
-            .hydrate()
-            .await
-            .context("Synchronize missing repository worktrees")?;
-        if shutdown.is_cancelled() {
-            return Ok(());
-        }
         let domain = self.environment.domain;
         let frontend = format!("{}://{domain}", self.environment.firmware.http_type);
         let instance_address = format!("{frontend}{}/instances/current", self.environment.prefix);
@@ -216,7 +204,6 @@ impl HttpServer {
             publication_requested.clone(),
             shutdown.clone(),
         );
-        let notifier = ProcessorReload::new(&self.redis_dsn)?;
         let has_grafana_credentials = !self.environment.grafana.admin.is_empty()
             && !self.environment.grafana.password.is_empty();
         let grafana_access = RedisGrafanaAccess::new(&self.redis_dsn)?;
@@ -241,7 +228,6 @@ impl HttpServer {
         let cleanup = Arc::new(TestAccountCleanup {
             store: self.postgres.clone(),
             history: resources.clone(),
-            worktrees: worktrees.clone(),
             grafana: grafana.clone(),
             notifier: notifier.clone(),
             names: ApiE2eNames::new(
@@ -258,7 +244,7 @@ impl HttpServer {
         }
         .publisher()?;
         let selected = ReadSelectedManifest {
-            worktrees: worktrees.clone(),
+            tags: self.postgres.clone(),
             documents: manifests.clone(),
         };
         let link_contracts = Arc::new(CompareLinkContracts {
@@ -279,6 +265,10 @@ impl HttpServer {
             logs: resources.clone(),
             publisher: mqtt,
             domain: domain.clone(),
+            api_base_url: format!(
+                "{}://{}{}",
+                self.environment.firmware.http_type, domain, self.environment.prefix
+            ),
         });
         let revisions = Arc::new(FirmwareRevisions {
             environments: environments.clone(),
@@ -326,20 +316,12 @@ impl HttpServer {
                     metrics: ReadInstanceMetrics::new(self.postgres.clone()),
                     unit: UnitOperations {
                         read: ReadUnit(self.postgres.clone()),
-                        version: ReadFirmwareVersion {
+                        version: ReadFirmwareTag {
                             catalog: self.postgres.clone(),
-                            worktrees: worktrees.clone(),
                         },
                         list_commands: ListUnitCommands(self.postgres.clone()),
                         commands: commands.clone(),
                         environment: ReadUnitEnvironment(environments.clone()),
-                        firmware: DownloadFirmware {
-                            environments: environments.clone(),
-                            archives: LocalFirmwareArchives {
-                                directory: temporary.clone(),
-                                sources: worktrees.clone(),
-                            },
-                        },
                         presentation: presentation.clone(),
                     },
                     jobs: BotJobCases {
@@ -425,13 +407,13 @@ impl HttpServer {
             ))
             .merge(routes.repositories(
                 manifests,
-                &worktrees,
-                platforms,
+                platforms.clone(),
                 &credentials,
                 &repository_jobs,
             ))
             .merge(routes.devices(DeviceRoutes {
                 credentials: &credentials,
+                platforms,
                 reserved_inputs,
                 temporary,
                 firmware_jobs: &firmware_jobs,

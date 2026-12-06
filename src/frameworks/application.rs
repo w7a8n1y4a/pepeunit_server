@@ -1,4 +1,6 @@
 use std::ffi::{OsStr, OsString};
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,7 +32,7 @@ use crate::use_cases::{errors::ApplicationError, identity::accounts::AssignInsta
 pub struct Application;
 
 enum Command {
-    Serve,
+    Serve(u16),
     MigrationCreate(String, MigrationTarget),
     MigrationUpgrade(MigrationTarget),
     MigrationRollback(MigrationTarget),
@@ -62,20 +64,24 @@ impl Application {
         let command = Command::parse()?;
         match command {
             Command::Help => {
-                println!(concat!(
-                    "Usage: pepeunit [command]\n\n",
-                    "  serve                               Start the instance\n",
-                    "  migration-create <name> [target]     Create upgrade and rollback SQL\n",
-                    "  migration-upgrade [target]           Apply pending migrations\n",
-                    "  migration-rollback [target]          Roll back the latest migration\n",
-                    "  set-owner <uuid>                    Assign the instance Owner\n",
-                    "  test-module                         Run unit tests\n",
-                    "  test-integration --isolated-instance Run tests with disposable databases\n",
-                    "  test-api-e2e                        Exercise the configured instance\n",
-                    "  test-load-rest                      Run HTTP load\n",
-                    "  test-load-mqtt                      Run MQTT load\n\n",
-                    "Migration targets: both (default), postgres, clickhouse"
-                ));
+                println!(
+                    concat!(
+                        "Usage: pepeunit [serve] [--port <port>]\n",
+                        "       pepeunit <command> [options]\n\n",
+                        "  serve [--port <port>]                Start the instance (default port {})\n",
+                        "  migration-create <name> [target]     Create upgrade and rollback SQL\n",
+                        "  migration-upgrade [target]           Apply pending migrations\n",
+                        "  migration-rollback [target]          Roll back the latest migration\n",
+                        "  set-owner <uuid>                    Assign the instance Owner\n",
+                        "  test-module                         Run unit tests\n",
+                        "  test-integration --isolated-instance Run tests with disposable databases\n",
+                        "  test-api-e2e                        Exercise the configured instance\n",
+                        "  test-load-rest                      Run HTTP load\n",
+                        "  test-load-mqtt                      Run MQTT load\n\n",
+                        "Migration targets: both (default), postgres, clickhouse"
+                    ),
+                    Command::DEFAULT_PORT
+                );
                 return Ok(());
             }
             Command::Version => {
@@ -93,7 +99,8 @@ impl Application {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
-        match command {
+        let port = match command {
+            Command::Serve(port) => port,
             Command::MigrationUpgrade(target) => {
                 return runtime.block_on(Migrations::upgrade(target));
             }
@@ -115,11 +122,11 @@ impl Application {
             }
             Command::RestLoad(args) => return runtime.block_on(RestLoad::execute(&args)),
             Command::MqttLoad => return runtime.block_on(ApiE2eJobs::run_mqtt_load()),
-            _ => {}
-        }
+            _ => unreachable!("Command handled before runtime initialization"),
+        };
         let network = DataPipeEnvironment::load()?;
         let http = HttpEnvironment::load(&network)?;
-        let result = runtime.block_on(Self::serve(network, http));
+        let result = runtime.block_on(Self::serve(network, http, port));
         runtime.shutdown_timeout(Self::SHUTDOWN_TIMEOUT);
         result
     }
@@ -131,7 +138,7 @@ impl Application {
         Ok(())
     }
 
-    async fn serve(network: DataPipeEnvironment, http: HttpEnvironment) -> Result<()> {
+    async fn serve(network: DataPipeEnvironment, http: HttpEnvironment, port: u16) -> Result<()> {
         let signal = lifecycle::termination()?;
         tokio::pin!(signal);
         let init = async {
@@ -164,9 +171,6 @@ impl Application {
             if !applied.is_empty() {
                 tracing::info!(?applied, "Applied ClickHouse migrations");
             }
-            tokio::fs::create_dir_all(&network.repo_cache)
-                .await
-                .context("Prepare the Git cache directory")?;
             tokio::fs::create_dir_all(Self::TEMPORARY_ROOT)
                 .await
                 .context("Prepare the temporary file root")?;
@@ -181,7 +185,7 @@ impl Application {
         };
 
         loop {
-            let listener = TcpListener::bind(http.bind)
+            let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
                 .await
                 .context("Bind the HTTP server")?;
             let prepare_broker = async {
@@ -296,11 +300,21 @@ impl Application {
 }
 
 impl Command {
+    const DEFAULT_PORT: u16 = 5000;
+
     fn parse() -> Result<Self> {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         match args.as_slice() {
-            [] => Ok(Self::Serve),
-            [arg] if arg == OsStr::new("serve") => Ok(Self::Serve),
+            [] => Self::parse_serve(&args),
+            [command, options @ ..] if command == "serve" => Self::parse_serve(options),
+            [option, ..]
+                if option == "--port"
+                    || option
+                        .to_str()
+                        .is_some_and(|arg| arg.starts_with("--port=")) =>
+            {
+                Self::parse_serve(&args)
+            }
             [command, name, target @ ..] if command == "migration-create" && target.len() <= 1 => {
                 let name = name.to_str().context("Migration name must be UTF-8")?;
                 Ok(Self::MigrationCreate(
@@ -339,5 +353,19 @@ impl Command {
             [arg] if arg == OsStr::new("--help") || arg == OsStr::new("-h") => Ok(Self::Help),
             _ => bail!("Unknown command. Run pepeunit --help."),
         }
+    }
+
+    fn parse_serve(options: &[OsString]) -> Result<Self> {
+        let port = match options {
+            [] => return Ok(Self::Serve(Self::DEFAULT_PORT)),
+            [flag, port] if flag == "--port" => port.to_str(),
+            [flag] => flag.to_str().and_then(|arg| arg.strip_prefix("--port=")),
+            _ => None,
+        }
+        .context("Usage: pepeunit [serve] [--port <port>]")?;
+        let port = port
+            .parse::<NonZeroU16>()
+            .context("--port must be an integer from 1 to 65535")?;
+        Ok(Self::Serve(port.get()))
     }
 }

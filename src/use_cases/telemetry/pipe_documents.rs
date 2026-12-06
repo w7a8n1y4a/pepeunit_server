@@ -17,8 +17,8 @@ use crate::use_cases::devices::{
 };
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::authorization::Authorization;
-use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
-use crate::use_cases::repositories::{RepositoryCatalog, RepositoryWorktrees};
+use crate::use_cases::repositories::mutation::TaggedManifestReader;
+use crate::use_cases::repositories::{RepositoryCatalog, RepositoryTags};
 use crate::use_cases::telemetry::samples::SampleUnits;
 
 pub enum ConfigDocument {
@@ -72,8 +72,8 @@ pub struct SaveDataPipeConfig<R, W, M, D, P> {
 impl<R, W, M, D> PipeConfiguration<R, W, M, D>
 where
     R: PipeSettingsStore,
-    W: RepositoryWorktrees + RepositoryFiles,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     D: DataPipeDocuments,
 {
     async fn preview_access(&self, agent: &Agent) -> Result<(), ApplicationError> {
@@ -112,8 +112,8 @@ where
 impl<R, W, M, D> ReadDataPipeOptions<R, W, M, D>
 where
     R: PipeSettingsStore,
-    W: RepositoryWorktrees + RepositoryFiles,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     D: DataPipeDocuments,
 {
     pub async fn execute(
@@ -133,8 +133,8 @@ where
 impl<R, W, M, D> PreviewDataPipeConfig<R, W, M, D>
 where
     R: PipeSettingsStore,
-    W: RepositoryWorktrees + RepositoryFiles,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     D: DataPipeDocuments,
 {
     pub async fn execute(
@@ -158,8 +158,8 @@ where
 impl<R, W, M, D, P> SaveDataPipeConfig<R, W, M, D, P>
 where
     R: PipeSettingsStore,
-    W: RepositoryWorktrees + RepositoryFiles,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     D: DataPipeDocuments,
     P: ProcessorNotifier,
 {

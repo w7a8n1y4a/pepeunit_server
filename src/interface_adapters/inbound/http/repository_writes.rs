@@ -14,25 +14,22 @@ use super::{ApiError, ValidationIssue, ValidationResponse, session};
 use crate::entities::repositories::{GitCredentials, GitPlatform};
 use crate::use_cases::identity::icons::IconImages;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
+use crate::use_cases::repositories::RepositoryCredentialVault;
 use crate::use_cases::repositories::mutation::{
     GitHosting, RegisterGitRepository, RegisterRepositoryInput, RepositoryMutations,
     RepositoryScheduler, SaveRepositoryCredentials, ScheduleRepositoryFleetSync,
     ScheduleRepositorySync,
 };
-use crate::use_cases::repositories::{
-    RepositoryCredentialVault, RepositoryDetails, RepositoryWorktrees,
-};
 
-pub struct RepositoryWritesApi<R, T, P, V, I, D, W> {
+pub struct RepositoryWritesApi<R, T, P, V, I, D> {
     pub identity: ResolveAgent<T, R>,
     pub register: RegisterGitRepository<R, P, V, I, D>,
     pub credentials: SaveRepositoryCredentials<R, P, V>,
     pub sync: ScheduleRepositorySync<R, V, D>,
     pub fleet: ScheduleRepositoryFleetSync<D>,
-    pub worktrees: W,
 }
 
-impl<R, T, P, V, I, D, W> RepositoryWritesApi<R, T, P, V, I, D, W>
+impl<R, T, P, V, I, D> RepositoryWritesApi<R, T, P, V, I, D>
 where
     R: RepositoryMutations + AgentAccounts + 'static,
     T: AgentTokens + 'static,
@@ -40,7 +37,6 @@ where
     V: RepositoryCredentialVault + 'static,
     I: IconImages + 'static,
     D: RepositoryScheduler + 'static,
-    W: RepositoryWorktrees + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
         let base = format!("{prefix}/repo");
@@ -68,8 +64,7 @@ where
         let identity = session(&api.identity, &headers).await?;
         let command = RepositoryBody::register(body)?;
         let row = api.register.execute(&identity.agent, command).await?;
-        let details = RepositoryDetails::read(row, &api.worktrees).await;
-        Ok((StatusCode::CREATED, Json(details.into())))
+        Ok((StatusCode::CREATED, Json(row.into())))
     }
 
     async fn credentials(

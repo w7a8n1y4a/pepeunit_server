@@ -476,39 +476,45 @@ impl Run {
                 row["platform"] == platform
                     && row["repository_url"] == url
                     && row["sync_error"].is_null()
-                    && row["local_repository_size"]
-                        .as_u64()
-                        .is_some_and(|size| size > 0),
+                    && row["branches"].is_array(),
                 "Invalid {platform} repository sync result"
             );
         }
         let repo = self.universal(&user.token).await?;
         let id = repo.uuid.as_str();
         let branch = repo.branch.as_str();
-        let path = format!("/repo/branch_commits/{id}");
+        let path = format!("/repo/tags/{id}");
         let read = |offset| {
             self.api
                 .request(Method::GET, &path, Some(&user.token))
-                .query(&[("repo_branch", branch), ("limit", "1"), ("offset", offset)])
+                .query(&[
+                    ("repo_branch", branch),
+                    ("releases_only", "true"),
+                    ("limit", "1"),
+                    ("offset", offset),
+                ])
         };
         let first = Api::json(read("0"), StatusCode::OK).await?;
         let second = Api::json(read("1"), StatusCode::OK).await?;
         ensure!(
             first["count"] == second["count"]
-                && first["commits"][0]["commit"] == repo.commit
-                && second["commits"][0]["commit"]
-                    .as_str()
-                    .is_some_and(|commit| commit != repo.commit),
-            "Repository branch history or pagination is invalid"
+                && first["tags"][0]["uuid"].is_string()
+                && (first["count"] == 1
+                    || second["tags"][0]["uuid"]
+                        .as_str()
+                        .is_some_and(|uuid| first["tags"][0]["uuid"] != uuid)),
+            "Repository tag pagination is invalid"
         );
         let filtered = Api::json(
-            read("0").query(&[("search_string", format!(" {} ", repo.commit.to_uppercase()))]),
+            read("0").query(&[("search_string", format!(" {} ", repo.tag.to_uppercase()))]),
             StatusCode::OK,
         )
         .await?;
         ensure!(
-            filtered["count"] == 1 && filtered["commits"] == first["commits"],
-            "Commit search did not match"
+            filtered["tags"][0]["tag_name"]
+                .as_str()
+                .is_some_and(|tag| tag.to_uppercase().contains(&repo.tag.to_uppercase())),
+            "Tag search did not match"
         );
         let page = Api::json(
             self.api.request(Method::GET, "/repo", None).query(&[
@@ -929,7 +935,7 @@ impl Run {
             } else {
                 "mqtt_last_value_updates_unit_io SKIPPED (DataPipe is disabled)"
             };
-            let firmware = Case::FirmwareClient.name();
+            let firmware = Case::ReleaseDelivery.name();
             let firmware_passed = format!("{firmware} PASSED");
             Api::wait(
                 Api::EVENT_TIMEOUT,

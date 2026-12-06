@@ -1,16 +1,23 @@
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use moka::sync::Cache;
-use reqwest::{Client, RequestBuilder, StatusCode, Url};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, header};
 use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::entities::repositories::{
-    FirmwarePlatform, FirmwareReleases, GitCredentials, GitPlatform, Repository,
-};
+use crate::entities::repositories::{FirmwareAsset, GitCredentials, GitPlatform, Repository};
 use crate::entities::shared::error_code::ErrorCode;
+use crate::use_cases::devices::manifest::ManifestFile;
 use crate::use_cases::errors::{ApplicationError, Fault};
-use crate::use_cases::repositories::mutation::{GitHosting, GitHostingRuntime};
+use crate::use_cases::repositories::mutation::{
+    GitHosting, GitHostingRuntime, RepositorySnapshot, RepositoryTagGroup, SyncedTag,
+};
 
 #[derive(Clone)]
 pub struct HostingApi<R> {
@@ -22,63 +29,91 @@ struct Project<'a> {
     client: Client,
     timeout: Duration,
     platform: GitPlatform,
-    base: String,
-    path: String,
+    url: Url,
+    repository_path: String,
     credentials: Option<&'a GitCredentials>,
     public_github: GitCredentials,
 }
 
-#[derive(Deserialize)]
-struct ProjectInfo {
-    id: Option<i64>,
-    size: Option<i64>,
-    statistics: Option<ProjectStatistics>,
-}
-
-#[derive(Deserialize)]
-struct ProjectStatistics {
-    repository_size: i64,
-}
-
-#[derive(Deserialize)]
-struct GithubRelease {
-    tag_name: String,
-    assets: Vec<GithubAsset>,
-}
-
-#[derive(Deserialize)]
-struct GithubAsset {
+struct Ref {
     name: String,
-    browser_download_url: String,
+    commit: String,
+}
+
+struct Release {
+    publish_datetime: DateTime<Utc>,
+    assets: Vec<FirmwareAsset>,
 }
 
 #[derive(Deserialize)]
-struct GitlabRelease {
+struct GitHubRef {
+    name: String,
+    commit: GitHubCommit,
+}
+
+#[derive(Deserialize)]
+struct GitHubCommit {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct GitLabProject {
+    id: u64,
+}
+
+#[derive(Deserialize)]
+struct GitLabRef {
+    name: String,
+    commit: GitLabCommit,
+}
+
+#[derive(Deserialize)]
+struct GitLabCommit {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct GitHubCompare {
+    merge_base_commit: GitHubCommit,
+}
+
+#[derive(Deserialize)]
+struct GitHubRelease {
     tag_name: String,
-    assets: GitlabAssets,
+    published_at: Option<DateTime<Utc>>,
+    draft: bool,
+    assets: Vec<GitHubAsset>,
 }
 
 #[derive(Deserialize)]
-struct GitlabAssets {
-    sources: Vec<GitlabSource>,
-    links: Vec<GitlabLink>,
+struct GitHubAsset {
+    id: u64,
+    name: String,
+    state: String,
 }
 
 #[derive(Deserialize)]
-struct GitlabSource {
-    format: String,
-    url: String,
+struct GitLabRelease {
+    tag_name: String,
+    released_at: DateTime<Utc>,
+    assets: GitLabAssets,
 }
 
 #[derive(Deserialize)]
-struct GitlabLink {
+struct GitLabAssets {
+    links: Vec<GitLabLink>,
+}
+
+#[derive(Deserialize)]
+struct GitLabLink {
     name: String,
     url: String,
+    direct_asset_url: Option<String>,
 }
 
 impl<R: GitHostingRuntime> HostingApi<R> {
+    const COMMIT_REQUESTS: usize = 6;
     const GITHUB_API: &str = "https://api.github.com/repos/";
-    const USER_AGENT: &str = "pepeunit";
 
     pub fn new(runtime: R) -> Self {
         Self {
@@ -99,34 +134,29 @@ impl<R: GitHostingRuntime> HostingApi<R> {
             .try_get_with(settings.connect_timeout, || {
                 Client::builder()
                     .connect_timeout(settings.connect_timeout)
-                    .user_agent(Self::USER_AGENT)
-                    .redirect(reqwest::redirect::Policy::limited(20))
+                    .user_agent("pepeunit")
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .map_err(reqwest::Error::without_url)
             })
             .map_err(|error| anyhow::anyhow!("Initialize Git hosting HTTP client: {error}"))?;
-        let name = source
-            .split('/')
-            .skip(3)
-            .collect::<Vec<_>>()
-            .join("/")
-            .replace(".git", "");
-        let (base, path) = match platform {
-            GitPlatform::Github => (Self::GITHUB_API.into(), name),
-            GitPlatform::Gitlab => {
-                let url = Url::parse(source).map_err(|_| request_failed())?;
-                (
-                    format!("{}/api/v4/projects/", url.origin().ascii_serialization()),
-                    name.replace('/', "%2F"),
-                )
-            }
+        let source = Url::parse(source).map_err(|_| request_failed())?;
+        let path = source.path().trim_matches('/');
+        let path = path.strip_suffix(".git").unwrap_or(path);
+        let url = match platform {
+            GitPlatform::Github => format!("{}{path}", Self::GITHUB_API),
+            GitPlatform::Gitlab => format!(
+                "{}/api/v4/projects/{}",
+                source.origin().ascii_serialization(),
+                path.replace('/', "%2F")
+            ),
         };
         Ok(Project {
             client,
             timeout: settings.timeout,
             platform,
-            base,
-            path,
+            url: Url::parse(&url).map_err(|_| request_failed())?,
+            repository_path: format!("/{path}"),
             credentials,
             public_github: settings.github,
         })
@@ -140,189 +170,374 @@ impl<R: GitHostingRuntime> GitHosting for HostingApi<R> {
         url: &str,
         credentials: &GitCredentials,
     ) -> bool {
-        match self.project(platform, url, Some(credentials)).await {
-            Ok(project) => project.id().await.is_ok(),
-            Err(_) => false,
-        }
+        let Ok(project) = self.project(platform, url, Some(credentials)).await else {
+            return false;
+        };
+        project
+            .send(project.request("", "application/json"))
+            .await
+            .is_ok_and(|response| response.status().is_success())
     }
 
-    async fn remote_size(
+    async fn snapshot(
         &self,
         repo: &Repository,
         credentials: Option<&GitCredentials>,
-    ) -> Result<i64, ApplicationError> {
+    ) -> Result<RepositorySnapshot, ApplicationError> {
         let project = self
             .project(repo.platform, &repo.repository_url, credentials)
             .await?;
-        match repo.platform {
-            GitPlatform::Github => {
-                let (status, info): (_, ProjectInfo) =
-                    project.get(project.request(&project.path)).await?;
-                let size = info.size.ok_or_else(|| {
-                    if status == StatusCode::FORBIDDEN {
-                        Fault::git_platform_invalid(
-                            ErrorCode::GitPlatformRateLimit,
-                            "Rate limit external API",
-                        )
-                    } else {
-                        invalid_credentials()
-                    }
-                })?;
-                Ok(size
-                    .checked_mul(1024)
-                    .context("GitHub repository size exceeds i64")?)
-            }
-            GitPlatform::Gitlab => {
-                let id = project.id().await?;
-                if credentials.is_none() {
-                    return Ok(0);
-                }
-                let (_, info): (_, ProjectInfo) = project
-                    .get(
-                        project
-                            .request(&id.to_string())
-                            .query(&[("statistics", "true")]),
-                    )
-                    .await?;
-                Ok(info
-                    .statistics
-                    .ok_or_else(invalid_credentials)?
-                    .repository_size)
-            }
+        let (branches, tags, mut releases) = tokio::try_join!(
+            project.refs("branches"),
+            project.refs("tags"),
+            project.releases()
+        )?;
+        let mut commits = BTreeMap::<String, Vec<SyncedTag>>::new();
+        for tag in tags {
+            let release = releases.remove(&tag.name);
+            commits.entry(tag.commit).or_default().push(SyncedTag {
+                tag_name: tag.name,
+                release_publish_datetime: release.as_ref().map(|release| release.publish_datetime),
+                assets: release.map(|release| release.assets),
+            });
         }
-    }
-
-    async fn releases(
-        &self,
-        repo: &Repository,
-        credentials: Option<&GitCredentials>,
-    ) -> Result<FirmwareReleases, ApplicationError> {
-        let project = self
-            .project(repo.platform, &repo.repository_url, credentials)
-            .await?;
-        match repo.platform {
-            GitPlatform::Github => {
-                let (_, releases): (_, Vec<GithubRelease>) = project
-                    .get(project.request(&format!("{}/releases", project.path)))
-                    .await?;
-                Ok(releases
-                    .into_iter()
-                    .map(|release| {
-                        (
-                            release.tag_name,
-                            release
-                                .assets
-                                .into_iter()
-                                .map(|asset| FirmwarePlatform {
-                                    name: asset.name,
-                                    link: asset.browser_download_url,
-                                })
-                                .collect(),
-                        )
-                    })
-                    .collect())
-            }
-            GitPlatform::Gitlab => project.gitlab_releases().await,
-        }
+        let mut tag_groups: Vec<RepositoryTagGroup> = stream::iter(
+            commits
+                .into_iter()
+                .map(|(commit, tags)| project.tag_group(&branches, commit, tags)),
+        )
+        .buffered(Self::COMMIT_REQUESTS)
+        .try_collect()
+        .await?;
+        let now = Utc::now();
+        tag_groups.sort_by_key(|group| {
+            std::cmp::Reverse(
+                group
+                    .tags
+                    .iter()
+                    .filter_map(|tag| tag.release_publish_datetime)
+                    .filter(|date| *date <= now)
+                    .max(),
+            )
+        });
+        Ok(RepositorySnapshot {
+            branches: branches.into_iter().map(|branch| branch.name).collect(),
+            tag_groups,
+        })
     }
 }
 
 impl Project<'_> {
-    async fn id(&self) -> Result<i64, ApplicationError> {
-        let (_, info): (_, ProjectInfo) = self.get(self.request(&self.path)).await?;
-        Ok(info.id.ok_or_else(invalid_credentials)?)
-    }
-
-    async fn gitlab_releases(&self) -> Result<FirmwareReleases, ApplicationError> {
-        const PAGE_SIZE: usize = 100;
-        let id = self.id().await?;
-        let path = format!("{id}/releases");
-        let mut page = 1;
-        let mut output = FirmwareReleases::new();
-        loop {
-            let request = self
-                .request(&path)
-                .query(&[("page", page), ("per_page", PAGE_SIZE)]);
-            let (_, releases): (_, Vec<GitlabRelease>) = self.get(request).await?;
-            let count = releases.len();
-            for release in releases {
-                let assets = release
-                    .assets
-                    .sources
-                    .into_iter()
-                    .map(|source| FirmwarePlatform {
-                        name: source.format,
-                        link: source.url,
-                    })
-                    .chain(
-                        release
-                            .assets
-                            .links
-                            .into_iter()
-                            .map(|link| FirmwarePlatform {
-                                name: link.name,
-                                link: link.url,
-                            }),
-                    )
-                    .collect();
-                output.insert(release.tag_name, assets);
-            }
-            if count < PAGE_SIZE {
-                return Ok(output);
-            }
-            page += 1;
-        }
-    }
-
-    fn request(&self, path: &str) -> RequestBuilder {
-        let request = self
-            .client
-            .get(format!("{}{path}", self.base))
-            .timeout(self.timeout);
-        match self.platform {
-            GitPlatform::Github => {
-                let request =
-                    request.header(reqwest::header::ACCEPT, "application/vnd.github.v3+json");
-                let credentials = self.credentials.or_else(|| {
-                    (!self.public_github.username.is_empty()
-                        && !self.public_github.pat_token.is_empty())
-                    .then_some(&self.public_github)
-                });
-                if let Some(credentials) = credentials {
-                    request.basic_auth(&credentials.username, Some(&credentials.pat_token))
-                } else {
-                    request
-                }
-            }
-            GitPlatform::Gitlab => {
-                if let Some(credentials) = self.credentials {
-                    request.header("PRIVATE-TOKEN", &credentials.pat_token)
-                } else {
-                    request
-                }
-            }
-        }
-    }
-
-    async fn get<T: DeserializeOwned>(
+    async fn tag_group(
         &self,
-        request: RequestBuilder,
-    ) -> Result<(StatusCode, T), ApplicationError> {
-        let response = request.send().await.map_err(http_error)?;
-        let status = response.status();
-        let bytes = response.bytes().await.map_err(http_error)?;
-        Ok((
-            status,
-            serde_json::from_slice(&bytes).context("Decode Git hosting response")?,
-        ))
+        branches: &[Ref],
+        commit: String,
+        tags: Vec<SyncedTag>,
+    ) -> Result<RepositoryTagGroup, ApplicationError> {
+        let (unit_yml_file, available_branches) =
+            tokio::try_join!(self.manifest(&commit), async {
+                let mut matching = Vec::new();
+                for branch in branches {
+                    if self.contains(&branch.commit, &commit).await? {
+                        matching.push(branch.name.clone());
+                    }
+                }
+                Ok(matching)
+            },)?;
+        Ok(RepositoryTagGroup {
+            available_branches,
+            unit_yml_file,
+            tags,
+        })
     }
-}
 
-fn invalid_credentials() -> Fault {
-    Fault::git_platform_invalid(
-        ErrorCode::GitPlatformInvalidCredentials,
-        "Invalid Credentials",
-    )
+    async fn refs(&self, kind: &str) -> Result<Vec<Ref>, ApplicationError> {
+        match self.platform {
+            GitPlatform::Github => Ok(self
+                .pages::<GitHubRef>(&format!("/{kind}"))
+                .await?
+                .into_iter()
+                .map(|item| Ref {
+                    name: item.name,
+                    commit: item.commit.sha,
+                })
+                .collect()),
+            GitPlatform::Gitlab => Ok(self
+                .pages::<GitLabRef>(&format!("/repository/{kind}"))
+                .await?
+                .into_iter()
+                .map(|item| Ref {
+                    name: item.name,
+                    commit: item.commit.id,
+                })
+                .collect()),
+        }
+    }
+
+    async fn releases(&self) -> Result<HashMap<String, Release>, ApplicationError> {
+        match self.platform {
+            GitPlatform::Github => Ok(self
+                .pages::<GitHubRelease>("/releases")
+                .await?
+                .into_iter()
+                .filter(|release| !release.draft)
+                .filter_map(|release| {
+                    let publish_datetime = release.published_at?;
+                    let assets = release
+                        .assets
+                        .into_iter()
+                        .filter(|asset| asset.state == "uploaded")
+                        .map(|asset| FirmwareAsset {
+                            name: asset.name,
+                            url: format!("{}/releases/assets/{}", self.url, asset.id),
+                        })
+                        .collect();
+                    Some((
+                        release.tag_name,
+                        Release {
+                            publish_datetime,
+                            assets,
+                        },
+                    ))
+                })
+                .collect()),
+            GitPlatform::Gitlab => Ok(self
+                .pages::<GitLabRelease>("/releases")
+                .await?
+                .into_iter()
+                .map(|release| {
+                    let assets = release
+                        .assets
+                        .links
+                        .into_iter()
+                        .map(|link| {
+                            let url = link
+                                .direct_asset_url
+                                .as_deref()
+                                .and_then(|url| url.split_once("/-/releases/"))
+                                .and_then(|(_, path)| path.split_once("/downloads/"))
+                                .map(|(_, path)| {
+                                    format!(
+                                        "{}/releases/{}/downloads/{path}",
+                                        self.url,
+                                        utf8_percent_encode(&release.tag_name, NON_ALPHANUMERIC)
+                                    )
+                                })
+                                .unwrap_or(link.url);
+                            FirmwareAsset {
+                                name: link.name,
+                                url,
+                            }
+                        })
+                        .filter(|asset| {
+                            Url::parse(&asset.url)
+                                .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+                        })
+                        .collect();
+                    (
+                        release.tag_name,
+                        Release {
+                            publish_datetime: release.released_at,
+                            assets,
+                        },
+                    )
+                })
+                .collect()),
+        }
+    }
+
+    async fn contains(&self, head: &str, tag: &str) -> Result<bool, ApplicationError> {
+        if head == tag {
+            return Ok(true);
+        }
+        let request = match self.platform {
+            GitPlatform::Github => self
+                .request(&format!("/compare/{tag}...{head}"), "application/json")
+                .query(&[("per_page", 1)]),
+            GitPlatform::Gitlab => self
+                .request("/repository/merge_base", "application/json")
+                .query(&[("refs[]", tag), ("refs[]", head)]),
+        };
+        let response = self.send(request).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        match self.platform {
+            GitPlatform::Github => Ok(Self::decode::<GitHubCompare>(response)
+                .await?
+                .merge_base_commit
+                .sha
+                == tag),
+            GitPlatform::Gitlab => Ok(Self::decode::<GitLabCommit>(response).await?.id == tag),
+        }
+    }
+
+    async fn manifest(&self, object: &str) -> Result<Option<Vec<u8>>, ApplicationError> {
+        let (path, accept) = match self.platform {
+            GitPlatform::Github => (
+                format!("/contents/{}", ManifestFile::NAME),
+                "application/vnd.github.raw+json",
+            ),
+            GitPlatform::Gitlab => (
+                format!("/repository/files/{}/raw", ManifestFile::NAME),
+                "application/octet-stream",
+            ),
+        };
+        let response = self
+            .send(self.request(&path, accept).query(&[("ref", object)]))
+            .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let mut response = Self::check(response)?;
+        let mut content = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(http_error)? {
+            let remaining = ManifestFile::MAX_BYTES + 1 - content.len();
+            content.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            if content.len() > ManifestFile::MAX_BYTES {
+                break;
+            }
+        }
+        Ok(Some(content))
+    }
+
+    async fn pages<T: DeserializeOwned>(&self, path: &str) -> Result<Vec<T>, ApplicationError> {
+        const PAGE_SIZE: usize = 100;
+        let mut items = Vec::new();
+        for page in 1.. {
+            let response = self
+                .send(
+                    self.request(path, "application/json")
+                        .query(&[("page", page), ("per_page", PAGE_SIZE)]),
+                )
+                .await?;
+            if response.status() == StatusCode::CONFLICT && matches!(path, "/branches" | "/tags") {
+                break;
+            }
+            let mut next: Vec<T> = Self::decode(response).await?;
+            let more = next.len() == PAGE_SIZE;
+            items.append(&mut next);
+            if !more {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    fn request(&self, suffix: &str, accept: &str) -> RequestBuilder {
+        let url = format!("{}{suffix}", self.url);
+        self.auth(
+            self.client
+                .get(url)
+                .header(header::ACCEPT, accept)
+                .timeout(self.timeout),
+        )
+    }
+
+    fn auth(&self, request: RequestBuilder) -> RequestBuilder {
+        match self.platform {
+            GitPlatform::Github => match self.credentials.or_else(|| {
+                (!self.public_github.pat_token.is_empty()).then_some(&self.public_github)
+            }) {
+                Some(credentials) => request.bearer_auth(&credentials.pat_token),
+                None => request,
+            },
+            GitPlatform::Gitlab => match self.credentials {
+                Some(credentials) => request.header("PRIVATE-TOKEN", &credentials.pat_token),
+                None => request,
+            },
+        }
+    }
+
+    async fn send(&self, request: RequestBuilder) -> Result<Response, ApplicationError> {
+        let mut request = request.build().map_err(http_error)?;
+        for _ in 0..10 {
+            let response = self
+                .client
+                .execute(request.try_clone().ok_or_else(request_failed)?)
+                .await
+                .map_err(http_error)?;
+            if !response.status().is_redirection() {
+                return Ok(response);
+            }
+            let url = Self::redirect_url(&response)?;
+            if url.origin() != self.url.origin() {
+                break;
+            }
+            *request.url_mut() = url;
+        }
+        Err(request_failed().into())
+    }
+
+    fn redirect_url(response: &Response) -> Result<Url, Fault> {
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|location| location.to_str().ok())
+            .ok_or_else(request_failed)?;
+        response.url().join(location).map_err(|_| request_failed())
+    }
+
+    fn hosts_asset(&self, url: &Url, project_id: Option<u64>) -> bool {
+        if url.origin() != self.url.origin() {
+            return false;
+        }
+        let path = url.path();
+        match self.platform {
+            GitPlatform::Github => path.contains("/releases/assets/"),
+            GitPlatform::Gitlab => {
+                let api_suffix = path.strip_prefix(self.url.path()).or_else(|| {
+                    let prefix = format!("/api/v4/projects/{}", project_id?);
+                    path.strip_prefix(&prefix)
+                });
+                api_suffix.is_some_and(|suffix| {
+                    suffix.starts_with("/packages/generic/")
+                        || (suffix.starts_with("/releases/") && suffix.contains("/downloads/"))
+                        || (suffix.starts_with("/jobs/") && suffix.contains("/artifacts"))
+                }) || path
+                    .strip_prefix(&self.repository_path)
+                    .is_some_and(|suffix| {
+                        suffix.starts_with("/uploads/")
+                            || (suffix.starts_with("/-/jobs/") && suffix.contains("/artifacts/"))
+                    })
+            }
+        }
+    }
+
+    fn check(response: Response) -> Result<Response, Fault> {
+        match response.status() {
+            status if status.is_success() => Ok(response),
+            StatusCode::TOO_MANY_REQUESTS => Err(Fault::git_platform_invalid(
+                ErrorCode::GitPlatformRateLimit,
+                "Git hosting API rate limit exceeded",
+            )),
+            StatusCode::FORBIDDEN
+                if response
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|remaining| remaining == "0") =>
+            {
+                Err(Fault::git_platform_invalid(
+                    ErrorCode::GitPlatformRateLimit,
+                    "Git hosting API rate limit exceeded",
+                ))
+            }
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Fault::git_platform_invalid(
+                ErrorCode::GitPlatformInvalidCredentials,
+                "Git hosting credentials were rejected",
+            )),
+            StatusCode::NOT_FOUND => Err(Fault::git_invalid(
+                ErrorCode::GitRepoNotExist,
+                "Git hosting resource not found",
+            )),
+            _ => Err(request_failed()),
+        }
+    }
+
+    async fn decode<T: DeserializeOwned>(response: Response) -> Result<T, ApplicationError> {
+        let bytes = Self::check(response)?.bytes().await.map_err(http_error)?;
+        Ok(serde_json::from_slice(&bytes).context("Decode Git hosting response")?)
+    }
 }
 
 fn request_failed() -> Fault {
@@ -340,5 +555,70 @@ fn http_error(error: reqwest::Error) -> Fault {
         )
     } else {
         request_failed()
+    }
+}
+
+pub enum AssetBody {
+    Data(Response),
+    Redirect(Url),
+}
+
+impl<R: GitHostingRuntime> crate::use_cases::devices::firmware::artifacts::FirmwareAssets
+    for HostingApi<R>
+{
+    type Body = AssetBody;
+
+    async fn download(
+        &self,
+        repo: &Repository,
+        asset: &FirmwareAsset,
+        credentials: Option<&GitCredentials>,
+    ) -> Result<AssetBody, ApplicationError> {
+        let project = self
+            .project(repo.platform, &repo.repository_url, credentials)
+            .await?;
+        let mut url = Url::parse(&asset.url).map_err(|_| request_failed())?;
+        let project_id = if matches!(repo.platform, GitPlatform::Gitlab)
+            && url.origin() == project.url.origin()
+            && !project.hosts_asset(&url, None)
+        {
+            let response = project
+                .send(project.request("", "application/json"))
+                .await?;
+            Some(Project::decode::<GitLabProject>(response).await?.id)
+        } else {
+            None
+        };
+        for _ in 0..10 {
+            if !matches!(url.scheme(), "http" | "https")
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err(request_failed().into());
+            }
+            if !project.hosts_asset(&url, project_id) {
+                return Ok(AssetBody::Redirect(url));
+            }
+            let request = project.auth(
+                project
+                    .client
+                    .get(url.clone())
+                    .header(header::ACCEPT, "application/octet-stream"),
+            );
+            let response = tokio::time::timeout(project.timeout, request.send())
+                .await
+                .map_err(|_| {
+                    Fault::git_platform_invalid(
+                        ErrorCode::GitPlatformTimeout,
+                        "Git hosting asset connection timed out",
+                    )
+                })?
+                .map_err(http_error)?;
+            if !response.status().is_redirection() {
+                return Ok(AssetBody::Data(Project::check(response)?));
+            }
+            url = Project::redirect_url(&response)?;
+        }
+        Err(request_failed().into())
     }
 }

@@ -1,6 +1,5 @@
 .env
 .idea
-repo_cache/*
 tmp
 connections.json
 .nvim

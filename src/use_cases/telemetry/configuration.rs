@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use uuid::Uuid;
 
 use crate::entities::devices::manifest::Manifest;
@@ -11,20 +11,16 @@ use crate::entities::devices::routing::{SelectedLink, UnitConversions, UnitPair}
 use crate::entities::devices::topics::Direction;
 use crate::entities::telemetry::data_pipe::{AlertTarget, DataPipeConfig};
 
-pub struct VersionSelection {
+pub struct TagSelection {
     pub unit_uuid: Uuid,
-    pub repo_uuid: Uuid,
-    pub target_branch: String,
-    pub target_commit: Option<String>,
-    pub is_auto_update_unit: bool,
-    pub is_compilable_unit: bool,
-    pub is_only_tag_update: bool,
+    pub tag: TagManifestKey,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RepositoryVersion {
+pub struct TagManifestKey {
     pub repo_uuid: Uuid,
-    pub commit: String,
+    pub tag_uuid: Uuid,
+    pub revision: String,
 }
 
 pub struct UnitIo {
@@ -42,7 +38,7 @@ pub struct Link {
 }
 
 pub struct ConfigurationRows {
-    pub units: Vec<VersionSelection>,
+    pub units: Vec<TagSelection>,
     pub nodes: Vec<UnitIo>,
     pub links: Vec<Link>,
 }
@@ -71,8 +67,7 @@ pub struct Snapshot {
     pub nodes: HashMap<Uuid, Node>,
     pub links: HashMap<Uuid, HashSet<Uuid>>,
     pub conversions: UnitConversions,
-    pub commits: HashMap<Uuid, String>,
-    manifests: HashMap<RepositoryVersion, Arc<Manifest>>,
+    manifests: HashMap<TagManifestKey, Arc<Manifest>>,
 }
 
 pub trait ConfigurationRepository: Send + Sync {
@@ -83,14 +78,10 @@ pub trait ConfigurationRepository: Send + Sync {
 }
 
 pub trait RepositoryDefinitions: Send + Sync {
-    fn selected_commits(
-        &self,
-        units: &[VersionSelection],
-    ) -> impl Future<Output = Result<HashMap<Uuid, String>>> + Send;
     fn manifests(
         &self,
-        versions: Vec<RepositoryVersion>,
-    ) -> impl Future<Output = Result<HashMap<RepositoryVersion, Arc<Manifest>>>> + Send;
+        tags: Vec<TagManifestKey>,
+    ) -> impl Future<Output = Result<HashMap<TagManifestKey, Arc<Manifest>>>> + Send;
     fn conversions(
         &self,
         pairs: HashSet<UnitPair>,
@@ -105,29 +96,19 @@ pub struct RefreshConfiguration<R, D> {
 impl<R: ConfigurationRepository, D: RepositoryDefinitions> RefreshConfiguration<R, D> {
     pub async fn execute(&self, previous: &Snapshot) -> Result<Snapshot> {
         let rows = self.database.rows().await?;
-        let commits = self.definitions.selected_commits(&rows.units).await?;
-        let versions: HashMap<_, _> = rows
+        let tags: HashMap<_, _> = rows
             .units
             .iter()
-            .filter_map(|unit| {
-                let commit = commits.get(&unit.unit_uuid)?;
-                Some((
-                    unit.unit_uuid,
-                    RepositoryVersion {
-                        repo_uuid: unit.repo_uuid,
-                        commit: commit.clone(),
-                    },
-                ))
-            })
+            .map(|unit| (unit.unit_uuid, unit.tag.clone()))
             .collect();
 
         let mut manifests = HashMap::new();
         let mut missing = HashSet::new();
-        for version in versions.values() {
-            if let Some(manifest) = previous.manifests.get(version) {
-                manifests.insert(version.clone(), Arc::clone(manifest));
+        for tag in tags.values() {
+            if let Some(manifest) = previous.manifests.get(tag) {
+                manifests.insert(tag.clone(), Arc::clone(manifest));
             } else {
-                missing.insert(version.clone());
+                missing.insert(tag.clone());
             }
         }
         manifests.extend(
@@ -136,7 +117,7 @@ impl<R: ConfigurationRepository, D: RepositoryDefinitions> RefreshConfiguration<
                 .await?,
         );
 
-        let mut snapshot = Snapshot::build(rows, commits, &versions, manifests);
+        let mut snapshot = Snapshot::build(rows, &tags, manifests);
         snapshot.conversions = self.definitions.conversions(snapshot.unit_pairs()).await?;
         Ok(snapshot)
     }
@@ -156,32 +137,13 @@ impl<R: ConfigurationRepository, D: RepositoryDefinitions> RefreshConfiguration<
     }
 }
 
-impl RepositoryVersion {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            Self::is_commit_id(&self.commit),
-            "invalid selected commit for repo {}",
-            self.repo_uuid
-        );
-        Ok(())
-    }
-
-    pub fn is_commit_id(commit: &str) -> bool {
-        matches!(commit.len(), 40 | 64)
-            && commit
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    }
-}
-
 impl Snapshot {
     fn build(
         rows: ConfigurationRows,
-        mut commits: HashMap<Uuid, String>,
-        versions: &HashMap<Uuid, RepositoryVersion>,
-        manifests: HashMap<RepositoryVersion, Arc<Manifest>>,
+        tags: &HashMap<Uuid, TagManifestKey>,
+        manifests: HashMap<TagManifestKey, Arc<Manifest>>,
     ) -> Self {
-        let mut units: HashMap<_, _> = versions
+        let mut units: HashMap<_, _> = tags
             .iter()
             .filter_map(|(uuid, version)| Some((*uuid, manifests.get(version)?)))
             .collect();
@@ -210,17 +172,14 @@ impl Snapshot {
             );
             *counts.entry(uuid).or_default() += 1;
         }
-        commits.retain(|uuid, _| {
-            units.get(uuid).is_some_and(|manifest| {
-                let complete =
-                    counts.get(uuid).copied().unwrap_or_default() == manifest.topic_count();
-                if !complete {
-                    tracing::warn!(unit = %uuid, "Incomplete UnitIO set");
-                }
-                complete
-            })
+        units.retain(|uuid, manifest| {
+            let complete = counts.get(uuid).copied().unwrap_or_default() == manifest.topic_count();
+            if !complete {
+                tracing::warn!(unit = %uuid, "Incomplete UnitIO set");
+            }
+            complete
         });
-        nodes.retain(|_, node| commits.contains_key(&node.unit_io.unit_uuid));
+        nodes.retain(|_, node| units.contains_key(&node.unit_io.unit_uuid));
 
         let mut links = HashMap::<_, HashSet<_>>::new();
         for link in rows.links {
@@ -248,7 +207,6 @@ impl Snapshot {
             nodes,
             links,
             conversions: UnitConversions::default(),
-            commits,
             manifests,
         }
     }

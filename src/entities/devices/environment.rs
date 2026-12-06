@@ -23,7 +23,7 @@ pub enum RuntimeVariable {
     AuthToken,
     MqttKeepalive,
     StateSendInterval,
-    CommitVersion,
+    TagVersion,
     SigningKey,
     EncryptionKey,
 }
@@ -40,7 +40,7 @@ impl RuntimeVariable {
             Self::AuthToken => "PU_AUTH_TOKEN",
             Self::MqttKeepalive => "PU_MQTT_KEEPALIVE",
             Self::StateSendInterval => "PU_STATE_SEND_INTERVAL",
-            Self::CommitVersion => "PU_COMMIT_VERSION",
+            Self::TagVersion => "PU_TAG_VERSION",
             Self::SigningKey => "PU_SECRET_KEY",
             Self::EncryptionKey => "PU_ENCRYPT_KEY",
         }

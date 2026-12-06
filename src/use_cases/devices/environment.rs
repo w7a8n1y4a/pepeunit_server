@@ -10,19 +10,16 @@ use super::unit::{UnitCatalog, UnitOwners, UnitStateCipher, owned_unit, unit_not
 use super::unit_management::ReadSelectedManifest;
 use crate::entities::devices::{
     environment::{DeviceEnvironment, EnvironmentSize, RuntimeVariable as Variable},
-    firmware::FirmwareVersion,
+    firmware::FirmwareTag,
     literal::{JsonLiteralError, ManifestLiteral},
     manifest::Manifest,
     unit::Unit,
 };
 use crate::entities::identity::{Agent, AgentType};
-use crate::entities::repositories::Repository;
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
-use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
-use crate::use_cases::repositories::{
-    RepositoryCatalog, RepositoryWorktrees, repository_not_found,
-};
+use crate::use_cases::repositories::mutation::TaggedManifestReader;
+use crate::use_cases::repositories::{RepositoryCatalog, RepositoryTags};
 
 #[derive(Clone)]
 pub struct FirmwareEnvironment {
@@ -67,10 +64,9 @@ pub struct UnitEnvironments<R, W, M, C, T> {
     pub credentials: T,
 }
 
-pub struct UnitSources {
+struct SelectedUnit {
     pub unit: Unit,
-    pub repository: Repository,
-    pub version: FirmwareVersion,
+    pub version: FirmwareTag,
     pub manifest: Manifest,
 }
 
@@ -82,28 +78,21 @@ pub struct ResetUnitEnvironment<R>(pub R);
 impl<R, W, M, C, T> UnitEnvironments<R, W, M, C, T>
 where
     R: EnvironmentStore,
-    W: RepositoryFiles + RepositoryWorktrees,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     C: UnitStateCipher,
     T: FirmwareCredentials,
 {
-    pub async fn owned_sources(
+    async fn select_unit(
         &self,
         agent: &Agent,
         uuid: Uuid,
         allowed: &[AgentType],
-    ) -> Result<UnitSources, ApplicationError> {
+    ) -> Result<SelectedUnit, ApplicationError> {
         let unit = owned_unit(&self.store, agent, uuid, allowed).await?;
-        let repository = self
-            .store
-            .find(unit.repo_uuid)
-            .await?
-            .ok_or_else(repository_not_found)?
-            .repository;
-        let (version, manifest) = self.selected.execute(&repository, &unit.revision()).await?;
-        Ok(UnitSources {
+        let (version, manifest) = self.selected.for_unit(&unit).await?;
+        Ok(SelectedUnit {
             unit,
-            repository,
             version,
             manifest,
         })
@@ -113,8 +102,20 @@ where
         &self,
         unit: &Unit,
         manifest: &Manifest,
-        commit: &str,
+        tag_name: &str,
         edits: Map<String, Value>,
+    ) -> Result<DeviceEnvironment, ApplicationError> {
+        let intervals = self.store.firmware_intervals().await?;
+        self.assemble_with_intervals(unit, manifest, tag_name, edits, &intervals)
+    }
+
+    pub(super) fn assemble_with_intervals(
+        &self,
+        unit: &Unit,
+        manifest: &Manifest,
+        tag_name: &str,
+        edits: Map<String, Value>,
+        intervals: &FirmwareIntervals,
     ) -> Result<DeviceEnvironment, ApplicationError> {
         let fields = manifest.environment();
         let mut values: Map<_, _> = fields
@@ -144,7 +145,7 @@ where
                 );
             }
         }
-        values.extend(self.runtime(unit.uuid, commit).await?);
+        values.extend(self.runtime(unit.uuid, tag_name, intervals)?);
         let values = fields
             .keys()
             .filter_map(|name| values.swap_remove(name).map(|value| (name.clone(), value)))
@@ -169,14 +170,18 @@ where
         manifest: &Manifest,
     ) -> Result<String, ApplicationError> {
         Self::validate(&environment, manifest)?;
-        environment.0.shift_remove(Variable::CommitVersion.name());
+        environment.0.shift_remove(Variable::TagVersion.name());
         Ok(self
             .cipher
             .encrypt(&Value::Object(environment.0).to_string())?)
     }
 
-    async fn runtime(&self, uuid: Uuid, commit: &str) -> Result<Map<String, Value>> {
-        let intervals = self.store.firmware_intervals().await?;
+    fn runtime(
+        &self,
+        uuid: Uuid,
+        tag_name: &str,
+        intervals: &FirmwareIntervals,
+    ) -> Result<Map<String, Value>> {
         Ok([
             (Variable::Domain, Value::from(self.instance.domain.as_str())),
             (Variable::HttpType, Value::from(self.instance.http_type)),
@@ -205,7 +210,7 @@ where
                 Variable::StateSendInterval,
                 Value::from(intervals.state_send_interval),
             ),
-            (Variable::CommitVersion, Value::from(commit)),
+            (Variable::TagVersion, Value::from(tag_name)),
         ]
         .into_iter()
         .map(|(key, value)| (key.name().into(), value))
@@ -246,8 +251,8 @@ where
 impl<R, W, M, C, T> ReadUnitEnvironment<R, W, M, C, T>
 where
     R: EnvironmentStore,
-    W: RepositoryFiles + RepositoryWorktrees,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     C: UnitStateCipher,
     T: FirmwareCredentials,
 {
@@ -256,20 +261,37 @@ where
         agent: &Agent,
         uuid: Uuid,
     ) -> Result<DeviceEnvironment, ApplicationError> {
-        let UnitSources {
+        self.read(agent, uuid, matches!(agent, Agent::Unit(_)))
+            .await
+    }
+
+    pub async fn execute_file(
+        &self,
+        agent: &Agent,
+        uuid: Uuid,
+    ) -> Result<DeviceEnvironment, ApplicationError> {
+        self.read(agent, uuid, true).await
+    }
+
+    async fn read(
+        &self,
+        agent: &Agent,
+        uuid: Uuid,
+        validate: bool,
+    ) -> Result<DeviceEnvironment, ApplicationError> {
+        let SelectedUnit {
             unit,
             version,
             manifest,
-            ..
         } = self
             .0
-            .owned_sources(agent, uuid, &[AgentType::User, AgentType::Unit])
+            .select_unit(agent, uuid, &[AgentType::User, AgentType::Unit])
             .await?;
         let environment = self
             .0
-            .assemble(&unit, &manifest, &version.commit, Map::new())
+            .assemble(&unit, &manifest, &version.tag_name, Map::new())
             .await?;
-        if matches!(agent, Agent::Unit(_)) {
+        if validate {
             UnitEnvironments::<R, W, M, C, T>::validate(&environment, &manifest)?;
         }
         Ok(environment)
@@ -279,22 +301,22 @@ where
 impl<R, W, M, C, T> MeasureUnitEnvironment<R, W, M, C, T>
 where
     R: EnvironmentStore,
-    W: RepositoryFiles + RepositoryWorktrees,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     C: UnitStateCipher,
     T: FirmwareCredentials,
 {
     pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<BigUint, ApplicationError> {
-        let UnitSources {
+        let SelectedUnit {
             unit,
             version,
             manifest,
-            ..
         } = self
             .0
-            .owned_sources(agent, uuid, &[AgentType::User, AgentType::Unit])
+            .select_unit(agent, uuid, &[AgentType::User, AgentType::Unit])
             .await?;
-        let mut runtime = self.0.runtime(unit.uuid, &version.commit).await?;
+        let intervals = self.0.store.firmware_intervals().await?;
+        let mut runtime = self.0.runtime(unit.uuid, &version.tag_name, &intervals)?;
         let fixed = DeviceEnvironment(
             manifest
                 .environment()
@@ -327,8 +349,8 @@ where
 impl<R, W, M, C, T> SaveUnitEnvironment<R, W, M, C, T>
 where
     R: EnvironmentStore,
-    W: RepositoryFiles + RepositoryWorktrees,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     C: UnitStateCipher,
     T: FirmwareCredentials,
 {
@@ -339,19 +361,15 @@ where
         settings: &str,
     ) -> Result<(), ApplicationError> {
         loop {
-            let UnitSources {
+            let SelectedUnit {
                 unit,
                 version,
                 manifest,
-                ..
-            } = self
-                .0
-                .owned_sources(agent, uuid, &[AgentType::User])
-                .await?;
+            } = self.0.select_unit(agent, uuid, &[AgentType::User]).await?;
             let edits = UnitEnvironments::<R, W, M, C, T>::settings_json(settings, false)?;
             let environment = self
                 .0
-                .assemble(&unit, &manifest, &version.commit, edits)
+                .assemble(&unit, &manifest, &version.tag_name, edits)
                 .await?;
             let ciphertext = self.0.encode(environment, &manifest)?;
             if self

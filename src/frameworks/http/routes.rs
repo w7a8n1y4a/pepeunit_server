@@ -44,14 +44,13 @@ use crate::interface_adapters::instance_settings::SettingsDocuments;
 use crate::interface_adapters::outbound::{
     clickhouse::ClickHouseStore,
     documents::{
-        data_pipe_config::YamlDataPipe, firmware_archives::LocalFirmwareArchives, images::PngIcons,
-        sample_csv::DataPipeCsv, unit_logs::LocalUnitLogWriter,
-        unit_manifest::UnitManifestRepository,
+        data_pipe_config::YamlDataPipe, images::PngIcons, sample_csv::DataPipeCsv,
+        unit_logs::LocalUnitLogWriter, unit_manifest::UnitManifestRepository,
     },
-    git::{GitWorktrees, hosting::HostingApi},
+    git::hosting::HostingApi,
     grafana::GrafanaApi,
     postgres::PostgresStore,
-    processor_configuration::CachedGitDefinitions,
+    processor_configuration::PostgresDefinitions,
     redis::{
         ProcessorReload, RedisChallenges, RedisTelegramLinks, grafana::RedisGrafanaAccess,
         notifications::RedisNotifications,
@@ -75,7 +74,7 @@ use crate::use_cases::{
             MeasureUnitEnvironment, ReadUnitEnvironment, ResetUnitEnvironment, SaveUnitEnvironment,
         },
         firmware::{
-            ReadFirmwareVersion,
+            ReadFirmwareTag,
             artifacts::DownloadFirmware,
             revisions::{ChangeFirmware, PreviewFirmwareChange, ScheduleFirmwareFleet},
         },
@@ -124,8 +123,8 @@ use crate::use_cases::{
         restart::RequestInstanceRestart,
     },
     repositories::{
-        DescribeRepository, ListFirmwarePlatforms, ListRepositories, ListRepositoryCommits,
-        ReadRepositoryCredentials, RemoveRepository,
+        ListFirmwareAssets, ListRepositoryTags, ReadRepository, ReadRepositoryCredentials,
+        RemoveRepository,
         mutation::{
             CreateGitRepository, RegisterGitRepository, SaveRepositoryCredentials,
             ScheduleRepositoryFleetSync, ScheduleRepositorySync,
@@ -143,24 +142,15 @@ use crate::use_cases::{
     },
 };
 
-type TestCleanup = TestAccountCleanup<
-    PostgresStore,
-    ClickHouseStore,
-    GitWorktrees<PostgresStore>,
-    GrafanaApi<PostgresStore>,
-    ProcessorReload,
->;
-type PipeDocuments = PipeConfiguration<
-    PostgresStore,
-    GitWorktrees<PostgresStore>,
-    Arc<UnitManifestRepository>,
-    YamlDataPipe,
->;
+type TestCleanup =
+    TestAccountCleanup<PostgresStore, ClickHouseStore, GrafanaApi<PostgresStore>, ProcessorReload>;
+type PipeDocuments =
+    PipeConfiguration<PostgresStore, PostgresStore, Arc<UnitManifestRepository>, YamlDataPipe>;
 type LinkContracts = CompareLinkContracts<
     PostgresStore,
-    GitWorktrees<PostgresStore>,
+    PostgresStore,
     Arc<UnitManifestRepository>,
-    CachedGitDefinitions,
+    PostgresDefinitions,
 >;
 
 pub(super) struct HttpRoutes<'a> {
@@ -176,6 +166,7 @@ pub(super) struct HttpRoutes<'a> {
 
 pub(super) struct DeviceRoutes<'a> {
     pub(super) credentials: &'a EncryptedRepositoryVault,
+    pub(super) platforms: HostingApi<PostgresStore>,
     pub(super) reserved_inputs: Arc<[String]>,
     pub(super) temporary: PathBuf,
     pub(super) firmware_jobs: &'a FirmwareJobs,
@@ -439,7 +430,6 @@ impl HttpRoutes<'_> {
     pub(super) fn repositories(
         &self,
         manifests: Arc<UnitManifestRepository>,
-        worktrees: &GitWorktrees<PostgresStore>,
         platforms: HostingApi<PostgresStore>,
         credentials: &EncryptedRepositoryVault,
         repository_jobs: &RepositoryJobs,
@@ -456,7 +446,6 @@ impl HttpRoutes<'_> {
             .merge(
                 RepositoryWritesApi {
                     identity: self.identity(),
-                    worktrees: worktrees.clone(),
                     register: RegisterGitRepository {
                         creation: CreateGitRepository {
                             store: self.postgres.clone(),
@@ -483,26 +472,10 @@ impl HttpRoutes<'_> {
             .merge(
                 RepositoriesApi {
                     identity: self.identity(),
-                    describe: DescribeRepository {
-                        catalog: self.postgres.clone(),
-                        worktrees: worktrees.clone(),
-                    },
-                    list: ListRepositories {
-                        catalog: self.postgres.clone(),
-                        worktrees: worktrees.clone(),
-                    },
-                    commits: ListRepositoryCommits {
-                        catalog: self.postgres.clone(),
-                        worktrees: worktrees.clone(),
-                    },
-                    platforms: ListFirmwarePlatforms {
-                        catalog: self.postgres.clone(),
-                        worktrees: worktrees.clone(),
-                    },
-                    remove: RemoveRepository {
-                        catalog: self.postgres.clone(),
-                        worktrees: worktrees.clone(),
-                    },
+                    read: ReadRepository(self.postgres.clone()),
+                    tags: ListRepositoryTags(self.postgres.clone()),
+                    assets: ListFirmwareAssets(self.postgres.clone()),
+                    remove: RemoveRepository(self.postgres.clone()),
                     credentials: ReadRepositoryCredentials {
                         catalog: self.postgres.clone(),
                         credentials: credentials.clone(),
@@ -584,6 +557,7 @@ impl HttpRoutes<'_> {
     pub(super) fn devices(&self, dependencies: DeviceRoutes<'_>) -> Router {
         let DeviceRoutes {
             credentials,
+            platforms,
             reserved_inputs,
             temporary,
             firmware_jobs,
@@ -660,11 +634,9 @@ impl HttpRoutes<'_> {
                 FirmwareDownloadsApi {
                     identity: self.identity(),
                     download: DownloadFirmware {
-                        environments: environments.clone(),
-                        archives: LocalFirmwareArchives {
-                            directory: temporary.clone(),
-                            sources: selected.worktrees.clone(),
-                        },
+                        catalog: self.postgres.clone(),
+                        vault: credentials.clone(),
+                        assets: platforms,
                     },
                 }
                 .router(self.prefix),
@@ -733,9 +705,8 @@ impl HttpRoutes<'_> {
                         units: self.postgres.clone(),
                         history: self.resources.clone(),
                     },
-                    firmware: ReadFirmwareVersion {
+                    firmware: ReadFirmwareTag {
                         catalog: self.postgres.clone(),
-                        worktrees: selected.worktrees.clone(),
                     },
                     instance: self.published.clone(),
                 }

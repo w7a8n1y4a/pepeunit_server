@@ -244,7 +244,7 @@ pub struct PipeState {
     last_alert_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 pub enum Sample {
     LastValue {
         value: String,
@@ -261,16 +261,15 @@ pub enum Sample {
     Aggregate(Observation),
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 pub struct StatePoint {
     pub value: Bytes,
     pub kind: ValueType,
     pub at: DateTime<Utc>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 pub struct Observation {
-    #[serde(with = "float_bits")]
     pub value: f64,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
@@ -278,9 +277,8 @@ pub struct Observation {
     pub function: Aggregation,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 pub struct AggregatedPoint {
-    #[serde(with = "float_bits")]
     pub value: f64,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
@@ -289,9 +287,7 @@ pub struct AggregatedPoint {
     pub calculated_at: DateTime<Utc>,
 }
 
-#[derive(Deserialize, Serialize)]
 pub struct Aggregate {
-    #[serde(with = "float_bits")]
     sum: f64,
     count: u64,
     min: f64,
@@ -314,7 +310,7 @@ pub struct PipeOutput {
     pub alert: Option<Alert>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 pub struct Alert {
     pub uuid: Uuid,
     pub user_uuid: Uuid,
@@ -322,7 +318,7 @@ pub struct Alert {
     pub details: AlertDetails,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct AlertDetails {
     pub unit_io_uuid: Uuid,
     pub unit_uuid: Uuid,
@@ -339,18 +335,6 @@ pub struct AlertDetails {
     threshold_min: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     threshold_max: Option<i64>,
-}
-
-mod float_bits {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u64(value.to_bits())
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
-        u64::deserialize(deserializer).map(f64::from_bits)
-    }
 }
 
 impl DataPipeConfig {

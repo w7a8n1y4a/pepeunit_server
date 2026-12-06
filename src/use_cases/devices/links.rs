@@ -14,8 +14,8 @@ use crate::entities::identity::{Agent, UserRole};
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::authorization::Authorization;
-use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
-use crate::use_cases::repositories::{RepositoryCatalog, RepositoryWorktrees};
+use crate::use_cases::repositories::mutation::TaggedManifestReader;
+use crate::use_cases::repositories::{RepositoryCatalog, RepositoryTags};
 use crate::use_cases::telemetry::configuration::RepositoryDefinitions;
 
 #[derive(Clone, Copy)]
@@ -131,8 +131,8 @@ impl<R: UnitIoStore> ReadLinkEndpoints<R> {
 impl<R, W, M, D> CompareLinkContracts<R, W, M, D>
 where
     R: UnitCatalog + RepositoryCatalog,
-    W: RepositoryFiles + RepositoryWorktrees,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     D: RepositoryDefinitions,
 {
     pub async fn execute(
@@ -163,8 +163,8 @@ where
 impl<R, W, M, D> CheckLinkCompatibility<R, W, M, D>
 where
     R: UnitIoStore + UnitCatalog + RepositoryCatalog,
-    W: RepositoryFiles + RepositoryWorktrees,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     D: RepositoryDefinitions,
 {
     pub async fn execute(
@@ -180,8 +180,8 @@ where
 impl<R, W, M, D, P> CreateLink<R, W, M, D, P>
 where
     R: LinkStore + UnitCatalog + RepositoryCatalog,
-    W: RepositoryFiles + RepositoryWorktrees,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     D: RepositoryDefinitions,
     P: ProcessorNotifier,
 {

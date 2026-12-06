@@ -1,30 +1,20 @@
 use std::future::Future;
 
-use anyhow::{Context, Result};
-use serde::Serialize;
+use anyhow::Result;
 use uuid::Uuid;
 
-use crate::entities::devices::firmware::{FirmwareRevision, FirmwareVersion};
 use crate::entities::identity::{Agent, AgentType, UserRole};
 use crate::entities::repositories::{
-    CredentialStatus, FirmwarePlatform, FirmwareReleases, Repository, RepositoryCredential,
-    RepositoryCredentials,
+    CredentialStatus, Repository, RepositoryCredential, RepositoryCredentials, RepositoryTag,
+    TagSummary,
 };
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::authorization::Authorization;
 use crate::use_cases::pagination::{Page, PageRequest, Paged, SortOrder};
 
-pub struct RepositoryDetails {
-    pub repository: Repository,
-    pub releases_data: Option<String>,
-    pub branches: Vec<String>,
-    pub child_unit_count: i64,
-}
-
 pub struct CatalogRow {
     pub repository: Repository,
-    pub releases_data: Option<String>,
     pub child_unit_count: i64,
 }
 
@@ -39,17 +29,15 @@ pub struct RepositoryFilter {
     pub url: Option<SortOrder>,
 }
 
-pub struct BranchFilter {
-    pub branch: String,
-    pub only_tag: bool,
+pub struct TagFilter {
+    pub branch: Option<String>,
+    pub releases_only: bool,
     pub search: String,
 }
 
-#[derive(Serialize)]
-pub struct CommitSummary {
-    pub commit: String,
-    pub summary: String,
-    pub tag: Option<String>,
+pub struct RepositoryBranchRead<T> {
+    pub branch_exists: bool,
+    pub data: T,
 }
 
 pub trait RepositoryCatalog: Send + Sync {
@@ -59,37 +47,32 @@ pub trait RepositoryCatalog: Send + Sync {
         filter: &RepositoryFilter,
         page: Page,
     ) -> impl Future<Output = Result<Paged<CatalogRow>>> + Send;
-    fn firmware_releases(
-        &self,
-        row: &CatalogRow,
-    ) -> Result<Option<FirmwareReleases>, ApplicationError>;
 }
 
-pub trait RepositoryWorktrees: Send + Sync {
-    fn cached_branches(&self, uuid: Uuid) -> impl Future<Output = Result<Vec<String>>> + Send;
-    fn commits(
+pub trait RepositoryTags: Send + Sync {
+    fn tags(
         &self,
-        repo: &Repository,
-        filter: &BranchFilter,
+        uuid: Uuid,
+        filter: &TagFilter,
         page: Page,
-    ) -> impl Future<Output = Result<Paged<CommitSummary>, ApplicationError>> + Send;
-    fn commit_tag(
+    ) -> impl Future<Output = Result<Option<RepositoryBranchRead<Paged<TagSummary>>>>> + Send;
+    fn tag(
         &self,
-        repo: &Repository,
-        branch: Option<&str>,
-        commit: &str,
-    ) -> impl Future<Output = Result<Option<String>, ApplicationError>> + Send;
-    fn latest_tag(
+        repo_uuid: Uuid,
+        tag_uuid: Uuid,
+    ) -> impl Future<Output = Result<Option<RepositoryTag>>> + Send;
+    fn latest_release(
         &self,
-        repo: &Repository,
-        branch: Option<&str>,
-    ) -> impl Future<Output = Result<Option<String>, ApplicationError>> + Send;
-    fn evict(&self, uuid: Uuid) -> impl Future<Output = Result<()>> + Send;
-    fn select_firmware(
+        repo_uuid: Uuid,
+        branch: &str,
+        asset_name: &str,
+    ) -> impl Future<Output = Result<Option<RepositoryTag>>> + Send;
+    fn asset_names(
         &self,
-        repo: &Repository,
-        revision: &FirmwareRevision<'_>,
-    ) -> impl Future<Output = Result<FirmwareVersion, ApplicationError>> + Send;
+        repo_uuid: Uuid,
+        branch: &str,
+        tag_uuid: Option<Uuid>,
+    ) -> impl Future<Output = Result<Option<RepositoryBranchRead<Vec<String>>>>> + Send;
 }
 
 pub trait RepositoryRemovals: Send + Sync {
@@ -152,52 +135,38 @@ fn credentials_denied(status: CredentialStatus) -> Fault {
     )
 }
 
-pub struct DescribeRepository<C, W> {
-    pub catalog: C,
-    pub worktrees: W,
-}
-
 pub struct ReadRepository<C>(pub C);
-
-pub struct ListRepositories<C, W> {
-    pub catalog: C,
-    pub worktrees: W,
-}
-
-pub struct ListRepositoryCommits<C, W> {
-    pub catalog: C,
-    pub worktrees: W,
-}
+pub struct ListRepositoryTags<C>(pub C);
+pub struct ListFirmwareAssets<C>(pub C);
+pub struct RemoveRepository<C>(pub C);
 
 pub struct ReadRepositoryCredentials<C, V> {
     pub catalog: C,
     pub credentials: V,
 }
 
-pub struct ListFirmwarePlatforms<C, W> {
-    pub catalog: C,
-    pub worktrees: W,
+pub fn require_branch(repo: &Repository, branch: &str) -> Result<(), Fault> {
+    if !repo.branches.iter().any(|name| name == branch) {
+        return Err(branch_not_found(branch));
+    }
+    Ok(())
 }
 
-pub struct RemoveRepository<C, W> {
-    pub catalog: C,
-    pub worktrees: W,
+fn branch_not_found(branch: &str) -> Fault {
+    Fault::git_invalid(
+        ErrorCode::GitRepoBranchNotFound,
+        format!("Branch '{branch}' is not in the repository"),
+    )
 }
 
-pub struct ReleaseSelection<'a> {
-    pub tag: Option<&'a str>,
-    pub commit: Option<&'a str>,
-    pub branch: Option<&'a str>,
-}
-
-impl<C: RepositoryCatalog, W: RepositoryWorktrees> DescribeRepository<C, W> {
-    pub async fn execute(
-        &self,
-        agent: &Agent,
-        uuid: Uuid,
-    ) -> Result<RepositoryDetails, ApplicationError> {
-        let row = ReadRepository::<C>::read(&self.catalog, agent, uuid).await?;
-        Ok(RepositoryDetails::read(row, &self.worktrees).await)
+impl<T> RepositoryBranchRead<T> {
+    fn for_branch(self, branch: Option<&str>) -> Result<T, Fault> {
+        if let Some(branch) = branch
+            && !self.branch_exists
+        {
+            return Err(branch_not_found(branch));
+        }
+        Ok(self.data)
     }
 }
 
@@ -234,41 +203,23 @@ impl ListRepositoryRows {
     }
 }
 
-impl<C: RepositoryCatalog, W: RepositoryWorktrees> ListRepositories<C, W> {
-    pub async fn execute(
-        &self,
-        agent: &Agent,
-        filter: RepositoryFilter,
-        pagination: PageRequest,
-        maximum: i32,
-    ) -> Result<Paged<RepositoryDetails>, ApplicationError> {
-        let rows =
-            ListRepositoryRows::execute(&self.catalog, agent, filter, pagination, maximum).await?;
-        let mut items = Vec::with_capacity(rows.items.len());
-        for row in rows.items {
-            items.push(RepositoryDetails::read(row, &self.worktrees).await);
-        }
-        Ok(Paged {
-            total_count: rows.total_count,
-            items,
-        })
-    }
-}
-
-impl<C: RepositoryCatalog, W: RepositoryWorktrees> ListRepositoryCommits<C, W> {
+impl<C: RepositoryTags> ListRepositoryTags<C> {
     pub async fn execute(
         &self,
         agent: &Agent,
         uuid: Uuid,
-        filter: &BranchFilter,
+        filter: &TagFilter,
         pagination: PageRequest,
         maximum: i32,
-    ) -> Result<Paged<CommitSummary>, ApplicationError> {
+    ) -> Result<Paged<TagSummary>, ApplicationError> {
         let page = pagination.validate(maximum)?;
         Authorization(agent).require(&[AgentType::User])?;
-        let row = CatalogRow::found(self.catalog.find(uuid).await?)?;
-        Authorization(agent).view_repository(&row.repository)?;
-        self.worktrees.commits(&row.repository, filter, page).await
+        Ok(self
+            .0
+            .tags(uuid, filter, page)
+            .await?
+            .ok_or_else(repository_not_found)?
+            .for_branch(filter.branch.as_deref())?)
     }
 }
 
@@ -294,70 +245,30 @@ impl<C: RepositoryCatalog, V: RepositoryCredentialVault> ReadRepositoryCredentia
     }
 }
 
-impl<C: RepositoryCatalog, W: RepositoryWorktrees> ListFirmwarePlatforms<C, W> {
+impl<C: RepositoryTags> ListFirmwareAssets<C> {
     pub async fn execute(
         &self,
         agent: &Agent,
         uuid: Uuid,
-        selection: ReleaseSelection<'_>,
-    ) -> Result<Vec<FirmwarePlatform>, ApplicationError> {
+        branch: &str,
+        tag_uuid: Option<Uuid>,
+    ) -> Result<Vec<String>, ApplicationError> {
         Authorization(agent).require(&[AgentType::User])?;
-        let row = CatalogRow::found(self.catalog.find(uuid).await?)?;
-        Authorization(agent).view_repository(&row.repository)?;
-        let Some(mut releases) = self.catalog.firmware_releases(&row)? else {
-            return Ok(Vec::new());
-        };
-        let repo = row.repository;
-        if let Some(tag) = selection.tag.filter(|tag| !tag.is_empty()) {
-            return Ok(releases.shift_remove(tag).unwrap_or_default());
-        }
-        let tag = if let Some(commit) = selection.commit.filter(|commit| !commit.is_empty()) {
-            let Some(tag) = self
-                .worktrees
-                .commit_tag(&repo, selection.branch, commit)
-                .await?
-            else {
-                return Ok(Vec::new());
-            };
-            tag
-        } else {
-            self.worktrees
-                .latest_tag(&repo, selection.branch)
-                .await?
-                .ok_or_else(|| {
-                    Fault::git_invalid(
-                        ErrorCode::GitRepoVersionMissing,
-                        "Version is missing: The tags are not in the repository",
-                    )
-                })?
-        };
-        Ok(releases
-            .shift_remove(&tag)
-            .context("Missing release data for the selected tag")?)
+        Ok(self
+            .0
+            .asset_names(uuid, branch, tag_uuid)
+            .await?
+            .ok_or_else(repository_not_found)?
+            .for_branch(Some(branch))?)
     }
 }
 
-impl RepositoryDetails {
-    pub(crate) async fn read(row: CatalogRow, worktrees: &impl RepositoryWorktrees) -> Self {
-        let branches = worktrees
-            .cached_branches(row.repository.uuid)
-            .await
-            .unwrap_or_default();
-        Self {
-            repository: row.repository,
-            releases_data: row.releases_data,
-            child_unit_count: row.child_unit_count,
-            branches,
-        }
-    }
-}
-
-impl<C: RepositoryRemovals, W: RepositoryWorktrees> RemoveRepository<C, W> {
+impl<C: RepositoryRemovals> RemoveRepository<C> {
     pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<(), ApplicationError> {
         let authorization = Authorization(agent);
         authorization.require(&[AgentType::User])?;
         let mut removal = self
-            .catalog
+            .0
             .lock_for_removal(uuid)
             .await?
             .ok_or_else(repository_not_found)?;
@@ -368,7 +279,6 @@ impl<C: RepositoryRemovals, W: RepositoryWorktrees> RemoveRepository<C, W> {
             );
         }
         removal.stage_delete().await?;
-        self.worktrees.evict(uuid).await?;
         removal.commit().await?;
         Ok(())
     }

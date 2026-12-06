@@ -1,40 +1,31 @@
-use num_bigint::BigInt;
-use num_traits::ToPrimitive;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
-#[derive(PartialEq, Eq, Hash)]
+use crate::entities::repositories::RepositoryTag;
+
 pub struct FirmwareRevision<'a> {
     pub branch: &'a str,
-    pub pinned: Option<&'a str>,
-    pub tags_only: bool,
-    pub release_required: bool,
-}
-
-impl<'a> FirmwareRevision<'a> {
-    pub fn allows_update_mode(compiled: bool, auto_update: bool, tags_only: bool) -> bool {
-        !compiled || !auto_update || tags_only
-    }
-
-    pub fn new(
-        branch: &'a str,
-        commit: Option<&'a str>,
-        auto_update: bool,
-        tags_only: bool,
-        compiled: bool,
-    ) -> Self {
-        Self {
-            branch,
-            pinned: (!auto_update).then(|| commit.unwrap_or_default()),
-            tags_only: tags_only || compiled,
-            release_required: compiled,
-        }
-    }
+    pub target_repository_tag_uuid: Option<Uuid>,
+    pub automatic: bool,
+    pub asset_name: Option<&'a str>,
 }
 
 #[derive(Serialize)]
-pub struct FirmwareVersion {
-    pub commit: String,
-    pub tag: Option<String>,
+pub struct FirmwareTag {
+    pub uuid: Uuid,
+    pub tag_name: String,
+    #[serde(skip)]
+    pub revision: String,
+}
+
+impl From<&RepositoryTag> for FirmwareTag {
+    fn from(tag: &RepositoryTag) -> Self {
+        Self {
+            uuid: tag.uuid,
+            tag_name: tag.tag_name.clone(),
+            revision: tag.revision.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -80,49 +71,5 @@ impl BackendCommand {
         Self::ALL
             .into_iter()
             .find(|command| command.as_wire() == value)
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum FirmwareArchive {
-    Zip,
-    Tar,
-    Tgz { window_bits: i32, level: i32 },
-}
-
-pub enum InvalidTgzOption {
-    WindowBits(BigInt),
-    Level(BigInt),
-}
-
-impl FirmwareArchive {
-    pub const DEFAULT_WINDOW: i32 = 9;
-    pub const DEFAULT_LEVEL: i32 = 9;
-    pub const WINDOWS: [i32; 21] = [
-        -15, -14, -13, -12, -11, -10, -9, 9, 10, 11, 12, 13, 14, 15, 25, 26, 27, 28, 29, 30, 31,
-    ];
-    pub const LEVELS: [i32; 11] = [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-    pub const ENVIRONMENT_PATH: &str = ".env";
-    pub const TOPICS_PATH: &str = "io_topics.yml";
-    pub const IGNORE_PATH: &str = ".pepeignore";
-
-    pub fn tgz(window_bits: BigInt, level: BigInt) -> Result<Self, InvalidTgzOption> {
-        let window_bits = window_bits
-            .to_i32()
-            .filter(|value| Self::WINDOWS.contains(value))
-            .ok_or(InvalidTgzOption::WindowBits(window_bits))?;
-        let level = level
-            .to_i32()
-            .filter(|value| Self::LEVELS.contains(value))
-            .ok_or(InvalidTgzOption::Level(level))?;
-        Ok(Self::Tgz { window_bits, level })
-    }
-
-    pub fn extension(self) -> &'static str {
-        match self {
-            Self::Zip => ".zip",
-            Self::Tar => ".tar",
-            Self::Tgz { .. } => ".tgz",
-        }
     }
 }

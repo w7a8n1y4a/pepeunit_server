@@ -1,7 +1,4 @@
-use std::{
-    io::{Read, Write},
-    mem::{MaybeUninit, size_of},
-};
+use std::mem::{MaybeUninit, size_of};
 
 use anyhow::{Result, ensure};
 use libz_sys::{self as zlib, z_stream};
@@ -9,8 +6,6 @@ use libz_sys::{self as zlib, z_stream};
 pub(super) struct Deflater(Box<z_stream>);
 
 impl Deflater {
-    const CHUNK_BYTES: usize = 64 * 1024;
-
     #[expect(
         unsafe_code,
         reason = "zlib initializes the stable boxed stream before Rust reads its callbacks"
@@ -55,43 +50,6 @@ impl Deflater {
         );
         output.truncate(usize::try_from(stream.total_out)?);
         Ok(output)
-    }
-
-    #[expect(
-        unsafe_code,
-        reason = "zlib only accesses the live slices whose capacities are supplied with each call"
-    )]
-    pub fn stream(mut self, input: &mut impl Read, output: &mut impl Write) -> Result<()> {
-        let mut read_buffer = vec![0; Self::CHUNK_BYTES];
-        let mut write_buffer = vec![0; Self::CHUNK_BYTES];
-        let stream = &mut *self.0;
-        loop {
-            let count = input.read(&mut read_buffer)?;
-            let flush = if count == 0 {
-                zlib::Z_FINISH
-            } else {
-                zlib::Z_NO_FLUSH
-            };
-            stream.avail_in = count.try_into()?;
-            stream.next_in = read_buffer.as_mut_ptr();
-            loop {
-                stream.avail_out = write_buffer.len().try_into()?;
-                stream.next_out = write_buffer.as_mut_ptr();
-                let status = unsafe { zlib::deflate(stream, flush) };
-                ensure!(
-                    matches!(status, zlib::Z_OK | zlib::Z_STREAM_END),
-                    "Compress zlib stream ({status})"
-                );
-                let written = write_buffer.len() - stream.avail_out as usize;
-                output.write_all(&write_buffer[..written])?;
-                if status == zlib::Z_STREAM_END {
-                    return Ok(());
-                }
-                if count > 0 && stream.avail_in == 0 {
-                    break;
-                }
-            }
-        }
     }
 }
 

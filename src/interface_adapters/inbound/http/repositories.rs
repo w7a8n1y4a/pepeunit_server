@@ -16,25 +16,23 @@ use super::{
 };
 use crate::entities::devices::manifest::ManifestSearch;
 use crate::entities::repositories::{
-    FirmwarePlatform, GitPlatform, RepoStatus, RepositoryCredential,
+    GitPlatform, RepoStatus, RepositoryCredential, RepositoryReleaseSummary, TagSummary,
 };
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::pagination::{PageRequest, SortOrder};
 use crate::use_cases::repositories::{
-    BranchFilter, CommitSummary, DescribeRepository, ListFirmwarePlatforms, ListRepositories,
-    ListRepositoryCommits, ReadRepositoryCredentials, ReleaseSelection, RemoveRepository,
-    RepositoryCatalog, RepositoryCredentialVault, RepositoryDetails, RepositoryFilter,
-    RepositoryRemovals, RepositoryWorktrees,
+    CatalogRow, ListFirmwareAssets, ListRepositoryRows, ListRepositoryTags, ReadRepository,
+    ReadRepositoryCredentials, RemoveRepository, RepositoryCatalog, RepositoryCredentialVault,
+    RepositoryFilter, RepositoryRemovals, RepositoryTags, TagFilter,
 };
 
-pub struct RepositoriesApi<R, T, W, V> {
+pub struct RepositoriesApi<R, T, V> {
     pub identity: ResolveAgent<T, R>,
-    pub describe: DescribeRepository<R, W>,
-    pub list: ListRepositories<R, W>,
-    pub commits: ListRepositoryCommits<R, W>,
+    pub read: ReadRepository<R>,
+    pub tags: ListRepositoryTags<R>,
     pub credentials: ReadRepositoryCredentials<R, V>,
-    pub platforms: ListFirmwarePlatforms<R, W>,
-    pub remove: RemoveRepository<R, W>,
+    pub assets: ListFirmwareAssets<R>,
+    pub remove: RemoveRepository<R>,
     pub instance: Arc<PublishedView>,
 }
 
@@ -45,10 +43,9 @@ pub(super) struct RepositoryResponse {
     platform: GitPlatform,
     repository_url: String,
     is_public_repository: bool,
-    releases_data: Option<String>,
-    local_repository_size: i32,
     is_have_front_unit_yml: bool,
     front_unit_yml_search: Option<ManifestSearch>,
+    latest_release: Option<RepositoryReleaseSummary>,
     sync_status: Option<RepoStatus>,
     sync_error: Option<String>,
     sync_last_datetime: Option<String>,
@@ -66,13 +63,13 @@ struct RepositoriesResponse {
 }
 
 #[derive(Serialize)]
-struct CommitsResponse {
+struct TagsResponse {
     count: i64,
-    commits: Vec<CommitSummary>,
+    tags: Vec<TagSummary>,
 }
 
-impl From<RepositoryDetails> for RepositoryResponse {
-    fn from(details: RepositoryDetails) -> Self {
+impl From<CatalogRow> for RepositoryResponse {
+    fn from(details: CatalogRow) -> Self {
         let repo = details.repository;
         Self {
             uuid: repo.uuid,
@@ -80,10 +77,9 @@ impl From<RepositoryDetails> for RepositoryResponse {
             platform: repo.platform,
             repository_url: repo.repository_url,
             is_public_repository: repo.is_public_repository,
-            releases_data: details.releases_data,
-            local_repository_size: repo.local_repository_size,
             is_have_front_unit_yml: repo.is_have_front_unit_yml,
             front_unit_yml_search: repo.front_unit_yml_search,
+            latest_release: repo.latest_release,
             sync_status: repo.sync_status,
             sync_error: repo.sync_error,
             sync_last_datetime: repo.sync_last_datetime.map(legacy_timestamp),
@@ -91,16 +87,15 @@ impl From<RepositoryDetails> for RepositoryResponse {
             last_update_datetime: legacy_timestamp(repo.last_update_datetime),
             creator_uuid: repo.creator_uuid,
             child_unit_count: details.child_unit_count,
-            branches: details.branches,
+            branches: repo.branches,
         }
     }
 }
 
-impl<R, T, W, V> RepositoriesApi<R, T, W, V>
+impl<R, T, V> RepositoriesApi<R, T, V>
 where
-    R: RepositoryCatalog + RepositoryRemovals + AgentAccounts + 'static,
+    R: RepositoryCatalog + RepositoryTags + RepositoryRemovals + AgentAccounts + 'static,
     T: AgentTokens + 'static,
-    W: RepositoryWorktrees + 'static,
     V: RepositoryCredentialVault + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
@@ -108,31 +103,31 @@ where
             .route(&format!("{prefix}/repo"), get(Self::list).head(get_only))
             .route(
                 &format!("{prefix}/repo/{{uuid}}"),
-                get(Self::describe).delete(Self::remove).head(get_only),
+                get(Self::read).delete(Self::remove).head(get_only),
             )
             .route(
-                &format!("{prefix}/repo/branch_commits/{{uuid}}"),
-                get(Self::commits).head(get_only),
+                &format!("{prefix}/repo/tags/{{uuid}}"),
+                get(Self::tags).head(get_only),
             )
             .route(
                 &format!("{prefix}/repo/get_credentials/{{uuid}}"),
                 get(Self::credentials).head(get_only),
             )
             .route(
-                &format!("{prefix}/repo/available_platforms/{{uuid}}"),
-                get(Self::platforms).head(get_only),
+                &format!("{prefix}/repo/available_assets/{{uuid}}"),
+                get(Self::assets).head(get_only),
             )
             .with_state(Arc::new(self))
     }
 
-    async fn describe(
+    async fn read(
         State(api): State<Arc<Self>>,
         headers: HeaderMap,
         Path(uuid): Path<String>,
     ) -> Result<Json<RepositoryResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        let response = api.describe.execute(&identity.agent, uuid).await?;
+        let response = api.read.execute(&identity.agent, uuid).await?;
         Ok(Json(response.into()))
     }
 
@@ -155,10 +150,9 @@ where
         let identity = session(&api.identity, &headers).await?;
         let (filter, page) = RepositoryQuery::parse(query.as_deref())?;
         let maximum = api.instance.page_limit.load(Ordering::Relaxed);
-        let result = api
-            .list
-            .execute(&identity.agent, filter, page, maximum)
-            .await?;
+        let result =
+            ListRepositoryRows::execute(&api.read.0, &identity.agent, filter, page, maximum)
+                .await?;
         Ok(Json(RepositoriesResponse {
             count: result.total_count,
             repos: result
@@ -169,23 +163,23 @@ where
         }))
     }
 
-    async fn commits(
+    async fn tags(
         State(api): State<Arc<Self>>,
         headers: HeaderMap,
         Path(uuid): Path<String>,
         RawQuery(query): RawQuery,
-    ) -> Result<Json<CommitsResponse>, ApiError> {
+    ) -> Result<Json<TagsResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
-        let (filter, page) = RepositoryQuery::branch(query.as_deref())?;
+        let (filter, page) = RepositoryQuery::tags(query.as_deref())?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
         let maximum = api.instance.page_limit.load(Ordering::Relaxed);
         let result = api
-            .commits
+            .tags
             .execute(&identity.agent, uuid, &filter, page, maximum)
             .await?;
-        Ok(Json(CommitsResponse {
+        Ok(Json(TagsResponse {
             count: result.total_count,
-            commits: result.items,
+            tags: result.items,
         }))
     }
 
@@ -199,23 +193,26 @@ where
         Ok(Json(api.credentials.execute(&identity.agent, uuid).await?))
     }
 
-    async fn platforms(
+    async fn assets(
         State(api): State<Arc<Self>>,
         headers: HeaderMap,
         Path(uuid): Path<String>,
         RawQuery(query): RawQuery,
-    ) -> Result<Json<Vec<FirmwarePlatform>>, ApiError> {
+    ) -> Result<Json<Vec<String>>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
         let query = Query::new(query.as_deref());
-        let selection = ReleaseSelection {
-            tag: query.one("target_tag"),
-            commit: query.one("target_commit"),
-            branch: query.one("branch"),
-        };
+        let branch = query.one("repo_branch").ok_or_else(|| {
+            ValidationIssue::missing(["query", "repo_branch"], Value::Null).into_request()
+        })?;
+        let tag_uuid = query
+            .one("repository_tag_uuid")
+            .map(|value| ValidationIssue::uuid("query", "repository_tag_uuid", value))
+            .transpose()
+            .map_err(ValidationIssue::into_request)?;
         Ok(Json(
-            api.platforms
-                .execute(&identity.agent, uuid, selection)
+            api.assets
+                .execute(&identity.agent, uuid, branch, tag_uuid)
                 .await?,
         ))
     }
@@ -233,8 +230,6 @@ impl RepositoryQuery {
     const BY_UPDATE: &str = "order_by_last_update";
     const BY_URL: &str = "order_by_repository_url";
     const BRANCH: &str = "repo_branch";
-    const ONLY_TAG: &str = "only_tag";
-    const MAX_COMMITS_PER_REQUEST: i32 = 500;
 
     fn parse(query: Option<&str>) -> Result<(RepositoryFilter, PageRequest), ApiError> {
         let query = Query::new(query);
@@ -260,27 +255,20 @@ impl RepositoryQuery {
         Ok((filter, page))
     }
 
-    fn branch(query: Option<&str>) -> Result<(BranchFilter, PageRequest), ApiError> {
+    fn tags(query: Option<&str>) -> Result<(TagFilter, PageRequest), ApiError> {
         let query = Query::new(query);
         let mut detail = Vec::new();
-        let branch = query.one(Self::BRANCH).unwrap_or_else(|| {
-            detail.push(ValidationIssue::missing(
-                ["query", Self::BRANCH],
-                Value::Null,
-            ));
-            ""
-        });
-        let only_tag = query
-            .boolean(Self::ONLY_TAG, &mut detail)
+        let page = query.page(&mut detail);
+        let releases_only = query
+            .boolean("releases_only", &mut detail)
             .unwrap_or_default();
-        let page = query.bounded_page(Self::MAX_COMMITS_PER_REQUEST, &mut detail);
         if !detail.is_empty() {
             return Err(ApiError::Request(ValidationResponse { detail }));
         }
         Ok((
-            BranchFilter {
-                branch: branch.to_owned(),
-                only_tag,
+            TagFilter {
+                branch: query.one(Self::BRANCH).map(str::to_owned),
+                releases_only,
                 search: query.one(Self::SEARCH).unwrap_or_default().to_owned(),
             },
             page,

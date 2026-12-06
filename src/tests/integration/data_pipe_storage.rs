@@ -124,7 +124,7 @@ async fn recovers_a_data_pipe_batch_after_storage_failure_and_a_lost_acknowledge
         let mut flush = FlushTelemetry::new(WindowStorage {
             clickhouse: store,
             lose_first_ack: true.into(),
-        }, NoTraffic, Default::default());
+        }, NoTraffic);
         let io = Uuid::new_v4();
         let at = Utc::now();
         for (index, value) in [b"42", b"43"].into_iter().enumerate() {

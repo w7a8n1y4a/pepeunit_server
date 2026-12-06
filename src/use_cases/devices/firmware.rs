@@ -1,32 +1,27 @@
-use anyhow::Context;
+use chrono::Utc;
 use uuid::Uuid;
 
 use super::unit::{UnitCatalog, UnitOwners, owned_unit};
 use crate::entities::devices::{
-    firmware::{FirmwareRevision, FirmwareVersion},
-    manifest::Manifest,
+    firmware::{FirmwareRevision, FirmwareTag},
+    unit::Unit,
 };
 use crate::entities::identity::{Agent, AgentType};
-use crate::entities::repositories::{FirmwarePlatform, Repository};
+use crate::entities::repositories::{FirmwareAsset, Repository, RepositoryTag};
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
-use crate::use_cases::repositories::{
-    CatalogRow, RepositoryCatalog, RepositoryWorktrees, repository_not_found,
-};
+use crate::use_cases::repositories::{RepositoryTags, require_branch};
 
-pub struct ReadFirmwareVersion<R, W> {
+pub struct ReadFirmwareTag<R> {
     pub catalog: R,
-    pub worktrees: W,
 }
 
-impl<R: UnitCatalog + UnitOwners + RepositoryCatalog, W: RepositoryWorktrees>
-    ReadFirmwareVersion<R, W>
-{
+impl<R: UnitCatalog + UnitOwners> ReadFirmwareTag<R> {
     pub async fn execute(
         &self,
         agent: &Agent,
         uuid: Uuid,
-    ) -> Result<FirmwareVersion, ApplicationError> {
+    ) -> Result<FirmwareTag, ApplicationError> {
         let unit = owned_unit(
             &self.catalog,
             agent,
@@ -34,119 +29,120 @@ impl<R: UnitCatalog + UnitOwners + RepositoryCatalog, W: RepositoryWorktrees>
             &[AgentType::User, AgentType::Unit],
         )
         .await?;
-        let row = self
-            .catalog
-            .find(unit.repo_uuid)
-            .await?
-            .ok_or_else(repository_not_found)?;
-        select_version(&self.worktrees, &row.repository, &unit.revision()).await
+        Ok(unit_firmware_tag(&unit)?)
     }
 }
 
-pub(super) async fn select_version(
-    worktrees: &impl RepositoryWorktrees,
+pub(super) fn unit_firmware_tag(unit: &Unit) -> Result<FirmwareTag, Fault> {
+    Ok(FirmwareTag {
+        uuid: unit
+            .selected_repository_tag_uuid
+            .ok_or_else(no_selected_tag)?,
+        tag_name: unit.selected_tag_name.clone().ok_or_else(no_selected_tag)?,
+        revision: unit
+            .selected_tag_revision
+            .clone()
+            .ok_or_else(no_selected_tag)?,
+    })
+}
+
+pub(super) fn no_selected_tag() -> Fault {
+    Fault::git_invalid(
+        ErrorCode::GitRepoVersionMissing,
+        "Select a repository tag for this Unit",
+    )
+}
+
+pub(super) async fn selected_tag(
+    tags: &impl RepositoryTags,
+    unit: &Unit,
+) -> Result<RepositoryTag, ApplicationError> {
+    let uuid = unit
+        .selected_repository_tag_uuid
+        .ok_or_else(no_selected_tag)?;
+    Ok(tags
+        .tag(unit.repo_uuid, uuid)
+        .await?
+        .ok_or_else(no_selected_tag)?)
+}
+
+pub(super) async fn select_tag(
+    tags: &impl RepositoryTags,
     repo: &Repository,
     revision: &FirmwareRevision<'_>,
-) -> Result<FirmwareVersion, ApplicationError> {
-    let version = worktrees.select_firmware(repo, revision).await?;
-    require_release(revision.release_required, &version)?;
-    Ok(version)
-}
-
-pub(super) fn validate_pin(revision: &FirmwareRevision<'_>) -> Result<(), Fault> {
-    if let Some(commit) = revision.pinned
-        && (commit.is_empty() || revision.branch.is_empty())
-    {
-        return Err(Fault::unit_invalid(
-            ErrorCode::UnitManualUpdateBranchCommit,
-            "Unit updated manually requires branch and commit to be filled out",
-        ));
+) -> Result<RepositoryTag, ApplicationError> {
+    if revision.automatic {
+        require_branch(repo, revision.branch)?;
+        let asset_name = require_asset_name(revision.asset_name)?;
+        return Ok(tags
+            .latest_release(repo.uuid, revision.branch, asset_name)
+            .await?
+            .ok_or_else(|| {
+                Fault::git_invalid(
+                    ErrorCode::GitRepoVersionMissing,
+                    format!(
+                        "Branch '{}' has no published tag with asset '{asset_name}'",
+                        revision.branch
+                    ),
+                )
+            })?);
     }
-    Ok(())
-}
-
-pub(super) fn validate_unit_firmware(
-    catalog: &impl RepositoryCatalog,
-    row: &CatalogRow,
-    revision: &FirmwareRevision<'_>,
-    version: &FirmwareVersion,
-    manifest: &Manifest,
-    platform: Option<&str>,
-) -> Result<bool, ApplicationError> {
-    let compiled = manifest
-        .search()
-        .context("Missing Unit search fields")?
-        .is_compiled();
-    if !FirmwareRevision::allows_update_mode(
-        compiled,
-        revision.pinned.is_none(),
-        revision.tags_only,
-    ) {
-        return Err(Fault::unit_invalid(
-            ErrorCode::UnitAutoupdateTagsOnly,
-            "Compiled units use only tags when updating automatically",
+    let uuid = revision
+        .target_repository_tag_uuid
+        .ok_or_else(no_selected_tag)?;
+    Ok(tags.tag(repo.uuid, uuid).await?.ok_or_else(|| {
+        Fault::git_invalid(
+            ErrorCode::GitRepoTagNotFound,
+            "The selected tag is not in the repository",
         )
-        .into());
-    }
-    require_release(compiled, version)?;
-    if compiled {
-        release_asset(catalog, row, version, platform)?;
-    }
-    Ok(compiled)
+    })?)
 }
 
-fn require_release(required: bool, version: &FirmwareVersion) -> Result<(), Fault> {
-    if required && version.tag.is_none() {
+pub(super) fn validate_tag_branch(
+    repo: &Repository,
+    branch: &str,
+    tag: &RepositoryTag,
+) -> Result<(), Fault> {
+    require_branch(repo, branch)?;
+    if !tag.available_branches.iter().any(|name| name == branch) {
         return Err(Fault::git_invalid(
-            ErrorCode::GitRepoCommitWithoutTag,
-            format!("Commit {} without Tag", version.commit),
+            ErrorCode::GitRepoTagNotInBranch,
+            format!("Tag '{}' is not on branch '{branch}'", tag.tag_name),
         ));
     }
     Ok(())
 }
 
-fn release_asset(
-    store: &impl RepositoryCatalog,
-    row: &CatalogRow,
-    version: &FirmwareVersion,
-    platform: Option<&str>,
-) -> Result<FirmwarePlatform, ApplicationError> {
-    let mut releases = store
-        .firmware_releases(row)?
-        .ok_or_else(|| Fault::invalid(ErrorCode::RepoReleasesMissing, "Releases does not exist"))?;
-    let items = version
-        .tag
-        .as_ref()
-        .and_then(|tag| releases.shift_remove(tag))
-        .filter(|items| !items.is_empty())
+fn require_asset_name(name: Option<&str>) -> Result<&str, Fault> {
+    name.filter(|name| !name.is_empty() && name.len() <= 4096)
+        .ok_or_else(|| {
+            Fault::unit_invalid(
+                ErrorCode::GitRepoAssetNotFound,
+                "Select a release asset with a name of at most 4096 bytes",
+            )
+        })
+}
+
+pub(super) fn find_asset<'a>(
+    tag: &'a RepositoryTag,
+    name: &str,
+) -> Result<&'a FirmwareAsset, Fault> {
+    require_asset_name(Some(name))?;
+    let published = tag
+        .release_publish_datetime
+        .is_some_and(|date| date <= Utc::now());
+    tag.assets
+        .iter()
+        .find(|asset| published && asset.name == name)
         .ok_or_else(|| {
             Fault::git_invalid(
-                ErrorCode::GitRepoTagNoPlatforms,
-                "Release tag has no platforms",
+                ErrorCode::GitRepoAssetNotFound,
+                format!(
+                    "Tag '{}' has no published asset named '{name}'",
+                    tag.tag_name
+                ),
             )
-        })?;
-    if let Some(index) = items
-        .iter()
-        .position(|item| Some(item.name.as_str()) == platform)
-    {
-        return Ok(items
-            .into_iter()
-            .nth(index)
-            .expect("Located firmware platform"));
-    }
-    let names = items
-        .iter()
-        .map(|item| format!("'{}'", item.name))
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(Fault::git_invalid(
-        ErrorCode::GitRepoPlatformNotFound,
-        format!(
-            "Platform {} not found, available: [{names}]",
-            platform.unwrap_or("None")
-        ),
-    )
-    .into())
+        })
 }
 
 pub mod artifacts;

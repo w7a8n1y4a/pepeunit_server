@@ -2,7 +2,6 @@ contract_version: v1
 
 search:
   type: controller
-  execution_type: interpreted
   name: nested-controller
   platforms: [linux]
   description: Demonstrates nested objects, arrays and command variants.

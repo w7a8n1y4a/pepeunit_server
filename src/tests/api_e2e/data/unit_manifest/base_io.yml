@@ -2,7 +2,6 @@ contract_version: v1
 
 search:
   type: sensor
-  execution_type: interpreted
   name: system-status
   platforms: [linux]
   description: Reports device state and logs and accepts the standard service commands.

@@ -15,9 +15,7 @@ use crate::use_cases::identity::{
     authorization::Authorization,
     registration::{GrafanaAccounts, GrafanaOrganizations},
 };
-use crate::use_cases::repositories::{
-    PendingRepositoryRemoval, RepositoryRemovals, RepositoryWorktrees,
-};
+use crate::use_cases::repositories::{PendingRepositoryRemoval, RepositoryRemovals};
 
 pub struct ApiE2eNames {
     login: Regex,
@@ -132,28 +130,22 @@ pub trait E2eCleanupStore: UserProfiles + RepositoryRemovals + GrafanaAccounts {
     fn delete_test_peer(&self, uuid: Uuid, url: &str) -> impl Future<Output = Result<()>> + Send;
 }
 
-pub struct TestAccountCleanup<R, H, W, G, P> {
+pub struct TestAccountCleanup<R, H, G, P> {
     pub store: R,
     pub history: H,
-    pub worktrees: W,
     pub grafana: G,
     pub notifier: P,
     pub names: ApiE2eNames,
 }
 
-pub struct RemoveTestAccount<R, H, W, G, P>(pub Arc<TestAccountCleanup<R, H, W, G, P>>);
-pub struct ClearApiE2eData<R, H, W, G, P> {
-    cleanup: Arc<TestAccountCleanup<R, H, W, G, P>>,
+pub struct RemoveTestAccount<R, H, G, P>(pub Arc<TestAccountCleanup<R, H, G, P>>);
+pub struct ClearApiE2eData<R, H, G, P> {
+    cleanup: Arc<TestAccountCleanup<R, H, G, P>>,
     sweep: Semaphore,
 }
 
-impl<
-    R: E2eCleanupStore,
-    H: UnitHistory,
-    W: RepositoryWorktrees,
-    G: GrafanaOrganizations,
-    P: ProcessorNotifier,
-> TestAccountCleanup<R, H, W, G, P>
+impl<R: E2eCleanupStore, H: UnitHistory, G: GrafanaOrganizations, P: ProcessorNotifier>
+    TestAccountCleanup<R, H, G, P>
 {
     async fn delete_units(&self, accounts: &[Uuid]) -> Result<()> {
         let (units, topics) = self.store.owned_unit_history(accounts).await?;
@@ -178,7 +170,6 @@ impl<
             if pending.creator() != Some(account) || pending.contains_units().await? {
                 continue;
             }
-            self.worktrees.evict(repository).await?;
             pending.stage_delete().await?;
             pending.commit().await?;
         }
@@ -197,13 +188,8 @@ impl<
     }
 }
 
-impl<
-    R: E2eCleanupStore,
-    H: UnitHistory,
-    W: RepositoryWorktrees,
-    G: GrafanaOrganizations,
-    P: ProcessorNotifier,
-> RemoveTestAccount<R, H, W, G, P>
+impl<R: E2eCleanupStore, H: UnitHistory, G: GrafanaOrganizations, P: ProcessorNotifier>
+    RemoveTestAccount<R, H, G, P>
 {
     pub async fn execute(
         &self,
@@ -225,17 +211,12 @@ impl<
     }
 }
 
-impl<
-    R: E2eCleanupStore,
-    H: UnitHistory,
-    W: RepositoryWorktrees,
-    G: GrafanaOrganizations,
-    P: ProcessorNotifier,
-> ClearApiE2eData<R, H, W, G, P>
+impl<R: E2eCleanupStore, H: UnitHistory, G: GrafanaOrganizations, P: ProcessorNotifier>
+    ClearApiE2eData<R, H, G, P>
 {
     const ACCOUNT_CONCURRENCY: usize = 8;
 
-    pub fn new(cleanup: Arc<TestAccountCleanup<R, H, W, G, P>>) -> Self {
+    pub fn new(cleanup: Arc<TestAccountCleanup<R, H, G, P>>) -> Self {
         Self {
             cleanup,
             sweep: Semaphore::new(1),

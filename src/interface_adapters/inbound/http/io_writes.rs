@@ -23,8 +23,8 @@ use crate::use_cases::devices::unit_io::{
 };
 use crate::use_cases::devices::unit_management::ProcessorNotifier;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
-use crate::use_cases::repositories::RepositoryWorktrees;
-use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
+use crate::use_cases::repositories::RepositoryTags;
+use crate::use_cases::repositories::mutation::TaggedManifestReader;
 use crate::use_cases::telemetry::configuration::RepositoryDefinitions;
 
 pub struct UnitIoWritesApi<R, T, W, M, D, N, P> {
@@ -57,8 +57,8 @@ impl<R, T, W, M, D, N, P> UnitIoWritesApi<R, T, W, M, D, N, P>
 where
     R: UnitIoSettingsStore + LinkStore + InputStateStore + AgentAccounts + 'static,
     T: AgentTokens + 'static,
-    W: RepositoryWorktrees + RepositoryFiles + 'static,
-    M: CommittedManifestReader + 'static,
+    W: RepositoryTags + 'static,
+    M: TaggedManifestReader + 'static,
     D: RepositoryDefinitions + 'static,
     N: ProcessorNotifier + 'static,
     P: SendDeviceMessage + 'static,

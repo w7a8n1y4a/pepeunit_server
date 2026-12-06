@@ -20,8 +20,8 @@ use crate::entities::identity::{Agent, AgentType};
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::authorization::Authorization;
-use crate::use_cases::repositories::mutation::{CommittedManifestReader, RepositoryFiles};
-use crate::use_cases::repositories::{RepositoryCatalog, RepositoryWorktrees};
+use crate::use_cases::repositories::mutation::TaggedManifestReader;
+use crate::use_cases::repositories::{RepositoryCatalog, RepositoryTags};
 
 pub trait MqttPayloadLimit: Send + Sync {
     fn mqtt_payload_kib(&self) -> impl Future<Output = Result<i32>> + Send;
@@ -70,8 +70,8 @@ pub struct SendInputState<R, W, M, P> {
 impl<R, W, M> InspectInputState<R, W, M>
 where
     R: InputStateStore,
-    W: RepositoryFiles + RepositoryWorktrees,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
 {
     const BASE64: GeneralPurpose = GeneralPurpose::new(
         &alphabet::STANDARD,
@@ -171,8 +171,8 @@ where
 impl<R, W, M, P> SendInputState<R, W, M, P>
 where
     R: InputStateStore,
-    W: RepositoryFiles + RepositoryWorktrees,
-    M: CommittedManifestReader,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
     P: SendDeviceMessage,
 {
     pub async fn execute(

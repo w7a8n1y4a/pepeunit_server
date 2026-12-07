@@ -164,7 +164,6 @@ impl PipeRuntimeSettings {
                 firmware_wait: chrono::Duration::seconds(
                     i64::from(row.unit_state_send_interval) * Self::FIRMWARE_CONFIRMATION_INTERVALS,
                 ),
-                log_expiration: chrono::Duration::seconds(i64::from(row.unit_log_expiration)),
                 notifications: row.notifications,
             },
         })
@@ -178,7 +177,6 @@ impl PipeRuntimeSettings {
             || previous.cleanup_interval != next.cleanup_interval
             || previous.notifications != next.notifications
             || previous.unit_state_send_interval != next.unit_state_send_interval
-            || previous.unit_log_expiration != next.unit_log_expiration
     }
 }
 

@@ -16,8 +16,10 @@ use crate::entities::{
             UnitErrorCount,
         },
     },
+    telemetry::logs::LogTopic,
 };
 use crate::use_cases::{
+    devices::unit_logs::UnitLogTopics,
     errors::ApplicationError,
     identity::{OwnerAccount, accounts::user_not_found},
     notifications::{NotificationInbox, NotificationRuntime},
@@ -48,7 +50,7 @@ pub trait ActivityReports: Send + Sync {
     ) -> impl Future<Output = Result<bool>> + Send;
 }
 
-pub trait ScheduledReports: ActivityReports + NotificationRuntime {
+pub trait ScheduledReports: ActivityReports + NotificationRuntime + UnitLogTopics {
     fn scheduled_recipients(
         &self,
         time: &str,
@@ -69,7 +71,7 @@ pub trait BackendErrorLogs: Send + Sync {
 pub trait UnitErrorLogs: Send + Sync {
     fn unit_error_counts(
         &self,
-        units: &[Uuid],
+        topics: &[LogTopic],
         since: DateTime<Utc>,
         until: DateTime<Utc>,
     ) -> impl Future<Output = Result<HashMap<Uuid, i64>>> + Send;
@@ -157,9 +159,10 @@ impl<R: ScheduledReports, B: BackendErrorLogs, U: UnitErrorLogs>
             return Ok(None);
         }
         let uuids: Vec<_> = units.iter().map(|(uuid, _)| *uuid).collect();
+        let topics = self.store.log_topics(&uuids).await?;
         let counts = self
             .unit_logs
-            .unit_error_counts(&uuids, moment - Self::LOG_WINDOW, moment)
+            .unit_error_counts(&topics, moment - Self::LOG_WINDOW, moment)
             .await?;
         let mut units: Vec<_> = units
             .into_iter()

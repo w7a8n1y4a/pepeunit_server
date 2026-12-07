@@ -17,7 +17,7 @@ use crate::use_cases::{
         unit::{UnitCatalog, UnitOwners},
         unit_io::UnitIoStore,
         unit_list::UnitListStore,
-        unit_logs::UnitLogHistory,
+        unit_logs::{UnitLogHistory, UnitLogTopics},
     },
     errors::{ApplicationError, Fault},
     federation::{
@@ -68,6 +68,7 @@ where
         + UnitOwners
         + UnitListStore
         + UnitIoStore
+        + UnitLogTopics
         + GrafanaAccounts
         + DashboardStore
         + PeerStore

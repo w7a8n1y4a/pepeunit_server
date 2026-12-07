@@ -436,19 +436,17 @@ impl ProcessorNotifier for NoProcessor {
 }
 
 struct UnitHistoryProbe {
-    units: Vec<Uuid>,
     topics: Vec<Uuid>,
     available: bool,
 }
 
 impl UnitHistory for UnitHistoryProbe {
-    async fn clear(&self, units: &[Uuid], topics: &[Uuid]) -> Result<()> {
+    async fn clear(&self, topics: &[Uuid]) -> Result<()> {
         let sorted = |ids: &[Uuid]| {
             let mut ids = ids.to_vec();
             ids.sort_unstable();
             ids
         };
-        assert_eq!(sorted(units), sorted(&self.units));
         assert_eq!(sorted(topics), sorted(&self.topics));
         ensure!(self.available, "Simulated ClickHouse outage");
         Ok(())
@@ -529,7 +527,6 @@ async fn api_e2e_cleanup_removes_previous_run_data_and_preserves_ordinary_resour
     let cleanup = ClearApiE2eData::new(Arc::new(TestAccountCleanup {
         store: database.store.clone(),
         history: UnitHistoryProbe {
-            units: vec![unit, other_unit],
             topics: vec![topic, other_topic],
             available: true,
         },
@@ -619,7 +616,6 @@ async fn unit_removal_rolls_back_after_history_failure_and_can_be_retried() -> R
     let removal = RemoveUnit {
         store: database.store.clone(),
         history: UnitHistoryProbe {
-            units: vec![unit],
             topics: vec![topic],
             available: false,
         },
@@ -1031,11 +1027,11 @@ impl BackendErrorLogs for ReportLogs {
 impl UnitErrorLogs for ReportLogs {
     async fn unit_error_counts(
         &self,
-        units: &[Uuid],
+        topics: &[crate::entities::telemetry::logs::LogTopic],
         _: DateTime<Utc>,
         _: DateTime<Utc>,
     ) -> Result<std::collections::HashMap<Uuid, i64>> {
-        Ok(units.iter().map(|unit| (*unit, 3)).collect())
+        Ok(topics.iter().map(|topic| (topic.unit_uuid, 3)).collect())
     }
 }
 
@@ -1055,8 +1051,18 @@ async fn scheduled_reports_are_delivered_once_per_recipient_and_slot() -> Result
     sqlx::query("UPDATE notification_settings SET is_scheduled_alert_enable = true, scheduled_notification_time = '10:15'")
         .execute(&database.sql).await?;
     let repo = database.local_repo(user).await?;
-    database
+    let unit = database
         .local_unit(user, repo, "sensor", Visibility::Private)
+        .await?;
+    let log = database
+        .local_io(unit, "log", Direction::Output, Visibility::Private, 1)
+        .await?;
+    sqlx::query("UPDATE units_io SET data_pipe_yml = $1 WHERE uuid = $2")
+        .bind(serde_json::to_string(
+            &crate::entities::telemetry::data_pipe::DataPipeConfig::default_log_window(),
+        )?)
+        .bind(log)
+        .execute(&database.sql)
         .await?;
 
     let reports = GenerateScheduledNotifications {
@@ -1155,6 +1161,67 @@ async fn postgres_migrations_initialize_roll_back_and_recreate_the_schema() -> R
         .await
         .expect_err("An unknown revision must still be rejected");
     assert!(format!("{error:#}").contains("Unexpected migration unknown_revision"));
+    Ok(())
+}
+
+async fn log_datapipe_migration_enables_missing_configs_and_preserves_custom_pipes() -> Result<()> {
+    let database = TestDatabase::new().await?;
+    let user = database.register(&TestDatabase::key()?).await?.uuid;
+    let repo = database.local_repo(user).await?;
+    database.migrate("migration-rollback").await?;
+    let unit = database
+        .local_unit(user, repo, "log-default", Visibility::Private)
+        .await?;
+    let custom_unit = database
+        .local_unit(user, repo, "log-custom", Visibility::Private)
+        .await?;
+    let log = database
+        .local_io(unit, "log", Direction::Output, Visibility::Private, 1)
+        .await?;
+    let custom = database
+        .local_io(
+            custom_unit,
+            "log",
+            Direction::Output,
+            Visibility::Private,
+            1,
+        )
+        .await?;
+    let other = database
+        .local_io(unit, "reading", Direction::Output, Visibility::Private, 2)
+        .await?;
+    let config = serde_json::to_string(
+        &crate::entities::telemetry::data_pipe::DataPipeConfig::default_last_value(),
+    )?;
+    sqlx::query(
+        "UPDATE units_io SET is_data_pipe_active = false, data_pipe_yml = $1 WHERE uuid = $2",
+    )
+    .bind(&config)
+    .bind(custom)
+    .execute(&database.sql)
+    .await?;
+    database.migrate("migration-upgrade").await?;
+    let sql = &database.sql;
+    let read = move |uuid| async move {
+        sqlx::query_as::<_, (bool, Option<String>)>(
+            "SELECT is_data_pipe_active, data_pipe_yml FROM units_io WHERE uuid = $1",
+        )
+        .bind(uuid)
+        .fetch_one(sql)
+        .await
+    };
+    let (active, stored) = read(log).await?;
+    assert!(active);
+    let stored: crate::entities::telemetry::data_pipe::DataPipeConfig =
+        serde_json::from_str(&stored.context("Default log DataPipe configuration")?)?;
+    assert_eq!(
+        serde_json::to_value(stored)?,
+        serde_json::to_value(
+            crate::entities::telemetry::data_pipe::DataPipeConfig::default_log_window()
+        )?
+    );
+    assert_eq!(read(custom).await?, (false, Some(config)));
+    assert_eq!(read(other).await?, (false, None));
     Ok(())
 }
 
@@ -2119,6 +2186,7 @@ cases! {
     async unit_visibility_and_explicit_grants_filter_the_count_before_pagination,
     async scheduled_reports_are_delivered_once_per_recipient_and_slot,
     async postgres_migrations_initialize_roll_back_and_recreate_the_schema,
+    async log_datapipe_migration_enables_missing_configs_and_preserves_custom_pipes,
     async dashboards_apply_creator_uniqueness_and_the_persisted_panel_limit,
     async registration_quota_serializes_writes_and_owner_assignment_is_atomic,
     async auth_challenges_grafana_tickets_and_telegram_codes_are_consumed_once,

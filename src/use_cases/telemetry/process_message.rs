@@ -4,8 +4,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use chrono::{DateTime, Duration, NaiveDateTime, Utc};
-use serde::Deserialize;
+use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -13,7 +12,7 @@ use crate::entities::devices::payload::{Codec, Field, Payload, Rejection, Routin
 use crate::entities::devices::routing::SelectedLink;
 use crate::entities::devices::topics::Direction;
 use crate::entities::telemetry::data_pipe::{Alert, PipeState, Sample};
-use crate::entities::telemetry::logs::{LogLevel, UnitLog};
+use crate::entities::telemetry::logs::LogOutput;
 use crate::use_cases::telemetry::configuration::{Node, PipeConfigurations, Snapshot};
 use crate::use_cases::telemetry::resources::ResourceIncrement;
 use crate::use_cases::telemetry::routing_timing::RoutingTimestamp;
@@ -40,21 +39,6 @@ pub struct UnitState<'a> {
     pub firmware_wait: Duration,
 }
 
-enum StandardOutput {
-    State,
-    Log,
-}
-
-impl StandardOutput {
-    fn from_topic(value: &str) -> Option<Self> {
-        match value {
-            "state" => Some(Self::State),
-            "log" => Some(Self::Log),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug)]
 pub enum MessageEffect {
     Resource(ResourceIncrement),
@@ -77,7 +61,6 @@ pub trait MessagePorts: Send + Sync {
         reason: &Rejection,
     ) -> impl Future<Output = Result<()>> + Send;
     fn update_state(&self, state: UnitState<'_>) -> impl Future<Output = Result<()>> + Send;
-    fn store_logs(&self, logs: &[UnitLog]) -> impl Future<Output = Result<()>> + Send;
     fn touch_unit(
         &self,
         unit_uuid: Uuid,
@@ -87,7 +70,6 @@ pub trait MessagePorts: Send + Sync {
 
 pub struct ProcessingOptions {
     pub firmware_wait: Duration,
-    pub log_expiration: Duration,
     pub notifications: bool,
 }
 
@@ -282,9 +264,8 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
 
     async fn standard_output(&self, source: &Node, value: &Payload, wire: &Bytes) -> Result<()> {
         let unit_uuid = source.unit_io.unit_uuid;
-        let now = Utc::now();
-        match StandardOutput::from_topic(&source.unit_io.topic_name) {
-            Some(StandardOutput::State) => {
+        match source.unit_io.topic_name.as_str() {
+            "state" => {
                 let Some(tag_name) = DeviceState::tag_name(value) else {
                     return Err(self
                         .reject(
@@ -298,21 +279,20 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
                         unit_uuid,
                         json: std::str::from_utf8(wire)?,
                         tag_name,
-                        at: now,
+                        at: Utc::now(),
                         firmware_wait: self.options.firmware_wait,
                     })
                     .await
             }
-            Some(StandardOutput::Log) => {
-                let entries =
-                    match UnitLog::prepare(value, unit_uuid, now, self.options.log_expiration) {
-                        Ok(entries) => entries,
-                        Err(reason) => return Err(self.reject(source, reason).await),
-                    };
-                self.ports.store_logs(&entries).await?;
-                self.ports.touch_unit(unit_uuid, now).await
+            LogOutput::TOPIC => {
+                if let Payload::Json(Value::Array(entries)) = value
+                    && let Err(reason) = LogOutput::validate_times(entries)
+                {
+                    return Err(self.reject(source, reason).await);
+                }
+                self.ports.touch_unit(unit_uuid, Utc::now()).await
             }
-            None => Ok(()),
+            _ => Ok(()),
         }
     }
 }
@@ -330,62 +310,5 @@ impl DeviceState {
             .get(Self::TAG_VERSION)?
             .as_str()
             .filter(|tag| !tag.is_empty())
-    }
-}
-
-#[derive(Deserialize)]
-struct DeviceLog {
-    level: LogLevel,
-    text: String,
-    create_datetime: Option<String>,
-}
-
-impl UnitLog {
-    fn prepare(
-        value: &Payload,
-        unit_uuid: Uuid,
-        now: DateTime<Utc>,
-        expiration: Duration,
-    ) -> Result<Vec<UnitLog>, Rejection> {
-        let Payload::Json(Value::Array(entries)) = value else {
-            return Err(Rejection("log requires a non-empty array".into()));
-        };
-        if entries.is_empty() {
-            return Err(Rejection("log requires a non-empty array".into()));
-        }
-        entries
-            .iter()
-            .enumerate()
-            .map(|(index, value)| {
-                let log = DeviceLog::deserialize(value)
-                    .map_err(|_| Rejection(format!("log item {index} requires level and text")))?;
-                let at = match log.create_datetime.filter(|time| !time.is_empty()) {
-                    Some(time) => Self::parse_time(&time).ok_or_else(|| {
-                        Rejection(format!("log item {index}: invalid create_datetime"))
-                    })?,
-                    None => now + Duration::seconds(index as i64),
-                };
-                Ok(UnitLog {
-                    uuid: Uuid::new_v4(),
-                    unit_uuid,
-                    level: log.level,
-                    text: log.text,
-                    at,
-                    expires_at: now + expiration,
-                })
-            })
-            .collect()
-    }
-
-    fn parse_time(text: &str) -> Option<DateTime<Utc>> {
-        let text = text.replacen(' ', "T", 1);
-        DateTime::parse_from_rfc3339(&text)
-            .map(|at| at.to_utc())
-            .ok()
-            .or_else(|| {
-                NaiveDateTime::parse_from_str(&text, "%Y-%m-%dT%H:%M:%S%.f")
-                    .ok()
-                    .map(|at| at.and_utc())
-            })
     }
 }

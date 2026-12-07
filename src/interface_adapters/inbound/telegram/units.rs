@@ -29,7 +29,6 @@ use crate::use_cases::{
         },
         messages::SendDeviceMessage,
         unit::{ReadUnit, UnitStateCipher},
-        unit_logs::UnitLogHistory,
     },
     errors::{ApplicationError, FaultKind},
     identity::{authorization::Authorization, telegram::TelegramSettings},
@@ -52,11 +51,11 @@ pub trait UnitBotOperations: Send + Sync {
     ) -> impl Future<Output = Result<BotOutcome, ApplicationError>> + Send;
 }
 
-pub struct UnitOperations<R, W, M, C, T, H, P> {
+pub struct UnitOperations<R, W, M, C, T, P> {
     pub read: ReadUnit<R>,
     pub version: ReadFirmwareTag<R>,
     pub list_commands: ListUnitCommands<R>,
-    pub commands: Arc<SendUnitCommand<R, W, M, H, P>>,
+    pub commands: Arc<SendUnitCommand<R, W, M, P>>,
     pub environment: ReadUnitEnvironment<R, W, M, C, T>,
     pub presentation: Arc<BotPresentation>,
 }
@@ -69,14 +68,13 @@ struct UnitCard {
     commands: Vec<BackendCommand>,
 }
 
-impl<R, W, M, C, T, H, P> UnitBotOperations for UnitOperations<R, W, M, C, T, H, P>
+impl<R, W, M, C, T, P> UnitBotOperations for UnitOperations<R, W, M, C, T, P>
 where
     R: EnvironmentStore + FirmwareCommandStore,
     W: RepositoryTags,
     M: TaggedManifestReader,
     C: UnitStateCipher,
     T: FirmwareCredentials,
-    H: UnitLogHistory,
     P: SendDeviceMessage,
 {
     async fn card(

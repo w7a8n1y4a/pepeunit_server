@@ -317,10 +317,6 @@ impl SettingField {
         ),
         Self::required("pu_instance_retention_days", SettingKind::Integer(1, 120)),
         Self::required(
-            "pu_instance_unit_log_expiration",
-            SettingKind::Integer(60, 604800),
-        ),
-        Self::required(
             "pu_instance_unit_state_send_interval",
             SettingKind::Integer(1, 600),
         ),

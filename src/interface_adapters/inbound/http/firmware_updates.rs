@@ -22,21 +22,20 @@ use crate::use_cases::devices::firmware::{
 };
 use crate::use_cases::devices::messages::SendDeviceMessage;
 use crate::use_cases::devices::unit::UnitStateCipher;
-use crate::use_cases::devices::unit_logs::UnitLogHistory;
 use crate::use_cases::devices::unit_management::ProcessorNotifier;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::repositories::RepositoryTags;
 use crate::use_cases::repositories::mutation::TaggedManifestReader;
 
-pub struct FirmwareUpdatesApi<R, T, W, M, C, K, H, P, N, D> {
+pub struct FirmwareUpdatesApi<R, T, W, M, C, K, P, N, D> {
     pub identity: ResolveAgent<T, R>,
-    pub change: ChangeFirmware<R, W, M, C, K, H, P, N>,
-    pub preview: PreviewFirmwareChange<R, W, M, C, K, H, P, N>,
-    pub command: Arc<SendUnitCommand<R, W, M, H, P>>,
+    pub change: ChangeFirmware<R, W, M, C, K, P, N>,
+    pub preview: PreviewFirmwareChange<R, W, M, C, K, P, N>,
+    pub command: Arc<SendUnitCommand<R, W, M, P>>,
     pub fleet: ScheduleFirmwareFleet<D>,
 }
 
-impl<R, T, W, M, C, K, H, P, N, D> FirmwareUpdatesApi<R, T, W, M, C, K, H, P, N, D>
+impl<R, T, W, M, C, K, P, N, D> FirmwareUpdatesApi<R, T, W, M, C, K, P, N, D>
 where
     R: AgentAccounts + FirmwareRevisionStore + 'static,
     T: AgentTokens + 'static,
@@ -44,7 +43,6 @@ where
     M: TaggedManifestReader + 'static,
     C: UnitStateCipher + 'static,
     K: FirmwareCredentials + 'static,
-    H: UnitLogHistory + 'static,
     P: SendDeviceMessage + 'static,
     N: ProcessorNotifier + 'static,
     D: FirmwareScheduler + 'static,

@@ -529,26 +529,37 @@ impl Run {
     ) -> Result<()> {
         let sync = device.topic("input", "log_sync")?;
         connection.subscribe(&sync).await?;
-        self.receive_after(
-            connection,
-            &sync,
-            || device.command(&self.api, &user.token, "LogSync"),
-            |data| {
-                serde_json::from_slice::<Value>(data)
-                    .is_ok_and(|value| value["command"] == "LogSync")
-            },
-        )
-        .await?;
+        let output = device.topic("output", "log")?;
+        let topic = self
+            .api
+            .get(&format!("/unit_ios/{}", output.uuid), Some(&user.token))
+            .await?;
+        let config: Value = serde_json::from_str(Api::field(&topic, "data_pipe_yml")?)?;
+        ensure!(
+            topic["is_data_pipe_active"] == true,
+            "The log DataPipe was not enabled"
+        );
+        ensure!(
+            config["processing_policy"]["policy_type"] == "TimeWindow"
+                && config["processing_policy"]["time_window_size"] == 86400
+                && config["filters"]["max_rate"] == 0
+                && config["filters"]["max_size"] == 0
+                && config["filters"]["last_unique_check"] == false,
+            "The log DataPipe did not use an unrestricted daily window"
+        );
+        if !self.feature("pu_ff_datapipe_enable") {
+            return Ok(());
+        }
         let logs = ["Debug", "Info", "Warning", "Error", "Critical"].map(|level| {
             json!({
                 "text": format!("api-e2e {level} {}", self.id), "level": level,
                 "create_datetime": Utc::now().to_rfc3339(),
             })
         });
-        let output = device.topic("output", "log")?;
-        connection
-            .publish(&output, Bytes::from(serde_json::to_vec(&logs)?))
-            .await?;
+        let payload = Bytes::from(serde_json::to_vec(&logs)?);
+        for _ in 0..2 {
+            connection.publish(&output, payload.clone()).await?;
+        }
         let request = |token| {
             self.api
                 .request(Method::GET, "/units/log_list/", Some(token))
@@ -559,13 +570,14 @@ impl Run {
             "Device logs did not reach ClickHouse",
             || Api::json(request(&user.token), StatusCode::OK),
             |page| {
-                page["unit_logs"].as_array().is_some_and(|rows| {
-                    logs.iter().all(|expected| {
-                        rows.iter().any(|row| {
-                            row["text"] == expected["text"] && row["level"] == expected["level"]
+                page["count"] == logs.len() * 2
+                    && page["unit_logs"].as_array().is_some_and(|rows| {
+                        logs.iter().all(|expected| {
+                            rows.iter().any(|row| {
+                                row["text"] == expected["text"] && row["level"] == expected["level"]
+                            })
                         })
                     })
-                })
             },
         )
         .await?;
@@ -573,6 +585,23 @@ impl Run {
             request(&other.token),
             StatusCode::FORBIDDEN,
             "ACCESS_NOT_CREATOR",
+        )
+        .await?;
+        let window = self
+            .pipe_page(device.token()?, &output.uuid, "TimeWindow", &[])
+            .await?;
+        ensure!(
+            window["count"] == 2,
+            "Both log batches must be present in DataPipe history"
+        );
+        self.receive_after(
+            connection,
+            &sync,
+            || device.command(&self.api, &user.token, "LogSync"),
+            |data| {
+                serde_json::from_slice::<Value>(data)
+                    .is_ok_and(|value| value["command"] == "LogSync")
+            },
         )
         .await?;
         let export = Api::expect(

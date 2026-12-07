@@ -24,7 +24,6 @@ use crate::use_cases::devices::environment::{
 };
 use crate::use_cases::devices::messages::SendDeviceMessage;
 use crate::use_cases::devices::unit::{UnitStateCipher, owned_unit};
-use crate::use_cases::devices::unit_logs::UnitLogHistory;
 use crate::use_cases::devices::unit_management::{
     NewTopic, ProcessorNotifier, new_topics, validate_name,
 };
@@ -68,23 +67,18 @@ pub trait FirmwareScheduler: Send + Sync {
     ) -> impl Future<Output = Result<Uuid, ApplicationError>> + Send;
 }
 
-pub struct FirmwareRevisions<R, W, M, C, K, H, P, N> {
+pub struct FirmwareRevisions<R, W, M, C, K, P, N> {
     pub environments: Arc<UnitEnvironments<R, W, M, C, K>>,
-    pub commands: Arc<SendUnitCommand<R, W, M, H, P>>,
+    pub commands: Arc<SendUnitCommand<R, W, M, P>>,
     pub notifier: N,
 }
 
-type SharedFirmwareRevisions<R, W, M, C, K, H, P, N> =
-    Arc<FirmwareRevisions<R, W, M, C, K, H, P, N>>;
+type SharedFirmwareRevisions<R, W, M, C, K, P, N> = Arc<FirmwareRevisions<R, W, M, C, K, P, N>>;
 
-pub struct ChangeFirmware<R, W, M, C, K, H, P, N>(
-    pub SharedFirmwareRevisions<R, W, M, C, K, H, P, N>,
-);
-pub struct UpdateUnitFleet<R, W, M, C, K, H, P, N>(
-    pub SharedFirmwareRevisions<R, W, M, C, K, H, P, N>,
-);
-pub struct PreviewFirmwareChange<R, W, M, C, K, H, P, N>(
-    pub SharedFirmwareRevisions<R, W, M, C, K, H, P, N>,
+pub struct ChangeFirmware<R, W, M, C, K, P, N>(pub SharedFirmwareRevisions<R, W, M, C, K, P, N>);
+pub struct UpdateUnitFleet<R, W, M, C, K, P, N>(pub SharedFirmwareRevisions<R, W, M, C, K, P, N>);
+pub struct PreviewFirmwareChange<R, W, M, C, K, P, N>(
+    pub SharedFirmwareRevisions<R, W, M, C, K, P, N>,
 );
 pub struct ScheduleFirmwareFleet<D>(pub D);
 
@@ -95,14 +89,13 @@ pub struct FirmwarePreview {
     pub warnings: Vec<SchemaWarning>,
 }
 
-impl<R, W, M, C, K, H, P, N> FirmwareRevisions<R, W, M, C, K, H, P, N>
+impl<R, W, M, C, K, P, N> FirmwareRevisions<R, W, M, C, K, P, N>
 where
     R: FirmwareRevisionStore,
     W: RepositoryTags,
     M: TaggedManifestReader,
     C: UnitStateCipher,
     K: FirmwareCredentials,
-    H: UnitLogHistory,
     P: SendDeviceMessage,
     N: ProcessorNotifier,
 {
@@ -183,14 +176,13 @@ where
     }
 }
 
-impl<R, W, M, C, K, H, P, N> ChangeFirmware<R, W, M, C, K, H, P, N>
+impl<R, W, M, C, K, P, N> ChangeFirmware<R, W, M, C, K, P, N>
 where
     R: FirmwareRevisionStore,
     W: RepositoryTags,
     M: TaggedManifestReader,
     C: UnitStateCipher,
     K: FirmwareCredentials,
-    H: UnitLogHistory,
     P: SendDeviceMessage,
     N: ProcessorNotifier,
 {
@@ -230,14 +222,13 @@ where
     }
 }
 
-impl<R, W, M, C, K, H, P, N> PreviewFirmwareChange<R, W, M, C, K, H, P, N>
+impl<R, W, M, C, K, P, N> PreviewFirmwareChange<R, W, M, C, K, P, N>
 where
     R: FirmwareRevisionStore,
     W: RepositoryTags,
     M: TaggedManifestReader,
     C: UnitStateCipher,
     K: FirmwareCredentials,
-    H: UnitLogHistory,
     P: SendDeviceMessage,
     N: ProcessorNotifier,
 {
@@ -282,14 +273,13 @@ where
     }
 }
 
-impl<R, W, M, C, K, H, P, N> UpdateUnitFleet<R, W, M, C, K, H, P, N>
+impl<R, W, M, C, K, P, N> UpdateUnitFleet<R, W, M, C, K, P, N>
 where
     R: FirmwareRevisionStore,
     W: RepositoryTags,
     M: TaggedManifestReader,
     C: UnitStateCipher,
     K: FirmwareCredentials,
-    H: UnitLogHistory,
     P: SendDeviceMessage,
     N: ProcessorNotifier,
 {

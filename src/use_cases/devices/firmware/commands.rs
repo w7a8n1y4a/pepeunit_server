@@ -18,7 +18,6 @@ use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::devices::messages::SendDeviceMessage;
 use crate::use_cases::devices::unit::owned_unit;
 use crate::use_cases::devices::unit_io::unit_io_not_found;
-use crate::use_cases::devices::unit_logs::UnitLogHistory;
 use crate::use_cases::devices::unit_management::{ReadSelectedManifest, UnitManagementStore};
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::repositories::RepositoryTags;
@@ -40,10 +39,9 @@ pub trait FirmwareCommandStore: UnitManagementStore {
     ) -> impl Future<Output = Result<()>> + Send;
 }
 
-pub struct SendUnitCommand<R, W, M, H, P> {
+pub struct SendUnitCommand<R, W, M, P> {
     pub store: R,
     pub selected: ReadSelectedManifest<W, M>,
-    pub logs: H,
     pub publisher: P,
     pub domain: String,
     pub api_base_url: String,
@@ -80,12 +78,11 @@ struct UpdatePayload<'a> {
     asset_name: &'a str,
 }
 
-impl<R, W, M, H, P> SendUnitCommand<R, W, M, H, P>
+impl<R, W, M, P> SendUnitCommand<R, W, M, P>
 where
     R: FirmwareCommandStore,
     W: RepositoryTags,
     M: TaggedManifestReader,
-    H: UnitLogHistory,
     P: SendDeviceMessage,
 {
     pub async fn execute(
@@ -159,9 +156,6 @@ where
         }
         .context("Encode a Unit command")?;
         let payload = Bytes::from(payload);
-        if command == BackendCommand::LogSync {
-            self.logs.clear_logs(unit.uuid).await?;
-        }
         let qos = declaration
             .qos
             .unwrap_or_default()

@@ -89,7 +89,6 @@ pub struct DataPipeSettingsRow {
     pub notifications: bool,
     pub enabled: bool,
     pub unit_state_send_interval: i32,
-    pub unit_log_expiration: i32,
 }
 
 pub(crate) use settings::LoggingSettingsRow;
@@ -218,8 +217,7 @@ impl PostgresStore {
                     pu_datapipe_nrecords_cleanup_interval AS cleanup_interval,
                     pu_ff_notification_enable AS notifications,
                     pu_ff_datapipe_enable AS enabled,
-                    pu_instance_unit_state_send_interval AS unit_state_send_interval,
-                    pu_instance_unit_log_expiration AS unit_log_expiration
+                    pu_instance_unit_state_send_interval AS unit_state_send_interval
                FROM instance_settings WHERE uuid = $1",
         )
         .bind(Self::SETTINGS_UUID)

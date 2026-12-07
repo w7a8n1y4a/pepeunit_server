@@ -10,6 +10,10 @@ use super::listing::{append_page, search_patterns, sort_direction};
 use super::units::UnitRow;
 use crate::entities::devices::topics::{Direction, UnitIo, Visibility};
 use crate::entities::identity::Agent;
+use crate::entities::telemetry::{
+    data_pipe::{DataPipeConfig, Policy},
+    logs::{LogOutput, LogSamples, LogTopic},
+};
 use crate::use_cases::devices::access::{MqttTopics, TopicOwner};
 use crate::use_cases::devices::messages::{InputStateStore, MqttPayloadLimit};
 use crate::use_cases::devices::unit::unit_not_found;
@@ -17,6 +21,7 @@ use crate::use_cases::devices::unit_io::{
     PendingUnitIoSettings, UnitIoFilter, UnitIoSettings, UnitIoSettingsStore, UnitIoStore,
     unit_io_not_found,
 };
+use crate::use_cases::devices::unit_logs::UnitLogTopics;
 use crate::use_cases::errors::ApplicationError;
 use crate::use_cases::pagination::{Page, Paged};
 use crate::use_cases::telemetry::pipe_documents::PipeSettingsStore;
@@ -39,6 +44,54 @@ pub(super) struct UnitIoDetailsRow {
     last_message_error: Option<String>,
     unit_uuid: Uuid,
     creator_uuid: Uuid,
+}
+
+#[derive(FromRow)]
+struct LogTopicRow {
+    uuid: Uuid,
+    unit_uuid: Uuid,
+    data_pipe_yml: String,
+    state: Option<String>,
+    last_update_datetime: NaiveDateTime,
+}
+
+impl LogTopicRow {
+    fn into_topic(self) -> Option<LogTopic> {
+        let config: DataPipeConfig = serde_json::from_str(&self.data_pipe_yml).ok()?;
+        let samples = match config.policy() {
+            Policy::TimeWindow => LogSamples::TimeWindow,
+            Policy::NRecords => LogSamples::NRecords,
+            Policy::LastValue => LogSamples::LastValue {
+                state: self.state?,
+                at: self.last_update_datetime.and_utc(),
+            },
+            Policy::Aggregation => return None,
+        };
+        Some(LogTopic {
+            unit_uuid: self.unit_uuid,
+            unit_io_uuid: self.uuid,
+            samples,
+        })
+    }
+}
+
+impl UnitLogTopics for PostgresStore {
+    async fn log_topics(&self, units: &[Uuid]) -> Result<Vec<LogTopic>> {
+        let rows: Vec<LogTopicRow> = sqlx::query_as(
+            "SELECT uuid, unit_uuid, data_pipe_yml, state, last_update_datetime FROM units_io
+             WHERE unit_uuid = ANY($1) AND type = $2 AND topic_name = $3 AND data_pipe_yml IS NOT NULL",
+        )
+        .bind(units)
+        .bind(Direction::Output.as_wire())
+        .bind(LogOutput::TOPIC)
+        .fetch_all(&self.pool)
+        .await
+        .context("Read Unit log DataPipe outputs")?;
+        Ok(rows
+            .into_iter()
+            .filter_map(LogTopicRow::into_topic)
+            .collect())
+    }
 }
 
 impl UnitIoDetailsRow {

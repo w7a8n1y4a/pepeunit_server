@@ -4,12 +4,15 @@ use crate::entities::instances::monitoring::InstanceResourceSample;
 use crate::entities::telemetry::data_pipe::{
     AggregatedPoint, Aggregation, Alert, Policy, Sample, StatePoint, ValueType,
 };
-use crate::entities::telemetry::logs::{LogLevel, UnitLog};
+use crate::entities::telemetry::logs::{LogSamples, LogTopic};
 use crate::entities::telemetry::samples::{StoredSample, StoredState};
 use crate::interface_adapters::outbound::clickhouse::ClickHouseStore;
+use crate::use_cases::devices::unit_logs::UnitLogHistory;
 use crate::use_cases::instances::monitoring::{
     InstanceResourceHistory, collection::WriteResourceHistory,
 };
+use crate::use_cases::notifications::reports::UnitErrorLogs;
+use crate::use_cases::pagination::{Page, SortOrder};
 use crate::use_cases::telemetry::buffers::{
     AggregationRecord, FlushMode, FlushTelemetry, LastValue, Record, TelemetryStorage, WindowRecord,
 };
@@ -49,12 +52,6 @@ struct AggregateRow {
     seconds: u32,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-}
-
-#[derive(Row)]
-struct LogRow {
-    level: String,
-    text: String,
 }
 
 #[derive(Row)]
@@ -256,6 +253,10 @@ async fn initializes_rolls_back_and_restores_clickhouse_schema() -> Result<()> {
         assert_eq!(tables, ["schema_migrations"]);
         assert_eq!(store.upgrade_schema().await?, applied);
         assert_eq!(history().await?, applied);
+        let legacy = reader.query_collect::<AppliedMigration>(format!(
+            "SELECT name AS id FROM system.tables WHERE database = '{database}' AND name = 'unit_logs'"
+        )).await?;
+        assert!(legacy.is_empty());
         let columns = reader.query_collect::<AppliedMigration>(format!(
             "SELECT name AS id FROM system.columns WHERE database = '{database}' AND table = 'schema_migrations' ORDER BY position"
         )).await?.into_iter().map(|row| row.id).collect::<Vec<_>>();
@@ -313,10 +314,9 @@ async fn writes_records_and_windows_in_the_existing_schema() -> Result<()> {
     }).await?
 }
 
-async fn stores_aggregation_logs_and_idempotent_resource_writes() -> Result<()> {
+async fn stores_aggregation_and_idempotent_resource_writes() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (store, reader) = connect().await?;
-        let unit = Uuid::new_v4();
         let io = Uuid::new_v4();
         let now = Utc::now().with_nanosecond(0).context("Second precision")?;
         let start = now - TimeDelta::minutes(1);
@@ -336,14 +336,6 @@ async fn stores_aggregation_logs_and_idempotent_resource_writes() -> Result<()> 
         assert_eq!(rows[0].start, start);
         assert_eq!(rows[0].end, now);
 
-        store.insert_logs(&[UnitLog { uuid: Uuid::new_v4(), unit_uuid: unit, level: LogLevel::Info, text: "message".to_owned(), at: now, expires_at: now + TimeDelta::hours(1) }]).await?;
-        let rows = reader.query_collect::<LogRow>(
-            format!("SELECT toString(level) AS level, text FROM unit_logs WHERE unit_uuid = '{unit}'")
-        ).await?;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].level, "Info");
-        assert_eq!(rows[0].text, "message");
-
         let start = now.with_minute(0).and_then(|time| time.with_second(0)).context("Hour boundary")?;
         let window = ResourceWindow { unit_io_uuid: io, start, requests: 10, bytes: 25, data_pipe_bytes: 53 };
         let token = Uuid::new_v4();
@@ -356,6 +348,109 @@ async fn stores_aggregation_logs_and_idempotent_resource_writes() -> Result<()> 
         assert_eq!((rows[0].requests, rows[0].bytes, rows[0].stored), (10, 25, 53));
         Ok(())
     }).await?
+}
+
+async fn unit_logs_project_retained_batches_before_filtering_and_pagination() -> Result<()> {
+    let (store, _) = connect().await?;
+    let unit_uuid = Uuid::new_v4();
+    let unit_io_uuid = Uuid::new_v4();
+    let now = Utc::now().with_nanosecond(0).context("Second precision")?;
+    let device_time = now - TimeDelta::minutes(1);
+    let expires_at = now + TimeDelta::days(1);
+    let offset = chrono::FixedOffset::east_opt(3 * 3600).context("Device time zone")?;
+    let state = serde_json::json!([
+        {"level": "Error", "text": "first\nline", "create_datetime": device_time.with_timezone(&offset).to_rfc3339()},
+        {"level": "Info", "text": "second", "create_datetime": now.naive_utc().to_string()},
+        {"level": "Warning", "text": "third"},
+    ]).to_string();
+    let point = |at| StatePoint {
+        value: Bytes::copy_from_slice(state.as_bytes()),
+        kind: ValueType::Text,
+        at,
+    };
+    let window = |at, expires_at| WindowRecord {
+        unit_io_uuid,
+        point: point(at),
+        expires_at,
+    };
+    store
+        .insert_window(
+            Uuid::new_v4(),
+            &[
+                window(now, expires_at),
+                window(now, expires_at),
+                window(now - TimeDelta::days(2), now - TimeDelta::days(1)),
+            ],
+        )
+        .await?;
+    let topic = |samples| LogTopic {
+        unit_uuid,
+        unit_io_uuid,
+        samples,
+    };
+    let page = store
+        .list(
+            topic(LogSamples::TimeWindow),
+            vec!["Error".into()],
+            SortOrder::Descending,
+            Page {
+                offset: 1,
+                limit: 1,
+            },
+        )
+        .await?;
+    assert_eq!(page.total_count, 2);
+    assert_eq!(page.items[0].at, device_time);
+    assert_eq!(page.items[0].text, "first\nline");
+    assert_eq!(page.items[0].expires_at, Some(expires_at));
+    let export = store.all_logs(topic(LogSamples::TimeWindow), 10).await?;
+    assert_eq!(export.len(), 6);
+    assert!(export.iter().all(|log| log.unit_uuid == unit_uuid));
+    assert_eq!(export.iter().filter(|log| log.at == now).count(), 4);
+    assert_eq!(
+        export
+            .iter()
+            .map(|log| log.uuid)
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        export.len()
+    );
+    assert!(export.iter().any(|log| log.uuid == page.items[0].uuid));
+
+    store
+        .insert_records(
+            Uuid::new_v4(),
+            &[Record {
+                unit_io_uuid,
+                point: point(now),
+                max_count: 2,
+            }],
+        )
+        .await?;
+    for (samples, expected_count) in [
+        (LogSamples::TimeWindow, 2),
+        (LogSamples::NRecords, 1),
+        (LogSamples::LastValue { state, at: now }, 1),
+    ] {
+        let topic = topic(samples);
+        let counts = store
+            .unit_error_counts(std::slice::from_ref(&topic), now - TimeDelta::days(1), now)
+            .await?;
+        assert_eq!(counts.get(&unit_uuid), Some(&expected_count));
+        let page = store
+            .list(
+                topic,
+                vec!["Error".into()],
+                SortOrder::Ascending,
+                Page {
+                    offset: 0,
+                    limit: 20,
+                },
+            )
+            .await?;
+        assert_eq!(page.total_count, expected_count);
+    }
+    Ok(())
 }
 
 async fn connect() -> Result<(ClickHouseStore, Client)> {
@@ -388,5 +483,6 @@ cases! {
     async stores_instance_resources_and_reads_network_traffic,
     async initializes_rolls_back_and_restores_clickhouse_schema,
     async writes_records_and_windows_in_the_existing_schema,
-    async stores_aggregation_logs_and_idempotent_resource_writes,
+    async stores_aggregation_and_idempotent_resource_writes,
+    async unit_logs_project_retained_batches_before_filtering_and_pagination,
 }

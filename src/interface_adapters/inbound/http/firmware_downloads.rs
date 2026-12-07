@@ -22,7 +22,9 @@ use crate::use_cases::devices::firmware::artifacts::{
     DownloadFirmware, FIRMWARE_ASSET_PATH, FirmwareAssets,
 };
 use crate::use_cases::devices::unit::{UnitCatalog, UnitOwners};
-use crate::use_cases::devices::unit_logs::{ExportUnitLogs, UnitLogHistory, UnitLogWriter};
+use crate::use_cases::devices::unit_logs::{
+    ExportUnitLogs, UnitLogHistory, UnitLogTopics, UnitLogWriter,
+};
 use crate::use_cases::errors::Fault;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::repositories::{
@@ -41,7 +43,7 @@ pub struct UnitLogDownloadsApi<R, T, H, F> {
 
 impl<R, T, H, F> UnitLogDownloadsApi<R, T, H, F>
 where
-    R: AgentAccounts + UnitOwners + 'static,
+    R: AgentAccounts + UnitOwners + UnitLogTopics + 'static,
     T: AgentTokens + 'static,
     H: UnitLogHistory + 'static,
     F: UnitLogWriter<Artifact = TempPath> + 'static,

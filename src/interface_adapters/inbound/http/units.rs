@@ -29,7 +29,9 @@ use crate::use_cases::devices::unit::{
 use crate::use_cases::devices::unit_list::{
     IncludedIo, ListUnits, UnitListFilter, UnitListStore, UnitWithIo,
 };
-use crate::use_cases::devices::unit_logs::{ListUnitLogs, UnitLogFilter, UnitLogHistory};
+use crate::use_cases::devices::unit_logs::{
+    ListUnitLogs, UnitLogFilter, UnitLogHistory, UnitLogTopics,
+};
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::pagination::{PageRequest, SortOrder};
 use crate::use_cases::repositories::RepositoryCatalog;
@@ -52,7 +54,7 @@ struct UnitLogResponse {
     unit_uuid: Uuid,
     text: String,
     create_datetime: String,
-    expiration_datetime: String,
+    expiration_datetime: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -75,7 +77,7 @@ impl From<UnitLog> for UnitLogResponse {
             unit_uuid: log.unit_uuid,
             text: log.text,
             create_datetime: legacy_timestamp(log.at.naive_utc()),
-            expiration_datetime: legacy_timestamp(log.expires_at.naive_utc()),
+            expiration_datetime: log.expires_at.map(|at| legacy_timestamp(at.naive_utc())),
         }
     }
 }
@@ -146,7 +148,13 @@ impl From<UnitWithIo> for UnitResponse {
 
 impl<R, T, C, H> UnitsApi<R, T, C, H>
 where
-    R: AgentAccounts + UnitCatalog + UnitStateStore + RepositoryCatalog + UnitListStore + 'static,
+    R: AgentAccounts
+        + UnitCatalog
+        + UnitStateStore
+        + RepositoryCatalog
+        + UnitListStore
+        + UnitLogTopics
+        + 'static,
     T: AgentTokens + 'static,
     C: UnitStateCipher + 'static,
     H: UnitLogHistory + 'static,

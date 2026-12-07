@@ -36,7 +36,6 @@ pub struct RuntimePublicSettings {
     pub pu_instance_max_state_size: i32,
     pub pu_instance_repo_min_interval_sync: i32,
     pub pu_instance_retention_days: i32,
-    pub pu_instance_unit_log_expiration: i32,
     pub pu_instance_unit_state_send_interval: i32,
     pub pu_instance_user_auth_token_expiration: i32,
     pub pu_instance_user_max_count: i32,

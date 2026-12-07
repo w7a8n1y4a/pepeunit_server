@@ -150,7 +150,7 @@ impl<R: E2eCleanupStore, H: UnitHistory, G: GrafanaOrganizations, P: ProcessorNo
     async fn delete_units(&self, accounts: &[Uuid]) -> Result<()> {
         let (units, topics) = self.store.owned_unit_history(accounts).await?;
         if !units.is_empty() {
-            self.history.clear(&units, &topics).await?;
+            self.history.clear(&topics).await?;
             self.store.delete_owned_units(accounts, &units).await?;
             self.notifier.reload().await;
         }

@@ -16,10 +16,7 @@ use crate::entities::{
         routing::{UnitConversions, UnitPair},
         topics::Direction,
     },
-    telemetry::{
-        data_pipe::{AlertTarget, Sample},
-        logs::UnitLog,
-    },
+    telemetry::data_pipe::{AlertTarget, DataPipeConfig, Sample},
 };
 use crate::interface_adapters::outbound::documents::unit_manifest::UnitManifestRepository;
 use crate::use_cases::telemetry::{
@@ -170,7 +167,6 @@ struct RecordedMessages {
     forwarding: Mutex<Vec<bool>>,
     rejected: Mutex<Vec<(Uuid, String)>>,
     states: Mutex<Vec<(Uuid, String)>>,
-    logs: Mutex<Vec<UnitLog>>,
     touched: Mutex<Vec<Uuid>>,
 }
 
@@ -205,21 +201,6 @@ impl MessagePorts for RecordedMessages {
         Ok(())
     }
 
-    async fn store_logs(&self, logs: &[UnitLog]) -> Result<()> {
-        self.logs
-            .lock()
-            .unwrap()
-            .extend(logs.iter().map(|log| UnitLog {
-                uuid: log.uuid,
-                unit_uuid: log.unit_uuid,
-                level: log.level,
-                text: log.text.clone(),
-                at: log.at,
-                expires_at: log.expires_at,
-            }));
-        Ok(())
-    }
-
     async fn touch_unit(&self, uuid: Uuid, _: DateTime<Utc>) -> Result<()> {
         self.touched.lock().unwrap().push(uuid);
         Ok(())
@@ -229,7 +210,6 @@ impl MessagePorts for RecordedMessages {
 fn options() -> ProcessingOptions {
     ProcessingOptions {
         firmware_wait: Duration::seconds(30),
-        log_expiration: Duration::days(1),
         notifications: true,
     }
 }
@@ -381,27 +361,53 @@ async fn mqtt_state_confirms_only_the_selected_tag_and_bad_logs_leave_no_partial
             )
             .await?;
     }
+    let output = fixture.topics["log"];
+    let pipes = HashMap::from([(
+        output,
+        Arc::new(ConfiguredPipe {
+            config: DataPipeConfig::default_log_window(),
+            target: AlertTarget {
+                unit_io_uuid: output,
+                unit_uuid: fixture.unit_uuid,
+                creator_uuid: fixture.creator_uuid,
+                unit_name: "unit".into(),
+                topic_name: "log".into(),
+            },
+        }),
+    )]);
     let invalid = fixture.message("log", Bytes::from_static(br#"[
         {"level":"Info","text":"first"},{"level":"Error","text":"second","create_datetime":"invalid"}
     ]"#));
     assert!(
         process
-            .execute(&fixture.snapshot, None, invalid)
+            .execute(&fixture.snapshot, Some(&pipes), invalid)
             .await
             .is_err()
     );
-    assert!(ports.logs.lock().unwrap().is_empty());
+    assert!(
+        ports
+            .effects
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|effect| matches!(effect, MessageEffect::Resource(_)))
+    );
     assert!(ports.touched.lock().unwrap().is_empty());
-    let valid = fixture.message(
-        "log",
-        Bytes::from_static(
-            br#"[
+    let valid = Bytes::from_static(
+        br#"[
         {"level":"Info","text":"first","create_datetime":"2026-01-02T03:04:05Z"},
         {"level":"Warning","text":"second","create_datetime":"2026-01-02 03:04:06"}
     ]"#,
-        ),
     );
-    process.execute(&fixture.snapshot, None, valid).await?;
+    for _ in 0..2 {
+        process
+            .execute(
+                &fixture.snapshot,
+                Some(&pipes),
+                fixture.message("log", valid.clone()),
+            )
+            .await?;
+    }
     assert!(ports.forwarding.lock().unwrap().is_empty());
     assert_eq!(
         *ports.states.lock().unwrap(),
@@ -410,19 +416,20 @@ async fn mqtt_state_confirms_only_the_selected_tag_and_bad_logs_leave_no_partial
             (fixture.unit_uuid, TAG.into()),
         ]
     );
-    assert_eq!(*ports.touched.lock().unwrap(), [fixture.unit_uuid]);
-    let logs = ports.logs.lock().unwrap();
-    assert_eq!(logs.len(), 2);
-    assert_eq!(
-        (logs[0].text.as_str(), logs[0].level.as_wire()),
-        ("first", "Info")
-    );
-    assert_eq!(
-        (logs[1].text.as_str(), logs[1].level.as_wire()),
-        ("second", "Warning")
-    );
-    assert_eq!(logs[1].at - logs[0].at, Duration::seconds(1));
-    assert!(logs.iter().all(|log| log.unit_uuid == fixture.unit_uuid));
+    assert_eq!(*ports.touched.lock().unwrap(), [fixture.unit_uuid; 2]);
+    let effects = ports.effects.lock().unwrap();
+    let samples: Vec<_> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            MessageEffect::Persist(write) => Some(write),
+            MessageEffect::Resource(_) => None,
+        })
+        .collect();
+    assert_eq!(samples.len(), 2);
+    assert!(samples.iter().all(|write| matches!(write,
+        TelemetryWrite::Sample(io, Sample::Window { point, expires_at })
+        if *io == output && point.value == valid && *expires_at - point.at == Duration::days(1)
+    )));
     Ok(())
 }
 

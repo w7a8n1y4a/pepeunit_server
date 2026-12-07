@@ -287,7 +287,6 @@ impl HttpServer {
         let commands = Arc::new(SendUnitCommand {
             store: self.postgres.clone(),
             selected: selected.clone(),
-            logs: resources.clone(),
             publisher: mqtt,
             domain: domain.clone(),
             api_base_url: format!(

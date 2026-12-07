@@ -19,7 +19,6 @@ use uuid::Uuid;
 
 use crate::entities::devices::payload::Rejection;
 use crate::entities::telemetry::data_pipe::Alert;
-use crate::entities::telemetry::logs::UnitLog;
 use crate::frameworks::settings::{DataPipeEnvironment, PipeRuntimeSettings};
 use crate::frameworks::{lifecycle, resource_meter::ResourceMeter};
 use crate::interface_adapters::inbound::mqtt::{
@@ -59,7 +58,6 @@ struct LiveConfiguration {
 
 struct ProcessorIo {
     postgres: PostgresStore,
-    logs: ClickHouseStore,
     publisher: MqttPublisher,
     effects: mpsc::Sender<TelemetryWrite>,
     resources: ResourceMeter,
@@ -117,12 +115,10 @@ impl DataPipe {
         let resource_shutdown = CancellationToken::new();
         let resources = ResourceMeter::new(runtime.batch_size);
         let metrics_storage = ClickHouseStore::new(&self.environment.clickhouse_dsn)?;
-        let log_storage = ClickHouseStore::new(&self.environment.clickhouse_dsn)?;
         let maintenance_storage = ClickHouseStore::new(&self.environment.clickhouse_dsn)?;
         let (effects, effect_inbox) = mpsc::channel(Self::EFFECT_CAPACITY);
         let io = Arc::new(ProcessorIo {
             postgres: postgres.clone(),
-            logs: log_storage,
             publisher,
             effects,
             resources: resources.clone(),
@@ -554,10 +550,6 @@ impl MessagePorts for ProcessorIo {
 
     async fn update_state(&self, state: UnitState<'_>) -> Result<()> {
         self.postgres.update_unit_state(state).await
-    }
-
-    async fn store_logs(&self, logs: &[UnitLog]) -> Result<()> {
-        self.logs.insert_logs(logs).await
     }
 
     async fn touch_unit(&self, unit_uuid: Uuid, at: DateTime<Utc>) -> Result<()> {

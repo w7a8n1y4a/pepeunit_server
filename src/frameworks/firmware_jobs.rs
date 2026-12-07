@@ -11,7 +11,6 @@ use super::{
 use crate::entities::operations::OperationKind;
 use crate::interface_adapters::inbound::mqtt::MqttPublisher;
 use crate::interface_adapters::outbound::{
-    clickhouse::ClickHouseStore,
     documents::unit_manifest::UnitManifestRepository,
     postgres::PostgresStore,
     redis::ProcessorReload,
@@ -28,7 +27,6 @@ pub(super) type RevisionWorkflow = FirmwareRevisions<
     Arc<UnitManifestRepository>,
     Option<AesGcmTextCipher>,
     JwtTokens,
-    ClickHouseStore,
     MqttPublisher,
     ProcessorReload,
 >;

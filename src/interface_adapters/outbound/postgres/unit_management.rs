@@ -21,7 +21,8 @@ use crate::use_cases::devices::firmware::revisions::{
     AutomaticRevisions, FirmwareRevisionStore, RevisionResult, RevisionSettings,
 };
 use crate::use_cases::devices::unit_management::{
-    CreateUnitRecord, NewTopic, PendingUnitRemoval, UnitManagementStore, UnitRemovalStore,
+    CreateUnitRecord, DefaultPipe, NewTopic, PendingUnitRemoval, UnitManagementStore,
+    UnitRemovalStore,
 };
 
 const DEFAULT_TOPIC_CONNECTIONS: i32 = 10;
@@ -414,6 +415,8 @@ async fn insert_topics(
     }
     let last_value = serde_json::to_string(&DataPipeConfig::default_last_value())
         .context("Encode default DataPipe configuration")?;
+    let log_window = serde_json::to_string(&DataPipeConfig::default_log_window())
+        .context("Encode default log DataPipe configuration")?;
     let mut uuids = Vec::with_capacity(topics.len());
     let mut directions = Vec::with_capacity(topics.len());
     let mut names = Vec::with_capacity(topics.len());
@@ -422,7 +425,10 @@ async fn insert_topics(
         uuids.push(Uuid::new_v4());
         directions.push(topic.direction.as_wire());
         names.push(topic.name);
-        pipes.push(topic.default_last_value.then_some(last_value.as_str()));
+        pipes.push(topic.default_pipe.map(|policy| match policy {
+            DefaultPipe::LastValue => last_value.as_str(),
+            DefaultPipe::LogWindow => log_window.as_str(),
+        }));
     }
     sqlx::query(
         "INSERT INTO units_io (uuid, type, topic_name, is_data_pipe_active, data_pipe_yml,
@@ -442,6 +448,7 @@ struct TagTopic<'a> {
     name: &'a str,
     direction: &'static str,
     default_last_value: bool,
+    default_log_window: bool,
 }
 
 pub(super) async fn sync_replaced_tag_topics(
@@ -462,7 +469,8 @@ pub(super) async fn sync_replaced_tag_topics(
             tag_uuid: *tag_uuid,
             name: &topic.name,
             direction: topic.direction.as_wire(),
-            default_last_value: topic.default_last_value,
+            default_last_value: matches!(topic.default_pipe, Some(DefaultPipe::LastValue)),
+            default_log_window: matches!(topic.default_pipe, Some(DefaultPipe::LogWindow)),
         }));
     }
     if tag_uuids.is_empty() {
@@ -480,7 +488,7 @@ pub(super) async fn sync_replaced_tag_topics(
             ORDER BY unit.uuid FOR UPDATE OF unit
          ), declarations AS (
             SELECT * FROM jsonb_to_recordset($3::jsonb) AS topic(
-                tag_uuid uuid, name text, direction text, default_last_value boolean
+                tag_uuid uuid, name text, direction text, default_last_value boolean, default_log_window boolean
             )
          ) "
     );
@@ -503,23 +511,30 @@ pub(super) async fn sync_replaced_tag_topics(
 
     let last_value = serde_json::to_string(&DataPipeConfig::default_last_value())
         .context("Encode default DataPipe configuration")?;
+    let log_window = serde_json::to_string(&DataPipeConfig::default_log_window())
+        .context("Encode default log DataPipe configuration")?;
     let mut insert = QueryBuilder::new(TOPICS);
     insert.push(
         "INSERT INTO units_io (uuid, type, topic_name, is_data_pipe_active, data_pipe_yml,
              visibility_level, is_rewritable_input, max_connections, create_datetime,
              last_update_datetime, data_pipe_status, creator_uuid, unit_uuid)
          SELECT gen_random_uuid(), topic.direction, topic.name,
-             settings.pu_datapipe_default_last_value_enable AND topic.default_last_value,
-             CASE WHEN settings.pu_datapipe_default_last_value_enable AND topic.default_last_value THEN $4 END,
-             unit.visibility_level, false, $5, $6, $6, 'Inactive', unit.creator_uuid, unit.uuid
+             defaults.pipe IS NOT NULL, defaults.pipe,
+             unit.visibility_level, false, $6, $7, $7, 'Inactive', unit.creator_uuid, unit.uuid
          FROM affected_units AS unit JOIN declarations AS topic ON topic.tag_uuid = unit.tag_uuid
-         JOIN instance_settings AS settings ON settings.uuid = $7
+         JOIN instance_settings AS settings ON settings.uuid = $8
+         CROSS JOIN LATERAL (
+             SELECT CASE WHEN topic.default_log_window THEN $4::text
+                         WHEN settings.pu_datapipe_default_last_value_enable AND topic.default_last_value THEN $5::text
+                    END AS pipe
+         ) AS defaults
          WHERE NOT EXISTS (SELECT 1 FROM units_io AS io WHERE io.unit_uuid = unit.uuid AND io.topic_name = topic.name)",
     )
     .build()
     .bind(repo_uuid)
     .bind(tag_uuids)
     .bind(Json(declarations))
+    .bind(log_window)
     .bind(last_value)
     .bind(DEFAULT_TOPIC_CONNECTIONS)
     .bind(at)

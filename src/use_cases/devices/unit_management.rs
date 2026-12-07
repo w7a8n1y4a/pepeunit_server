@@ -49,7 +49,13 @@ pub struct CreateUnitRecord {
 pub struct NewTopic {
     pub name: String,
     pub direction: Direction,
-    pub default_last_value: bool,
+    pub default_pipe: Option<DefaultPipe>,
+}
+
+#[derive(Clone, Copy)]
+pub enum DefaultPipe {
+    LastValue,
+    LogWindow,
 }
 
 pub struct UnitTopic {
@@ -80,7 +86,7 @@ pub trait ProcessorNotifier: Send + Sync {
 }
 
 pub trait UnitHistory: Send + Sync {
-    fn clear(&self, units: &[Uuid], topics: &[Uuid]) -> impl Future<Output = Result<()>> + Send;
+    fn clear(&self, topics: &[Uuid]) -> impl Future<Output = Result<()>> + Send;
 }
 
 pub trait UnitRemovalStore: Send + Sync {
@@ -255,7 +261,7 @@ impl<R: UnitRemovalStore, H: UnitHistory, P: ProcessorNotifier> RemoveUnit<R, H,
             .ok_or_else(unit_not_found)?;
         authorization.check_creator(Some(removal.creator().0), "Unit")?;
         let topics = removal.stage_delete().await?;
-        self.history.clear(&[unit.0], &topics).await?;
+        self.history.clear(&topics).await?;
         removal.commit().await?;
         self.notifier.reload().await;
         Ok(())
@@ -316,6 +322,8 @@ pub(super) fn validate_name(name: &str) -> Result<(), Fault> {
 }
 
 pub(crate) fn new_topics(manifest: &Manifest, defaults: bool) -> Vec<NewTopic> {
+    use crate::entities::telemetry::logs::LogOutput;
+
     let mut topics = Vec::new();
     for direction in Direction::ALL {
         let mut names: Vec<_> = manifest.topics(direction).keys().collect();
@@ -323,7 +331,12 @@ pub(crate) fn new_topics(manifest: &Manifest, defaults: bool) -> Vec<NewTopic> {
         topics.extend(names.into_iter().map(|name| NewTopic {
             name: name.clone(),
             direction,
-            default_last_value: defaults && !manifest.is_reserved(direction, name),
+            default_pipe: if LogOutput::matches(direction, name) {
+                Some(DefaultPipe::LogWindow)
+            } else {
+                (defaults && !manifest.is_reserved(direction, name))
+                    .then_some(DefaultPipe::LastValue)
+            },
         }));
     }
     topics

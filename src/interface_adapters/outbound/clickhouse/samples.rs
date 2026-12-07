@@ -13,8 +13,8 @@ use crate::use_cases::pagination::{Page, Paged, SortOrder};
 use crate::use_cases::telemetry::sample_archives::SampleArchiveStore;
 use crate::use_cases::telemetry::samples::{SampleFilter, SampleHistory};
 
-const RECORDS_TABLE: &str = "n_last_entry";
-const WINDOW_TABLE: &str = "window_entry";
+pub(super) const RECORDS_TABLE: &str = "n_last_entry";
+pub(super) const WINDOW_TABLE: &str = "window_entry";
 const AGGREGATION_TABLE: &str = "aggregation_entry";
 const DATE_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 const DATE_TIME_FRACTION_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.6f";
@@ -278,48 +278,35 @@ impl ClickHouseStore {
 }
 
 impl UnitHistory for ClickHouseStore {
-    async fn clear(&self, units: &[Uuid], topics: &[Uuid]) -> Result<()> {
+    async fn clear(&self, topics: &[Uuid]) -> Result<()> {
         const DELETE_BATCH: usize = 16_384;
         const MAX_DELETE_QUERY_SIZE: usize = 1024 * 1024;
-        for (tables, column, ids) in [
-            (
-                [
-                    RECORDS_TABLE,
-                    WINDOW_TABLE,
-                    AGGREGATION_TABLE,
-                    "unit_io_resources_aggregation",
-                ]
-                .as_slice(),
-                "unit_io_uuid",
-                topics,
-            ),
-            (["unit_logs"].as_slice(), "unit_uuid", units),
-        ] {
-            for batch in ids.chunks(DELETE_BATCH) {
-                let ids = Value::Tuple(batch.iter().copied().map(Value::Uuid).collect());
-                self.connection
-                    .request(Self::REQUEST_TIMEOUT, move |client| async move {
-                        for table in tables {
-                            let query = format!("ALTER TABLE {table} DELETE WHERE {column} IN $1");
-                            let mut response = client
-                                .query_raw(
-                                    QueryBuilder::new(&query).arg(ids.clone()),
-                                    Some(
-                                        [(
-                                            "max_query_size".into(),
-                                            MAX_DELETE_QUERY_SIZE.to_string(),
-                                        )]
+        for batch in topics.chunks(DELETE_BATCH) {
+            let ids = Value::Tuple(batch.iter().copied().map(Value::Uuid).collect());
+            self.connection
+                .request(Self::REQUEST_TIMEOUT, move |client| async move {
+                    for table in [
+                        RECORDS_TABLE,
+                        WINDOW_TABLE,
+                        AGGREGATION_TABLE,
+                        "unit_io_resources_aggregation",
+                    ] {
+                        let query = format!("ALTER TABLE {table} DELETE WHERE unit_io_uuid IN $1");
+                        let mut response = client
+                            .query_raw(
+                                QueryBuilder::new(&query).arg(ids.clone()),
+                                Some(
+                                    [("max_query_size".into(), MAX_DELETE_QUERY_SIZE.to_string())]
                                         .into(),
-                                    ),
-                                )
-                                .await?;
-                            while response.try_next().await?.is_some() {}
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .context("Remove Unit history from ClickHouse")?;
-            }
+                                ),
+                            )
+                            .await?;
+                        while response.try_next().await?.is_some() {}
+                    }
+                    Ok(())
+                })
+                .await
+                .context("Remove Unit history from ClickHouse")?;
         }
         Ok(())
     }

@@ -1,7 +1,4 @@
-use std::{
-    env,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use crate::entities::{
     devices::{
@@ -13,7 +10,6 @@ use crate::entities::{
     shared::error_code::ErrorCode,
 };
 use crate::interface_adapters::outbound::{
-    clickhouse::ClickHouseStore,
     documents::{images::PngIcons, unit_manifest::UnitManifestRepository},
     security::{
         jwt::JwtTokens, repository_vault::EncryptedRepositoryVault, text_cipher::AesGcmTextCipher,
@@ -185,7 +181,6 @@ output:
         commands: Arc::new(SendUnitCommand {
             store: database.store.clone(),
             selected: selected(),
-            logs: ClickHouseStore::new(&env::var("PEPEUNIT_TEST_CLICKHOUSE_URL")?)?,
             publisher: FirmwareMessages::default(),
             domain: TestDatabase::DOMAIN.into(),
             api_base_url: format!("https://{}/pepeunit/api/v1", TestDatabase::DOMAIN),

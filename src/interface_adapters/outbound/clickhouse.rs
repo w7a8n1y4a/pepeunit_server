@@ -17,7 +17,6 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::entities::telemetry::data_pipe::{Aggregation, StatePoint, ValueType};
-use crate::entities::telemetry::logs::{LogLevel, UnitLog};
 use crate::use_cases::telemetry::buffers::{AggregationRecord, Record, WindowRecord};
 use crate::use_cases::telemetry::resources::{ResourceHistory, ResourceWindow, TrafficHistory};
 
@@ -77,16 +76,6 @@ struct AggregationRow {
     create_datetime: DateTime64<3>,
     start_window_datetime: DateTime64<3>,
     end_window_datetime: DateTime64<3>,
-}
-
-#[derive(Row)]
-struct LogRow {
-    uuid: Uuid,
-    unit_uuid: Uuid,
-    level: Value,
-    text: String,
-    create_datetime: DateTime64<3>,
-    expiration_datetime: ChDateTime,
 }
 
 #[derive(Row)]
@@ -267,31 +256,6 @@ impl ClickHouseStore {
             .collect();
         self.insert_telemetry("aggregation_entry", token, rows)
             .await
-    }
-
-    pub async fn insert_logs(&self, logs: &[UnitLog]) -> Result<()> {
-        let rows = logs
-            .iter()
-            .map(|log| {
-                let level = match log.level {
-                    LogLevel::Debug => 1,
-                    LogLevel::Info => 2,
-                    LogLevel::Warning => 3,
-                    LogLevel::Error => 4,
-                    LogLevel::Critical => 5,
-                };
-                Ok(LogRow {
-                    uuid: log.uuid,
-                    unit_uuid: log.unit_uuid,
-                    level: Value::Enum8(level),
-                    text: log.text.clone(),
-                    create_datetime: Self::milliseconds(log.at),
-                    expiration_datetime: log.expires_at.try_into()?,
-                })
-            })
-            .collect::<Result<_>>()?;
-        self.insert("INSERT INTO unit_logs (uuid, unit_uuid, level, text, create_datetime, expiration_datetime) FORMAT Native",
-            rows, Self::REQUEST_TIMEOUT).await
     }
 
     pub async fn insert_resources(&self, token: Uuid, windows: &[ResourceWindow]) -> Result<()> {

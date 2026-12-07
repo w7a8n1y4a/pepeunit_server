@@ -338,6 +338,8 @@ pub struct AlertDetails {
 }
 
 impl DataPipeConfig {
+    const LOG_WINDOW_SECONDS: i64 = 86_400;
+
     pub fn input_type(&self) -> ValueType {
         self.filters.type_input_value
     }
@@ -371,6 +373,16 @@ impl DataPipeConfig {
             },
             alerts: None,
         }
+    }
+
+    pub fn default_log_window() -> Self {
+        let mut config = Self::default_last_value();
+        config.filters.max_rate = 0;
+        config.filters.last_unique_check = false;
+        config.filters.max_size = 0;
+        config.processing_policy.policy_type = Policy::TimeWindow;
+        config.processing_policy.time_window_size = Some(Self::LOG_WINDOW_SECONDS);
+        config
     }
 
     pub fn process(

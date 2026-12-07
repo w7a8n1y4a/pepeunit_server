@@ -39,7 +39,10 @@ use crate::use_cases::{
         },
     },
     devices::{
-        links::{CompareLinkContracts, CreateLink, LinkEndpoints, ReadLinkEndpoints, RemoveLink},
+        links::{
+            CompareLinkContracts, CreateLink, LinkEndpoints, LinkStore, ReadLinkEndpoints,
+            RemoveLink,
+        },
         unit_io::{ChangeUnitIoSettings, ListUnitIos, UnitIoFilter, UnitIoSettings},
         unit_list::{IncludedIo, ListUnits, UnitListFilter},
         unit_management::{ProcessorNotifier, ReadSelectedManifest, RemoveUnit, UnitHistory},
@@ -694,7 +697,7 @@ async fn unit_io_settings_check_visibility_after_locking_the_parent() -> Result<
         io,
         UnitIoSettings {
             visibility_level: Some(Visibility::Public),
-            max_connections: Some(3.into()),
+            is_data_pipe_active: Some(true),
             ..Default::default()
         },
     );
@@ -723,13 +726,14 @@ async fn unit_io_settings_check_visibility_after_locking_the_parent() -> Result<
         update.await,
         Err(ApplicationError::Fault(fault)) if fault.code == ErrorCode::UnitVisibilityParentBelowChild
     ));
-    let (visibility, maximum): (String, i32) =
-        sqlx::query_as("SELECT visibility_level, max_connections FROM units_io WHERE uuid = $1")
-            .bind(io)
-            .fetch_one(&database.sql)
-            .await?;
+    let (visibility, pipe_active): (String, bool) = sqlx::query_as(
+        "SELECT visibility_level, is_data_pipe_active FROM units_io WHERE uuid = $1",
+    )
+    .bind(io)
+    .fetch_one(&database.sql)
+    .await?;
     assert_eq!(visibility, Visibility::Private.as_wire());
-    assert_eq!(maximum, 10);
+    assert!(!pipe_active);
     Ok(())
 }
 
@@ -746,7 +750,7 @@ impl TaggedManifestReader for RacingManifests {
     }
 }
 
-async fn concurrent_links_share_the_last_input_or_output_slot_atomically() -> Result<()> {
+async fn links_can_exceed_ten_connections_and_concurrent_duplicates_still_fail() -> Result<()> {
     let database = TestDatabase::new().await?;
     let creator = database.register(&TestDatabase::key()?).await?.uuid;
     let agent = Agent::User(UserAgent {
@@ -765,48 +769,55 @@ async fn concurrent_links_share_the_last_input_or_output_slot_atomically() -> Re
 contract_version: v1
 search:
   name: link-fixture
-  description: Test link limits
+  description: Test concurrent links
   type: sensor
   platforms: [linux]
 input:
-  first_input: {type: int}
-  second_input: {type: int}
+  command: {type: int}
 output:
-  first_output: {type: int}
-  second_output: {type: int}
+  reading: {type: int}
 "#,
             &[],
         )
         .await?;
-    let settings = ChangeUnitIoSettings {
-        store: database.store.clone(),
-        notifier: NoProcessor,
-    };
-    let mut io = Vec::new();
-    for (name, direction) in [
-        ("first_input", Direction::Input),
-        ("second_input", Direction::Input),
-        ("first_output", Direction::Output),
-        ("second_output", Direction::Output),
-    ] {
-        let uuid = database
-            .local_io(unit, name, direction, Visibility::Private, 0)
-            .await?;
-        let updated = settings
-            .execute(
-                &agent,
-                uuid,
-                UnitIoSettings {
-                    max_connections: Some(1.into()),
-                    ..Default::default()
-                },
+    let input = database
+        .local_io(unit, "command", Direction::Input, Visibility::Private, 0)
+        .await?;
+    let output = database
+        .local_io(unit, "reading", Direction::Output, Visibility::Private, 0)
+        .await?;
+    for index in 0..10 {
+        let other_input = database
+            .local_io(
+                unit,
+                &format!("input_{index}"),
+                Direction::Input,
+                Visibility::Private,
+                0,
             )
             .await?;
-        assert_eq!(updated.max_connections, 1);
-        io.push(uuid);
+        let other_output = database
+            .local_io(
+                unit,
+                &format!("output_{index}"),
+                Direction::Output,
+                Visibility::Private,
+                0,
+            )
+            .await?;
+        for (output_uuid, input_uuid) in [(other_output, input), (output, other_input)] {
+            database
+                .store
+                .create_link(TopicLink {
+                    uuid: Uuid::new_v4(),
+                    output_uuid,
+                    input_uuid,
+                    creator_uuid: creator,
+                })
+                .await?;
+        }
     }
-    let [first_input, second_input, first_output, second_output] =
-        io.try_into().expect("Four test topics");
+
     let create = CreateLink {
         endpoints: ReadLinkEndpoints {
             store: database.store.clone(),
@@ -825,80 +836,65 @@ output:
         }),
         notifier: NoProcessor,
     };
-    let remove = RemoveLink {
+    let endpoints = LinkEndpoints {
+        output_uuid: output,
+        input_uuid: input,
+    };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            create.execute(&agent, endpoints),
+            create.execute(&agent, endpoints)
+        )
+    })
+    .await
+    .context("Both link requests must reach the write")?;
+    let (created, rejected) = match (first, second) {
+        (Ok(link), Err(error)) | (Err(error), Ok(link)) => (link, error),
+        _ => anyhow::bail!("Expected exactly one successful link under contention"),
+    };
+    assert!(
+        matches!(&rejected, ApplicationError::Fault(error) if error.code == ErrorCode::LinkExists),
+        "{rejected:?}"
+    );
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE input_uuid = $1),
+                count(*) FILTER (WHERE output_uuid = $2),
+                count(*) FILTER (WHERE input_uuid = $1 AND output_uuid = $2)
+         FROM links",
+    )
+    .bind(input)
+    .bind(output)
+    .fetch_one(&database.sql)
+    .await?;
+    assert_eq!(counts, (11, 11, 1));
+    assert_eq!(
+        database
+            .store
+            .find_link(endpoints)
+            .await?
+            .map(|link| link.uuid),
+        Some(created.uuid)
+    );
+
+    RemoveLink {
         store: database.store.clone(),
         notifier: NoProcessor,
-    };
-    let first = LinkEndpoints {
-        output_uuid: first_output,
-        input_uuid: first_input,
-    };
-    for (second, expected) in [
-        (
-            LinkEndpoints {
-                output_uuid: second_output,
-                input_uuid: first_input,
-            },
-            ErrorCode::UnitIoInputConnectionLimit,
-        ),
-        (
-            LinkEndpoints {
-                output_uuid: first_output,
-                input_uuid: second_input,
-            },
-            ErrorCode::UnitIoOutputConnectionLimit,
-        ),
-    ] {
-        let (first_result, second_result) = tokio::time::timeout(Duration::from_secs(15), async {
-            tokio::join!(
-                create.execute(&agent, first),
-                create.execute(&agent, second)
-            )
-        })
-        .await
-        .context("Both link requests must reach the write")?;
-        let (created, rejected) = match (first_result, second_result) {
-            (Ok(link), Err(error)) | (Err(error), Ok(link)) => (link, error),
-            _ => anyhow::bail!("Expected exactly one successful link under contention"),
-        };
-        assert!(
-            matches!(&rejected, ApplicationError::Fault(error) if error.code == expected),
-            "{rejected:?}"
-        );
-        let rows: Vec<(Uuid, Uuid, Uuid, Uuid)> =
-            sqlx::query_as("SELECT uuid, output_uuid, input_uuid, creator_uuid FROM links")
-                .fetch_all(&database.sql)
-                .await?;
-        assert_eq!(
-            rows,
-            [(
-                created.uuid,
-                created.output_uuid,
-                created.input_uuid,
-                creator
-            )]
-        );
-        let TopicLink {
-            output_uuid,
-            input_uuid,
-            ..
-        } = created;
-        remove
-            .execute(
-                &agent,
-                LinkEndpoints {
-                    output_uuid,
-                    input_uuid,
-                },
-            )
-            .await?;
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM links")
-                .fetch_one(&database.sql)
-                .await?,
-            0
-        );
     }
+    .execute(&agent, endpoints)
+    .await?;
+    assert!(database.store.find_link(endpoints).await?.is_none());
+    sqlx::query("INSERT INTO links (uuid, output_uuid, input_uuid) VALUES ($1, $2, $3)")
+        .bind(Uuid::new_v4())
+        .bind(output)
+        .bind(input)
+        .execute(&database.sql)
+        .await?;
+    let duplicate =
+        tokio::time::timeout(Duration::from_secs(5), create.execute(&agent, endpoints)).await?;
+    assert!(matches!(
+        duplicate,
+        Err(ApplicationError::Fault(error)) if error.code == ErrorCode::LinkExists
+    ));
     Ok(())
 }
 
@@ -1165,10 +1161,18 @@ async fn postgres_migrations_initialize_roll_back_and_recreate_the_schema() -> R
 }
 
 async fn log_datapipe_migration_enables_missing_configs_and_preserves_custom_pipes() -> Result<()> {
+    const MIGRATION: &str = "2026_12_07_00_15_unit_logs_datapipe";
     let database = TestDatabase::new().await?;
     let user = database.register(&TestDatabase::key()?).await?.uuid;
     let repo = database.local_repo(user).await?;
-    database.migrate("migration-rollback").await?;
+    while database
+        .revision()
+        .await?
+        .as_deref()
+        .is_some_and(|revision| revision >= MIGRATION)
+    {
+        database.migrate("migration-rollback").await?;
+    }
     let unit = database
         .local_unit(user, repo, "log-default", Visibility::Private)
         .await?;
@@ -1316,9 +1320,9 @@ async fn dashboards_apply_creator_uniqueness_and_the_persisted_panel_limit() -> 
         .bind(unit).bind(creator).bind(repo).execute(&mut *transaction).await?;
     for (io, name) in [(first, "first"), (second, "second")] {
         sqlx::query("INSERT INTO units_io (uuid, type, topic_name, is_data_pipe_active,
-                     visibility_level, is_rewritable_input, max_connections, create_datetime,
+                     visibility_level, is_rewritable_input, create_datetime,
                      last_update_datetime, data_pipe_status, creator_uuid, unit_uuid)
-                     VALUES ($1, 'Output', $2, false, 'Private', false, 1, now(), now(), 'Inactive', $3, $4)")
+                     VALUES ($1, 'Output', $2, false, 'Private', false, now(), now(), 'Inactive', $3, $4)")
             .bind(io).bind(name).bind(creator).bind(unit).execute(&mut *transaction).await?;
     }
     transaction.commit().await?;
@@ -2182,7 +2186,7 @@ cases! {
     async unit_io_filters_grants_and_linked_inputs_before_paginating,
     async unit_removal_rolls_back_after_history_failure_and_can_be_retried,
     async unit_io_settings_check_visibility_after_locking_the_parent,
-    async concurrent_links_share_the_last_input_or_output_slot_atomically,
+    async links_can_exceed_ten_connections_and_concurrent_duplicates_still_fail,
     async unit_visibility_and_explicit_grants_filter_the_count_before_pagination,
     async scheduled_reports_are_delivered_once_per_recipient_and_slot,
     async postgres_migrations_initialize_roll_back_and_recreate_the_schema,

@@ -7,9 +7,7 @@ use super::unit::UnitCatalog;
 use super::unit_io::{UnitIoStore, require_direction, unit_io_not_found};
 use super::unit_management::{ProcessorNotifier, ReadSelectedManifest, manifest_field};
 use crate::entities::devices::compatibility::LinkCompatibility;
-use crate::entities::devices::topics::{
-    Direction, LinkUsage, LinkUsageViolation, TopicLink, UnitIo,
-};
+use crate::entities::devices::topics::{Direction, TopicLink, UnitIo};
 use crate::entities::identity::{Agent, UserRole};
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
@@ -24,38 +22,12 @@ pub struct LinkEndpoints {
     pub input_uuid: Uuid,
 }
 
-impl LinkEndpoints {
-    pub(crate) fn check_usage(
-        self,
-        usage: LinkUsage,
-        input_max: i32,
-        output_max: i32,
-    ) -> Result<(), Fault> {
-        usage.check(input_max, output_max).map_err(|violation| match violation {
-            LinkUsageViolation::IncomingLimit => Fault::unit_io_invalid(
-                ErrorCode::UnitIoInputConnectionLimit,
-                format!(
-                    "Maximum number of incoming connections ({input_max}) reached for input node {}",
-                    self.input_uuid
-                ),
-            ),
-            LinkUsageViolation::OutgoingLimit => Fault::unit_io_invalid(
-                ErrorCode::UnitIoOutputConnectionLimit,
-                format!(
-                    "Maximum number of outgoing connections ({output_max}) reached for output node {}",
-                    self.output_uuid
-                ),
-            ),
-            LinkUsageViolation::Duplicate => Fault::unit_io_invalid(ErrorCode::LinkExists, "Link exist"),
-        })
-    }
+pub(crate) fn link_exists() -> Fault {
+    Fault::unit_io_invalid(ErrorCode::LinkExists, "Link exist")
 }
 
 pub trait LinkStore: UnitIoStore {
-    fn connection_usage(
-        &self,
-        endpoints: LinkEndpoints,
-    ) -> impl Future<Output = Result<LinkUsage>> + Send;
+    fn contains_link(&self, endpoints: LinkEndpoints) -> impl Future<Output = Result<bool>> + Send;
     fn create_link(
         &self,
         link: TopicLink,
@@ -192,8 +164,9 @@ where
     ) -> Result<TopicLink, ApplicationError> {
         let (creator, output, input) = self.endpoints.execute(agent, endpoints).await?;
         let store = &self.endpoints.store;
-        let usage = store.connection_usage(endpoints).await?;
-        endpoints.check_usage(usage, input.max_connections, output.max_connections)?;
+        if store.contains_link(endpoints).await? {
+            return Err(link_exists().into());
+        }
         let compatibility = self.compare.execute(&output, &input).await?;
         if let Some(issue) = compatibility.issue {
             let path = if compatibility.path.is_empty() {

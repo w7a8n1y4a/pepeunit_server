@@ -12,9 +12,10 @@ use uuid::Uuid;
 use super::update::{FirmwareUpdateStore, SendFirmwareUpdate};
 use super::{find_asset, no_selected_tag, select_tag, unit_firmware_tag, validate_tag_branch};
 use crate::entities::devices::{
-    firmware::FirmwareTag,
+    firmware::{BackendCommand, FirmwareTag},
     manifest::Manifest,
     manifest_diff::SchemaWarning,
+    topics::Direction,
     unit::{Unit, UnitRevision},
 };
 use crate::entities::identity::{Agent, AgentType, UserRole};
@@ -76,6 +77,9 @@ pub struct FirmwareRevisions<R, W, M, C, K, P, N> {
 type SharedFirmwareRevisions<R, W, M, C, K, P, N> = Arc<FirmwareRevisions<R, W, M, C, K, P, N>>;
 
 pub struct ChangeFirmware<R, W, M, C, K, P, N>(pub SharedFirmwareRevisions<R, W, M, C, K, P, N>);
+pub struct SendLatestFirmwareUpdate<R, W, M, C, K, P, N>(
+    pub SharedFirmwareRevisions<R, W, M, C, K, P, N>,
+);
 pub struct UpdateUnitFleet<R, W, M, C, K, P, N>(pub SharedFirmwareRevisions<R, W, M, C, K, P, N>);
 pub struct PreviewFirmwareChange<R, W, M, C, K, P, N>(
     pub SharedFirmwareRevisions<R, W, M, C, K, P, N>,
@@ -275,6 +279,65 @@ where
             target_tag_name: to.tag_name,
             warnings,
         })
+    }
+}
+
+impl<R, W, M, C, K, P, N> SendLatestFirmwareUpdate<R, W, M, C, K, P, N>
+where
+    R: FirmwareRevisionStore,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
+    C: UnitStateCipher,
+    K: FirmwareCredentials,
+    P: SendDeviceMessage,
+    N: ProcessorNotifier,
+{
+    pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<bool, ApplicationError> {
+        let store = &self.0.environments.store;
+        loop {
+            let previous = owned_unit(store, agent, uuid, &[AgentType::User]).await?;
+            let row = store
+                .find(previous.repo_uuid)
+                .await?
+                .ok_or_else(repository_not_found)?;
+            let mut latest = previous.clone();
+            latest.is_auto_update_unit = true;
+            let (version, manifest) = self.0.resolve(&row, &latest, false).await?;
+            if !manifest
+                .topics(Direction::Input)
+                .contains_key(BackendCommand::Update.topic())
+            {
+                return Err(crate::use_cases::devices::unit_io::unit_io_not_found().into());
+            }
+            if previous.selected_repository_tag_uuid == Some(version.uuid)
+                && previous.selected_tag_revision.as_deref() == Some(&version.revision)
+                && previous.selected_asset_available
+            {
+                return self
+                    .0
+                    .firmware_update
+                    .publish(&previous, &version, &manifest)
+                    .await;
+            }
+            let mut updated = previous.clone();
+            if !updated.is_auto_update_unit {
+                updated.target_repository_tag_uuid = Some(version.uuid);
+            }
+            let settings = store.revision_settings().await?;
+            let Some(current) = self
+                .0
+                .save_resolved(&previous, updated, &version, &manifest, &settings)
+                .await?
+            else {
+                continue;
+            };
+            self.0.notifier.reload().await;
+            return self
+                .0
+                .firmware_update
+                .publish(&current, &version, &manifest)
+                .await;
+        }
     }
 }
 

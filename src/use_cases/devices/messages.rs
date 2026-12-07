@@ -87,6 +87,15 @@ where
         uuid: Uuid,
         state: &str,
     ) -> Result<InputMessage, ApplicationError> {
+        let io = self.authorize(agent, uuid).await?;
+        self.validate(&io, state).await
+    }
+
+    pub(super) async fn authorize(
+        &self,
+        agent: &Agent,
+        uuid: Uuid,
+    ) -> Result<UnitIo, ApplicationError> {
         let auth = Authorization(agent);
         auth.require(&[AgentType::User, AgentType::Unit])?;
         let io = self
@@ -110,14 +119,15 @@ where
             auth.rewrite_input(&io)?;
             auth.view_device((&io).into(), &self.store).await?;
         }
-        if io.topic_name == BackendCommand::Update.topic() {
-            return Err(Fault::unit_io_invalid(
-                ErrorCode::UnitIoStateInvalid,
-                "Use the firmware update operation for this input",
-            )
-            .into());
-        }
-        let field = self.selected.field_for_io(&self.store, &io).await?;
+        Ok(io)
+    }
+
+    pub(super) async fn validate(
+        &self,
+        io: &UnitIo,
+        state: &str,
+    ) -> Result<InputMessage, ApplicationError> {
+        let field = self.selected.field_for_io(&self.store, io).await?;
         let payload = match field.codec {
             Codec::Raw => {
                 let bytes = Self::BASE64.decode(state).map_err(|_| {
@@ -191,7 +201,11 @@ where
         uuid: Uuid,
         state: &str,
     ) -> Result<(), ApplicationError> {
-        let message = self.inspect.execute(agent, uuid, state).await?;
+        self.send(self.inspect.execute(agent, uuid, state).await?)
+            .await
+    }
+
+    async fn send(&self, message: InputMessage) -> Result<(), ApplicationError> {
         let topic = format!("{}/{}", self.domain, message.io_uuid);
         self.publisher
             .send(&topic, message.payload, message.qos)
@@ -213,7 +227,17 @@ where
         uuid: Uuid,
         state: &str,
     ) -> Result<UnitIo, ApplicationError> {
-        self.0.execute(agent, uuid, state).await?;
+        let io = self.0.inspect.authorize(agent, uuid).await?;
+        if io.topic_name == BackendCommand::Update.topic() {
+            return Err(Fault::unit_io_invalid(
+                ErrorCode::UnitIoStateInvalid,
+                "Use the firmware update operation for this input",
+            )
+            .into());
+        }
+        self.0
+            .send(self.0.inspect.validate(&io, state).await?)
+            .await?;
         Ok(self
             .0
             .inspect

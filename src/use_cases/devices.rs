@@ -1,6 +1,7 @@
 pub mod access;
 pub mod environment;
 pub mod firmware;
+pub mod input_signals;
 pub mod links;
 pub mod manifest;
 pub mod messages;

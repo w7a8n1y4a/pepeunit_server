@@ -3,20 +3,20 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, RawQuery, State},
     http::StatusCode,
     routing::{patch, post},
 };
 use serde_json::Value;
 
 use super::units::UnitResponse;
-use super::{ApiError, SessionHeaders, ValidationIssue, ValidationResponse, session};
+use super::{ApiError, Query, SessionHeaders, ValidationIssue, ValidationResponse, session};
 use crate::entities::devices::unit::UnitRevision;
 use crate::use_cases::devices::environment::FirmwareCredentials;
 use crate::use_cases::devices::firmware::{
     revisions::{
         ChangeFirmware, FirmwarePreview, FirmwareRevisionStore, FirmwareScheduler,
-        PreviewFirmwareChange, ScheduleFirmwareFleet,
+        PreviewFirmwareChange, ScheduleFirmwareFleet, SendLatestFirmwareUpdate,
     },
     update::SendFirmwareUpdate,
 };
@@ -32,6 +32,7 @@ pub struct FirmwareUpdatesApi<R, T, W, M, C, K, P, N, D> {
     pub change: ChangeFirmware<R, W, M, C, K, P, N>,
     pub preview: PreviewFirmwareChange<R, W, M, C, K, P, N>,
     pub update: Arc<SendFirmwareUpdate<R, W, M, P>>,
+    pub latest: SendLatestFirmwareUpdate<R, W, M, C, K, P, N>,
     pub fleet: ScheduleFirmwareFleet<D>,
 }
 
@@ -101,10 +102,23 @@ where
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
         Path(uuid): Path<String>,
+        RawQuery(query): RawQuery,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        Ok(if api.update.execute(&identity.agent, uuid).await? {
+        let mut detail = Vec::new();
+        let latest = Query::new(query.as_deref())
+            .boolean("latest", &mut detail)
+            .unwrap_or_default();
+        if !detail.is_empty() {
+            return Err(ApiError::Request(ValidationResponse { detail }));
+        }
+        let sent = if latest {
+            api.latest.execute(&identity.agent, uuid).await?
+        } else {
+            api.update.execute(&identity.agent, uuid).await?
+        };
+        Ok(if sent {
             StatusCode::NO_CONTENT
         } else {
             StatusCode::CONFLICT

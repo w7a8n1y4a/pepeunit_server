@@ -1,7 +1,6 @@
 use std::{fmt, str::FromStr};
 
 use chrono::NaiveDateTime;
-use num_bigint::{BigInt, Sign};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -43,7 +42,6 @@ pub struct UnitIo {
     pub direction: Direction,
     pub visibility_level: Visibility,
     pub is_rewritable_input: bool,
-    pub max_connections: i32,
     pub topic_name: String,
     pub last_update_datetime: NaiveDateTime,
     pub is_data_pipe_active: bool,
@@ -57,44 +55,11 @@ pub struct UnitIo {
     pub creator_uuid: Uuid,
 }
 
-impl UnitIo {
-    pub fn allows_max_connections(limit: &BigInt) -> bool {
-        limit.sign() == Sign::Plus
-    }
-}
-
 pub struct TopicLink {
     pub uuid: Uuid,
     pub output_uuid: Uuid,
     pub input_uuid: Uuid,
     pub creator_uuid: Uuid,
-}
-
-pub struct LinkUsage {
-    pub incoming: i64,
-    pub outgoing: i64,
-    pub exists: bool,
-}
-
-pub enum LinkUsageViolation {
-    IncomingLimit,
-    OutgoingLimit,
-    Duplicate,
-}
-
-impl LinkUsage {
-    pub fn check(&self, input_max: i32, output_max: i32) -> Result<(), LinkUsageViolation> {
-        if self.incoming >= i64::from(input_max) {
-            return Err(LinkUsageViolation::IncomingLimit);
-        }
-        if self.outgoing >= i64::from(output_max) {
-            return Err(LinkUsageViolation::OutgoingLimit);
-        }
-        if self.exists {
-            return Err(LinkUsageViolation::Duplicate);
-        }
-        Ok(())
-    }
 }
 
 impl Direction {

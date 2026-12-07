@@ -78,7 +78,10 @@ use crate::use_cases::{
         firmware::{
             ReadFirmwareTag,
             artifacts::DownloadFirmware,
-            revisions::{ChangeFirmware, PreviewFirmwareChange, ScheduleFirmwareFleet},
+            revisions::{
+                ChangeFirmware, PreviewFirmwareChange, ScheduleFirmwareFleet,
+                SendLatestFirmwareUpdate,
+            },
         },
         links::{
             CheckLinkCompatibility, CompareLinkContracts, CreateLink, ReadLinkEndpoints, RemoveLink,
@@ -620,6 +623,7 @@ impl HttpRoutes<'_> {
                         notifier: self.notifier.clone(),
                     },
                     input: SendInputState(messages),
+                    instance: self.published.clone(),
                 }
                 .router(self.prefix),
             )
@@ -648,8 +652,9 @@ impl HttpRoutes<'_> {
                 FirmwareUpdatesApi {
                     identity: self.identity(),
                     change: ChangeFirmware(revisions.clone()),
-                    preview: PreviewFirmwareChange(revisions),
+                    preview: PreviewFirmwareChange(revisions.clone()),
                     update: firmware_update,
+                    latest: SendLatestFirmwareUpdate(revisions),
                     fleet: ScheduleFirmwareFleet(firmware_jobs.clone()),
                 }
                 .router(self.prefix),

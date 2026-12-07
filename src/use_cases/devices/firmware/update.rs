@@ -102,7 +102,7 @@ where
         self.publish(unit, expected, manifest).await.map(|_| ())
     }
 
-    async fn publish(
+    pub(super) async fn publish(
         &self,
         unit: &Unit,
         tag: &FirmwareTag,

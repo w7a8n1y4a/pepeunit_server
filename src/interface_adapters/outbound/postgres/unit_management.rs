@@ -25,8 +25,6 @@ use crate::use_cases::devices::unit_management::{
     UnitRemovalStore,
 };
 
-const DEFAULT_TOPIC_CONNECTIONS: i32 = 10;
-
 impl UnitManagementStore for PostgresStore {
     async fn default_last_value_enabled(&self) -> Result<bool> {
         sqlx::query_scalar(
@@ -432,12 +430,12 @@ async fn insert_topics(
     }
     sqlx::query(
         "INSERT INTO units_io (uuid, type, topic_name, is_data_pipe_active, data_pipe_yml,
-                  visibility_level, is_rewritable_input, max_connections, create_datetime,
+                  visibility_level, is_rewritable_input, create_datetime,
                   last_update_datetime, data_pipe_status, creator_uuid, unit_uuid)
-         SELECT uuid, direction, name, pipe IS NOT NULL, pipe, $5, false, $6, $7, $7, $8, $9, $10
+         SELECT uuid, direction, name, pipe IS NOT NULL, pipe, $5, false, $6, $6, $7, $8, $9
          FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[]) AS topics(uuid, direction, name, pipe)",
     ).bind(uuids).bind(directions).bind(names).bind(pipes).bind(visibility.as_wire())
-        .bind(DEFAULT_TOPIC_CONNECTIONS).bind(at).bind("Inactive").bind(creator).bind(unit)
+        .bind(at).bind("Inactive").bind(creator).bind(unit)
         .execute(&mut **transaction).await.context("Insert UnitIOs")?;
     Ok(())
 }
@@ -516,13 +514,13 @@ pub(super) async fn sync_replaced_tag_topics(
     let mut insert = QueryBuilder::new(TOPICS);
     insert.push(
         "INSERT INTO units_io (uuid, type, topic_name, is_data_pipe_active, data_pipe_yml,
-             visibility_level, is_rewritable_input, max_connections, create_datetime,
+             visibility_level, is_rewritable_input, create_datetime,
              last_update_datetime, data_pipe_status, creator_uuid, unit_uuid)
          SELECT gen_random_uuid(), topic.direction, topic.name,
              defaults.pipe IS NOT NULL, defaults.pipe,
-             unit.visibility_level, false, $6, $7, $7, 'Inactive', unit.creator_uuid, unit.uuid
+             unit.visibility_level, false, $6, $6, 'Inactive', unit.creator_uuid, unit.uuid
          FROM affected_units AS unit JOIN declarations AS topic ON topic.tag_uuid = unit.tag_uuid
-         JOIN instance_settings AS settings ON settings.uuid = $8
+         JOIN instance_settings AS settings ON settings.uuid = $7
          CROSS JOIN LATERAL (
              SELECT CASE WHEN topic.default_log_window THEN $4::text
                          WHEN settings.pu_datapipe_default_last_value_enable AND topic.default_last_value THEN $5::text
@@ -536,7 +534,6 @@ pub(super) async fn sync_replaced_tag_topics(
     .bind(Json(declarations))
     .bind(log_window)
     .bind(last_value)
-    .bind(DEFAULT_TOPIC_CONNECTIONS)
     .bind(at)
     .bind(PostgresStore::SETTINGS_UUID)
     .execute(&mut **transaction)

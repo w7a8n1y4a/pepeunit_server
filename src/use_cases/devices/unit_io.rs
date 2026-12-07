@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use chrono::{NaiveDateTime, Utc};
-use num_bigint::BigInt;
 use uuid::Uuid;
 
 use super::unit_management::ProcessorNotifier;
@@ -42,7 +41,6 @@ pub struct UnitIoSettings {
     pub visibility_level: Option<Visibility>,
     pub is_rewritable_input: Option<bool>,
     pub is_data_pipe_active: Option<bool>,
-    pub max_connections: Option<BigInt>,
 }
 
 pub trait UnitIoSettingsStore: SampleUnits {
@@ -97,17 +95,6 @@ impl<R: UnitIoSettingsStore, P: ProcessorNotifier> ChangeUnitIoSettings<R, P> {
         let (_, io) = user_owned_io(&self.store, agent, uuid).await?;
         if settings.is_rewritable_input.is_some() {
             require_direction(&io, Direction::Input)?;
-        }
-        if settings
-            .max_connections
-            .as_ref()
-            .is_some_and(|limit| !UnitIo::allows_max_connections(limit))
-        {
-            return Err(Fault::unit_io_invalid(
-                ErrorCode::UnitIoMaxConnections,
-                "max_connections must be at least 1",
-            )
-            .into());
         }
         let change = self.store.lock_unit_io_settings(io.unit_uuid, uuid).await?;
         let visibility = settings

@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
-use num_traits::ToPrimitive;
 use sqlx::{Executor, FromRow, Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
 
@@ -32,7 +31,6 @@ pub(super) struct UnitIoDetailsRow {
     direction: String,
     visibility_level: String,
     is_rewritable_input: bool,
-    max_connections: i32,
     topic_name: String,
     last_update_datetime: NaiveDateTime,
     is_data_pipe_active: bool,
@@ -96,7 +94,7 @@ impl UnitLogTopics for PostgresStore {
 
 impl UnitIoDetailsRow {
     pub const DETAIL_SELECT: &str = "SELECT io.uuid, io.type AS direction, io.visibility_level,
-        io.is_rewritable_input, io.max_connections, io.topic_name, io.last_update_datetime,
+        io.is_rewritable_input, io.topic_name, io.last_update_datetime,
         io.is_data_pipe_active, io.data_pipe_yml, io.data_pipe_status, io.data_pipe_error,
         io.create_datetime, io.state, io.last_message_error, io.unit_uuid, io.creator_uuid
         FROM units_io AS io";
@@ -184,7 +182,6 @@ impl TryFrom<UnitIoDetailsRow> for UnitIo {
             direction: Direction::from_wire(&row.direction).context("Invalid UnitIO direction")?,
             visibility_level,
             is_rewritable_input: row.is_rewritable_input,
-            max_connections: row.max_connections,
             topic_name: row.topic_name,
             last_update_datetime: row.last_update_datetime,
             is_data_pipe_active: row.is_data_pipe_active,
@@ -329,27 +326,17 @@ impl PendingUnitIoSettings for LockedUnitIoSettings {
         settings: &UnitIoSettings,
         updated_at: NaiveDateTime,
     ) -> Result<Option<UnitIo>> {
-        let maximum = settings
-            .max_connections
-            .as_ref()
-            .map(|limit| {
-                limit
-                    .to_i32()
-                    .context("UnitIO max_connections exceeds PostgreSQL integer range")
-            })
-            .transpose()?;
         let changed = sqlx::query(
             "UPDATE units_io SET visibility_level = COALESCE($2, visibility_level),
              is_rewritable_input = COALESCE($3, is_rewritable_input),
              is_data_pipe_active = COALESCE($4, is_data_pipe_active),
-             max_connections = COALESCE($5, max_connections), last_update_datetime = $6
+             last_update_datetime = $5
              WHERE uuid = $1",
         )
         .bind(self.uuid)
         .bind(settings.visibility_level.map(Visibility::as_wire))
         .bind(settings.is_rewritable_input)
         .bind(settings.is_data_pipe_active)
-        .bind(maximum)
         .bind(updated_at)
         .execute(&mut *self.transaction)
         .await

@@ -1,23 +1,31 @@
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
     http::StatusCode,
-    routing::{delete, patch, post},
+    routing::{delete, get, patch, post},
 };
 use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::unit_io::UnitIoResponse;
-use super::{ApiError, Query, SessionHeaders, ValidationIssue, ValidationResponse, session};
-use crate::entities::devices::{compatibility::LinkCompatibility, topics::TopicLink};
+use super::{
+    ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, session,
+};
+use crate::entities::devices::{
+    compatibility::LinkCompatibility, input_signal::InputSignal, topics::TopicLink,
+};
+use crate::use_cases::devices::input_signals::{
+    InputSignalStore, ListInputSignals, ReadInputSignal, RemoveInputSignal, SaveInputSignal,
+    SignalWrite,
+};
 use crate::use_cases::devices::links::{
     CheckLinkCompatibility, CreateLink, LinkEndpoints, LinkStore, RemoveLink,
 };
-use crate::use_cases::devices::messages::{InputStateStore, SendDeviceMessage, SendInputState};
+use crate::use_cases::devices::messages::{SendDeviceMessage, SendInputState};
 use crate::use_cases::devices::unit_io::{
     ChangeUnitIoSettings, UnitIoSettings, UnitIoSettingsStore,
 };
@@ -34,6 +42,30 @@ pub struct UnitIoWritesApi<R, T, W, M, D, N, P> {
     pub create_link: CreateLink<R, W, M, D, N>,
     pub remove_link: RemoveLink<R, N>,
     pub input: SendInputState<R, W, M, P>,
+    pub instance: Arc<PublishedView>,
+}
+
+#[derive(Serialize)]
+struct SignalResponse {
+    uuid: Uuid,
+    name: String,
+    payload: String,
+}
+
+impl From<InputSignal> for SignalResponse {
+    fn from(signal: InputSignal) -> Self {
+        Self {
+            uuid: signal.uuid,
+            name: signal.name,
+            payload: signal.payload,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SignalsResponse {
+    count: i64,
+    signals: Vec<SignalResponse>,
 }
 
 #[derive(Serialize)]
@@ -55,7 +87,7 @@ impl From<TopicLink> for LinkResponse {
 
 impl<R, T, W, M, D, N, P> UnitIoWritesApi<R, T, W, M, D, N, P>
 where
-    R: UnitIoSettingsStore + LinkStore + InputStateStore + AgentAccounts + 'static,
+    R: UnitIoSettingsStore + LinkStore + InputSignalStore + AgentAccounts + 'static,
     T: AgentTokens + 'static,
     W: RepositoryTags + 'static,
     M: TaggedManifestReader + 'static,
@@ -84,6 +116,16 @@ where
             .route(
                 &format!("{base}/{{uuid}}/messages"),
                 post(Self::send_message),
+            )
+            .route(
+                &format!("{base}/{{uuid}}/signals"),
+                get(Self::list_signals).post(Self::create_signal),
+            )
+            .route(
+                &format!("{base}/{{uuid}}/signals/{{signal_uuid}}"),
+                get(Self::read_signal)
+                    .put(Self::update_signal)
+                    .delete(Self::delete_signal),
             )
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))
@@ -190,6 +232,111 @@ where
                 .into(),
         ))
     }
+
+    async fn list_signals(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Path(input): Path<String>,
+        RawQuery(query): RawQuery,
+    ) -> Result<Json<SignalsResponse>, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let input = ValidationIssue::path_uuid("uuid", &input)?;
+        let mut detail = Vec::new();
+        let page = Query::new(query.as_deref()).page(&mut detail);
+        if !detail.is_empty() {
+            return Err(ApiError::Request(ValidationResponse { detail }));
+        }
+        let maximum = api.instance.page_limit.load(Ordering::Relaxed);
+        let result = ListInputSignals(&api.input.0.inspect)
+            .execute(&identity.agent, input, page, maximum)
+            .await?;
+        Ok(Json(SignalsResponse {
+            count: result.total_count,
+            signals: result.items.into_iter().map(SignalResponse::from).collect(),
+        }))
+    }
+
+    async fn create_signal(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Path(input): Path<String>,
+        bytes: Bytes,
+    ) -> Result<Json<SignalResponse>, ApiError> {
+        let value = ValidationIssue::body(&headers, &bytes)?;
+        let identity = session(&api.identity, &headers).await?;
+        let input = ValidationIssue::path_uuid("uuid", &input)?;
+        let [uuid, name, payload] =
+            ValidationIssue::strings(value, ["uuid", "name", "payload"], Vec::new())?;
+        let uuid =
+            ValidationIssue::uuid("body", "uuid", &uuid).map_err(ValidationIssue::into_request)?;
+        let signal = SaveInputSignal(&api.input.0.inspect)
+            .execute(
+                &identity.agent,
+                input,
+                InputSignal {
+                    uuid,
+                    name,
+                    payload,
+                },
+                SignalWrite::Create,
+            )
+            .await?;
+        Ok(Json(signal.into()))
+    }
+
+    async fn read_signal(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Path((input, uuid)): Path<(String, String)>,
+    ) -> Result<Json<SignalResponse>, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let input = ValidationIssue::path_uuid("uuid", &input)?;
+        let uuid = ValidationIssue::path_uuid("signal_uuid", &uuid)?;
+        let signal = ReadInputSignal(&api.input.0.inspect)
+            .execute(&identity.agent, input, uuid)
+            .await?;
+        Ok(Json(signal.into()))
+    }
+
+    async fn update_signal(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Path((input, uuid)): Path<(String, String)>,
+        bytes: Bytes,
+    ) -> Result<Json<SignalResponse>, ApiError> {
+        let value = ValidationIssue::body(&headers, &bytes)?;
+        let identity = session(&api.identity, &headers).await?;
+        let input = ValidationIssue::path_uuid("uuid", &input)?;
+        let uuid = ValidationIssue::path_uuid("signal_uuid", &uuid)?;
+        let [name, payload] = ValidationIssue::strings(value, ["name", "payload"], Vec::new())?;
+        let signal = SaveInputSignal(&api.input.0.inspect)
+            .execute(
+                &identity.agent,
+                input,
+                InputSignal {
+                    uuid,
+                    name,
+                    payload,
+                },
+                SignalWrite::Update,
+            )
+            .await?;
+        Ok(Json(signal.into()))
+    }
+
+    async fn delete_signal(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Path((input, uuid)): Path<(String, String)>,
+    ) -> Result<StatusCode, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let input = ValidationIssue::path_uuid("uuid", &input)?;
+        let uuid = ValidationIssue::path_uuid("signal_uuid", &uuid)?;
+        RemoveInputSignal(&api.input.0.inspect)
+            .execute(&identity.agent, input, uuid)
+            .await?;
+        Ok(StatusCode::NO_CONTENT)
+    }
 }
 
 struct UnitIoBody;
@@ -201,7 +348,6 @@ impl UnitIoBody {
     const VISIBILITY: &str = "visibility_level";
     const REWRITABLE: &str = "is_rewritable_input";
     const ACTIVE: &str = "is_data_pipe_active";
-    const MAXIMUM: &str = "max_connections";
 
     fn settings(value: Option<Value>) -> Result<UnitIoSettings, ApiError> {
         let fields = ValidationIssue::object(value).map_err(ValidationIssue::into_request)?;
@@ -220,11 +366,6 @@ impl UnitIoBody {
             .map_err(|issue| detail.push(issue))
             .ok()
             .flatten();
-        let max_connections = optional(Self::MAXIMUM).and_then(|value| {
-            ValidationIssue::integer(value, Self::MAXIMUM)
-                .map_err(|issue| detail.push(issue))
-                .ok()
-        });
         if !detail.is_empty() {
             return Err(ApiError::Request(ValidationResponse { detail }));
         }
@@ -232,7 +373,6 @@ impl UnitIoBody {
             visibility_level,
             is_rewritable_input,
             is_data_pipe_active,
-            max_connections,
         })
     }
 

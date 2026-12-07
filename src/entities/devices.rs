@@ -1,6 +1,7 @@
 pub mod compatibility;
 pub mod environment;
 pub mod firmware;
+pub mod input_signal;
 pub mod literal;
 pub mod manifest;
 pub mod manifest_diff;

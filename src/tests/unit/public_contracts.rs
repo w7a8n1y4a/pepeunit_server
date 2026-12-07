@@ -4,7 +4,7 @@ use crate::entities::devices::{
     compatibility::{CompatibilityIssue, LinkCompatibility},
     payload::Declaration,
     routing::UnitConversions,
-    topics::{Direction, LinkUsage, MqttAction, Visibility},
+    topics::{Direction, MqttAction, Visibility},
 };
 use crate::entities::identity::permissions::{DeviceResource, GrantHolder, ResourceOwners};
 use crate::entities::instances::monitoring::TrafficPeriod;
@@ -20,7 +20,6 @@ use crate::use_cases::{
     devices::{
         access::{AuthorizeMqttTopic, MqttTopics, TopicOwner},
         environment::FirmwareCredentials,
-        links::LinkEndpoints,
         visibility::{DeviceVisibility, VisibilityGrants},
     },
     errors::ApplicationError,
@@ -342,36 +341,6 @@ fn checks_link_compatibility_for_bounded_input_values() -> Result<()> {
         assert!(result.path.is_empty());
     }
     Ok(())
-}
-
-fn link_limits_allow_the_last_slot_and_reject_full_or_duplicate_links() {
-    let endpoints = LinkEndpoints {
-        output_uuid: Uuid::new_v4(),
-        input_uuid: Uuid::new_v4(),
-    };
-    for (incoming, outgoing, exists, expected) in [
-        (0, 0, false, None),
-        (1, 2, false, None),
-        (2, 0, false, Some(ErrorCode::UnitIoInputConnectionLimit)),
-        (3, 0, false, Some(ErrorCode::UnitIoInputConnectionLimit)),
-        (0, 3, false, Some(ErrorCode::UnitIoOutputConnectionLimit)),
-        (0, 4, false, Some(ErrorCode::UnitIoOutputConnectionLimit)),
-        (1, 2, true, Some(ErrorCode::LinkExists)),
-        (2, 3, true, Some(ErrorCode::UnitIoInputConnectionLimit)),
-    ] {
-        let usage = LinkUsage {
-            incoming,
-            outgoing,
-            exists,
-        };
-        assert_eq!(
-            endpoints
-                .check_usage(usage, 2, 3)
-                .err()
-                .map(|fault| fault.code),
-            expected
-        );
-    }
 }
 
 fn nested_link_contracts_identify_the_incompatible_field() -> Result<()> {
@@ -775,7 +744,6 @@ unit_cases! {
     sync owner_and_admin_roles_do_not_confer_resource_ownership,
     async unit_and_io_visibility_respect_ownership_and_scoped_grants,
     sync checks_link_compatibility_for_bounded_input_values,
-    sync link_limits_allow_the_last_slot_and_reject_full_or_duplicate_links,
     sync nested_link_contracts_identify_the_incompatible_field,
     async mqtt_permissions_bind_tokens_to_the_instance_unit_direction_and_action,
     async only_the_owner_can_schedule_an_api_e2e_run,

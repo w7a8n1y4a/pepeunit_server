@@ -34,6 +34,7 @@ mod device_visibility;
 mod e2e_cleanup;
 mod environments;
 mod icons;
+mod input_signals;
 mod links;
 mod listing;
 mod notifications;

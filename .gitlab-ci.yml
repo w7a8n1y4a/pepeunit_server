@@ -148,11 +148,15 @@ security:rust_advisories:
         archive="cargo-deny-0.22.2-$arch-unknown-linux-musl"
         curl -fsSL --retry 2 -o "/tmp/$archive.tar.gz" \
           "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/$archive.tar.gz"
-        printf "%s  %s\n" "$digest" "/tmp/$archive.tar.gz" | sha256sum --check --status
+        printf "%s  %s\n" "$digest" "/tmp/$archive.tar.gz" | sha256sum --check --quiet
         tar -xzf "/tmp/$archive.tar.gz" -C /tmp "$archive/cargo-deny"
         RUSTUP_TOOLCHAIN=1.100.1 PATH="/tmp/$archive:$PATH" \
           cargo deny --locked --format json check --warn unmaintained advisories
-      ' 2> rust-advisories.json
+      ' 2> rust-advisories.json || {
+        audit_status=$?
+        cat rust-advisories.json >&2
+        exit "$audit_status"
+      }
   artifacts:
     when: always
     expire_in: 30 days

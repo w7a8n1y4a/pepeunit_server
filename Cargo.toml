@@ -38,7 +38,7 @@ regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "query", "gzip", "multipart", "stream", "socks"] }
 rumqttc = { package = "rumqttc-v5-next", version = "0.34", default-features = false, features = ["use-native-tls"] }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip", "preserve_order"] }
+serde_json = { version = "1.0.157", features = ["arbitrary_precision", "float_roundtrip", "preserve_order"] }
 serde_path_to_error = "0.1"
 sha2 = "0.10"
 speedate = "0.18"

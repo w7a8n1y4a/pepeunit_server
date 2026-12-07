@@ -22,10 +22,10 @@ use crate::use_cases::{
             UnitEnvironments,
         },
         firmware::{
-            commands::SendUnitCommand,
             revisions::{
                 ChangeFirmware, FirmwareRevisions, PreviewFirmwareChange, UpdateUnitFleet,
             },
+            update::SendFirmwareUpdate,
         },
         messages::SendDeviceMessage,
         unit::UnitCatalog,
@@ -178,7 +178,7 @@ output:
 
     let revisions = Arc::new(FirmwareRevisions {
         environments: environments.clone(),
-        commands: Arc::new(SendUnitCommand {
+        firmware_update: Arc::new(SendFirmwareUpdate {
             store: database.store.clone(),
             selected: selected(),
             publisher: FirmwareMessages::default(),
@@ -221,7 +221,15 @@ output:
             .await?,
         1
     );
-    assert!(revisions.commands.publisher.0.lock().unwrap().is_empty());
+    assert!(
+        revisions
+            .firmware_update
+            .publisher
+            .0
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
 
     sqlx::query("ALTER TABLE units_io DROP CONSTRAINT fixture_reject_input")
         .execute(&database.sql)
@@ -244,7 +252,7 @@ output:
         0
     );
     {
-        let messages = revisions.commands.publisher.0.lock().unwrap();
+        let messages = revisions.firmware_update.publisher.0.lock().unwrap();
         let [(topic, payload, MqttQos::AtLeastOnce)] = &messages[..] else {
             anyhow::bail!("Expected exactly one QoS 1 firmware command");
         };
@@ -283,7 +291,10 @@ output:
     assert_eq!(local.selected_repository_tag_uuid, Some(initial_tag));
     assert_eq!(local.target_firmware_asset, None);
     assert!(local.firmware_update_status.is_none());
-    assert_eq!(revisions.commands.publisher.0.lock().unwrap().len(), 1);
+    assert_eq!(
+        revisions.firmware_update.publisher.0.lock().unwrap().len(),
+        1
+    );
 
     let mut automatic = data();
     automatic.name = "automatic".into();
@@ -300,7 +311,10 @@ output:
         UpdateUnitFleet(revisions.clone()).execute().await?,
         "Updated 1, failed 0"
     );
-    assert_eq!(revisions.commands.publisher.0.lock().unwrap().len(), 2);
+    assert_eq!(
+        revisions.firmware_update.publisher.0.lock().unwrap().len(),
+        2
+    );
     Ok(())
 }
 

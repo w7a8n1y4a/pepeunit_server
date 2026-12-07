@@ -81,6 +81,10 @@ where
                 &format!("{base}/set_state_input/{{uuid}}"),
                 patch(Self::send_input),
             )
+            .route(
+                &format!("{base}/{{uuid}}/messages"),
+                post(Self::send_message),
+            )
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))
     }
@@ -148,9 +152,24 @@ where
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
         let [state] = ValidationIssue::strings(value, [UnitIoBody::STATE], Vec::new())?;
         api.input
+            .0
             .inspect
             .execute(&identity.agent, uuid, &state)
             .await?;
+        Ok(StatusCode::NO_CONTENT)
+    }
+
+    async fn send_message(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Path(uuid): Path<String>,
+        bytes: Bytes,
+    ) -> Result<StatusCode, ApiError> {
+        let value = ValidationIssue::body(&headers, &bytes)?;
+        let identity = session(&api.identity, &headers).await?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        let [state] = ValidationIssue::strings(value, [UnitIoBody::STATE], Vec::new())?;
+        api.input.0.execute(&identity.agent, uuid, &state).await?;
         Ok(StatusCode::NO_CONTENT)
     }
 

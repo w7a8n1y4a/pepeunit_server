@@ -25,10 +25,11 @@ use crate::use_cases::{
         environment::{EnvironmentStore, FirmwareCredentials, ReadUnitEnvironment},
         firmware::{
             ReadFirmwareTag,
-            commands::{FirmwareCommandStore, ListUnitCommands, SendUnitCommand},
+            update::{FirmwareUpdateStore, SendFirmwareUpdate},
         },
-        messages::SendDeviceMessage,
+        messages::{InputStateStore, SendDeviceMessage, SendInputMessage},
         unit::{ReadUnit, UnitStateCipher},
+        unit_management::ListUnitTopics,
     },
     errors::{ApplicationError, FaultKind},
     identity::{authorization::Authorization, telegram::TelegramSettings},
@@ -54,8 +55,9 @@ pub trait UnitBotOperations: Send + Sync {
 pub struct UnitOperations<R, W, M, C, T, P> {
     pub read: ReadUnit<R>,
     pub version: ReadFirmwareTag<R>,
-    pub list_commands: ListUnitCommands<R>,
-    pub commands: Arc<SendUnitCommand<R, W, M, P>>,
+    pub topics: ListUnitTopics<R, W, M>,
+    pub messages: Arc<SendInputMessage<R, W, M, P>>,
+    pub firmware_update: Arc<SendFirmwareUpdate<R, W, M, P>>,
     pub environment: ReadUnitEnvironment<R, W, M, C, T>,
     pub presentation: Arc<BotPresentation>,
 }
@@ -70,7 +72,7 @@ struct UnitCard {
 
 impl<R, W, M, C, T, P> UnitBotOperations for UnitOperations<R, W, M, C, T, P>
 where
-    R: EnvironmentStore + FirmwareCommandStore,
+    R: EnvironmentStore + FirmwareUpdateStore + InputStateStore,
     W: RepositoryTags,
     M: TaggedManifestReader,
     C: UnitStateCipher,
@@ -105,7 +107,16 @@ where
                 }
                 Err(error) => return Err(error),
             }
-            card.commands = self.list_commands.execute(uuid).await?;
+            if card.selected.is_some() {
+                let topics = self.topics.execute(agent, uuid).await?;
+                card.commands = BackendCommand::ALL
+                    .into_iter()
+                    .filter(|command| {
+                        (*command != BackendCommand::Update || card.unit.selected_asset_available)
+                            && topics.input.contains_key(command.topic())
+                    })
+                    .collect();
+            }
         }
         let name: String = card
             .unit
@@ -154,7 +165,19 @@ where
                 let Some(command) = BackendCommand::from_wire(action) else {
                     return Ok(BotOutcome::Expired);
                 };
-                if self.commands.execute(agent, uuid, command).await? {
+                let sent = if command == BackendCommand::Update {
+                    self.firmware_update.execute(agent, uuid).await?
+                } else {
+                    let topics = self.topics.execute(agent, uuid).await?;
+                    if let Some(input) = topics.input.get(command.topic()) {
+                        let state = serde_json::json!({"command": command}).to_string();
+                        self.messages.execute(agent, input.uuid, &state).await?;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if sent {
                     Ok(BotOutcome::Answer(format!(
                         "{} sent to unit.",
                         command.as_wire()

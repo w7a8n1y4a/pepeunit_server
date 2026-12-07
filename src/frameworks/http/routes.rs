@@ -41,6 +41,7 @@ use crate::interface_adapters::inbound::http::{
     units::UnitsApi,
     users::UsersApi,
 };
+use crate::interface_adapters::inbound::mqtt::MqttPublisher;
 use crate::interface_adapters::instance_settings::SettingsDocuments;
 use crate::interface_adapters::outbound::{
     clickhouse::ClickHouseStore,
@@ -83,7 +84,7 @@ use crate::use_cases::{
             CheckLinkCompatibility, CompareLinkContracts, CreateLink, ReadLinkEndpoints, RemoveLink,
         },
         manifest::{PreviewManifest, ReadManifestDocumentation},
-        messages::{InspectInputState, SendInputState},
+        messages::{SendInputMessage, SendInputState},
         unit::{ReadUnit, ReadUnitState, SetUnitState},
         unit_io::{ChangeUnitIoSettings, ListUnitIos, ReadUnitIo},
         unit_list::ListUnits,
@@ -147,6 +148,8 @@ type TestCleanup =
     TestAccountCleanup<PostgresStore, ClickHouseStore, GrafanaApi<PostgresStore>, ProcessorReload>;
 type PipeDocuments =
     PipeConfiguration<PostgresStore, PostgresStore, Arc<UnitManifestRepository>, YamlDataPipe>;
+type InputMessages =
+    SendInputMessage<PostgresStore, PostgresStore, Arc<UnitManifestRepository>, MqttPublisher>;
 type LinkContracts = CompareLinkContracts<
     PostgresStore,
     PostgresStore,
@@ -172,6 +175,7 @@ pub(super) struct DeviceRoutes<'a> {
     pub(super) temporary: PathBuf,
     pub(super) firmware_jobs: &'a FirmwareJobs,
     pub(super) revisions: Arc<RevisionWorkflow>,
+    pub(super) messages: Arc<InputMessages>,
     pub(super) link_contracts: Arc<LinkContracts>,
     pub(super) traffic: ClickHouseStore,
 }
@@ -568,6 +572,7 @@ impl HttpRoutes<'_> {
             temporary,
             firmware_jobs,
             revisions,
+            messages,
             link_contracts,
             traffic,
         } = dependencies;
@@ -577,7 +582,7 @@ impl HttpRoutes<'_> {
         };
         let environments = revisions.environments.clone();
         let selected = &environments.selected;
-        let commands = revisions.commands.clone();
+        let firmware_update = revisions.firmware_update.clone();
         Router::new()
             .merge(
                 UnitIoApi {
@@ -614,15 +619,7 @@ impl HttpRoutes<'_> {
                         store: self.postgres.clone(),
                         notifier: self.notifier.clone(),
                     },
-                    input: SendInputState {
-                        inspect: InspectInputState {
-                            store: self.postgres.clone(),
-                            selected: selected.clone(),
-                            reserved_inputs: reserved_inputs.clone(),
-                        },
-                        publisher: commands.publisher.clone(),
-                        domain: self.domain.to_owned(),
-                    },
+                    input: SendInputState(messages),
                 }
                 .router(self.prefix),
             )
@@ -652,7 +649,7 @@ impl HttpRoutes<'_> {
                     identity: self.identity(),
                     change: ChangeFirmware(revisions.clone()),
                     preview: PreviewFirmwareChange(revisions),
-                    command: commands,
+                    update: firmware_update,
                     fleet: ScheduleFirmwareFleet(firmware_jobs.clone()),
                 }
                 .router(self.prefix),

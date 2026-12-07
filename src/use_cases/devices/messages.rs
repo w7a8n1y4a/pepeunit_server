@@ -12,6 +12,7 @@ use uuid::Uuid;
 use super::unit::{UnitCatalog, UnitOwners, check_device_ownership};
 use super::unit_io::{UnitIoStore, require_direction, unit_io_not_found};
 use super::unit_management::ReadSelectedManifest;
+use crate::entities::devices::firmware::BackendCommand;
 use crate::entities::devices::literal::{JsonLiteralError, ManifestLiteral};
 use crate::entities::devices::payload::{Codec, Payload};
 use crate::entities::devices::topics::{Direction, MqttQos, UnitIo};
@@ -61,11 +62,13 @@ pub struct InspectInputState<R, W, M> {
     pub reserved_inputs: Arc<[String]>,
 }
 
-pub struct SendInputState<R, W, M, P> {
+pub struct SendInputMessage<R, W, M, P> {
     pub inspect: InspectInputState<R, W, M>,
     pub publisher: P,
     pub domain: String,
 }
+
+pub struct SendInputState<R, W, M, P>(pub Arc<SendInputMessage<R, W, M, P>>);
 
 impl<R, W, M> InspectInputState<R, W, M>
 where
@@ -106,6 +109,13 @@ where
         } else {
             auth.rewrite_input(&io)?;
             auth.view_device((&io).into(), &self.store).await?;
+        }
+        if io.topic_name == BackendCommand::Update.topic() {
+            return Err(Fault::unit_io_invalid(
+                ErrorCode::UnitIoStateInvalid,
+                "Use the firmware update operation for this input",
+            )
+            .into());
         }
         let field = self.selected.field_for_io(&self.store, &io).await?;
         let payload = match field.codec {
@@ -168,6 +178,28 @@ where
     }
 }
 
+impl<R, W, M, P> SendInputMessage<R, W, M, P>
+where
+    R: InputStateStore,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
+    P: SendDeviceMessage,
+{
+    pub async fn execute(
+        &self,
+        agent: &Agent,
+        uuid: Uuid,
+        state: &str,
+    ) -> Result<(), ApplicationError> {
+        let message = self.inspect.execute(agent, uuid, state).await?;
+        let topic = format!("{}/{}", self.domain, message.io_uuid);
+        self.publisher
+            .send(&topic, message.payload, message.qos)
+            .await?;
+        Ok(())
+    }
+}
+
 impl<R, W, M, P> SendInputState<R, W, M, P>
 where
     R: InputStateStore,
@@ -181,12 +213,9 @@ where
         uuid: Uuid,
         state: &str,
     ) -> Result<UnitIo, ApplicationError> {
-        let message = self.inspect.execute(agent, uuid, state).await?;
-        let topic = format!("{}/{}", self.domain, message.io_uuid);
-        self.publisher
-            .send(&topic, message.payload, message.qos)
-            .await?;
+        self.0.execute(agent, uuid, state).await?;
         Ok(self
+            .0
             .inspect
             .store
             .store_input_state(uuid, state, Utc::now().naive_utc())

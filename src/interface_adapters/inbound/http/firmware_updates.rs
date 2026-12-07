@@ -3,22 +3,22 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, RawQuery, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
     routing::{patch, post},
 };
 use serde_json::Value;
 
 use super::units::UnitResponse;
-use super::{ApiError, Query, SessionHeaders, ValidationIssue, ValidationResponse, session};
-use crate::entities::devices::{firmware::BackendCommand, unit::UnitRevision};
+use super::{ApiError, SessionHeaders, ValidationIssue, ValidationResponse, session};
+use crate::entities::devices::unit::UnitRevision;
 use crate::use_cases::devices::environment::FirmwareCredentials;
 use crate::use_cases::devices::firmware::{
-    commands::SendUnitCommand,
     revisions::{
         ChangeFirmware, FirmwarePreview, FirmwareRevisionStore, FirmwareScheduler,
         PreviewFirmwareChange, ScheduleFirmwareFleet,
     },
+    update::SendFirmwareUpdate,
 };
 use crate::use_cases::devices::messages::SendDeviceMessage;
 use crate::use_cases::devices::unit::UnitStateCipher;
@@ -31,7 +31,7 @@ pub struct FirmwareUpdatesApi<R, T, W, M, C, K, P, N, D> {
     pub identity: ResolveAgent<T, R>,
     pub change: ChangeFirmware<R, W, M, C, K, P, N>,
     pub preview: PreviewFirmwareChange<R, W, M, C, K, P, N>,
-    pub command: Arc<SendUnitCommand<R, W, M, P>>,
+    pub update: Arc<SendFirmwareUpdate<R, W, M, P>>,
     pub fleet: ScheduleFirmwareFleet<D>,
 }
 
@@ -56,8 +56,8 @@ where
                 post(Self::preview),
             )
             .route(
-                &format!("{base}/send_command_to_input_base_topic/{{uuid}}"),
-                post(Self::command),
+                &format!("{base}/{{uuid}}/firmware_update"),
+                post(Self::update),
             )
             .route(&format!("{base}/bulk_update"), post(Self::fleet))
             .layer(DefaultBodyLimit::disable())
@@ -97,22 +97,18 @@ where
         ))
     }
 
-    async fn command(
+    async fn update(
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
         Path(uuid): Path<String>,
-        RawQuery(query): RawQuery,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
-        let mut detail = Vec::new();
-        let uuid = ValidationIssue::uuid("path", "uuid", &uuid).map_err(|issue| detail.push(issue));
-        let query = Query::new(query.as_deref());
-        let command = RevisionBody::command(&query).map_err(|issue| detail.push(issue));
-        let (Ok(uuid), Ok(command)) = (uuid, command) else {
-            return Err(ApiError::Request(ValidationResponse { detail }));
-        };
-        api.command.execute(&identity.agent, uuid, command).await?;
-        Ok(StatusCode::NO_CONTENT)
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        Ok(if api.update.execute(&identity.agent, uuid).await? {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::CONFLICT
+        })
     }
 
     async fn fleet(
@@ -173,26 +169,6 @@ impl RevisionBody {
             is_auto_update_unit,
             target_firmware_asset,
             repository_tag_uuid,
-        })
-    }
-
-    fn command(query: &Query<'_>) -> Result<BackendCommand, ValidationIssue> {
-        const NAME: &str = "command";
-        let input = query
-            .one(NAME)
-            .ok_or_else(|| ValidationIssue::missing(["query", NAME], Value::Null))?;
-        serde_json::from_value(Value::from(input)).map_err(|_| {
-            let [update, env, topics, log, reset] = BackendCommand::ALL.map(|item| {
-                serde_json::to_value(item)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_owned))
-                    .unwrap_or_default()
-            });
-            ValidationIssue::enum_value(
-                ["query", NAME],
-                input,
-                format!("'{update}', '{env}', '{topics}', '{log}' or '{reset}'"),
-            )
         })
     }
 }

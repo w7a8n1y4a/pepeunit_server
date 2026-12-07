@@ -75,13 +75,14 @@ use crate::use_cases::{
         environment::{ReadUnitEnvironment, UnitEnvironments},
         firmware::{
             ReadFirmwareTag,
-            commands::{ListUnitCommands, SendUnitCommand},
             revisions::{FirmwareRevisions, ScheduleFirmwareFleet},
+            update::SendFirmwareUpdate,
         },
         links::CompareLinkContracts,
+        messages::{InspectInputState, SendInputMessage},
         unit::ReadUnit,
         unit_io::ReadUnitIo,
-        unit_management::ReadSelectedManifest,
+        unit_management::{ListUnitTopics, ReadSelectedManifest},
     },
     federation::{
         collection::CollectPeer,
@@ -284,7 +285,16 @@ impl HttpServer {
             cipher: encryption,
             credentials: self.tokens.clone(),
         });
-        let commands = Arc::new(SendUnitCommand {
+        let messages = Arc::new(SendInputMessage {
+            inspect: InspectInputState {
+                store: self.postgres.clone(),
+                selected: selected.clone(),
+                reserved_inputs: reserved_inputs.clone(),
+            },
+            publisher: mqtt.clone(),
+            domain: domain.clone(),
+        });
+        let firmware_update = Arc::new(SendFirmwareUpdate {
             store: self.postgres.clone(),
             selected: selected.clone(),
             publisher: mqtt,
@@ -296,7 +306,7 @@ impl HttpServer {
         });
         let revisions = Arc::new(FirmwareRevisions {
             environments: environments.clone(),
-            commands: commands.clone(),
+            firmware_update: firmware_update.clone(),
             notifier: notifier.clone(),
         });
         let firmware_jobs = FirmwareJobs::new(revisions.clone(), shutdown.clone(), job_limits);
@@ -305,7 +315,7 @@ impl HttpServer {
         let pipe_configs = Arc::new(PipeConfiguration {
             store: self.postgres.clone(),
             read: ReadUnitIo(self.postgres.clone()),
-            selected,
+            selected: selected.clone(),
             documents: pipe_documents.clone(),
         });
         let sample_csv = DataPipeCsv {
@@ -343,8 +353,13 @@ impl HttpServer {
                         version: ReadFirmwareTag {
                             catalog: self.postgres.clone(),
                         },
-                        list_commands: ListUnitCommands(self.postgres.clone()),
-                        commands: commands.clone(),
+                        topics: ListUnitTopics {
+                            store: self.postgres.clone(),
+                            selected,
+                            domain: domain.clone(),
+                        },
+                        messages: messages.clone(),
+                        firmware_update,
                         environment: ReadUnitEnvironment(environments.clone()),
                         presentation: presentation.clone(),
                     },
@@ -442,6 +457,7 @@ impl HttpServer {
                 temporary,
                 firmware_jobs: &firmware_jobs,
                 revisions,
+                messages,
                 link_contracts,
                 traffic: ClickHouseStore::new(&self.clickhouse_dsn)?,
             }))

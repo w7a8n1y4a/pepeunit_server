@@ -84,14 +84,27 @@ impl Device {
         Ok(response.bytes().await?)
     }
 
-    pub(super) async fn command(&self, api: &Api, user: &str, command: &str) -> Result<()> {
+    pub(super) async fn request_firmware_update(&self, api: &Api, user: &str) -> Result<()> {
         Api::expect(
             api.request(
                 Method::POST,
-                &format!("/units/send_command_to_input_base_topic/{}", self.uuid),
+                &format!("/units/{}/firmware_update", self.uuid),
                 Some(user),
+            ),
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn publish(api: &Api, token: &str, topic: &Topic, state: &str) -> Result<()> {
+        Api::expect(
+            api.request(
+                Method::POST,
+                &format!("/unit_ios/{}/messages", topic.uuid),
+                Some(token),
             )
-            .query(&[("command", command)]),
+            .json(&json!({"state": state})),
             StatusCode::NO_CONTENT,
         )
         .await?;
@@ -420,6 +433,23 @@ impl Run {
             read["state"] == encoded,
             "MQTT input did not persist wire format"
         );
+        let transient = Bytes::from_static(b"\x00\xfe");
+        let transient_encoded = STANDARD.encode(&transient);
+        self.receive_after(
+            &mut connection,
+            &binary,
+            || Device::publish(&self.api, &user.token, &binary, &transient_encoded),
+            |data| data == &transient,
+        )
+        .await?;
+        let after = self
+            .api
+            .get(&format!("/unit_ios/{}", binary.uuid), Some(&user.token))
+            .await?;
+        ensure!(
+            after["state"] == encoded,
+            "Publishing a signal changed stored state"
+        );
         for (topic, state, code) in [
             ("binary_input", "not base64!", "UNIT_IO_STATE_INVALID"),
             ("control", "{", "UNIT_IO_STATE_JSON_INVALID"),
@@ -436,17 +466,20 @@ impl Run {
             ("bounded_counter", "11", "UNIT_IO_STATE_INVALID"),
         ] {
             let input = device.topic("input", topic)?;
-            for (method, endpoint) in [
-                (Method::POST, "check_input_state"),
-                (Method::PATCH, "set_state_input"),
+            for (method, path) in [
+                (
+                    Method::POST,
+                    format!("/unit_ios/check_input_state/{}", input.uuid),
+                ),
+                (
+                    Method::PATCH,
+                    format!("/unit_ios/set_state_input/{}", input.uuid),
+                ),
+                (Method::POST, format!("/unit_ios/{}/messages", input.uuid)),
             ] {
                 Api::expect_error(
                     self.api
-                        .request(
-                            method,
-                            &format!("/unit_ios/{endpoint}/{}", input.uuid),
-                            Some(&user.token),
-                        )
+                        .request(method, &path, Some(&user.token))
                         .json(&json!({"state": state})),
                     StatusCode::UNPROCESSABLE_ENTITY,
                     code,
@@ -508,7 +541,7 @@ impl Run {
         self.receive_after(
             &mut connection,
             &reset,
-            || device.command(&self.api, &user.token, "Reset"),
+            || Device::publish(&self.api, &user.token, &reset, r#"{"command":"Reset"}"#),
             |data| {
                 serde_json::from_slice::<Value>(data).is_ok_and(|value| value["command"] == "Reset")
             },
@@ -597,7 +630,7 @@ impl Run {
         self.receive_after(
             connection,
             &sync,
-            || device.command(&self.api, &user.token, "LogSync"),
+            || Device::publish(&self.api, &user.token, &sync, r#"{"command":"LogSync"}"#),
             |data| {
                 serde_json::from_slice::<Value>(data)
                     .is_ok_and(|value| value["command"] == "LogSync")
@@ -1373,7 +1406,9 @@ impl Run {
         let mut connection = UnitConnection::connect(&device.environment).await?;
         let update = device.topic("input", "update")?;
         connection.subscribe(&update).await?;
-        device.command(&self.api, &user.token, "Update").await?;
+        device
+            .request_firmware_update(&self.api, &user.token)
+            .await?;
         let command = connection
             .expect_message(&update, |data| {
                 serde_json::from_slice::<Value>(data).is_ok_and(|value| {

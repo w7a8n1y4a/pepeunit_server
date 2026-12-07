@@ -16,10 +16,10 @@ use crate::entities::devices::{
 use crate::entities::identity::{UserId, icons::IconContent};
 use crate::entities::telemetry::data_pipe::DataPipeConfig;
 use crate::use_cases::devices::environment::FirmwareIntervals;
-use crate::use_cases::devices::firmware::commands::FirmwareCommandStore;
 use crate::use_cases::devices::firmware::revisions::{
     AutomaticRevisions, FirmwareRevisionStore, RevisionResult, RevisionSettings,
 };
+use crate::use_cases::devices::firmware::update::FirmwareUpdateStore;
 use crate::use_cases::devices::unit_management::{
     CreateUnitRecord, DefaultPipe, NewTopic, PendingUnitRemoval, UnitManagementStore,
     UnitRemovalStore,
@@ -173,7 +173,7 @@ impl PendingUnitRemoval for LockedUnit {
     }
 }
 
-impl FirmwareCommandStore for PostgresStore {
+impl FirmwareUpdateStore for PostgresStore {
     async fn start_firmware_request(
         &self,
         unit: &Unit,

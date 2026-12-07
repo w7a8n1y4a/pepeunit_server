@@ -146,5 +146,5 @@ pub(super) fn find_asset<'a>(
 }
 
 pub mod artifacts;
-pub mod commands;
 pub mod revisions;
+pub mod update;

@@ -5,8 +5,6 @@ use reqwest::{Method, StatusCode, header::ACCEPT};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 
-use crate::entities::devices::firmware::BackendCommand;
-
 use super::{Outcome, Run, client::Api, devices::Device, mqtt::UnitConnection};
 
 impl Run {
@@ -103,7 +101,7 @@ impl Run {
             );
         } else {
             device
-                .command(&self.api, &user.token, BackendCommand::Update.as_wire())
+                .request_firmware_update(&self.api, &user.token)
                 .await?;
         }
         let command = connection

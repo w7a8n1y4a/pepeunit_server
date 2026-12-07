@@ -59,6 +59,7 @@ pub enum DefaultPipe {
 }
 
 pub struct UnitTopic {
+    pub uuid: Uuid,
     pub topic: String,
     pub qos: u8,
 }
@@ -297,6 +298,7 @@ impl<R: UnitManagementStore, W: RepositoryTags, M: TaggedManifestReader> ListUni
                     Ok((
                         name.clone(),
                         UnitTopic {
+                            uuid: *uuid,
                             topic: format!("{}/{uuid}", self.domain),
                             qos: declaration.qos.unwrap_or_default(),
                         },

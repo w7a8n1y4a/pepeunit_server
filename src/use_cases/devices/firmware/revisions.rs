@@ -9,7 +9,7 @@ use chrono::Utc;
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::commands::{FirmwareCommandStore, SendUnitCommand};
+use super::update::{FirmwareUpdateStore, SendFirmwareUpdate};
 use super::{find_asset, no_selected_tag, select_tag, unit_firmware_tag, validate_tag_branch};
 use crate::entities::devices::{
     firmware::FirmwareTag,
@@ -48,7 +48,7 @@ pub struct RevisionSettings {
     pub intervals: FirmwareIntervals,
 }
 
-pub trait FirmwareRevisionStore: FirmwareCommandStore + EnvironmentStore {
+pub trait FirmwareRevisionStore: FirmwareUpdateStore + EnvironmentStore {
     fn save_firmware_revision(
         &self,
         previous: &Unit,
@@ -69,7 +69,7 @@ pub trait FirmwareScheduler: Send + Sync {
 
 pub struct FirmwareRevisions<R, W, M, C, K, P, N> {
     pub environments: Arc<UnitEnvironments<R, W, M, C, K>>,
-    pub commands: Arc<SendUnitCommand<R, W, M, P>>,
+    pub firmware_update: Arc<SendFirmwareUpdate<R, W, M, P>>,
     pub notifier: N,
 }
 
@@ -207,7 +207,12 @@ where
             };
             self.0.notifier.reload().await;
             if updated.target_firmware_asset.is_some() {
-                match self.0.commands.update(&updated, &version, &manifest).await {
+                match self
+                    .0
+                    .firmware_update
+                    .update(&updated, &version, &manifest)
+                    .await
+                {
                     Ok(()) => {}
                     Err(ApplicationError::Fault(Fault {
                         kind: FaultKind::MqttInvalid,
@@ -346,7 +351,10 @@ where
             {
                 self.0.notifier.reload().await;
                 if unit.current_repository_tag_uuid != Some(version.uuid) {
-                    self.0.commands.update(&updated, version, manifest).await?;
+                    self.0
+                        .firmware_update
+                        .update(&updated, version, manifest)
+                        .await?;
                 }
                 return Ok(true);
             }

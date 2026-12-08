@@ -119,9 +119,14 @@ impl Device {
         expected: &str,
     ) -> Result<()> {
         let state = self.topic("output", "state")?;
-        let payload = Bytes::from(serde_json::to_vec(
-            &json!({"pu_tag_version": tag_name, "millis": 1000}),
-        )?);
+        let report = json!({
+            "pu_tag_version": tag_name,
+            "time": {"uptime": 1000, "current_datetime": 1767323045000_i64},
+            "memory": {"ram_free": 16384, "ram_size": 32768, "flash_free": 65536, "flash_size": 131072},
+            "network": {"ip": "192.0.2.2", "netmask": "255.255.255.0", "gateway": "192.0.2.1"},
+            "cpu": {"frequency": 48000000, "cores": 2}
+        });
+        let payload = Bytes::from(serde_json::to_vec(&report)?);
         Api::wait(
             Api::EVENT_TIMEOUT,
             "Device state was not stored",
@@ -130,7 +135,12 @@ impl Device {
                 api.get(&format!("/units/{}", self.uuid), Some(self.token()?))
                     .await
             },
-            |row| row["unit_state"]["pu_tag_version"] == expected,
+            |row| {
+                row["unit_state"]["pu_tag_version"] == expected
+                    && ["time", "memory", "network", "cpu"]
+                        .into_iter()
+                        .all(|block| row["unit_state"][block] == report[block])
+            },
         )
         .await?;
         Ok(())

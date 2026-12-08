@@ -164,22 +164,33 @@ output:
     description: Report the program version and system state.
     fields:
       pu_tag_version: {type: string, max_bytes: 4096}
-      millis: {type: float, min: 0, unit: ms, optional: true}
-      mem_free: {type: float, min: 0, optional: true}
-      mem_alloc: {type: float, min: 0, optional: true}
-      freq: {type: float, min: 0, unit: Hz, optional: true}
-      ifconfig:
-        type: array
-        items: {type: string, max_bytes: 45}
-        min_items: 4
-        max_items: 4
+      time:
+        type: object
         optional: true
-      statvfs:
-        type: array
-        items: {type: int, min: 0}
-        min_items: 10
-        max_items: 10
+        fields:
+          uptime: {type: int, min: 0, unit: ms, optional: true, description: Time elapsed since the Unit client initialized.}
+          current_datetime: {type: int, min: 0, unit: ms, optional: true, description: Current device time in milliseconds since the Unix epoch.}
+      memory:
+        type: object
         optional: true
+        fields:
+          ram_free: {type: int, min: 0, unit: By, optional: true}
+          ram_size: {type: int, min: 0, unit: By, optional: true}
+          flash_free: {type: int, min: 0, unit: By, optional: true}
+          flash_size: {type: int, min: 0, unit: By, optional: true}
+      network:
+        type: object
+        optional: true
+        fields:
+          ip: {type: string, max_bytes: 45, optional: true}
+          netmask: {type: string, max_bytes: 45, optional: true}
+          gateway: {type: string, max_bytes: 45, optional: true}
+      cpu:
+        type: object
+        optional: true
+        fields:
+          frequency: {type: int, min: 0, unit: Hz, optional: true}
+          cores: {type: int, min: 1, optional: true, description: Number of logical CPU cores.}
   log:
     type: array
     description: Send a batch of log entries.

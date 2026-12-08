@@ -1,9 +1,8 @@
 use std::{future::Future, sync::Arc};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::DateTime;
 use serde::Serialize;
-use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
@@ -193,8 +192,6 @@ where
 }
 
 impl UnitCard {
-    const NETWORK_FIELDS: [&str; 4] = ["IP", "Subnet", "Gateway", "DNS"];
-
     fn body(&self) -> String {
         let unit = &self.unit;
         let rows = vec![
@@ -220,10 +217,11 @@ impl UnitCard {
 
     fn version(&self) -> String {
         let unit = &self.unit;
-        let current = unit
-            .current_tag_name
-            .as_deref()
-            .or_else(|| unit.unit_state.as_ref()?.pu_tag_version.as_deref());
+        let current = unit.current_tag_name.as_deref().or_else(|| {
+            unit.unit_state
+                .as_ref()
+                .map(|state| state.pu_tag_version.as_str())
+        });
         let target = self
             .selected
             .as_ref()
@@ -270,77 +268,70 @@ impl UnitCard {
     }
 
     fn state(state: &UnitTelemetry) -> String {
-        let mut rows: Vec<_> = Self::NETWORK_FIELDS
-            .into_iter()
-            .zip(&state.ifconfig)
-            .map(|(label, value)| {
-                let value = match value {
-                    Value::Null => "-".into(),
-                    Value::String(text) => text.clone(),
-                    Value::Bool(value) => display_bool(*value).into(),
-                    value => value.to_string(),
-                };
-                row(label, value)
-            })
-            .collect();
-        for (label, value, bytes) in [
-            ("Frequency", state.freq, false),
-            ("Allocated RAM", state.mem_alloc, true),
-            ("Free RAM", state.mem_free, true),
-        ] {
-            if let Some(value) = value.filter(|value| value.is_finite()) {
-                rows.push(row(
-                    label,
-                    if bytes {
-                        display_bytes(value)
-                    } else {
-                        format!("{value:.1}")
-                    },
-                ));
+        let mut rows = Vec::new();
+        if let Some(time) = &state.time {
+            if let Some(uptime) = time.uptime {
+                rows.push(row("Uptime", Self::display_uptime(uptime)));
+            }
+            if let Some(millis) = time.current_datetime {
+                let at = i64::try_from(millis)
+                    .ok()
+                    .and_then(DateTime::from_timestamp_millis);
+                let value = at.map_or_else(
+                    || format!("{millis} ms"),
+                    |at| display_time(Some(at.naive_utc())),
+                );
+                rows.push(row("Device time UTC", value));
             }
         }
-        if let Some(millis) = state.millis.filter(|value| value.is_finite())
-            && let Some(time) = Self::display_millis(millis as i64)
-        {
-            rows.push(row("Time / uptime", time));
+        if let Some(memory) = &state.memory {
+            for (name, free, size) in [
+                ("RAM", memory.ram_free, memory.ram_size),
+                ("Flash", memory.flash_free, memory.flash_size),
+            ] {
+                let used = size
+                    .zip(free)
+                    .and_then(|(size, free)| size.checked_sub(free));
+                for (label, value) in [("total", size), ("free", free), ("used", used)] {
+                    if let Some(value) = value {
+                        rows.push(row(&format!("{name} {label}"), display_bytes(value as f64)));
+                    }
+                }
+            }
         }
-        if let Some(leading) = state.statvfs.get(..4) {
-            let fields = leading
-                .iter()
-                .map(Value::as_f64)
-                .collect::<Option<Vec<_>>>();
-            if let Some(fields) = fields {
-                let [_, fragment, blocks, free] = fields[..] else {
-                    unreachable!("POSIX filesystem counters")
-                };
-                let total = fragment * blocks;
-                let free = fragment * free;
-                rows.extend([
-                    row("Flash total", display_bytes(total)),
-                    row("Flash free", display_bytes(free)),
-                    row("Flash used", display_bytes(total - free)),
-                ]);
+        if let Some(network) = &state.network {
+            for (label, value) in [
+                ("IP", &network.ip),
+                ("Netmask", &network.netmask),
+                ("Gateway", &network.gateway),
+            ] {
+                if let Some(value) = value {
+                    rows.push(row(label, value));
+                }
+            }
+        }
+        if let Some(cpu) = &state.cpu {
+            if let Some(frequency) = cpu.frequency {
+                rows.push(row("CPU frequency", format!("{frequency} Hz")));
+            }
+            if let Some(cores) = cpu.cores {
+                rows.push(row("CPU cores", cores));
             }
         }
         rows_table(&rows, "Unit state")
     }
 
-    fn display_millis(millis: i64) -> Option<String> {
-        const UNIX_MILLIS_THRESHOLD: i64 = 1_000_000_000_000;
-        if millis > UNIX_MILLIS_THRESHOLD {
-            let time: DateTime<Utc> = DateTime::from_timestamp_millis(millis)?;
-            return Some(display_time(Some(time.naive_utc())));
-        }
-        let seconds = millis.div_euclid(1_000);
-        let minutes = seconds.div_euclid(60);
-        let hours = minutes.div_euclid(60);
-        let days = hours.div_euclid(24);
-        Some(format!(
+    fn display_uptime(millis: u64) -> String {
+        let seconds = millis / 1_000;
+        let minutes = seconds / 60;
+        let hours = minutes / 60;
+        let days = hours / 24;
+        format!(
             "{days}d {:02}:{:02}:{:02}",
-            hours.rem_euclid(24),
-            minutes.rem_euclid(60),
-            seconds.rem_euclid(60)
-        ))
+            hours % 24,
+            minutes % 60,
+            seconds % 60
+        )
     }
 
     fn keyboard(&self, page: i64, presentation: &BotPresentation) -> Vec<Vec<Button>> {

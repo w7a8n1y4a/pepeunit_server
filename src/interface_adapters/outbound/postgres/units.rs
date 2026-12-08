@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
 use serde::{Deserialize, de::value::StrDeserializer};
-use serde_json::Value;
 use sqlx::{Executor, Postgres, QueryBuilder};
 use uuid::Uuid;
 
@@ -81,18 +80,6 @@ impl UnitRow {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct UnitStateFields {
-    ifconfig: Value,
-    millis: Value,
-    mem_free: Value,
-    mem_alloc: Value,
-    freq: Value,
-    statvfs: Value,
-    pu_tag_version: Value,
-}
-
 impl TryFrom<UnitRow> for Unit {
     type Error = anyhow::Error;
 
@@ -126,7 +113,7 @@ impl TryFrom<UnitRow> for Unit {
             unit_state: row
                 .unit_state_dict
                 .as_deref()
-                .and_then(UnitStateFields::decode),
+                .and_then(UnitTelemetry::from_stored_report),
             current_repository_tag_uuid: row.current_repository_tag_uuid,
             current_tag_name: row.current_tag_name,
             last_update_datetime: row.last_update_datetime,
@@ -137,41 +124,6 @@ impl TryFrom<UnitRow> for Unit {
             firmware_update_error: row.firmware_update_error,
             last_firmware_update_datetime: row.last_firmware_update_datetime,
         })
-    }
-}
-
-impl UnitStateFields {
-    fn decode(state: &str) -> Option<UnitTelemetry> {
-        if !state.trim_start().starts_with('{') {
-            return None;
-        }
-        let fields: Self = serde_json::from_str(state).ok()?;
-        Some(UnitTelemetry {
-            ifconfig: Self::array(fields.ifconfig),
-            millis: Self::number(&fields.millis),
-            mem_free: Self::number(&fields.mem_free),
-            mem_alloc: Self::number(&fields.mem_alloc),
-            freq: Self::number(&fields.freq),
-            statvfs: Self::array(fields.statvfs),
-            pu_tag_version: match fields.pu_tag_version {
-                Value::String(version) => Some(version),
-                _ => None,
-            },
-        })
-    }
-
-    fn number(value: &Value) -> Option<f64> {
-        match value {
-            Value::Bool(value) => Some(f64::from(u8::from(*value))),
-            _ => value.as_f64(),
-        }
-    }
-
-    fn array(value: Value) -> Vec<Value> {
-        match value {
-            Value::Array(items) => items,
-            _ => Vec::new(),
-        }
     }
 }
 

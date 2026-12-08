@@ -6,7 +6,7 @@ use std::{
 use anyhow::Result;
 use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::entities::{
@@ -15,6 +15,7 @@ use crate::entities::{
         payload::Rejection,
         routing::{UnitConversions, UnitPair},
         topics::Direction,
+        unit::UnitTelemetry,
     },
     telemetry::data_pipe::{AlertTarget, DataPipeConfig, Sample},
 };
@@ -166,7 +167,7 @@ struct RecordedMessages {
     publications: Mutex<Vec<OutgoingMessage>>,
     forwarding: Mutex<Vec<bool>>,
     rejected: Mutex<Vec<(Uuid, String)>>,
-    states: Mutex<Vec<(Uuid, String)>>,
+    states: Mutex<Vec<(Uuid, String, Value)>>,
     touched: Mutex<Vec<Uuid>>,
 }
 
@@ -194,10 +195,11 @@ impl MessagePorts for RecordedMessages {
     }
 
     async fn update_state(&self, state: UnitState<'_>) -> Result<()> {
+        let report = serde_json::from_str(state.json)?;
         self.states
             .lock()
             .unwrap()
-            .push((state.unit_uuid, state.tag_name.to_owned()));
+            .push((state.unit_uuid, state.tag_name.to_owned(), report));
         Ok(())
     }
 
@@ -412,8 +414,16 @@ async fn mqtt_state_confirms_only_the_selected_tag_and_bad_logs_leave_no_partial
     assert_eq!(
         *ports.states.lock().unwrap(),
         [
-            (fixture.unit_uuid, "previous".into()),
-            (fixture.unit_uuid, TAG.into()),
+            (
+                fixture.unit_uuid,
+                "previous".into(),
+                json!({"pu_tag_version": "previous"}),
+            ),
+            (
+                fixture.unit_uuid,
+                TAG.into(),
+                json!({"pu_tag_version": TAG})
+            ),
         ]
     );
     assert_eq!(*ports.touched.lock().unwrap(), [fixture.unit_uuid; 2]);
@@ -433,8 +443,73 @@ async fn mqtt_state_confirms_only_the_selected_tag_and_bad_logs_leave_no_partial
     Ok(())
 }
 
+async fn mqtt_state_validates_nested_fields_and_rejects_flat_reports() -> Result<()> {
+    let fixture = ProcessorFixture::new().await?;
+    let ports = RecordedMessages::default();
+    let options = options();
+    let mut process = ProcessMessage::new(&ports, &options);
+    let canonical = json!({
+        "pu_tag_version": TAG,
+        "time": {"uptime": 1234, "current_datetime": 1767323045000_i64},
+        "memory": {"ram_free": 100, "ram_size": 300, "flash_free": 1024, "flash_size": 2048},
+        "network": {"ip": "192.0.2.2", "netmask": "255.255.255.0", "gateway": "192.0.2.1"},
+        "cpu": {"frequency": 48000000, "cores": 2}
+    });
+    let legacy = json!({
+        "pu_tag_version": TAG,
+        "millis": 1234.0,
+        "mem_free": 100,
+        "mem_alloc": 200,
+        "freq": 48000000,
+        "ifconfig": ["192.0.2.2", "255.255.255.0", "192.0.2.1", "192.0.2.3"],
+        "statvfs": [512, 512, 4, 3, 2, 0, 0, 0, 0, 255]
+    });
+    process
+        .execute(
+            &fixture.snapshot,
+            None,
+            fixture.message("state", canonical.to_string()),
+        )
+        .await?;
+    assert_eq!(
+        serde_json::to_value(UnitTelemetry::from_stored_report(&canonical.to_string()))?,
+        canonical
+    );
+    assert!(UnitTelemetry::from_stored_report(&legacy.to_string()).is_none());
+    for report in [
+        legacy,
+        json!({"time": {"uptime": 1}}),
+        json!({"pu_tag_version": ""}),
+        json!({"pu_tag_version": TAG, "memory": {"ram_free": -1}}),
+        json!({"pu_tag_version": TAG, "cpu": {"cores": 0}}),
+        json!({"pu_tag_version": TAG, "network": {"dns": "192.0.2.3"}}),
+        json!({"pu_tag_version": TAG, "time": {"current_datetime": "2026-01-02T03:04:05Z"}}),
+        json!({"pu_tag_version": TAG, "time": {"current_datetime": 1.5}}),
+        json!({"pu_tag_version": TAG, "time": {"current_datetime": -1}}),
+        json!({"pu_tag_version": TAG, "time": {"uptime": 1}, "millis": 2}),
+    ] {
+        assert!(
+            process
+                .execute(
+                    &fixture.snapshot,
+                    None,
+                    fixture.message("state", report.to_string()),
+                )
+                .await
+                .is_err(),
+            "{report}"
+        );
+    }
+    assert_eq!(
+        *ports.states.lock().unwrap(),
+        [(fixture.unit_uuid, TAG.into(), canonical)]
+    );
+    Ok(())
+}
+
 unit_cases! {
     async mqtt_processing_preserves_payload_qos_and_the_selected_recipient,
     async mqtt_processing_persists_transformed_samples_independently_of_alerts,
     async mqtt_state_confirms_only_the_selected_tag_and_bad_logs_leave_no_partial_batch,
+    async mqtt_state_validates_nested_fields_and_rejects_flat_reports,
 }

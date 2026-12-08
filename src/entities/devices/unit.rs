@@ -1,9 +1,11 @@
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use uuid::Uuid;
 
 use super::{firmware::FirmwareRevision, topics::Visibility};
+
+mod state;
+pub use state::UnitTelemetry;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnitId(pub Uuid);
@@ -13,17 +15,6 @@ pub enum FirmwareUpdateStatus {
     RequestSent,
     Error,
     Success,
-}
-
-#[derive(Clone, Serialize)]
-pub struct UnitTelemetry {
-    pub ifconfig: Vec<Value>,
-    pub millis: Option<f64>,
-    pub mem_free: Option<f64>,
-    pub mem_alloc: Option<f64>,
-    pub freq: Option<f64>,
-    pub statvfs: Vec<Value>,
-    pub pu_tag_version: Option<String>,
 }
 
 #[derive(Clone)]

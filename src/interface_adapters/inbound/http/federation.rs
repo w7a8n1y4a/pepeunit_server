@@ -36,6 +36,11 @@ where
 {
     pub fn router(self, prefix: &str) -> Router {
         Router::new()
+            .route(
+                &format!("{prefix}/peers/{{uuid}}/scan"),
+                post(Self::scan_one),
+            )
+            .route(&format!("{prefix}/peers/scan"), post(Self::scan_all))
             .route(&format!("{prefix}/peers"), post(Self::register))
             .route(
                 &format!("{prefix}/peers/{{uuid}}"),

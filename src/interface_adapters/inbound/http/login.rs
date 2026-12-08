@@ -41,6 +41,14 @@ where
     pub fn router(self, prefix: &str) -> Router {
         Router::new()
             .route(
+                &format!("{prefix}/auth/token"),
+                post(Self::authenticate).fallback(post_only),
+            )
+            .route(
+                &format!("{prefix}/auth/challenge"),
+                post(Self::issue_challenge).fallback(post_only),
+            )
+            .route(
                 &format!("{prefix}/users/auth"),
                 post(Self::authenticate).fallback(post_only),
             )

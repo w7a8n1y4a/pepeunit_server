@@ -101,6 +101,23 @@ where
 {
     pub fn router(self, prefix: &str) -> Router {
         Router::new()
+            .route(&format!("{prefix}/repos"), get(Self::list).head(get_only))
+            .route(
+                &format!("{prefix}/repos/{{uuid}}"),
+                get(Self::read).delete(Self::remove).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/repos/{{uuid}}/tags"),
+                get(Self::tags).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/repos/{{uuid}}/credentials"),
+                get(Self::credentials).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/repos/{{uuid}}/assets"),
+                get(Self::assets).head(get_only),
+            )
             .route(&format!("{prefix}/repo"), get(Self::list).head(get_only))
             .route(
                 &format!("{prefix}/repo/{{uuid}}"),

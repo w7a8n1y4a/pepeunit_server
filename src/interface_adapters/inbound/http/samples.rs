@@ -136,6 +136,10 @@ where
     pub fn router(self, prefix: &str) -> Router {
         Router::new()
             .route(
+                &format!("{prefix}/data-pipes/{{uuid}}/samples"),
+                get(Self::list).delete(Self::clear).head(get_only),
+            )
+            .route(
                 &format!("{prefix}/unit_ios/get_data_pipe_data/"),
                 get(Self::list).head(get_only),
             )
@@ -149,10 +153,14 @@ where
     async fn list(
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
+        path: Option<Path<String>>,
         RawQuery(raw_query): RawQuery,
     ) -> Result<Json<DataPipeResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
-        let (filter, page) = SampleQuery::parse(raw_query.as_deref())?;
+        let (filter, page) = SampleQuery::parse(
+            raw_query.as_deref(),
+            path.as_ref().map(|path| path.as_str()),
+        )?;
         let maximum = api.instance.page_limit.load(Ordering::Relaxed);
         let samples = api
             .read
@@ -195,11 +203,14 @@ impl SampleQuery {
     const RELATIVE_TIME: &str = "relative_time";
     const ORDER: &str = "order_by_create_date";
 
-    fn parse(query: Option<&str>) -> Result<(SampleFilter, PageRequest), ApiError> {
+    fn parse(
+        query: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<(SampleFilter, PageRequest), ApiError> {
         let query = Query::new(query);
         let mut detail = Vec::new();
         let uuid = query
-            .required_uuid(Self::UUID)
+            .resource_uuid(Self::UUID, path)
             .map_err(|issue| detail.push(issue));
         let policy = Self::policy(&query).map_err(|issue| detail.push(issue));
         let time_window_size = query.integer(Self::TIME_WINDOW_SIZE, &mut detail);

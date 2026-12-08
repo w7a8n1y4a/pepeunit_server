@@ -323,32 +323,33 @@ impl ClickHouseStore {
     where
         R: Row + TryInto<StoredSample, Error = anyhow::Error> + Send + 'static,
     {
-        let select = match &selection {
+        let (page, counted) = match selection {
             SampleSelection::Page(Page { limit: 0, .. }) => return Ok((None, Vec::new())),
-            SampleSelection::Counted(page) | SampleSelection::Page(page) => {
-                format!("{select} LIMIT {} OFFSET {}", page.limit, page.offset)
-            }
+            SampleSelection::Counted(page) => (page, true),
+            SampleSelection::Page(page) => (page, false),
         };
+        let count = format!("SELECT count() AS count FROM {table} {}", conditions.clause);
+        let select = format!("{select} LIMIT {} OFFSET {}", page.limit, page.offset);
+        let count = counted.then(|| QueryBuilder::new(&count).args(conditions.arguments.clone()));
+        let select = QueryBuilder::new(&select).args(conditions.arguments);
         let (count, rows) = self
             .connection
-            .request(Self::REQUEST_TIMEOUT, move |client| async move {
-                let total = if let SampleSelection::Counted(page) = selection {
-                    let count =
-                        format!("SELECT count() AS count FROM {table} {}", conditions.clause);
-                    let total: SampleCount = client
-                        .query_one(QueryBuilder::new(&count).args(conditions.arguments.clone()))
-                        .await?;
-                    if page.limit == 0 || page.offset as u64 >= total.count {
-                        return Ok((Some(total.count), Vec::new()));
-                    }
-                    Some(total.count)
-                } else {
-                    None
-                };
-                let rows = client
-                    .query_collect::<R>(QueryBuilder::new(&select).args(conditions.arguments))
-                    .await?;
-                Ok((total, rows))
+            .read(Self::REQUEST_TIMEOUT, |client| {
+                let count = count.clone();
+                let select = select.clone();
+                async move {
+                    let total = if let Some(count) = count {
+                        let total: SampleCount = client.query_one(count).await?;
+                        if page.limit == 0 || page.offset as u64 >= total.count {
+                            return Ok((Some(total.count), Vec::new()));
+                        }
+                        Some(total.count)
+                    } else {
+                        None
+                    };
+                    let rows = client.query_collect::<R>(select).await?;
+                    Ok((total, rows))
+                }
             })
             .await
             .context("Read DataPipe history")?;

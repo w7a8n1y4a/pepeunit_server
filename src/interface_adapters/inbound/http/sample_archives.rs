@@ -42,6 +42,10 @@ where
         let base = format!("{prefix}/unit_ios");
         Router::new()
             .route(
+                &format!("{prefix}/data-pipes/{{uuid}}/samples/csv"),
+                get(Self::export).post(Self::import).head(get_only),
+            )
+            .route(
                 &format!("{base}/get_data_pipe_data_csv/{{uuid}}"),
                 get(Self::export).head(get_only),
             )
@@ -66,13 +70,14 @@ where
 
     async fn import(
         State(api): State<Arc<Self>>,
+        path: Option<Path<String>>,
         RawQuery(query): RawQuery,
         headers: SessionHeaders,
         form: Result<Multipart, MultipartRejection>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = Query::new(query.as_deref())
-            .required_uuid("uuid")
+            .resource_uuid("uuid", path.as_ref().map(|path| path.as_str()))
             .map_err(ValidationIssue::into_request)?;
         let csv = upload::data_file(form).await?;
         api.import.execute(&identity.agent, uuid, csv).await?;

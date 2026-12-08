@@ -5,7 +5,7 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
 };
 use url::form_urlencoded;
 
@@ -48,6 +48,18 @@ where
     pub fn router(self, prefix: &str) -> Router {
         let base = format!("{prefix}/users");
         Router::new()
+            .route(
+                &format!("{prefix}/users/{{uuid}}/admin"),
+                put(Self::grant).delete(Self::revoke),
+            )
+            .route(
+                &format!("{prefix}/users/{{uuid}}/block"),
+                put(Self::block).delete(Self::unblock),
+            )
+            .route(
+                &format!("{prefix}/auth/telegram-link"),
+                post(Self::verification).fallback(super::post_only),
+            )
             .route(&base, post(Self::register))
             .route(&format!("{base}/grant_admin/{{uuid}}"), patch(Self::grant))
             .route(

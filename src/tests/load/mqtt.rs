@@ -373,7 +373,7 @@ impl MqttLoad {
                     .context("Missing typed Input")?;
                 Api::expect(
                     run.api
-                        .request(Method::POST, "/unit_ios/create_link", Some(&user.token))
+                        .request(Method::POST, "/io-links", Some(&user.token))
                         .json(&json!({"output_uuid": source.uuid, "input_uuid": input.uuid})),
                     StatusCode::CREATED,
                 )

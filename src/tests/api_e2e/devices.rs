@@ -24,13 +24,9 @@ pub(super) struct Device {
 impl Device {
     pub async fn configure(api: &Api, token: &str, unit: &Value) -> Result<Self> {
         let uuid = Api::field(unit, "uuid")?.to_owned();
-        let environment = api.get(&format!("/units/env/{uuid}"), Some(token)).await?;
+        let environment = api.get(&format!("/units/{uuid}/env"), Some(token)).await?;
         let result = Api::expect(
-            api.request(
-                Method::GET,
-                &format!("/units/io_topics/{uuid}"),
-                Some(token),
-            ),
+            api.request(Method::GET, &format!("/units/{uuid}/topics"), Some(token)),
             StatusCode::OK,
         )
         .await?;
@@ -52,7 +48,7 @@ impl Device {
 
     pub async fn dotenv(api: &Api, token: &str, uuid: &str) -> Result<BTreeMap<String, String>> {
         let response = Api::expect(
-            api.request(Method::GET, &format!("/units/env/{uuid}"), Some(token))
+            api.request(Method::GET, &format!("/units/{uuid}/env"), Some(token))
                 .header("accept", "text/plain"),
             StatusCode::OK,
         )
@@ -88,7 +84,7 @@ impl Device {
         Api::expect(
             api.request(
                 Method::POST,
-                &format!("/units/{}/firmware_update", self.uuid),
+                &format!("/units/{}/firmware/update", self.uuid),
                 Some(user),
             ),
             StatusCode::NO_CONTENT,
@@ -101,7 +97,7 @@ impl Device {
         Api::expect(
             api.request(
                 Method::POST,
-                &format!("/unit_ios/{}/messages", topic.uuid),
+                &format!("/unit-io/{}/messages", topic.uuid),
                 Some(token),
             )
             .json(&json!({"state": state})),
@@ -233,7 +229,7 @@ impl Run {
             self.api
                 .request(
                     Method::GET,
-                    &format!("/units/firmware/asset/{uuid}"),
+                    &format!("/units/{uuid}/firmware/asset"),
                     Some(&user.token),
                 )
                 .query(&[
@@ -244,7 +240,7 @@ impl Run {
             "GIT_REPO_ASSET_NOT_FOUND",
         )
         .await?;
-        let env_path = format!("/units/env/{uuid}");
+        let env_path = format!("/units/{uuid}/env");
         let original = self.api.get(&env_path, Some(&user.token)).await?;
         ensure!(
             original["TEST_PROFILE"] == json!({"label": "station", "limits": [0, 100]}),
@@ -294,10 +290,10 @@ impl Run {
         let output = device.topic("output", "output_counter")?;
         for (id, resource, list) in [
             (device.uuid.as_str(), "Unit", "/units"),
-            (output.uuid.as_str(), "UnitIO", "/unit_ios"),
+            (output.uuid.as_str(), "UnitIO", "/unit-io"),
         ] {
             let endpoint = format!("{list}/{id}");
-            let grant_path = "/permission";
+            let grant_path = "/permissions";
             let body = json!({"resource_type": resource, "resource_uuid": id, "agent_type": "User", "agent_uuid": other.uuid});
             ensure!(
                 self.api.get(&endpoint, Some(device.token()?)).await?["uuid"] == id,
@@ -356,11 +352,7 @@ impl Run {
             .await?;
             let listing = Api::json(
                 self.api
-                    .request(
-                        Method::GET,
-                        "/permission/get_resource_agents",
-                        Some(&user.token),
-                    )
+                    .request(Method::GET, "/permissions", Some(&user.token))
                     .query(&[
                         ("resource_type", resource),
                         ("resource_uuid", id),
@@ -377,10 +369,10 @@ impl Run {
                 self.api.get(&endpoint, Some(&other.token)).await?["uuid"] == id,
                 "Grant did not allow reading"
             );
-            let delete = format!("{grant_path}/{}", Api::field(&permission, "uuid")?);
+            Api::field(&permission, "uuid")?;
             Api::expect(
                 self.api
-                    .request(Method::DELETE, &delete, Some(&other.token))
+                    .request(Method::DELETE, grant_path, Some(&other.token))
                     .query(&[("agent_uuid", other.uuid.as_str()), ("resource_uuid", id)]),
                 StatusCode::NO_CONTENT,
             )
@@ -406,7 +398,7 @@ impl Run {
         connection.subscribe(&binary).await?;
         let sample = Bytes::from_static(b"\x00\xff\x80\r\n");
         let encoded = STANDARD.encode(&sample);
-        let check = format!("/unit_ios/check_input_state/{}", binary.uuid);
+        let check = format!("/unit-io/{}/messages/validate", binary.uuid);
         Api::expect(
             self.api
                 .request(Method::POST, &check, Some(&user.token))
@@ -418,7 +410,7 @@ impl Run {
             message?;
             anyhow::bail!("State preview published MQTT data");
         }
-        let write = format!("/unit_ios/set_state_input/{}", binary.uuid);
+        let write = format!("/unit-io/{}/state", binary.uuid);
         self.receive_after(
             &mut connection,
             &binary,
@@ -437,7 +429,7 @@ impl Run {
         .await?;
         let read = self
             .api
-            .get(&format!("/unit_ios/{}", binary.uuid), Some(&user.token))
+            .get(&format!("/unit-io/{}", binary.uuid), Some(&user.token))
             .await?;
         ensure!(
             read["state"] == encoded,
@@ -454,7 +446,7 @@ impl Run {
         .await?;
         let after = self
             .api
-            .get(&format!("/unit_ios/{}", binary.uuid), Some(&user.token))
+            .get(&format!("/unit-io/{}", binary.uuid), Some(&user.token))
             .await?;
         ensure!(
             after["state"] == encoded,
@@ -479,13 +471,10 @@ impl Run {
             for (method, path) in [
                 (
                     Method::POST,
-                    format!("/unit_ios/check_input_state/{}", input.uuid),
+                    format!("/unit-io/{}/messages/validate", input.uuid),
                 ),
-                (
-                    Method::PATCH,
-                    format!("/unit_ios/set_state_input/{}", input.uuid),
-                ),
-                (Method::POST, format!("/unit_ios/{}/messages", input.uuid)),
+                (Method::PATCH, format!("/unit-io/{}/state", input.uuid)),
+                (Method::POST, format!("/unit-io/{}/messages", input.uuid)),
             ] {
                 Api::expect_error(
                     self.api
@@ -511,7 +500,7 @@ impl Run {
         ] {
             let reply = Api::json(
                 self.api
-                    .request(Method::POST, "/units/auth", None)
+                    .request(Method::POST, "/mqtt/auth", None)
                     .query(&[("action", action)])
                     .json(&json!({"token": device.token()?, "topic": topic})),
                 StatusCode::OK,
@@ -525,12 +514,11 @@ impl Run {
         device
             .update(&self.api, &connection, &repo.tag, &repo.tag)
             .await?;
-        let state = format!("/units/get_state_storage/{}", device.uuid);
-        let write = format!("/units/set_state_storage/{}", device.uuid);
+        let state = format!("/units/{}/storage", device.uuid);
         let ciphertext = "dGVzdC12YWx1ZQ==";
         Api::expect(
             self.api
-                .request(Method::POST, &write, Some(device.token()?))
+                .request(Method::PUT, &state, Some(device.token()?))
                 .json(&json!({"state": ciphertext})),
             StatusCode::NO_CONTENT,
         )
@@ -575,7 +563,7 @@ impl Run {
         let output = device.topic("output", "log")?;
         let topic = self
             .api
-            .get(&format!("/unit_ios/{}", output.uuid), Some(&user.token))
+            .get(&format!("/unit-io/{}", output.uuid), Some(&user.token))
             .await?;
         let config: Value = serde_json::from_str(Api::field(&topic, "data_pipe_yml")?)?;
         ensure!(
@@ -605,7 +593,7 @@ impl Run {
         }
         let request = |token| {
             self.api
-                .request(Method::GET, "/units/log_list/", Some(token))
+                .request(Method::GET, "/unit-logs", Some(token))
                 .query(&[("uuid", &device.uuid)])
         };
         Api::wait(
@@ -632,7 +620,8 @@ impl Run {
         .await?;
         let window = self
             .pipe_page(device.token()?, &output.uuid, "TimeWindow", &[])
-            .await?;
+            .await
+            .context("Read the DataPipe TimeWindow for the device log output")?;
         ensure!(
             window["count"] == 2,
             "Both log batches must be present in DataPipe history"
@@ -650,7 +639,7 @@ impl Run {
         let export = Api::expect(
             self.api.request(
                 Method::GET,
-                &format!("/units/logs/{}", device.uuid),
+                &format!("/unit-logs/{}/export", device.uuid),
                 Some(device.token()?),
             ),
             StatusCode::OK,
@@ -751,7 +740,7 @@ impl Run {
         )
         .await?;
         let connection = UnitConnection::connect(&device.environment).await?;
-        let path = format!("/unit_ios/{}", output.uuid);
+        let path = format!("/unit-io/{}", output.uuid);
         let read = || self.api.get(&path, Some(&user.token));
         let ready = json!(format!("ready-{}", self.id)).to_string();
         Api::wait(
@@ -790,20 +779,21 @@ impl Run {
         config: Vec<u8>,
     ) -> Result<()> {
         Api::json(
-            api.request(Method::PATCH, &format!("/unit_ios/{uuid}"), Some(token))
+            api.request(Method::PATCH, &format!("/unit-io/{uuid}"), Some(token))
                 .json(&json!({"is_data_pipe_active": true})),
             StatusCode::OK,
         )
         .await?;
         Api::expect(
             api.upload(
-                "/unit_ios/set_data_pipe_config",
+                Method::PUT,
+                &format!("/data-pipes/{uuid}/config"),
                 Some(token),
                 "data",
                 "config.yml",
                 config,
             )
-            .query(&[("uuid", uuid)]),
+            .await?,
             StatusCode::NO_CONTENT,
         )
         .await?;
@@ -819,8 +809,12 @@ impl Run {
     ) -> Result<Value> {
         Api::json(
             self.api
-                .request(Method::GET, "/unit_ios/get_data_pipe_data/", Some(token))
-                .query(&[("uuid", uuid), ("type", policy)])
+                .request(
+                    Method::GET,
+                    &format!("/data-pipes/{uuid}/samples"),
+                    Some(token),
+                )
+                .query(&[("type", policy)])
                 .query(filters),
             StatusCode::OK,
         )
@@ -857,13 +851,16 @@ impl Run {
             ),
         ] {
             let page = Api::json(
-                self.api.upload(
-                    "/unit_ios/check_data_pipe_config",
-                    Some(&user.token),
-                    "data",
-                    "config.yml",
-                    config.to_vec(),
-                ),
+                self.api
+                    .upload(
+                        Method::POST,
+                        "/data-pipes/validate",
+                        Some(&user.token),
+                        "data",
+                        "config.yml",
+                        config.to_vec(),
+                    )
+                    .await?,
                 StatusCode::OK,
             )
             .await?;
@@ -936,13 +933,14 @@ impl Run {
             Api::expect(
                 self.api
                     .upload(
-                        "/unit_ios/set_data_pipe_data_csv",
+                        Method::POST,
+                        &format!("/data-pipes/{uuid}/samples/csv"),
                         Some(&user.token),
                         "data",
                         "records.csv",
                         csv.into_inner()?,
                     )
-                    .query(&[("uuid", uuid)]),
+                    .await?,
                 StatusCode::NO_CONTENT,
             )
             .await?;
@@ -972,15 +970,15 @@ impl Run {
                 .api
                 .request(
                     Method::GET,
-                    "/unit_ios/get_data_pipe_data/",
+                    &format!("/data-pipes/{uuid}/samples"),
                     Some(&other.token),
                 )
-                .query(&[("uuid", uuid.as_str()), ("type", policy)]);
+                .query(&[("type", policy)]);
             Api::expect_error(query, StatusCode::FORBIDDEN, "ACCESS_NOT_CREATOR").await?;
             let export = Api::expect(
                 self.api.request(
                     Method::GET,
-                    &format!("/unit_ios/get_data_pipe_data_csv/{uuid}"),
+                    &format!("/data-pipes/{uuid}/samples/csv"),
                     Some(device.token()?),
                 ),
                 StatusCode::OK,
@@ -1001,7 +999,7 @@ impl Run {
             Api::expect(
                 self.api.request(
                     Method::DELETE,
-                    &format!("/unit_ios/delete_data_pipe_data/{uuid}"),
+                    &format!("/data-pipes/{uuid}/samples"),
                     Some(&user.token),
                 ),
                 StatusCode::NO_CONTENT,
@@ -1030,7 +1028,7 @@ impl Run {
         let bad = source.topic("output", "text_output")?;
         let pair = json!({"output_uuid": route.uuid, "input_uuid": direct.uuid});
         let incorrect = json!({"output_uuid": bad.uuid, "input_uuid": direct.uuid});
-        let preview = "/unit_ios/check_link_compatibility";
+        let preview = "/io-links/validate";
         let check = |data: &Value| {
             self.api
                 .request(Method::POST, preview, Some(&user.token))
@@ -1048,7 +1046,7 @@ impl Run {
         );
         let create = |data: &Value| {
             self.api
-                .request(Method::POST, "/unit_ios/create_link", Some(&user.token))
+                .request(Method::POST, "/io-links", Some(&user.token))
                 .json(data)
         };
         Api::expect_error(
@@ -1129,7 +1127,7 @@ impl Run {
         let sink_in = sink.topic("input", "binary_input")?;
         let create = |output: &Topic, input: &Topic| {
             self.api
-                .request(Method::POST, "/unit_ios/create_link", Some(&user.token))
+                .request(Method::POST, "/io-links", Some(&user.token))
                 .json(&json!({"output_uuid": output.uuid, "input_uuid": input.uuid}))
         };
         Api::json(create(&source_out, &relay_in), StatusCode::CREATED).await?;
@@ -1163,7 +1161,7 @@ impl Run {
 
         Api::expect(
             self.api
-                .request(Method::DELETE, "/unit_ios/delete_link", Some(&user.token))
+                .request(Method::DELETE, "/io-links", Some(&user.token))
                 .query(&[
                     ("output_uuid", &relay_out.uuid),
                     ("input_uuid", &sink_in.uuid),
@@ -1212,7 +1210,7 @@ impl Run {
             let selected = Api::json(
                 self.api.request(
                     Method::GET,
-                    &format!("/units/get_selected_version/{}", device.uuid),
+                    &format!("/units/{}/firmware", device.uuid),
                     Some(&user.token),
                 ),
                 StatusCode::OK,
@@ -1229,7 +1227,7 @@ impl Run {
         }
         Api::expect(
             self.api
-                .request(Method::POST, "/units/bulk_update", Some(&admin.token)),
+                .request(Method::POST, "/units/firmware/update", Some(&admin.token)),
             StatusCode::NO_CONTENT,
         )
         .await?;
@@ -1267,7 +1265,7 @@ impl Run {
         token: &str,
         repo: &super::client::Repo,
     ) -> Result<String> {
-        let path = format!("/repo/available_assets/{}", repo.uuid);
+        let path = format!("/repos/{}/assets", repo.uuid);
         let assets = Api::json(
             self.api.request(Method::GET, &path, Some(token)).query(&[
                 ("repo_branch", &repo.branch),
@@ -1329,7 +1327,7 @@ impl Run {
             self.api
                 .request(
                     Method::GET,
-                    &format!("/repo/tags/{}", repo.uuid),
+                    &format!("/repos/{}/tags", repo.uuid),
                     Some(&user.token),
                 )
                 .query(&[
@@ -1351,7 +1349,7 @@ impl Run {
             self.api
                 .request(
                     Method::GET,
-                    &format!("/repo/available_assets/{}", repo.uuid),
+                    &format!("/repos/{}/assets", repo.uuid),
                     Some(&user.token),
                 )
                 .query(&[
@@ -1394,7 +1392,7 @@ impl Run {
             "Unit stored the wrong asset"
         );
         let uuid = Api::field(&unit, "uuid")?;
-        let env_path = format!("/units/env/{uuid}");
+        let env_path = format!("/units/{uuid}/env");
         let required = spec["required_env"]
             .as_object()
             .context("Missing required_env in asset fixture")?;

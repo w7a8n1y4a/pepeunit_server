@@ -1764,7 +1764,7 @@ dependencies = [
 [[package]]
 name = "pepeunit-client"
 version = "1.6.0"
-source = "git+https://git.pepemoss.com/pepe/pepeunit/libs/pepeunit_rust_client.git?rev=3ab82aeaaeac25f078641ccb4bea6d80dabe33e8#3ab82aeaaeac25f078641ccb4bea6d80dabe33e8"
+source = "git+https://git.pepemoss.com/pepe/pepeunit/libs/pepeunit_rust_client.git?rev=e11a8f899f23861a1482d9e63848232ce08f0030#e11a8f899f23861a1482d9e63848232ce08f0030"
 dependencies = [
  "arc-swap",
  "async-trait",

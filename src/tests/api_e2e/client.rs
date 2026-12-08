@@ -1,20 +1,27 @@
-use std::{env, future::Future, sync::LazyLock, time::Duration};
+use std::{env, fmt::Write, future::Future, sync::LazyLock, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::BytesMut;
+use futures_util::{TryStreamExt, future::ready};
 use openssl::{
     pkey::{KeyType, PKey, Private},
     rand::rand_bytes,
     sign::Signer,
 };
 use reqwest::{
-    Client, Method, RequestBuilder, Response, StatusCode, header::RETRY_AFTER, multipart,
+    Client, Method, RequestBuilder, Response, StatusCode,
+    header::{CONTENT_TYPE, RETRY_AFTER},
+    multipart,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, sleep_until, timeout_at};
+use uuid::Uuid;
 
-use crate::interface_adapters::inbound::http::rate_limit::MODE_HEADER;
+use crate::interface_adapters::inbound::http::{
+    API_V1_PATH, REQUEST_ID_HEADER, rate_limit::MODE_HEADER,
+};
 
 #[derive(Clone)]
 pub(crate) struct Api {
@@ -54,7 +61,8 @@ impl Repo {
 }
 
 impl Api {
-    pub const CURRENT: &str = "/instances/current";
+    pub const INSTANCE: &str = "/instance";
+    pub const DISCOVERY: &str = "/instances/current";
     pub const EVENT_TIMEOUT: Duration = Duration::from_secs(35);
     const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -68,9 +76,7 @@ impl Api {
         } else {
             "http"
         };
-        let app = env::var("PU_APP_PREFIX").unwrap_or_else(|_| "/pepeunit".into());
-        let api = env::var("PU_API_V1_PREFIX").unwrap_or_else(|_| "/api/v1".into());
-        Self::new(format!("{scheme}://{domain}{app}{api}"))
+        Self::new(format!("{scheme}://{domain}{API_V1_PATH}"))
     }
 
     pub fn new(base_url: String) -> Result<Self> {
@@ -116,17 +122,31 @@ impl Api {
         request
     }
 
-    pub fn upload(
+    pub async fn upload(
         &self,
+        method: Method,
         path: &str,
         token: Option<&str>,
         field: &str,
         name: &str,
         data: Vec<u8>,
-    ) -> RequestBuilder {
+    ) -> Result<RequestBuilder> {
         let file = multipart::Part::bytes(data).file_name(name.to_owned());
-        self.request(Method::POST, path, token)
-            .multipart(multipart::Form::new().part(field.to_owned(), file))
+        let form = multipart::Form::new().part(field.to_owned(), file);
+        let content_type = format!("multipart/form-data; boundary={}", form.boundary());
+        let body = form
+            .into_stream()
+            .try_fold(BytesMut::new(), |mut body, chunk| {
+                body.extend_from_slice(&chunk);
+                ready(Ok(body))
+            })
+            .await
+            .context("Encode the API E2E multipart request")?
+            .freeze();
+        Ok(self
+            .request(method, path, token)
+            .header(CONTENT_TYPE, content_type)
+            .body(body))
     }
 
     async fn send(request: RequestBuilder, expected: StatusCode) -> Result<(String, Response)> {
@@ -219,9 +239,10 @@ impl Api {
     ) -> Result<Response> {
         let actual = response.status();
         if actual != status {
+            let diagnostics = Self::error_diagnostics(&response);
             let error = response.json::<Value>().await.unwrap_or_default();
             anyhow::bail!(
-                "{operation} returned {actual} (error_code={}), expected {status}",
+                "{operation} returned {actual} (error_code={}{diagnostics}), expected {status}",
                 error["error_code"]
             );
         }
@@ -235,16 +256,37 @@ impl Api {
     ) -> Result<()> {
         let (operation, response) = Self::send(request, status).await?;
         let actual = response.status();
+        let diagnostics = Self::error_diagnostics(&response);
         let body = response.json::<Value>().await.unwrap_or_default();
         let expected = Self::error_codes()[code]
             .as_u64()
             .context("Missing expected error code")?;
         ensure!(
             actual == status && body["error_code"] == expected,
-            "{operation} returned {actual} (error_code={}), expected {status} ({code})",
+            "{operation} returned {actual} (error_code={}{diagnostics}), expected {status} ({code})",
             body["error_code"]
         );
         Ok(())
+    }
+
+    fn error_diagnostics(response: &Response) -> String {
+        let headers = response.headers();
+        let mut diagnostics = String::new();
+        if let Some(id) = headers
+            .get(REQUEST_ID_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<Uuid>().ok())
+        {
+            let _ = write!(diagnostics, ", request_id={id}");
+        }
+        if let Some(seconds) = headers
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            let _ = write!(diagnostics, ", retry_after={seconds}s");
+        }
+        diagnostics
     }
 
     pub async fn json(request: RequestBuilder, status: StatusCode) -> Result<Value> {
@@ -307,7 +349,7 @@ impl Api {
 
     pub async fn challenge(&self, key: &UserKey) -> Result<String> {
         let row = Self::json(
-            self.request(Method::POST, "/users/auth/challenge", None)
+            self.request(Method::POST, "/auth/challenge", None)
                 .json(&json!({"hash_public_key": key.hash})),
             StatusCode::OK,
         )
@@ -319,7 +361,7 @@ impl Api {
         let signature =
             Signer::new_without_digest(&key.key)?.sign_oneshot_to_vec(challenge.as_bytes())?;
         Ok(self
-            .request(Method::POST, "/users/auth", None)
+            .request(Method::POST, "/auth/token", None)
             .json(&json!({
                 "challenge": challenge, "signature": STANDARD.encode(signature),
             })))

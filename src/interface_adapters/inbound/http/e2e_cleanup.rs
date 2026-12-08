@@ -34,6 +34,14 @@ where
     pub fn router(self, prefix: &str) -> Router {
         Router::new()
             .route(
+                &format!("{prefix}/maintenance/test-users/{{uuid}}"),
+                delete(Self::remove_account),
+            )
+            .route(
+                &format!("{prefix}/maintenance/test-data"),
+                delete(Self::clear),
+            )
+            .route(
                 &format!("{prefix}/users/api_e2e/{{uuid}}"),
                 delete(Self::remove_account),
             )

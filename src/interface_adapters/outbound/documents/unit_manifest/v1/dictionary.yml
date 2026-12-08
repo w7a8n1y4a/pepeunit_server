@@ -53,16 +53,6 @@ env:
     enum: [http, https]
     default: https
     description: URL scheme selected by the backend secure setting.
-  PU_APP_PREFIX:
-    type: string
-    max_length: 128
-    default: /pepeunit
-    description: Application path prefix on the backend.
-  PU_API_ACTUAL_PREFIX:
-    type: string
-    max_length: 128
-    default: /api/v1
-    description: Path prefix for the active backend API version.
   PU_MQTT_HOST:
     type: string
     max_length: 128

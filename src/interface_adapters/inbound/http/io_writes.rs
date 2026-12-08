@@ -98,6 +98,37 @@ where
     pub fn router(self, prefix: &str) -> Router {
         let base = format!("{prefix}/unit_ios");
         Router::new()
+            .route(&format!("{prefix}/unit-io/{{uuid}}"), patch(Self::settings))
+            .route(
+                &format!("{prefix}/io-links/validate"),
+                post(Self::check_link),
+            )
+            .route(
+                &format!("{prefix}/io-links"),
+                post(Self::create_link).delete(Self::remove_link),
+            )
+            .route(
+                &format!("{prefix}/unit-io/{{uuid}}/messages/validate"),
+                post(Self::inspect_input),
+            )
+            .route(
+                &format!("{prefix}/unit-io/{{uuid}}/state"),
+                patch(Self::send_input),
+            )
+            .route(
+                &format!("{prefix}/unit-io/{{uuid}}/messages"),
+                post(Self::send_message),
+            )
+            .route(
+                &format!("{prefix}/unit-io/{{uuid}}/signals"),
+                get(Self::list_signals).post(Self::create_signal),
+            )
+            .route(
+                &format!("{prefix}/unit-io/{{uuid}}/signals/{{signal_uuid}}"),
+                get(Self::read_signal)
+                    .put(Self::update_signal)
+                    .delete(Self::delete_signal),
+            )
             .route(&format!("{base}/{{uuid}}"), patch(Self::settings))
             .route(
                 &format!("{base}/check_link_compatibility"),

@@ -29,6 +29,7 @@ use crate::entities::{
     instances::http_limits::{HttpLimitMode, HttpLimits},
     shared::error_code::ErrorCode,
 };
+use crate::use_cases::devices::firmware::artifacts::FIRMWARE_ASSET_PATH;
 use crate::use_cases::identity::{AgentClaims, AgentTokens};
 
 pub const MODE_HEADER: &str = "x-pepeunit-limit-mode";
@@ -183,11 +184,21 @@ impl<T: AgentTokens + 'static> Limiter<T> {
                 | "/icons"
                 | "/unit_manifests/validate"
                 | "/unit_manifests/readme"
+                | "/manifests/validate"
+                | "/manifests/readme"
                 | "/unit_ios/check_data_pipe_config"
+                | "/data-pipes/validate"
                 | "/unit_ios/set_data_pipe_config"
                 | "/units/env/{uuid}"
+                | "/units/{uuid}/env"
                 | "/units/set_state_storage/{uuid}"
-        );
+        ) || match path {
+            "/data-pipes/{uuid}/samples/csv" => *request.method() == Method::POST,
+            "/data-pipes/{uuid}/config" | "/units/{uuid}/storage" => {
+                *request.method() == Method::PUT
+            }
+            _ => false,
+        };
         let maximum = if upload {
             HttpLimits::UPLOAD_MAX_BYTES
         } else {
@@ -205,7 +216,7 @@ impl<T: AgentTokens + 'static> Limiter<T> {
             return rejection.respond(group, mode);
         }
         let ip = limiter.ip(&request);
-        let verified = limiter.verify(&request, path);
+        let verified = limiter.verify(&request, group);
         let caller = Caller::identify(verified.as_ref(), ip);
         let user = match caller {
             Caller::User(user) => Some(user),
@@ -282,8 +293,8 @@ impl<T: AgentTokens + 'static> Limiter<T> {
         peer
     }
 
-    fn verify(&self, request: &Request, path: &str) -> Option<VerifiedToken> {
-        let token = if path == "/units/firmware/asset/{uuid}" {
+    fn verify(&self, request: &Request, group: Group) -> Option<VerifiedToken> {
+        let token = if group == Group::Firmware {
             asset_token(request.headers())
         } else {
             request_token(request.headers())
@@ -403,18 +414,39 @@ impl Group {
 
     fn for_route(path: &str, method: &Method) -> Self {
         match path {
-            "/users/auth" | "/users/auth/challenge" | "/users/generate_verification_link/" => {
-                Self::Auth
-            }
+            "/auth/token"
+            | "/auth/challenge"
+            | "/auth/telegram-link"
+            | "/users/auth"
+            | "/users/auth/challenge"
+            | "/users/generate_verification_link/" => Self::Auth,
             "/users" if *method == Method::POST => Self::Auth,
-            "/units/auth" => Self::Mqtt,
+            "/mqtt/auth" | "/units/auth" => Self::Mqtt,
             "/bot" => Self::Telegram,
-            "/grafana/datasource/" => Self::GrafanaData,
-            "/grafana/login_ticket" | "/grafana/enter" => Self::Grafana,
+            "/grafana/datasource" | "/grafana/datasource/" => Self::GrafanaData,
+            "/grafana/login-ticket" | "/grafana/login_ticket" | "/grafana/enter" => Self::Grafana,
             "/notifications/stream" => Self::Stream,
-            "/units/firmware/asset/{uuid}" => Self::Firmware,
-            "/units/logs/{uuid}" | "/unit_ios/get_data_pipe_data_csv/{uuid}" => Self::Download,
-            "/unit_ios/get_data_pipe_data/"
+            FIRMWARE_ASSET_PATH | "/units/firmware/asset/{uuid}" => Self::Firmware,
+            "/data-pipes/{uuid}/samples/csv" if *method == Method::POST => Self::Heavy,
+            "/data-pipes/{uuid}/samples/csv"
+            | "/unit-logs/{uuid}/export"
+            | "/units/logs/{uuid}"
+            | "/unit_ios/get_data_pipe_data_csv/{uuid}" => Self::Download,
+            "/units/{uuid}/storage" | "/data-pipes/{uuid}/config" if *method == Method::PUT => {
+                Self::Heavy
+            }
+            "/data-pipes/{uuid}/samples"
+            | "/data-pipes/validate"
+            | "/instance/resources"
+            | "/instance/traffic"
+            | "/unit-logs"
+            | "/units/{uuid}/firmware/preview"
+            | "/manifests/validate"
+            | "/manifests/readme"
+            | "/units/{uuid}/env"
+            | "/maintenance/test-data"
+            | "/maintenance/test-users/{uuid}"
+            | "/unit_ios/get_data_pipe_data/"
             | "/unit_ios/set_data_pipe_data_csv"
             | "/unit_ios/delete_data_pipe_data/{uuid}"
             | "/instances/resources"

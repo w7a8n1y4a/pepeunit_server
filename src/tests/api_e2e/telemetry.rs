@@ -42,25 +42,21 @@ impl Run {
         let name = self.name('g');
         let dashboard = Api::json(
             self.api
-                .request(
-                    Method::POST,
-                    "/grafana/create_dashboard",
-                    Some(&account.token),
-                )
+                .request(Method::POST, "/grafana/dashboards", Some(&account.token))
                 .json(&json!({"name": name})),
             StatusCode::CREATED,
         )
         .await?;
         let id = Api::field(&dashboard, "uuid")?;
         self.track(Cleanup::Resource {
-            path: format!("/grafana/delete_dashboard/{id}"),
+            path: format!("/grafana/dashboards/{id}"),
             token: account.token.clone(),
         });
         let publish = || {
             self.api
                 .request(
                     Method::POST,
-                    "/grafana/sync_dashboard",
+                    "/grafana/dashboards/sync",
                     Some(&account.token),
                 )
                 .query(&[("uuid", id)])
@@ -72,16 +68,12 @@ impl Run {
         )
         .await?;
         let panel = Api::json(self.api
-            .request(Method::POST, "/grafana/create_dashboard_panel", Some(&account.token))
+            .request(Method::POST, "/grafana/panels", Some(&account.token))
             .json(&json!({"dashboard_uuid": id, "title": "Sensor", "type": PanelType::TimeSeries.as_wire()})), StatusCode::CREATED).await?;
         let panel_id = Api::field(&panel, "uuid")?;
         Api::json(
             self.api
-                .request(
-                    Method::POST,
-                    "/grafana/link_unit_io_to_panel",
-                    Some(&account.token),
-                )
+                .request(Method::POST, "/grafana/panel-links", Some(&account.token))
                 .json(
                     &json!({"unit_io_uuid": output.uuid, "dashboard_panels_uuid": panel_id,
                 "is_last_data": true, "is_forced_to_json": false}),
@@ -132,7 +124,7 @@ impl Run {
                 .context("Published panel has no datasource token")?;
             let read = |token| {
                 self.api
-                    .request(Method::GET, "/grafana/datasource/", Some(token))
+                    .request(Method::GET, "/grafana/datasource", Some(token))
                     .query(&[("format", DatasourceFormat::Timeseries.as_ref())])
             };
             Api::expect_error(
@@ -215,14 +207,8 @@ impl Run {
 
     pub(super) async fn check_prometheus(&self, origin: Option<&reqwest::Url>) -> Result<()> {
         let base = self.api.base()?;
-        let swagger = reqwest::Url::parse(Api::field(&self.instance, "swagger")?)?;
-        let prefix = swagger
-            .path()
-            .trim_end_matches('/')
-            .strip_suffix("/docs")
-            .context("Read the application prefix from the Swagger URL")?;
         let mut endpoint = origin.cloned().unwrap_or_else(|| base.clone());
-        endpoint.set_path(&format!("{prefix}/metrics"));
+        endpoint.set_path(crate::interface_adapters::inbound::http::metrics::PATH);
         let metrics = Api::new(endpoint.into())?;
         let account = self.account('m').await?;
         let path = format!("/users/{}", account.uuid);

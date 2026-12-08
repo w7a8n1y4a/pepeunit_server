@@ -12,7 +12,7 @@ use crate::use_cases::repositories::{
     RepositoryCatalog, RepositoryCredentialVault, RepositoryTags, repository_not_found,
 };
 
-pub const FIRMWARE_ASSET_PATH: &str = "/units/firmware/asset";
+pub const FIRMWARE_ASSET_PATH: &str = "/units/{uuid}/firmware/asset";
 
 pub(super) fn asset_url(
     api_base: &str,
@@ -20,7 +20,8 @@ pub(super) fn asset_url(
     tag_uuid: Uuid,
     name: &str,
 ) -> anyhow::Result<reqwest::Url> {
-    let mut url = reqwest::Url::parse(&format!("{api_base}{FIRMWARE_ASSET_PATH}/{unit_uuid}"))?;
+    let path = FIRMWARE_ASSET_PATH.replace("{uuid}", &unit_uuid.to_string());
+    let mut url = reqwest::Url::parse(&format!("{api_base}{path}"))?;
     url.query_pairs_mut()
         .append_pair("repository_tag_uuid", &tag_uuid.to_string())
         .append_pair("asset_name", name);

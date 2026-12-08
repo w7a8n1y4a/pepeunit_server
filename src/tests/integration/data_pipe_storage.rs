@@ -19,11 +19,17 @@ use crate::use_cases::telemetry::buffers::{
 use crate::use_cases::telemetry::process_message::TelemetryWrite;
 use crate::use_cases::telemetry::resources::{RecordTraffic, ResourceIncrement, ResourceWindow};
 use crate::use_cases::telemetry::sample_archives::SampleArchiveStore;
+use crate::use_cases::telemetry::samples::{SampleFilter, SampleHistory};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use klickhouse::{Client, QueryBuilder, Row};
-use tokio::sync::OnceCell;
+use tokio::{
+    io::copy_bidirectional,
+    net::{TcpListener, TcpStream},
+    sync::{OnceCell, oneshot},
+    time::{sleep, timeout},
+};
 use url::Url;
 use uuid::Uuid;
 
@@ -314,6 +320,82 @@ async fn writes_records_and_windows_in_the_existing_schema() -> Result<()> {
     }).await?
 }
 
+async fn reads_data_pipe_samples_after_the_cached_clickhouse_connection_closes() -> Result<()> {
+    let (writer, _) = connect().await?;
+    let unit_io_uuid = Uuid::new_v4();
+    let now = Utc::now();
+    writer
+        .insert_window(
+            Uuid::new_v4(),
+            &[WindowRecord {
+                unit_io_uuid,
+                point: StatePoint {
+                    value: Bytes::from_static(b"42"),
+                    kind: ValueType::Number,
+                    at: now,
+                },
+                expires_at: now + TimeDelta::hours(1),
+            }],
+        )
+        .await?;
+
+    let mut url = test_url()?;
+    let upstream = ("clickhouse", url.port().unwrap_or(9000));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    url.set_host(Some("127.0.0.1"))?;
+    url.set_port(Some(listener.local_addr()?.port()))
+        .map_err(|()| anyhow::anyhow!("Set the disposable ClickHouse proxy port"))?;
+    let history = ClickHouseStore::new(url.as_str())?;
+    let (disconnect, close) = oneshot::channel();
+    let (closed, disconnected) = oneshot::channel();
+    let proxy = tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await?;
+        let mut server = TcpStream::connect(upstream).await?;
+        tokio::select! {
+            result = copy_bidirectional(&mut client, &mut server) => {
+                result?;
+                bail!("The initial ClickHouse connection closed early");
+            }
+            _ = close => {}
+        }
+        drop((client, server));
+        closed.send(()).ok();
+
+        let (mut client, _) = listener.accept().await?;
+        let mut server = TcpStream::connect(upstream).await?;
+        copy_bidirectional(&mut client, &mut server).await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let read = || {
+        history.list_samples(
+            SampleFilter::latest(unit_io_uuid, Policy::TimeWindow),
+            None,
+            Page {
+                offset: 0,
+                limit: 1,
+            },
+        )
+    };
+    let result = timeout(Duration::from_secs(10), async {
+        assert_eq!(read().await?.total_count, 1);
+        disconnect
+            .send(())
+            .map_err(|()| anyhow::anyhow!("Close the first ClickHouse connection"))?;
+        disconnected.await?;
+        sleep(Duration::from_millis(50)).await;
+        let page = read().await?;
+        assert_eq!(page.total_count, 1);
+        assert!(matches!(
+            page.items.as_slice(),
+            [StoredSample::TimeWindow { record, .. }] if record.state == "42"
+        ));
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    proxy.abort();
+    result?
+}
+
 async fn stores_aggregation_and_idempotent_resource_writes() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(20), async {
         let (store, reader) = connect().await?;
@@ -483,6 +565,7 @@ cases! {
     async stores_instance_resources_and_reads_network_traffic,
     async initializes_rolls_back_and_restores_clickhouse_schema,
     async writes_records_and_windows_in_the_existing_schema,
+    async reads_data_pipe_samples_after_the_cached_clickhouse_connection_closes,
     async stores_aggregation_and_idempotent_resource_writes,
     async unit_logs_project_retained_batches_before_filtering_and_pagination,
 }

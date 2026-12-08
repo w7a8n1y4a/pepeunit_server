@@ -24,7 +24,7 @@ async fn counts_event_stream_requests_without_recording_their_duration() -> Resu
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let mqtt = Arc::new(MqttMetrics::new("example.com"));
-    let router = metrics::instrument(app, "/app", mqtt.clone());
+    let router = metrics::instrument(app, mqtt.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -42,7 +42,7 @@ async fn counts_event_stream_requests_without_recording_their_duration() -> Resu
     mqtt.record_forwarding(Duration::from_micros(100), true);
     mqtt.record_forwarding(Duration::from_micros(250), true);
     mqtt.record_forwarding(Duration::from_secs(60), false);
-    let report = fetch("/app/metrics").await?;
+    let report = fetch(metrics::PATH).await?;
     server.abort();
 
     assert!(report.lines().any(|line| {

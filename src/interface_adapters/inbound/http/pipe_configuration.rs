@@ -45,6 +45,18 @@ where
         let base = format!("{prefix}/unit_ios");
         Router::new()
             .route(
+                &format!("{prefix}/data-pipes/{{uuid}}/options"),
+                get(Self::options).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/data-pipes/validate"),
+                post(Self::preview),
+            )
+            .route(
+                &format!("{prefix}/data-pipes/{{uuid}}/config"),
+                get(Self::download).put(Self::save).head(get_only),
+            )
+            .route(
                 &format!("{base}/get_data_pipe_config_options/{{uuid}}"),
                 get(Self::options).head(get_only),
             )
@@ -91,13 +103,14 @@ where
 
     async fn save(
         State(api): State<Arc<Self>>,
+        path: Option<Path<String>>,
         RawQuery(query): RawQuery,
         headers: SessionHeaders,
         form: Result<Multipart, MultipartRejection>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = Query::new(query.as_deref())
-            .required_uuid("uuid")
+            .resource_uuid("uuid", path.as_ref().map(|path| path.as_str()))
             .map_err(ValidationIssue::into_request)?;
         let yaml = upload::data_file(form).await?;
         api.save.execute(&identity.agent, uuid, yaml).await?;

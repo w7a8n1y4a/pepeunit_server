@@ -154,8 +154,6 @@ output:
         instance: FirmwareEnvironment {
             domain: TestDatabase::DOMAIN.into(),
             http_type: "http",
-            app_prefix: "/pepeunit".into(),
-            api_prefix: "/api/v1".into(),
             mqtt_host: "emqx".into(),
             mqtt_port: 1883,
         },
@@ -183,7 +181,7 @@ output:
             selected: selected(),
             publisher: FirmwareMessages::default(),
             domain: TestDatabase::DOMAIN.into(),
-            api_base_url: format!("https://{}/pepeunit/api/v1", TestDatabase::DOMAIN),
+            api_base_url: format!("https://{}/api/v1", TestDatabase::DOMAIN),
         }),
         notifier: NoProcessor,
     });
@@ -267,7 +265,7 @@ output:
         assert_eq!(
             serde_json::from_slice::<Value>(payload)?,
             json!({"command": "Update", "pu_tag_version": target, "asset_name": "linux",
-                "asset_url": format!("https://{}/pepeunit/api/v1/units/firmware/asset/{unit}?repository_tag_uuid={target_tag}&asset_name=linux", TestDatabase::DOMAIN)})
+                "asset_url": format!("https://{}/api/v1/units/{unit}/firmware/asset?repository_tag_uuid={target_tag}&asset_name=linux", TestDatabase::DOMAIN)})
         );
     }
     let read = ReadUnitEnvironment(environments);

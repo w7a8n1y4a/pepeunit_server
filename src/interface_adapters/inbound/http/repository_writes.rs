@@ -5,7 +5,7 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
-    routing::{patch, post},
+    routing::{patch, post, put},
 };
 use serde_json::Value;
 
@@ -41,6 +41,13 @@ where
     pub fn router(self, prefix: &str) -> Router {
         let base = format!("{prefix}/repo");
         Router::new()
+            .route(&format!("{prefix}/repos"), post(Self::register))
+            .route(
+                &format!("{prefix}/repos/{{uuid}}/credentials"),
+                put(Self::credentials),
+            )
+            .route(&format!("{prefix}/repos/{{uuid}}/sync"), post(Self::sync))
+            .route(&format!("{prefix}/repos/sync"), post(Self::fleet))
             .route(&base, post(Self::register))
             .route(
                 &format!("{base}/set_credentials/{{uuid}}"),

@@ -105,6 +105,15 @@ where
     pub fn router(self, prefix: &str) -> Router {
         let base = format!("{prefix}/unit_ios/{{uuid}}");
         Router::new()
+            .route(&format!("{prefix}/unit-io"), get(Self::list).head(get_only))
+            .route(
+                &format!("{prefix}/unit-io/{{uuid}}"),
+                get(Self::read).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/unit-io/{{uuid}}/resources"),
+                get(Self::resources).head(get_only),
+            )
             .route(
                 &format!("{prefix}/unit_ios"),
                 get(Self::list).head(get_only),

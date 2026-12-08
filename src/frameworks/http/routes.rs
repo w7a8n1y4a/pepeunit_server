@@ -12,7 +12,7 @@ use crate::frameworks::{
     repository_jobs::RepositoryJobs,
 };
 use crate::interface_adapters::inbound::http::{
-    PublicApi, PublishedView,
+    API_V1_PATH, PublicApi, PublishedView,
     account_writes::AccountWritesApi,
     dashboards::DashboardsApi,
     e2e_cleanup::ApiE2eCleanupApi,
@@ -161,7 +161,6 @@ type LinkContracts = CompareLinkContracts<
 >;
 
 pub(super) struct HttpRoutes<'a> {
-    pub(super) prefix: &'a str,
     pub(super) postgres: &'a PostgresStore,
     pub(super) tokens: &'a JwtTokens,
     pub(super) published: &'a Arc<PublishedView>,
@@ -205,7 +204,7 @@ impl HttpRoutes<'_> {
             addresses: ReadPeerAddresses(self.postgres.clone()),
             published: self.published.clone(),
         }
-        .router(self.prefix)
+        .router(API_V1_PATH)
         .merge(
             FederationApi {
                 identity: self.identity(),
@@ -217,7 +216,7 @@ impl HttpRoutes<'_> {
                     scheduler: federation_jobs,
                 },
             }
-            .router(self.prefix),
+            .router(API_V1_PATH),
         )
         .merge(
             ApiE2eCleanupApi {
@@ -225,7 +224,7 @@ impl HttpRoutes<'_> {
                 remove_account: RemoveTestAccount(cleanup.clone()),
                 clear: ClearApiE2eData::new(cleanup),
             }
-            .router(self.prefix),
+            .router(API_V1_PATH),
         )
         .merge(
             InstanceOperationsApi {
@@ -236,7 +235,7 @@ impl HttpRoutes<'_> {
                     restart,
                 },
             }
-            .router(self.prefix),
+            .router(API_V1_PATH),
         )
         .merge(MqttApi::router(
             AuthorizeMqttTopic {
@@ -244,7 +243,7 @@ impl HttpRoutes<'_> {
                 topics: self.postgres.clone(),
                 domain: self.domain.to_owned(),
             },
-            self.prefix,
+            API_V1_PATH,
         ))
         .merge(
             InstanceOwnerApi {
@@ -261,7 +260,7 @@ impl HttpRoutes<'_> {
                     resources: self.resources.clone(),
                 },
             }
-            .router(self.prefix),
+            .router(API_V1_PATH),
         ))
     }
 
@@ -284,7 +283,7 @@ impl HttpRoutes<'_> {
                         icons: self.postgres.clone(),
                     },
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 AccountWritesApi {
@@ -304,7 +303,7 @@ impl HttpRoutes<'_> {
                         codes: telegram_links,
                     },
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 UsersApi {
@@ -314,7 +313,7 @@ impl HttpRoutes<'_> {
                     change_login: ChangeLogin(self.postgres.clone()),
                     instance: self.published.clone(),
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 PermissionsApi {
@@ -324,7 +323,7 @@ impl HttpRoutes<'_> {
                     revoke: RevokeResourcePermission(self.postgres.clone()),
                     instance: self.published.clone(),
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 NotificationsApi {
@@ -342,7 +341,7 @@ impl HttpRoutes<'_> {
                     instance: self.published.clone(),
                     shutdown: shutdown.clone(),
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 LoginApi {
@@ -361,7 +360,7 @@ impl HttpRoutes<'_> {
                         domain: self.domain.to_owned(),
                     },
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
     }
 
@@ -401,9 +400,9 @@ impl HttpRoutes<'_> {
                         runtime: self.postgres.clone(),
                         grants: grafana_access,
                     },
-                    cookie: GrafanaSessionCookie::new(self.prefix, secure),
+                    cookie: GrafanaSessionCookie::new(API_V1_PATH, secure),
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 DashboardsApi {
@@ -433,7 +432,7 @@ impl HttpRoutes<'_> {
                         documents: pipe_documents.clone(),
                     },
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
     }
 
@@ -451,7 +450,7 @@ impl HttpRoutes<'_> {
                     preview: PreviewManifest(manifests.clone()),
                     readme: ReadManifestDocumentation(manifests.clone()),
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 RepositoryWritesApi {
@@ -477,7 +476,7 @@ impl HttpRoutes<'_> {
                     },
                     fleet: ScheduleRepositoryFleetSync(repository_jobs.clone()),
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 RepositoriesApi {
@@ -492,7 +491,7 @@ impl HttpRoutes<'_> {
                     },
                     instance: self.published.clone(),
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
     }
 
@@ -511,7 +510,7 @@ impl HttpRoutes<'_> {
                     read: ReadRoutingTiming(routing_meter.clone()),
                     remove: RemoveRoutingTiming(routing_meter),
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 DataPipeSamplesApi {
@@ -527,7 +526,7 @@ impl HttpRoutes<'_> {
                     },
                     instance: self.published.clone(),
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 DataPipeConfigApi {
@@ -543,7 +542,7 @@ impl HttpRoutes<'_> {
                         documents: pipe_documents.clone(),
                     },
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 SampleArchivesApi {
@@ -563,7 +562,7 @@ impl HttpRoutes<'_> {
                         csv: sample_csv,
                     },
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
     }
 
@@ -600,7 +599,7 @@ impl HttpRoutes<'_> {
                         history: traffic,
                     },
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 UnitIoWritesApi {
@@ -625,7 +624,7 @@ impl HttpRoutes<'_> {
                     input: SendInputState(messages),
                     instance: self.published.clone(),
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 FirmwareEnvironmentApi {
@@ -635,7 +634,7 @@ impl HttpRoutes<'_> {
                     save: SaveUnitEnvironment(environments.clone()),
                     reset: ResetUnitEnvironment(self.postgres.clone()),
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 FirmwareDownloadsApi {
@@ -646,7 +645,7 @@ impl HttpRoutes<'_> {
                         assets: platforms,
                     },
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 FirmwareUpdatesApi {
@@ -657,7 +656,7 @@ impl HttpRoutes<'_> {
                     latest: SendLatestFirmwareUpdate(revisions),
                     fleet: ScheduleFirmwareFleet(firmware_jobs.clone()),
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 UnitLogDownloadsApi {
@@ -669,7 +668,7 @@ impl HttpRoutes<'_> {
                         writer: LocalUnitLogWriter(temporary),
                     },
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 UnitManagementApi {
@@ -692,7 +691,7 @@ impl HttpRoutes<'_> {
                         selected: selected.clone(),
                     },
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
             .merge(
                 UnitsApi {
@@ -719,7 +718,7 @@ impl HttpRoutes<'_> {
                     },
                     instance: self.published.clone(),
                 }
-                .router(self.prefix),
+                .router(API_V1_PATH),
             )
     }
 }

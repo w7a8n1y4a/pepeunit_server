@@ -120,6 +120,17 @@ impl<'a> Query<'a> {
         ValidationIssue::uuid("query", name, input)
     }
 
+    pub fn resource_uuid(
+        &self,
+        name: &'static str,
+        path: Option<&str>,
+    ) -> Result<Uuid, ValidationIssue> {
+        match path {
+            Some(input) => ValidationIssue::uuid("path", name, input),
+            None => self.required_uuid(name),
+        }
+    }
+
     pub fn datetime(&self, name: &'static str) -> Result<DateTime<Utc>, ValidationIssue> {
         let input = self
             .one(name)

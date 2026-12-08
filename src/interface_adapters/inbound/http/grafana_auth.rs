@@ -90,6 +90,7 @@ where
     pub fn router(self, prefix: &str) -> Router {
         let base = format!("{prefix}/grafana");
         Router::new()
+            .route(&format!("{prefix}/grafana/login-ticket"), post(Self::issue))
             .route(&format!("{base}/login_ticket"), post(Self::issue))
             .route(&format!("{base}/enter"), get(Self::redeem).head(get_only))
             .route(&self.cookie.path, get(Self::authorize).head(get_only))

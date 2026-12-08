@@ -43,6 +43,10 @@ where
     pub fn router(self, prefix: &str) -> Router {
         let base = format!("{prefix}/units");
         Router::new()
+            .route(
+                &format!("{prefix}/units/{{uuid}}/topics"),
+                get(Self::topics).head(get_only),
+            )
             .route(&base, post(Self::create))
             .route(&format!("{base}/{{uuid}}"), delete(Self::remove))
             .route(

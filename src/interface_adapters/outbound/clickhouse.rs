@@ -5,12 +5,13 @@ mod unit_logs;
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use klickhouse::{
-    Bytes, Client, ClientOptions, DateTime as ChDateTime, DateTime64, Row, Tz, Value,
+    Bytes, Client, ClientOptions, DateTime as ChDateTime, DateTime64, KlickhouseError, Row, Tz,
+    Value,
 };
 use tokio::sync::{Mutex, OnceCell};
 use url::Url;
@@ -382,6 +383,32 @@ impl NativeConnection {
     {
         self.request_session(timeout, |session| operation(session.client.clone()))
             .await
+    }
+
+    async fn read<T, F>(&self, timeout: Duration, operation: impl Fn(Client) -> F) -> Result<T>
+    where
+        F: Future<Output = klickhouse::Result<T>>,
+    {
+        let started = Instant::now();
+        let result = self.request(timeout, &operation).await;
+        if let Err(error) = &result
+            && let Some(KlickhouseError::ProtocolError(message)) =
+                error.downcast_ref::<KlickhouseError>()
+            && matches!(
+                message.as_str(),
+                "failed to send query: channel closed"
+                    | "failed to receive blocks from upstream: channel closed"
+            )
+        {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if !remaining.is_zero() {
+                return self
+                    .request(remaining, operation)
+                    .await
+                    .context("Retry ClickHouse read after connection loss");
+            }
+        }
+        result
     }
 
     async fn request_session<T, F>(

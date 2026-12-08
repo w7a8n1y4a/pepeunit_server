@@ -18,7 +18,7 @@ impl ApiReadiness {
             .context("Configure API readiness client")?;
         Ok(Self {
             client,
-            url: format!("{base_url}/instances/current"),
+            url: format!("{base_url}/instance"),
         })
     }
 

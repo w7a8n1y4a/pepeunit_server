@@ -75,6 +75,18 @@ where
     pub fn router(self, prefix: &str) -> Router {
         Router::new()
             .route(
+                &format!("{prefix}/instance/settings"),
+                get(Self::settings).patch(Self::change).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/instance/resources"),
+                get(Self::history).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/instance/traffic"),
+                get(Self::traffic).head(get_only),
+            )
+            .route(
                 &format!("{prefix}/instances/settings"),
                 get(Self::settings).patch(Self::change).head(get_only),
             )

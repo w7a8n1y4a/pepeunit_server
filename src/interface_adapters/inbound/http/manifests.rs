@@ -33,6 +33,11 @@ where
     pub fn router(self, prefix: &str) -> Router {
         Router::new()
             .route(
+                &format!("{prefix}/manifests/validate"),
+                post(Self::validate),
+            )
+            .route(&format!("{prefix}/manifests/readme"), post(Self::readme))
+            .route(
                 &format!("{prefix}/unit_manifests/validate"),
                 post(Self::validate),
             )

@@ -161,6 +161,18 @@ where
 {
     pub fn router(self, prefix: &str) -> Router {
         Router::new()
+            .route(
+                &format!("{prefix}/units/{{uuid}}/storage"),
+                get(Self::get_state).put(Self::update_state).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/unit-logs"),
+                get(Self::list_logs).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/units/{{uuid}}/firmware"),
+                get(Self::selected_version).head(get_only),
+            )
             .route(&format!("{prefix}/units"), get(Self::list).head(get_only))
             .route(
                 &format!("{prefix}/units/{{uuid}}"),

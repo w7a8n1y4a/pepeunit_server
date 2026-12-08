@@ -55,6 +55,10 @@ impl<A: MqttTopics + AgentAccounts + 'static, T: AgentTokens + 'static> MqttApi<
             .build();
         Router::new()
             .route(
+                &format!("{prefix}/mqtt/auth"),
+                post(Self::check).fallback(post_only),
+            )
+            .route(
                 &format!("{prefix}/units/auth"),
                 post(Self::check).fallback(post_only),
             )

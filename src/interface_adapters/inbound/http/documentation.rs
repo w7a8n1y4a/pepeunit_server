@@ -11,6 +11,8 @@ use axum::{
 };
 use serde_json::{Map, Value};
 
+use super::API_V1_PATH;
+
 pub struct ApiDocumentation {
     schema: Bytes,
     swagger: Bytes,
@@ -18,8 +20,7 @@ pub struct ApiDocumentation {
 }
 
 impl ApiDocumentation {
-    const BUILD_PREFIX: &str = "/pepeunit/api/v1";
-    const OPERATION_PREFIX: &str = "_pepeunit_api_v1";
+    pub const SWAGGER_PATH: &str = "/docs";
     const SCHEMA: &str = include_str!("openapi-v1.json");
     const BOT_SCHEMA: &str = include_str!("openapi-telegram.json");
     const SWAGGER: &str = include_str!("docs/swagger.html");
@@ -27,10 +28,10 @@ impl ApiDocumentation {
     const OAUTH_REDIRECT: &str = include_str!("docs/oauth2-redirect.html");
     const OPENAPI_PLACEHOLDER: &str = "__PEPEUNIT_OPENAPI__";
 
-    pub fn router(prefix: &str, app: &str, telegram: bool) -> Result<Router> {
-        let url = format!("{prefix}/openapi.json");
+    pub fn router(telegram: bool) -> Result<Router> {
+        let url = format!("{API_V1_PATH}/openapi.json");
         let docs = Arc::new(Self {
-            schema: Self::schema(prefix, telegram)?,
+            schema: Self::schema(telegram)?,
             swagger: Self::SWAGGER
                 .replace(Self::OPENAPI_PLACEHOLDER, &url)
                 .into(),
@@ -38,13 +39,13 @@ impl ApiDocumentation {
         });
         Ok(Router::new()
             .route(&url, get(Self::openapi))
-            .route(&format!("{app}/docs"), get(Self::swagger))
+            .route(Self::SWAGGER_PATH, get(Self::swagger))
             .route("/redoc", get(Self::redoc))
             .route("/docs/oauth2-redirect", get(Self::oauth_redirect))
             .with_state(docs))
     }
 
-    fn schema(prefix: &str, telegram: bool) -> Result<Bytes> {
+    fn schema(telegram: bool) -> Result<Bytes> {
         let mut schema: Value =
             serde_json::from_str(Self::SCHEMA).context("Read embedded OpenAPI schema")?;
         if telegram {
@@ -55,42 +56,12 @@ impl ApiDocumentation {
                 &mut schema["components"]["schemas"],
                 telegram.remove("schemas"),
             )?;
+            schema["tags"]
+                .as_array_mut()
+                .context("OpenAPI has no tags")?
+                .push(serde_json::json!({"name": "Telegram"}));
         }
         schema["info"]["version"] = env!("CARGO_PKG_VERSION").into();
-        if prefix != Self::BUILD_PREFIX {
-            let paths = schema["paths"]
-                .as_object_mut()
-                .context("OpenAPI has no paths")?;
-            let operation_prefix: String = prefix
-                .chars()
-                .map(|character| {
-                    if character.is_alphanumeric() {
-                        character
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            let renamed = std::mem::take(paths)
-                .into_iter()
-                .map(|(path, mut entry)| {
-                    let suffix = path
-                        .strip_prefix(Self::BUILD_PREFIX)
-                        .context("Invalid embedded OpenAPI path")?;
-                    if let Some(operations) = entry.as_object_mut() {
-                        for operation in operations.values_mut() {
-                            if let Some(id) = operation["operationId"].as_str() {
-                                operation["operationId"] = id
-                                    .replacen(Self::OPERATION_PREFIX, &operation_prefix, 1)
-                                    .into();
-                            }
-                        }
-                    }
-                    Ok((format!("{prefix}{suffix}"), entry))
-                })
-                .collect::<Result<Map<_, _>>>()?;
-            *paths = renamed;
-        }
         Ok(serde_json::to_vec(&schema)?.into())
     }
 

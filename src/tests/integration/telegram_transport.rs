@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 const TOKEN: &str = "42:telegram-fixture";
 const SECRET: &str = "fixture-webhook-secret";
-const CALLBACK: &str = "/pepeunit/api/v1/bot";
+const CALLBACK: &str = "/api/v1/bot";
 const DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
@@ -172,7 +172,7 @@ async fn registers_the_webhook_and_dispatches_only_authenticated_updates() -> Re
             bot: BotIdentity::from_token(TOKEN).unwrap(),
             secret: SECRET.to_owned(),
         }
-        .router("/pepeunit/api/v1"),
+        .router("/api/v1"),
     )
     .await?;
     let webhook = format!("http://{endpoint}{CALLBACK}");

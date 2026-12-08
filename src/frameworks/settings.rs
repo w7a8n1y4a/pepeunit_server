@@ -3,6 +3,7 @@ use std::{env, net::IpAddr, time::Duration};
 use anyhow::{Context, Result, ensure};
 use ipnet::IpNet;
 
+use crate::interface_adapters::inbound::http::{API_V1_PATH, documentation::ApiDocumentation};
 use crate::interface_adapters::outbound::emqx::{EmqxEnvironment, EmqxManagement};
 use crate::interface_adapters::outbound::grafana::GrafanaEnvironment;
 use crate::interface_adapters::outbound::postgres::DataPipeSettingsRow;
@@ -182,7 +183,6 @@ impl PipeRuntimeSettings {
 
 #[derive(Clone)]
 pub struct HttpEnvironment {
-    pub prefix: String,
     pub trusted_proxies: Vec<IpNet>,
     pub domain: String,
     pub encryption_key: Option<String>,
@@ -342,8 +342,8 @@ impl ApiE2eEnvironment {
 
     pub fn for_server(server: &HttpEnvironment, port: u16) -> Result<Self> {
         let base_url = format!(
-            "{}://{}{}",
-            server.firmware.http_type, server.domain, server.prefix
+            "{}://{}{API_V1_PATH}",
+            server.firmware.http_type, server.domain
         );
         let mut settings = Self::load(server.domain.clone(), base_url)?;
         settings.metrics_origin = Some(format!("http://127.0.0.1:{port}"));
@@ -357,9 +357,7 @@ impl ApiE2eEnvironment {
         } else {
             "http"
         };
-        let app = HttpEnvironment::prefix(HttpEnvironment::APP_PREFIX, "/pepeunit")?;
-        let api = HttpEnvironment::prefix(HttpEnvironment::API_PREFIX, "/api/v1")?;
-        let base_url = format!("{scheme}://{domain}{app}{api}");
+        let base_url = format!("{scheme}://{domain}{API_V1_PATH}");
         ensure!(
             env::var(Self::BASE_URL)
                 .ok()
@@ -390,8 +388,6 @@ impl ApiE2eEnvironment {
 }
 
 impl HttpEnvironment {
-    const APP_PREFIX: &str = "PU_APP_PREFIX";
-    const API_PREFIX: &str = "PU_API_V1_PREFIX";
     const SECURE: &str = "PU_SECURE";
     const MQTT_SECURE: &str = "PU_MQTT_SECURE";
     const MQTT_API_PORT: &str = "PU_MQTT_API_PORT";
@@ -404,8 +400,6 @@ impl HttpEnvironment {
     const GRAFANA_PASSWORD: &str = "PU_GRAFANA_ADMIN_PASSWORD";
 
     pub(super) fn load(network: &DataPipeEnvironment, overrides: HttpOverrides) -> Result<Self> {
-        let app = Self::prefix(Self::APP_PREFIX, "/pepeunit")?;
-        let api = Self::prefix(Self::API_PREFIX, "/api/v1")?;
         let protocol = if Self::secure(Self::SECURE)? {
             "https"
         } else {
@@ -424,14 +418,13 @@ impl HttpEnvironment {
             version: env!("CARGO_PKG_VERSION"),
             description: "Pepeunit - Federated IoT Platform",
             license: "AGPL v3 License",
-            swagger: format!("{origin}{app}/docs"),
+            swagger: format!("{origin}{}", ApiDocumentation::SWAGGER_PATH),
             grafana: format!("{origin}/grafana/"),
             mqtt_host: network.mqtt_host.clone(),
             mqtt_port: network.mqtt_port,
             mqtt_secure,
         };
         Ok(Self {
-            prefix: format!("{app}{api}"),
             trusted_proxies: overrides.trusted_proxies,
             domain: network.domain.clone(),
             encryption_key: env::var(Self::ENCRYPT_KEY).ok(),
@@ -440,7 +433,7 @@ impl HttpEnvironment {
             monitoring: MonitoringEnvironment::load()?,
             emqx: EmqxEnvironment {
                 management: mqtt_management,
-                auth_endpoint: format!("{auth_origin}{app}{api}/units/auth?action=${{action}}"),
+                auth_endpoint: format!("{auth_origin}{API_V1_PATH}/mqtt/auth?action=${{action}}"),
                 secure_auth: auth_origin.starts_with("https://"),
                 redis_url: env::var(Self::MQTT_REDIS_AUTH)
                     .ok()
@@ -449,16 +442,14 @@ impl HttpEnvironment {
             },
             grafana: GrafanaEnvironment {
                 url: format!("{origin}/grafana"),
-                datasource: format!("{origin}{app}{api}/grafana/datasource/"),
-                health: format!("{origin}{app}"),
+                datasource: format!("{origin}{API_V1_PATH}/grafana/datasource"),
+                health: format!("{origin}{API_V1_PATH}"),
                 admin: env::var(Self::GRAFANA_USER).unwrap_or_default(),
                 password: env::var(Self::GRAFANA_PASSWORD).unwrap_or_default(),
             },
             firmware: FirmwareEnvironment {
                 domain: network.domain.clone(),
                 http_type: protocol,
-                app_prefix: app,
-                api_prefix: api,
                 mqtt_host: network.mqtt_host.clone(),
                 mqtt_port: network.mqtt_port,
             },
@@ -501,18 +492,5 @@ impl HttpEnvironment {
                 _ => anyhow::bail!("{key} must be a boolean"),
             },
         }
-    }
-
-    fn prefix(key: &str, default: &str) -> Result<String> {
-        let value = env::var(key).unwrap_or_else(|_| default.to_owned());
-        ensure!(
-            value.is_empty()
-                || (value.starts_with('/')
-                    && !value.ends_with('/')
-                    && !value.contains("//")
-                    && !value.contains(['?', '#', '{', '}'])),
-            "{key} must be an absolute URL path without a trailing slash",
-        );
-        Ok(value)
     }
 }

@@ -7,7 +7,10 @@ use tokio::sync::Semaphore;
 use url::Url;
 use uuid::Uuid;
 
-use crate::entities::identity::{Agent, AgentType, UserRole, accounts::UserProfile};
+use crate::entities::{
+    federation::PeerAddress,
+    identity::{Agent, AgentType, UserRole, accounts::UserProfile},
+};
 use crate::use_cases::devices::unit_management::{ProcessorNotifier, UnitHistory};
 use crate::use_cases::errors::ApplicationError;
 use crate::use_cases::identity::{
@@ -39,6 +42,7 @@ impl ApiE2eNames {
     pub fn new(legacy_hash: &str, current: String) -> Result<Self> {
         let url = Url::parse(&current)?;
         let path = regex::escape(url.path());
+        let probe_path = regex::escape(PeerAddress::CURRENT_PATH);
         let digest = legacy_hash.to_owned();
         let legacy_hash = regex::escape(legacy_hash);
         Ok(Self {
@@ -48,11 +52,12 @@ impl ApiE2eNames {
                 Self::RUN_ID
             ))?,
             peer: Regex::new(&format!(
-                r"\Ahttp://127\.0\.0\.1:1/api-e2e/({})(?:/(?:crud|scan))?/instances/current\z",
+                r"\Ahttp://api-e2e-({})\.test:1{probe_path}\z",
                 Self::RUN_ID
             ))?,
             previous_peer: Regex::new(&format!(
-                r"\Ahttp://127\.0\.0\.1:1/({})/(?:scan/)?instances/current\z",
+                r"\Ahttp://127\.0\.0\.1:1/(?:api-e2e/({})(?:/(?:crud|scan))?|({})(?:/scan)?)/instances/current\z",
+                Self::RUN_ID,
                 Self::RUN_ID
             ))?,
             legacy_login: Regex::new(&format!(
@@ -98,8 +103,8 @@ impl ApiE2eNames {
             .captures(url)
             .or_else(|| self.previous_peer.captures(url))
         {
-            return run
-                .is_none_or(|run| captures.get(1).is_some_and(|value| value.as_str() == run));
+            let id = captures.get(1).or_else(|| captures.get(2));
+            return run.is_none_or(|run| id.is_some_and(|value| value.as_str() == run));
         }
         run.is_none() && self.legacy_peer.is_match(url)
     }

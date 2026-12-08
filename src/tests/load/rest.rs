@@ -71,14 +71,14 @@ impl RestLoad {
     const MAX_IN_FLIGHT_PER_USER: usize = 4;
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
     const ROUTES: [(&str, Option<&str>); 8] = [
-        (Api::CURRENT, None),
-        ("/error_codes", None),
+        (Api::INSTANCE, None),
+        ("/error-codes", None),
         ("/peers", Some("peers")),
-        ("/peers/urls", Some("urls")),
-        ("/peers/repos", Some("repos")),
-        ("/repo", Some("repos")),
+        ("/peers/addresses", Some("urls")),
+        ("/peers/repositories", Some("repos")),
+        ("/repos", Some("repos")),
         ("/units", Some("units")),
-        ("/unit_ios", Some("unit_ios")),
+        ("/unit-io", Some("unit_ios")),
     ];
 
     pub async fn execute(args: &[OsString]) -> Result<()> {
@@ -94,8 +94,11 @@ impl RestLoad {
         let interval = Duration::from_nanos(interval_nanos);
         profile.print(&api, clients, ramp);
         println!("[setup] Checking HTTP limiter mode and reading the instance pagination limit");
-        let current =
-            Api::expect(api.request(Method::GET, Api::CURRENT, None), StatusCode::OK).await?;
+        let current = Api::expect(
+            api.request(Method::GET, Api::INSTANCE, None),
+            StatusCode::OK,
+        )
+        .await?;
         ensure!(
             current
                 .headers()
@@ -359,7 +362,7 @@ impl RestLoad {
         ensure!(status == StatusCode::OK, "HTTP {status}");
         let value: Value = response.json().await?;
         let valid = match collection {
-            None if path == Api::CURRENT => value["settings"]["pu_instance_max_pagination_size"]
+            None if path == Api::INSTANCE => value["settings"]["pu_instance_max_pagination_size"]
                 .as_u64()
                 .is_some_and(|limit| limit > 0),
             None => value.is_object(),

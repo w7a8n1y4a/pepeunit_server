@@ -6,7 +6,7 @@ RUN apk add --no-cache gcc musl-dev openssl-dev pkgconf
 COPY Cargo.toml Cargo.lock ./
 COPY src/ ./src/
 COPY migrations/ ./migrations/
-RUN CARGO_HOME=/tmp/pepeunit-cargo CARGO_PROFILE_RELEASE_STRIP=symbols RUSTFLAGS="-C target-feature=-crt-static" \
+RUN CARGO_HOME=/tmp/pepeunit-cargo RUSTFLAGS="-C target-feature=-crt-static" \
     cargo build --locked --release --bin pepeunit \
  && install -D target/release/pepeunit /out/pepeunit \
  && rm -rf target /tmp/pepeunit-cargo

@@ -1,8 +1,8 @@
-use std::{borrow::Cow, sync::Arc};
+use std::borrow::Cow;
 
 use axum::{
     Router,
-    extract::{Request, State},
+    extract::Request,
     middleware::{self, Next},
     response::Response,
 };
@@ -18,17 +18,12 @@ pub(super) struct Failure {
     pub message: Cow<'static, str>,
 }
 
-pub(crate) fn instrument(router: Router, app: &str) -> Router {
-    let metrics_path = Arc::<str>::from(metrics::path(app));
-    router.layer(middleware::from_fn_with_state(metrics_path, log_request))
+pub(crate) fn instrument(router: Router) -> Router {
+    router.layer(middleware::from_fn(log_request))
 }
 
-async fn log_request(
-    State(metrics_path): State<Arc<str>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let is_metrics = request.uri().path() == metrics_path.as_ref();
+async fn log_request(request: Request, next: Next) -> Response {
+    let is_metrics = request.uri().path() == metrics::PATH;
     let enabled = if is_metrics {
         tracing::enabled!(target: TARGET, Level::DEBUG)
     } else {

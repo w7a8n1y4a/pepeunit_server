@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::entities::{
-    federation::{CollectionStatus, Peer, PeerTrust},
+    federation::{CollectionStatus, Peer, PeerAddress, PeerAddressError, PeerTrust},
     instances::PublicRepository,
     repositories::GitPlatform,
 };
@@ -21,9 +21,9 @@ use crate::use_cases::{
     },
 };
 
-const LOCAL: &str = "https://local.example/instances/current";
-const REMOTE: &str = "https://remote.example/instances/current";
-const DISCOVERED: &str = "https://discovered.example/instances/current";
+const LOCAL: &str = "https://local.example/api/v1/instances/current";
+const REMOTE: &str = "https://remote.example/api/v1/instances/current";
+const DISCOVERED: &str = "https://discovered.example/api/v1/instances/current";
 const REPOSITORY: &str = "https://git.example/firmware.git";
 
 struct PeerStore {
@@ -240,7 +240,40 @@ async fn federation_discards_discoveries_when_peer_trust_changes_during_collecti
     Ok(())
 }
 
+fn accepts_only_the_fixed_peer_discovery_path() -> Result<()> {
+    assert_eq!(PeerAddress::normalize(REMOTE)?, REMOTE);
+    assert_eq!(PeerAddress::base(REMOTE)?, "https://remote.example/api/v1");
+    for url in [
+        "https://remote.example/instances/current",
+        "https://remote.example/proxy/api/v1/instances/current",
+        "https://remote.example/proxy/../api/v1/instances/current",
+        "https://remote.example/api/v2/instances/current",
+    ] {
+        assert!(matches!(
+            PeerAddress::normalize(url),
+            Err(PeerAddressError::Endpoint)
+        ));
+        assert!(matches!(
+            PeerAddress::base(url),
+            Err(PeerAddressError::Endpoint)
+        ));
+    }
+    for suffix in ["?", "#", "?value=/instances/current", "#/instances/current"] {
+        let url = format!("{REMOTE}{suffix}");
+        assert!(matches!(
+            PeerAddress::normalize(&url),
+            Err(PeerAddressError::Query)
+        ));
+        assert!(matches!(
+            PeerAddress::base(&url),
+            Err(PeerAddressError::Query)
+        ));
+    }
+    Ok(())
+}
+
 unit_cases! {
+    sync accepts_only_the_fixed_peer_discovery_path,
     async federation_discovers_unique_pending_peers_after_a_successful_collection,
     async federation_keeps_the_last_successful_state_after_a_collection_timeout,
     async federation_discards_discoveries_when_peer_trust_changes_during_collection,

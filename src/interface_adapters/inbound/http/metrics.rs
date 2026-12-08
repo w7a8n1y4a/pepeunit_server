@@ -71,11 +71,9 @@ struct ObservedBody {
     observation: Option<RequestObservation>,
 }
 
-pub(super) fn path(app: &str) -> String {
-    format!("{app}/metrics")
-}
+pub const PATH: &str = "/metrics";
 
-pub fn instrument(router: Router, app: &str, mqtt: Arc<MqttMetrics>) -> Router {
+pub fn instrument(router: Router, mqtt: Arc<MqttMetrics>) -> Router {
     let metrics = Arc::new(HttpMetrics {
         counts: Mutex::default(),
         mqtt,
@@ -83,7 +81,7 @@ pub fn instrument(router: Router, app: &str, mqtt: Arc<MqttMetrics>) -> Router {
     router
         .merge(
             Router::new()
-                .route(&path(app), get(HttpMetrics::report))
+                .route(PATH, get(HttpMetrics::report))
                 .with_state(metrics.clone()),
         )
         .layer(middleware::from_fn_with_state(

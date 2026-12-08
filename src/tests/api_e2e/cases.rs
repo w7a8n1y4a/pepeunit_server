@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{Case, Cleanup, Outcome, Run, UserKey, client::Api};
-use crate::entities::instances::http_limits::HttpLimits;
+use crate::entities::{federation::PeerAddress, instances::http_limits::HttpLimits};
+use crate::interface_adapters::inbound::http::{API_V1_PATH, documentation::ApiDocumentation};
 
 impl Run {
     pub(super) async fn check_instance(&self, isolated: bool) -> Result<()> {
@@ -25,7 +26,7 @@ impl Run {
             metrics.values().all(|count| count.as_u64().is_some()),
             "Invalid metric count"
         );
-        let catalog = self.api.get("/error_codes", None).await?;
+        let catalog = self.api.get("/error-codes", None).await?;
         for (name, number) in Api::error_codes()
             .as_object()
             .context("Read expected error catalog")?
@@ -46,7 +47,7 @@ impl Run {
         );
         Api::expect_error(
             self.api
-                .request(Method::GET, "/instances/current", None)
+                .request(Method::GET, Api::INSTANCE, None)
                 .header("x-auth-token", HeaderValue::from_bytes(b"\xff")?),
             StatusCode::FORBIDDEN,
             "ACCESS_TOKEN_INVALID",
@@ -57,17 +58,51 @@ impl Run {
             Api::field(&openapi, "openapi")?.starts_with("3."),
             "Missing OpenAPI document"
         );
+        let paths = openapi["paths"].as_object().context("OpenAPI paths")?;
+        let base = self.api.base()?;
+        let prefix = base.path().trim_end_matches('/');
+        let version = self.api.get("", None).await?;
+        ensure!(
+            version["version"] == self.instance["version"],
+            "API root returned a different server version"
+        );
+        let docs = Api::new(base.join(ApiDocumentation::SWAGGER_PATH)?.into())?;
+        let swagger = Api::expect(docs.request(Method::GET, "", None), StatusCode::OK)
+            .await?
+            .text()
+            .await?;
+        ensure!(
+            swagger.contains(&format!("{API_V1_PATH}/openapi.json")),
+            "Swagger does not fetch the public OpenAPI URL"
+        );
         for (verb, route) in [
-            ("post", "/instances/reboot"),
-            ("post", "/peers/scan_all"),
-            ("patch", "/repo/update_all"),
-            ("post", "/units/bulk_update"),
+            ("get", ""),
+            ("get", Api::INSTANCE),
+            ("post", "/instance/restart"),
+            ("post", "/peers/scan"),
+            ("post", "/repos/sync"),
+            ("post", "/units/firmware/update"),
+            ("get", "/units/{uuid}/storage"),
+            ("put", "/units/{uuid}/storage"),
+            ("get", "/data-pipes/{uuid}/samples"),
+            ("delete", "/data-pipes/{uuid}/samples"),
         ] {
-            ensure!(openapi["paths"].as_object().context("OpenAPI paths")?.iter()
-                .any(|(path, operations)| path.ends_with(route) && operations[verb].is_object()),
-                "Missing {verb} {route} in OpenAPI");
+            let path = format!("{prefix}{route}");
+            ensure!(
+                paths
+                    .get(&path)
+                    .is_some_and(|entry| entry[verb].is_object()),
+                "Missing {verb} {route} in OpenAPI"
+            );
         }
-        let settings = "/instances/settings";
+        let discovery = self.api.get(Api::DISCOVERY, None).await?;
+        ensure!(
+            !paths.contains_key(&format!("{prefix}{}", Api::DISCOVERY))
+                && discovery["schema_version"] == self.instance["schema_version"]
+                && discovery["swagger"] == self.instance["swagger"],
+            "Legacy federation discovery does not match the canonical instance"
+        );
+        let settings = "/instance/settings";
         Api::expect(
             self.api.request(Method::GET, settings, None),
             StatusCode::FORBIDDEN,
@@ -130,7 +165,7 @@ impl Run {
         let now = Utc::now();
         let history = Api::json(
             self.api
-                .request(Method::GET, "/instances/resources", Some(&self.owner))
+                .request(Method::GET, "/instance/resources", Some(&self.owner))
                 .query(&[
                     ("start_datetime", (now - TimeDelta::minutes(5)).to_rfc3339()),
                     ("end_datetime", now.to_rfc3339()),
@@ -142,9 +177,7 @@ impl Run {
             history.is_array(),
             "Resource history response is not an array"
         );
-        self.api
-            .get("/instances/resources/network_traffic", Some(&self.owner))
-            .await?;
+        self.api.get("/instance/traffic", Some(&self.owner)).await?;
         let icon = Api::expect(
             self.api.request(
                 Method::GET,
@@ -202,7 +235,7 @@ impl Run {
         ] {
             Api::expect_error(
                 self.api
-                    .request(Method::POST, "/users/auth/challenge", None)
+                    .request(Method::POST, "/auth/challenge", None)
                     .json(&json!({"hash_public_key": digest})),
                 StatusCode::UNPROCESSABLE_ENTITY,
                 code,
@@ -308,12 +341,11 @@ impl Run {
         let user = self.account('u').await?;
         let admin = self.admin().await?;
         let other = self.account('o').await?;
-        let grant = format!("/users/grant_admin/{}", other.uuid);
-        let revoke = format!("/users/revoke_admin/{}", other.uuid);
+        let admin_path = format!("/users/{}/admin", other.uuid);
         for token in [&user.token, &admin.token] {
-            for path in [&grant, &revoke] {
+            for method in [Method::PUT, Method::DELETE] {
                 Api::expect_error(
-                    self.api.request(Method::PATCH, path, Some(token)),
+                    self.api.request(method, &admin_path, Some(token)),
                     StatusCode::FORBIDDEN,
                     "ACCESS_ROLE_NOT_ALLOWED",
                 )
@@ -321,23 +353,25 @@ impl Run {
             }
         }
         Api::json(
-            self.api.request(Method::PATCH, &grant, Some(&self.owner)),
+            self.api
+                .request(Method::PUT, &admin_path, Some(&self.owner)),
             StatusCode::OK,
         )
         .await?;
         self.track(Cleanup::Admin {
             uuid: other.uuid.clone(),
         });
-        let invalid_user = format!("/users/block/{}", Uuid::new_v4());
+        let invalid_user = format!("/users/{}/block", Uuid::new_v4());
         Api::expect_error(
             self.api
-                .request(Method::PATCH, &invalid_user, Some(&other.token)),
+                .request(Method::PUT, &invalid_user, Some(&other.token)),
             StatusCode::UNPROCESSABLE_ENTITY,
             "USER_NOT_FOUND",
         )
         .await?;
         let revoked = Api::json(
-            self.api.request(Method::PATCH, &revoke, Some(&self.owner)),
+            self.api
+                .request(Method::DELETE, &admin_path, Some(&self.owner)),
             StatusCode::OK,
         )
         .await?;
@@ -348,15 +382,14 @@ impl Run {
         ensure!(revoked["role"] == "User", "Owner could not revoke Admin");
         Api::expect_error(
             self.api
-                .request(Method::PATCH, &invalid_user, Some(&other.token)),
+                .request(Method::PUT, &invalid_user, Some(&other.token)),
             StatusCode::FORBIDDEN,
             "ACCESS_ROLE_NOT_ALLOWED",
         )
         .await?;
-        let block = format!("/users/block/{}", other.uuid);
-        let unblock = format!("/users/unblock/{}", other.uuid);
+        let block = format!("/users/{}/block", other.uuid);
         Api::expect(
-            self.api.request(Method::PATCH, &block, Some(&admin.token)),
+            self.api.request(Method::PUT, &block, Some(&admin.token)),
             StatusCode::NO_CONTENT,
         )
         .await?;
@@ -367,8 +400,7 @@ impl Run {
         )
         .await;
         let unblocked = Api::expect(
-            self.api
-                .request(Method::PATCH, &unblock, Some(&admin.token)),
+            self.api.request(Method::DELETE, &block, Some(&admin.token)),
             StatusCode::NO_CONTENT,
         )
         .await;
@@ -381,7 +413,7 @@ impl Run {
                 == "Active",
             "Unblocking did not restore the active session"
         );
-        let launch = "/instances/integration_tests";
+        let launch = "/maintenance/test-runs";
         for (token, code) in [
             (None, "ACCESS_AGENT_TYPE_NOT_ALLOWED"),
             (Some(user.token.as_str()), "ACCESS_ROLE_NOT_ALLOWED"),
@@ -400,7 +432,7 @@ impl Run {
     pub(super) async fn check_manifest(&self) -> Result<()> {
         let user = self.account('m').await?;
         const UNIT: &[u8] = include_bytes!("data/unit_manifest/unit.yml");
-        let path = "/unit_manifests/validate";
+        let path = "/manifests/validate";
         for (name, document) in [
             ("unit.yml", UNIT),
             (
@@ -419,7 +451,8 @@ impl Run {
             for token in [None, Some(user.token.as_str())] {
                 let errors = Api::json(
                     self.api
-                        .upload(path, token, "file", name, document.to_vec()),
+                        .upload(Method::POST, path, token, "file", name, document.to_vec())
+                        .await?,
                     StatusCode::OK,
                 )
                 .await?;
@@ -449,7 +482,15 @@ impl Run {
         ] {
             let errors = Api::json(
                 self.api
-                    .upload(path, Some(&user.token), "file", "unit.yml", document),
+                    .upload(
+                        Method::POST,
+                        path,
+                        Some(&user.token),
+                        "file",
+                        "unit.yml",
+                        document,
+                    )
+                    .await?,
                 StatusCode::OK,
             )
             .await?;
@@ -459,10 +500,18 @@ impl Run {
                 "Unexpected manifest error for {code}"
             );
         }
-        let readme = "/unit_manifests/readme";
+        let readme = "/manifests/readme";
         let doc = Api::expect(
             self.api
-                .upload(readme, Some(&user.token), "file", "unit.yml", UNIT.to_vec()),
+                .upload(
+                    Method::POST,
+                    readme,
+                    Some(&user.token),
+                    "file",
+                    "unit.yml",
+                    UNIT.to_vec(),
+                )
+                .await?,
             StatusCode::OK,
         )
         .await?;
@@ -486,7 +535,15 @@ impl Run {
         }
         Api::expect_error(
             self.api
-                .upload(readme, None, "file", "unit.yml", UNIT.to_vec()),
+                .upload(
+                    Method::POST,
+                    readme,
+                    None,
+                    "file",
+                    "unit.yml",
+                    UNIT.to_vec(),
+                )
+                .await?,
             StatusCode::FORBIDDEN,
             "ACCESS_AGENT_TYPE_NOT_ALLOWED",
         )
@@ -510,7 +567,7 @@ impl Run {
         ] {
             let url = Self::repository_url(setting, fallback);
             let repo = self.repo(&user.token, &url, platform, None).await?;
-            let row = self.api.get(&format!("/repo/{}", repo.uuid), None).await?;
+            let row = self.api.get(&format!("/repos/{}", repo.uuid), None).await?;
             ensure!(
                 row["platform"] == platform
                     && row["repository_url"] == url
@@ -522,7 +579,7 @@ impl Run {
         let repo = self.universal(&user.token).await?;
         let id = repo.uuid.as_str();
         let branch = repo.branch.as_str();
-        let path = format!("/repo/tags/{id}");
+        let path = format!("/repos/{id}/tags");
         let read = |offset| {
             self.api
                 .request(Method::GET, &path, Some(&user.token))
@@ -556,7 +613,7 @@ impl Run {
             "Tag search did not match"
         );
         let page = Api::json(
-            self.api.request(Method::GET, "/repo", None).query(&[
+            self.api.request(Method::GET, "/repos", None).query(&[
                 ("uuids", id),
                 ("limit", "1"),
                 ("offset", "1"),
@@ -625,7 +682,7 @@ impl Run {
                 })?;
             Api::expect_error(
                 self.api
-                    .request(Method::GET, &format!("/repo/{}", repo.uuid), None),
+                    .request(Method::GET, &format!("/repos/{}", repo.uuid), None),
                 StatusCode::FORBIDDEN,
                 "ACCESS_PRIVATE_REPO",
             )
@@ -634,7 +691,7 @@ impl Run {
                 self.save_repo_credentials(&user.token, &repo.uuid, &credentials)
                     .await?;
             }
-            let read = format!("/repo/get_credentials/{}", repo.uuid);
+            let read = format!("/repos/{}/credentials", repo.uuid);
             let saved = self.api.get(&read, Some(&user.token)).await?;
             ensure!(
                 saved["status"] == "Valid",
@@ -649,9 +706,9 @@ impl Run {
                 foreign.is_null(),
                 "Repository credentials are visible to another user"
             );
-            let sync = format!("/repo/update_local_repository/{}", repo.uuid);
+            let sync = format!("/repos/{}/sync", repo.uuid);
             Api::expect_error(
-                self.api.request(Method::PATCH, &sync, Some(&other.token)),
+                self.api.request(Method::POST, &sync, Some(&other.token)),
                 StatusCode::FORBIDDEN,
                 "ACCESS_NO_PLATFORM_CREDENTIALS",
             )
@@ -678,7 +735,7 @@ impl Run {
                     "Expected status Error for invalid {platform} credentials"
                 );
                 Api::expect_error(
-                    self.api.request(Method::PATCH, &sync, Some(&other.token)),
+                    self.api.request(Method::POST, &sync, Some(&other.token)),
                     StatusCode::FORBIDDEN,
                     "ACCESS_PLATFORM_CREDENTIALS_STATUS",
                 )
@@ -699,8 +756,8 @@ impl Run {
             .context("Missing page size")?;
         for (path, key) in [
             ("/peers", "peers"),
-            ("/peers/urls", "urls"),
-            ("/peers/repos", "repos"),
+            ("/peers/addresses", "urls"),
+            ("/peers/repositories", "repos"),
         ] {
             let page = Api::json(
                 self.api
@@ -728,7 +785,7 @@ impl Run {
                 .await?;
             }
         }
-        let scan = format!("/peers/scan/{}", Uuid::new_v4());
+        let scan = format!("/peers/{}/scan", Uuid::new_v4());
         Api::expect_error(
             self.api.request(Method::POST, &scan, Some(&user.token)),
             StatusCode::FORBIDDEN,
@@ -750,7 +807,11 @@ impl Run {
         }
         let id = self
             .create_peer(
-                &format!("http://127.0.0.1:1/api-e2e/{}{}", self.id, Api::CURRENT),
+                &format!(
+                    "http://api-e2e-{}.test:1{}",
+                    self.id,
+                    PeerAddress::CURRENT_PATH
+                ),
                 &admin.token,
             )
             .await?
@@ -758,7 +819,7 @@ impl Run {
         Api::expect(
             self.api.request(
                 Method::POST,
-                &format!("/peers/scan/{id}"),
+                &format!("/peers/{id}/scan"),
                 Some(&admin.token),
             ),
             StatusCode::NO_CONTENT,
@@ -792,12 +853,17 @@ impl Run {
     }
 
     pub(super) async fn check_federation_exchange(&self) -> Result<()> {
-        const PEER: &str = "http://peer:5000/pepeunit/api/v1";
-        let remote_api = Api::new(PEER.to_owned())?;
+        const PEER: &str = "http://peer:5000";
+        let remote_api = Api::new(format!("{PEER}{API_V1_PATH}"))?;
         let remote = Api::wait(
             Api::EVENT_TIMEOUT,
             "The second Pepeunit instance did not publish its state",
-            || async { Ok(remote_api.get(Api::CURRENT, None).await.unwrap_or_default()) },
+            || async {
+                Ok(remote_api
+                    .get(Api::DISCOVERY, None)
+                    .await
+                    .unwrap_or_default())
+            },
             |state| state["schema_version"] == "v1",
         )
         .await?;
@@ -807,10 +873,13 @@ impl Run {
         );
         let admin = self.admin().await?;
         let id = self
-            .create_peer(&format!("{PEER}{}", Api::CURRENT), &admin.token)
+            .create_peer(
+                &format!("{PEER}{}", PeerAddress::CURRENT_PATH),
+                &admin.token,
+            )
             .await?
             .to_string();
-        let scan = format!("/peers/scan/{id}");
+        let scan = format!("/peers/{id}/scan");
         Api::expect(
             self.api.request(Method::POST, &scan, Some(&admin.token)),
             StatusCode::NO_CONTENT,
@@ -865,7 +934,7 @@ impl Run {
             organization > 1,
             "Grafana did not create an organization for the test account"
         );
-        let path = "/grafana/login_ticket";
+        let path = "/grafana/login-ticket";
         Api::expect_error(
             self.api.request(Method::POST, path, None).json(&json!({})),
             StatusCode::FORBIDDEN,
@@ -913,7 +982,7 @@ impl Run {
     }
 
     pub(super) async fn check_launcher(&self) -> Result<()> {
-        let before = self.api.get(Api::CURRENT, None).await?["state"].clone();
+        let before = self.api.get(Api::INSTANCE, None).await?["state"].clone();
         let lists_notifications = self.feature("pu_ff_notification_enable");
         let notifications = || {
             Api::json(
@@ -934,18 +1003,15 @@ impl Run {
             HashSet::new()
         };
         Api::expect(
-            self.api.request(
-                Method::POST,
-                "/instances/integration_tests",
-                Some(&self.owner),
-            ),
+            self.api
+                .request(Method::POST, "/maintenance/test-runs", Some(&self.owner)),
             StatusCode::NO_CONTENT,
         )
         .await?;
         let result = Api::wait(
             Duration::from_secs(900),
             "Owner API test run did not finish",
-            || self.api.get(Api::CURRENT, None),
+            || self.api.get(Api::INSTANCE, None),
             |row| {
                 let state = &row["state"];
                 state["integration_tests_datetime"] != before["integration_tests_datetime"]
@@ -1038,9 +1104,9 @@ impl Run {
             StatusCode::OK,
         )
         .await?;
-        let sync = format!("/repo/update_local_repository/{}", repo.uuid);
+        let sync = format!("/repos/{}/sync", repo.uuid);
         Api::expect(
-            self.api.request(Method::PATCH, &sync, Some(&user.token)),
+            self.api.request(Method::POST, &sync, Some(&user.token)),
             StatusCode::NO_CONTENT,
         )
         .await?;

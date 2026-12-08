@@ -459,11 +459,11 @@ impl UnitHistory for UnitHistoryProbe {
 async fn api_e2e_cleanup_removes_previous_run_data_and_preserves_ordinary_resources() -> Result<()>
 {
     const RUN: &str = "00dcf1d";
-    const PROBE: &str = "http://127.0.0.1:1/api-e2e/00dcf1d/instances/current";
+    const PROBE: &str = "http://api-e2e-00dcf1d.test:1/api/v1/instances/current";
     const OLDER_PROBE: &str = "http://127.0.0.1:1/api-e2e/00dcf1d/scan/instances/current";
-    const OTHER_RUN: &str = "http://127.0.0.1:1/api-e2e/54f20d1/instances/current";
-    const CURRENT: &str = "http://127.0.0.1:1/api-e2e/0edcc90/instances/current";
-    const ORDINARY: &str = "http://127.0.0.1:8000/api-e2e/00dcf1d/instances/current";
+    const OTHER_RUN: &str = "http://api-e2e-54f20d1.test:1/api/v1/instances/current";
+    const CURRENT: &str = "http://api-e2e-0edcc90.test:1/api/v1/instances/current";
+    const ORDINARY: &str = "http://api-e2e-00dcf1d.test:8000/api/v1/instances/current";
 
     let database = TestDatabase::new().await?;
     let owner = database.register(&TestDatabase::key()?).await?.uuid;
@@ -556,11 +556,11 @@ async fn api_e2e_cleanup_removes_previous_run_data_and_preserves_ordinary_resour
     });
 
     cleanup.execute(&owner_agent, Some(RUN)).await?;
-    assert_eq!(peers().await?, [CURRENT, OTHER_RUN, ORDINARY]);
+    assert_eq!(peers().await?, [ORDINARY, CURRENT, OTHER_RUN]);
 
     cleanup.execute(&owner_agent, None).await?;
     cleanup.execute(&owner_agent, None).await?;
-    assert_eq!(peers().await?, [CURRENT, ORDINARY]);
+    assert_eq!(peers().await?, [ORDINARY, CURRENT]);
     let (fixture_exists, repository_exists, unit_exists, preserved_users): (bool, bool, bool, i64) =
         sqlx::query_as(
             "SELECT EXISTS(SELECT 1 FROM users WHERE uuid = ANY($1)),

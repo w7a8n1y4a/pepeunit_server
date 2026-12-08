@@ -51,6 +51,18 @@ where
     pub fn router(self, prefix: &str) -> Router {
         let base = format!("{prefix}/units");
         Router::new()
+            .route(
+                &format!("{prefix}/units/{{uuid}}/firmware/preview"),
+                post(Self::preview),
+            )
+            .route(
+                &format!("{prefix}/units/{{uuid}}/firmware/update"),
+                post(Self::update),
+            )
+            .route(
+                &format!("{prefix}/units/firmware/update"),
+                post(Self::fleet),
+            )
             .route(&format!("{base}/{{uuid}}"), patch(Self::change))
             .route(
                 &format!("{base}/check_manual_update/{{uuid}}"),

@@ -61,6 +61,13 @@ impl From<PermissionGrant> for PermissionResponse {
 impl<R: PermissionStore + AgentAccounts + 'static, T: AgentTokens + 'static> PermissionsApi<R, T> {
     pub fn router(self, prefix: &str) -> Router {
         Router::new()
+            .route(
+                &format!("{prefix}/permissions"),
+                get(Self::list)
+                    .post(Self::create)
+                    .delete(Self::revoke)
+                    .head(get_only),
+            )
             .route(&format!("{prefix}/permission"), post(Self::create))
             .route(
                 &format!("{prefix}/permission/get_resource_agents"),

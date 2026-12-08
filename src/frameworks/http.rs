@@ -16,6 +16,7 @@ use tokio::{net::TcpListener, sync::Notify};
 use tokio_util::sync::CancellationToken;
 
 use self::routes::{DeviceRoutes, HttpRoutes};
+use crate::entities::federation::PeerAddress;
 use crate::entities::instances::http_limits::HttpLimits;
 use crate::frameworks::{
     api_e2e_jobs::ApiE2eJobs,
@@ -31,7 +32,7 @@ use crate::frameworks::{
 };
 use crate::interface_adapters::inbound::{
     http::{
-        PublishedView, access_log,
+        API_V1_PATH, PublishedView, access_log,
         documentation::ApiDocumentation,
         grafana_auth::GrafanaSessionCookie,
         metrics, rate_limit,
@@ -173,7 +174,6 @@ impl HttpServer {
             snapshot: Arc::new(ArcSwap::from_pointee(first)),
             page_limit: AtomicI32::new(maximum),
         });
-        let app_prefix = self.environment.firmware.app_prefix.clone();
         let pending = RedisChallenges::new(&self.redis_dsn)?;
         let resources = ClickHouseStore::new(&self.clickhouse_dsn)?;
         let samples = ClickHouseStore::new(&self.clickhouse_dsn)?;
@@ -205,7 +205,7 @@ impl HttpServer {
         );
         let domain = self.environment.domain;
         let frontend = format!("{}://{domain}", self.environment.firmware.http_type);
-        let instance_address = format!("{frontend}{}/instances/current", self.environment.prefix);
+        let instance_address = format!("{frontend}{}", PeerAddress::CURRENT_PATH);
         let federation_jobs = FederationJobs::new(
             CollectPeer {
                 parallel_scans: HttpLimits::UPSTREAM_MAX_IN_FLIGHT / 3,
@@ -299,10 +299,7 @@ impl HttpServer {
             selected: selected.clone(),
             publisher: mqtt,
             domain: domain.clone(),
-            api_base_url: format!(
-                "{}://{}{}",
-                self.environment.firmware.http_type, domain, self.environment.prefix
-            ),
+            api_base_url: format!("{frontend}{API_V1_PATH}"),
         });
         let revisions = Arc::new(FirmwareRevisions {
             environments: environments.clone(),
@@ -388,17 +385,14 @@ impl HttpServer {
                 bot,
                 secret: secret.clone(),
             }
-            .router(&self.environment.prefix);
+            .router(API_V1_PATH);
             let job = TelegramBotJob {
                 update_settings: ReadTelegramUpdateSettings(self.postgres.clone()),
                 api: telegram.clone(),
                 dispatcher,
                 settings: bot_settings,
                 bot,
-                webhook: format!(
-                    "{}://{domain}{}{TELEGRAM_WEBHOOK_PATH}",
-                    self.environment.firmware.http_type, self.environment.prefix
-                ),
+                webhook: format!("{frontend}{API_V1_PATH}{TELEGRAM_WEBHOOK_PATH}"),
                 secret,
             };
             (routes, Some(job))
@@ -406,7 +400,6 @@ impl HttpServer {
             (axum::Router::new(), None)
         };
         let routes = HttpRoutes {
-            prefix: &self.environment.prefix,
             postgres: &self.postgres,
             tokens: &self.tokens,
             published: &published,
@@ -423,11 +416,7 @@ impl HttpServer {
                 self.restart,
                 has_grafana_credentials,
             )?
-            .merge(ApiDocumentation::router(
-                &self.environment.prefix,
-                &app_prefix,
-                bot_identity.is_some(),
-            )?)
+            .merge(ApiDocumentation::router(bot_identity.is_some())?)
             .merge(bot_routes)
             .merge(routes.accounts(
                 &grafana,
@@ -464,13 +453,13 @@ impl HttpServer {
             .merge(routes.telemetry(pipe_configs, pipe_documents, sample_csv, self.routing_meter));
         let router = rate_limit::layer(
             router,
-            &self.environment.prefix,
+            API_V1_PATH,
             self.environment.trusted_proxies,
             http_limits,
             self.tokens.clone(),
         );
         let router = if let Some(mqtt_metrics) = self.mqtt_metrics {
-            metrics::instrument(router, &app_prefix, mqtt_metrics)
+            metrics::instrument(router, mqtt_metrics)
         } else {
             router
         };
@@ -522,8 +511,8 @@ impl HttpServer {
             publication_requested,
             shutdown.clone(),
         ));
-        let app = access_log::instrument(router, &app_prefix)
-            .into_make_service_with_connect_info::<SocketAddr>();
+        let app =
+            access_log::instrument(router).into_make_service_with_connect_info::<SocketAddr>();
         let result = axum::serve(self.listener, app)
             .with_graceful_shutdown(shutdown.clone().cancelled_owned())
             .await;

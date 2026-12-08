@@ -256,7 +256,7 @@ impl Run {
             env::var(ApiE2eEnvironment::BACKEND_TOKEN).context("Missing test Backend token")?;
         println!("[setup] Removing data from previous API E2E runs");
         Api::expect_cleanup(
-            api.request(Method::DELETE, "/instances/api_e2e_data", Some(&owner))
+            api.request(Method::DELETE, "/maintenance/test-data", Some(&owner))
                 .timeout(Self::CLEANUP_TIMEOUT),
             Self::PRE_RUN_CLEANUP_ATTEMPTS,
         )
@@ -267,7 +267,7 @@ impl Run {
     }
 
     async fn with_tokens(api: Api, owner: String, backend: String) -> Result<Self> {
-        let instance = api.get(Api::CURRENT, None).await?;
+        let instance = api.get(Api::INSTANCE, None).await?;
         Ok(Self {
             api,
             instance,
@@ -325,9 +325,9 @@ impl Run {
 
     async fn admin(&self) -> Result<Account> {
         let account = self.account('a').await?;
-        let path = format!("/users/grant_admin/{}", account.uuid);
+        let path = format!("/users/{}/admin", account.uuid);
         let promoted = Api::json(
-            self.api.request(Method::PATCH, &path, Some(&self.owner)),
+            self.api.request(Method::PUT, &path, Some(&self.owner)),
             StatusCode::OK,
         )
         .await?;
@@ -382,7 +382,7 @@ impl Run {
         );
         let entries = Api::json(
             self.api
-                .request(Method::GET, "/repo", Some(token))
+                .request(Method::GET, "/repos", Some(token))
                 .query(&[("search_string", url)]),
             StatusCode::OK,
         )
@@ -397,7 +397,7 @@ impl Run {
             Some(row) => row.clone(),
             None => {
                 self.create(
-                    "/repo",
+                    "/repos",
                     token,
                     &json!({
                         "repository_url": url, "is_public_repository": credentials.is_none(),
@@ -416,9 +416,9 @@ impl Run {
             );
             self.save_repo_credentials(token, &uuid, credentials)
                 .await?;
-            let path = format!("/repo/update_local_repository/{uuid}");
+            let path = format!("/repos/{uuid}/sync");
             Api::expect(
-                self.api.request(Method::PATCH, &path, Some(token)),
+                self.api.request(Method::POST, &path, Some(token)),
                 StatusCode::NO_CONTENT,
             )
             .await?;
@@ -435,7 +435,7 @@ impl Run {
         );
         let tags = Api::json(
             self.api
-                .request(Method::GET, &format!("/repo/tags/{uuid}"), Some(token))
+                .request(Method::GET, &format!("/repos/{uuid}/tags"), Some(token))
                 .query(&[("releases_only", "true"), ("limit", "20")]),
             StatusCode::OK,
         )
@@ -470,10 +470,10 @@ impl Run {
         uuid: &str,
         credentials: &Value,
     ) -> Result<()> {
-        let path = format!("/repo/set_credentials/{uuid}");
+        let path = format!("/repos/{uuid}/credentials");
         Api::expect(
             self.api
-                .request(Method::PATCH, &path, Some(token))
+                .request(Method::PUT, &path, Some(token))
                 .json(credentials),
             StatusCode::NO_CONTENT,
         )
@@ -487,7 +487,7 @@ impl Run {
         uuid: &str,
         after: Option<&Value>,
     ) -> Result<Value> {
-        let path = format!("/repo/{uuid}");
+        let path = format!("/repos/{uuid}");
         Api::wait(
             Duration::from_secs(180),
             "Repository synchronization did not finish",
@@ -581,7 +581,7 @@ impl Run {
                     self.api
                         .request(
                             Method::DELETE,
-                            &format!("/users/api_e2e/{uuid}"),
+                            &format!("/maintenance/test-users/{uuid}"),
                             Some(&self.backend),
                         )
                         .query(&[("hash_public_key", hash)]),
@@ -602,8 +602,8 @@ impl Run {
                 ),
                 Cleanup::Admin { uuid } => (
                     self.api.request(
-                        Method::PATCH,
-                        &format!("/users/revoke_admin/{uuid}"),
+                        Method::DELETE,
+                        &format!("/users/{uuid}/admin"),
                         Some(&self.owner),
                     ),
                     StatusCode::OK,

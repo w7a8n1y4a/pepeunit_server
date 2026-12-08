@@ -118,7 +118,7 @@ case "$suite" in
                 fi
             done
             "${compose[@]}" run --rm --no-deps \
-                --env PU_TEST_API_E2E_BASE_URL=http://backend:5000/pepeunit/api/v1 \
+                --env PU_TEST_API_E2E_BASE_URL=http://backend:5000/api/v1 \
                 backend /app/bin/pepeunit test-load-rest \
                 --users "${PU_TEST_LOAD_REST_USERS:-40}" --spawn-rate "${PU_TEST_LOAD_REST_SPAWN_RATE:-10}" \
                 --duration "${PU_TEST_LOAD_REST_DURATION:-15}" --rps 120 "$@"

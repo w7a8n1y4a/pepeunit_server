@@ -46,6 +46,7 @@ use axum::{
 };
 use chrono::Utc;
 use serde::Serialize;
+use uuid::Uuid;
 
 use self::validation::{Query, ValidationIssue, ValidationResponse};
 use crate::entities::federation::{Peer, PeerTrust};
@@ -58,6 +59,10 @@ use crate::use_cases::federation::{
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::instances::PublishedSnapshot;
 use crate::use_cases::pagination::PageRequest;
+
+pub(crate) const REQUEST_ID_HEADER: &str = "x-request-id";
+
+pub const API_V1_PATH: &str = "/api/v1";
 
 pub struct PublishedView {
     pub snapshot: Arc<ArcSwap<PublishedSnapshot>>,
@@ -141,6 +146,23 @@ struct PeerQuery {
 impl<R: PeerStore + AgentAccounts + 'static, T: AgentTokens + 'static> PublicApi<R, T> {
     pub fn router(self, api_prefix: &str) -> Router {
         Router::new()
+            .route(api_prefix, get(Self::version))
+            .route(
+                &format!("{api_prefix}/error-codes"),
+                get(Self::error_codes).head(get_only),
+            )
+            .route(
+                &format!("{api_prefix}/instance"),
+                get(Self::instance).head(get_only),
+            )
+            .route(
+                &format!("{api_prefix}/peers/addresses"),
+                get(Self::addresses).head(get_only),
+            )
+            .route(
+                &format!("{api_prefix}/peers/repositories"),
+                get(Self::repositories).head(get_only),
+            )
             .route(
                 &format!("{api_prefix}/error_codes"),
                 get(Self::error_codes).head(get_only),
@@ -168,6 +190,10 @@ impl<R: PeerStore + AgentAccounts + 'static, T: AgentTokens + 'static> PublicApi
 
     async fn error_codes() -> impl IntoResponse {
         Json(ErrorCode::catalog())
+    }
+
+    async fn version() -> impl IntoResponse {
+        Json(serde_json::json!({ "version": env!("CARGO_PKG_VERSION") }))
     }
 
     async fn instance(
@@ -465,8 +491,16 @@ impl IntoResponse for ApiError {
                 "Token is invalid".into(),
             ),
             Self::Internal(error) => {
-                tracing::error!(error = %format_args!("{error:#}"), "HTTP request failed");
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
+                let id = Uuid::new_v4().hyphenated();
+                let mut buffer = Uuid::encode_buffer();
+                let request_id: &str = id.encode_lower(&mut buffer);
+                tracing::error!(request_id = %request_id, error = %format_args!("{error:#}"), "HTTP request failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    [(REQUEST_ID_HEADER, request_id)],
+                    "Internal Server Error",
+                )
+                    .into_response()
             }
         }
     }

@@ -68,7 +68,7 @@ pub enum PeerAddressError {
     Query,
     #[error("Peer URL must not include credentials")]
     Credentials,
-    #[error("Peer URL must point to the \"/instances/current\" endpoint")]
+    #[error("Peer URL must point to the \"/api/v1/instances/current\" endpoint")]
     Endpoint,
     #[error("{0}")]
     Syntax(ParseError),
@@ -77,7 +77,7 @@ pub enum PeerAddressError {
 pub struct PeerAddress;
 
 impl PeerAddress {
-    pub const CURRENT_PATH: &str = "/instances/current";
+    pub const CURRENT_PATH: &str = "/api/v1/instances/current";
 
     pub fn normalize(input: &str) -> Result<String, PeerAddressError> {
         let input = input.trim();
@@ -93,16 +93,14 @@ impl PeerAddress {
         if host.is_empty() || host.starts_with(':') {
             return Err(PeerAddressError::Host);
         }
-        let (path_query, fragment) = suffix.split_once('#').unwrap_or((suffix, ""));
-        let (path, query) = path_query.split_once('?').unwrap_or((path_query, ""));
-        if !query.is_empty() || !fragment.is_empty() {
+        if suffix.contains(['?', '#']) {
             return Err(PeerAddressError::Query);
         }
         if !credentials.is_empty() && credentials != ":" {
             return Err(PeerAddressError::Credentials);
         }
-        let path = path.trim_end_matches('/');
-        if !path.ends_with(Self::CURRENT_PATH) {
+        let path = suffix.trim_end_matches('/');
+        if path != Self::CURRENT_PATH {
             return Err(PeerAddressError::Endpoint);
         }
         let parsed = Url::parse(&format!("{scheme}://{host}")).map_err(PeerAddressError::Syntax)?;
@@ -122,8 +120,11 @@ impl PeerAddress {
     }
 
     pub fn base(current: &str) -> Result<&str, PeerAddressError> {
+        if Self::normalize(current)? != current {
+            return Err(PeerAddressError::Endpoint);
+        }
         current
-            .strip_suffix(Self::CURRENT_PATH)
+            .strip_suffix("/instances/current")
             .ok_or(PeerAddressError::Endpoint)
     }
 }

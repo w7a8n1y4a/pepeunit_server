@@ -17,7 +17,7 @@ ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
 COPY Cargo.toml Cargo.lock ./
 COPY src/ ./src/
 COPY migrations/ ./migrations/
-RUN CARGO_HOME=/tmp/pepeunit-cargo CARGO_PROFILE_RELEASE_STRIP=symbols \
+RUN CARGO_HOME=/tmp/pepeunit-cargo \
     cargo build --locked --release --bin pepeunit --target aarch64-unknown-linux-gnu \
  && install -D target/aarch64-unknown-linux-gnu/release/pepeunit /out/pepeunit \
  && aarch64-linux-gnu-readelf -h /out/pepeunit | grep -Eq 'Machine:[[:space:]]+AArch64' \

@@ -196,6 +196,38 @@ where
     pub fn router(self, prefix: &str) -> Router {
         let base = format!("{prefix}/grafana");
         Router::new()
+            .route(
+                &format!("{prefix}/grafana/dashboards"),
+                get(Self::list).post(Self::create).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/grafana/panels"),
+                post(Self::create_panel),
+            )
+            .route(
+                &format!("{prefix}/grafana/panel-links"),
+                post(Self::link).delete(Self::unlink),
+            )
+            .route(
+                &format!("{prefix}/grafana/dashboards/{{uuid}}"),
+                get(Self::read).delete(Self::delete).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/grafana/dashboards/{{uuid}}/panels"),
+                get(Self::panels).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/grafana/dashboards/sync"),
+                post(Self::publish),
+            )
+            .route(
+                &format!("{prefix}/grafana/panels/{{uuid}}"),
+                delete(Self::delete_panel),
+            )
+            .route(
+                &format!("{prefix}/grafana/datasource"),
+                get(Self::datasource).head(get_only),
+            )
             .route(&format!("{base}/create_dashboard"), post(Self::create))
             .route(
                 &format!("{base}/create_dashboard_panel"),

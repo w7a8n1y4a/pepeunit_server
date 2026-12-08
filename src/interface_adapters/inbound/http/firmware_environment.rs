@@ -48,6 +48,17 @@ where
         let base = format!("{prefix}/units/env/{{uuid}}");
         Router::new()
             .route(
+                &format!("{prefix}/units/{{uuid}}/env"),
+                get(Self::read)
+                    .patch(Self::save)
+                    .delete(Self::reset)
+                    .head(get_only),
+            )
+            .route(
+                &format!("{prefix}/units/{{uuid}}/env/max-size"),
+                get(Self::measure).head(get_only),
+            )
+            .route(
                 &base,
                 get(Self::read)
                     .head(get_only)

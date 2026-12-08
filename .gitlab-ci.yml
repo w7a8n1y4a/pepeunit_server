@@ -335,7 +335,21 @@ api_e2e_test:image:master:
           test_args+=(--require-case firmware_asset_and_mqtt_command)
         fi
       fi
-      docker exec "${test_env[@]}" "$container_id" /app/bin/pepeunit test-api-e2e "${test_args[@]}"
+      set -o pipefail
+      test_log=$(mktemp)
+      trap 'rm -f -- "$test_log"' EXIT
+      started_at=$(date -u +%FT%TZ)
+      if docker exec "${test_env[@]}" "$container_id" /app/bin/pepeunit test-api-e2e "${test_args[@]}" 2>&1 | tee "$test_log"; then
+        exit 0
+      else
+        test_status=$?
+      fi
+      if request_ids=$(grep -Eo 'request_id=[0-9a-f-]{36}' "$test_log" | sort -u); then
+        printf '\nBackend errors for failed API requests\n'
+        docker logs --since "$started_at" "$container_id" 2>&1 \
+          | grep -Ff <(printf '%s\n' "$request_ids") || true
+      fi
+      exit "$test_status"
 
 load_test_api:image:master:
   stage: test
@@ -354,7 +368,7 @@ load_test_api:image:master:
   script:
     - |
       for i in {1..30}; do
-        if curl -s -o /dev/null -w "%{http_code}" https://$PU_DOMAIN/pepeunit/api/v1/instances/current | grep -q "200"; then
+        if curl -s -o /dev/null -w "%{http_code}" https://$PU_DOMAIN/api/v1/instances/current | grep -q "200"; then
           echo "Backend is responsive, continuing..."
           break
         else
@@ -381,7 +395,7 @@ load_test_mqtt:image:master:
   script:
     - |
       for i in {1..30}; do
-        if curl -s -o /dev/null -w "%{http_code}" https://$PU_DOMAIN/pepeunit/api/v1/instances/current | grep -q "200"; then
+        if curl -s -o /dev/null -w "%{http_code}" https://$PU_DOMAIN/api/v1/instances/current | grep -q "200"; then
           echo "Backend is responsive, continuing..."
           break
         else

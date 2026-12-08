@@ -18,7 +18,7 @@ impl Run {
             self.api
                 .request(
                     Method::GET,
-                    &format!("/repo/tags/{}", repo.uuid),
+                    &format!("/repos/{}/tags", repo.uuid),
                     Some(&user.token),
                 )
                 .query(&[
@@ -50,7 +50,7 @@ impl Run {
             .update(&self.api, &connection, &repo.tag, &repo.tag)
             .await?;
 
-        let env_path = format!("/units/env/{}", device.uuid);
+        let env_path = format!("/units/{}/env", device.uuid);
         Api::expect(
             self.api
                 .request(Method::PATCH, &env_path, Some(&user.token))

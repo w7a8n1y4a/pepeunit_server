@@ -25,6 +25,11 @@ where
 {
     pub fn router(self, prefix: &str) -> Router {
         Router::new()
+            .route(&format!("{prefix}/instance/restart"), post(Self::restart))
+            .route(
+                &format!("{prefix}/maintenance/test-runs"),
+                post(Self::launch),
+            )
             .route(&format!("{prefix}/instances/reboot"), post(Self::restart))
             .route(
                 &format!("{prefix}/instances/integration_tests"),

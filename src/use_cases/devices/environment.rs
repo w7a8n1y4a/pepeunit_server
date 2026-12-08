@@ -25,8 +25,6 @@ use crate::use_cases::repositories::{RepositoryCatalog, RepositoryTags};
 pub struct FirmwareEnvironment {
     pub domain: String,
     pub http_type: &'static str,
-    pub app_prefix: String,
-    pub api_prefix: String,
     pub mqtt_host: String,
     pub mqtt_port: u16,
 }
@@ -185,14 +183,6 @@ where
         Ok([
             (Variable::Domain, Value::from(self.instance.domain.as_str())),
             (Variable::HttpType, Value::from(self.instance.http_type)),
-            (
-                Variable::AppPrefix,
-                Value::from(self.instance.app_prefix.as_str()),
-            ),
-            (
-                Variable::ApiPrefix,
-                Value::from(self.instance.api_prefix.as_str()),
-            ),
             (
                 Variable::MqttHost,
                 Value::from(self.instance.mqtt_host.as_str()),

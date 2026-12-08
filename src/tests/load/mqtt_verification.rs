@@ -246,7 +246,7 @@ async fn api_traffic(run: &Run, user: &Account, outputs: &[Output]) -> Result<[T
             let page = run
                 .api
                 .get(
-                    &format!("/unit_ios/{}/resources", output.uuid),
+                    &format!("/unit-io/{}/resources", output.uuid),
                     Some(&user.token),
                 )
                 .await?;

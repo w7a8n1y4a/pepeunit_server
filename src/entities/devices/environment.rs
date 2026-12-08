@@ -16,8 +16,6 @@ pub struct DeviceEnvironment(pub Map<String, Value>);
 pub enum RuntimeVariable {
     Domain,
     HttpType,
-    AppPrefix,
-    ApiPrefix,
     MqttHost,
     MqttPort,
     AuthToken,
@@ -33,8 +31,6 @@ impl RuntimeVariable {
         match self {
             Self::Domain => "PU_DOMAIN",
             Self::HttpType => "PU_HTTP_TYPE",
-            Self::AppPrefix => "PU_APP_PREFIX",
-            Self::ApiPrefix => "PU_API_ACTUAL_PREFIX",
             Self::MqttHost => "PU_MQTT_HOST",
             Self::MqttPort => "PU_MQTT_PORT",
             Self::AuthToken => "PU_AUTH_TOKEN",

@@ -1,17 +1,15 @@
 use std::{collections::VecDeque, time::Duration};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, NaiveDateTime, Utc};
 use redis::{
     AsyncCommands,
     aio::MultiplexedConnection,
     streams::{StreamId, StreamMaxlen, StreamRangeReply, StreamReadOptions, StreamReadReply},
 };
-use serde::Deserialize;
 use uuid::Uuid;
 
 use super::{connect, connect_with_timeout};
-use crate::entities::notifications::{NotificationKind, NotificationMessage};
+use crate::entities::notifications::NotificationMessage;
 use crate::use_cases::notifications::delivery::NotificationPublisher;
 use crate::use_cases::notifications::{NotificationCursor, NotificationStream};
 
@@ -23,27 +21,6 @@ pub struct Feed {
     key: String,
     cursor: String,
     pending: VecDeque<StreamId>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Timestamp {
-    Aware(DateTime<Utc>),
-    Naive(NaiveDateTime),
-}
-
-#[derive(Deserialize)]
-struct StreamMessage {
-    uuid: Uuid,
-    user_uuid: Uuid,
-    create_datetime: Timestamp,
-    #[serde(rename = "type")]
-    kind: NotificationKind,
-    small_text: String,
-    table_text: String,
-    big_text: Option<String>,
-    is_read: bool,
-    read_datetime: Option<Timestamp>,
 }
 
 impl RedisNotifications {
@@ -128,33 +105,8 @@ impl NotificationCursor for Feed {
             .get(RedisNotifications::FIELD)
             .context("Missing notification data")?;
         self.cursor = entry.id;
-        let message: StreamMessage =
+        let message =
             serde_json::from_slice(&data).context("Decode notification stream message")?;
-        Ok(Some(message.into()))
-    }
-}
-
-impl Timestamp {
-    fn utc(self) -> NaiveDateTime {
-        match self {
-            Self::Aware(value) => value.naive_utc(),
-            Self::Naive(value) => value,
-        }
-    }
-}
-
-impl From<StreamMessage> for NotificationMessage {
-    fn from(message: StreamMessage) -> Self {
-        Self {
-            uuid: message.uuid,
-            user_uuid: message.user_uuid,
-            create_datetime: message.create_datetime.utc(),
-            kind: message.kind,
-            small_text: message.small_text,
-            table_text: message.table_text,
-            big_text: message.big_text,
-            is_read: message.is_read,
-            read_datetime: message.read_datetime.map(Timestamp::utc),
-        }
+        Ok(Some(message))
     }
 }

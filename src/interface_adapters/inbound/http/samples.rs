@@ -4,13 +4,13 @@ use axum::{
     Json, Router,
     extract::{Path, RawQuery, State},
     http::StatusCode,
-    routing::{delete, get},
+    routing::get,
 };
 use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::validation::legacy_timestamp;
+use super::validation::utc_timestamp;
 use super::{
     ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
     session,
@@ -80,7 +80,7 @@ impl From<StoredState> for StateResponse {
             unit_io_uuid: record.unit_io_uuid,
             state: record.state,
             state_type: record.kind,
-            create_datetime: legacy_timestamp(record.created),
+            create_datetime: utc_timestamp(record.created),
             size: record.size,
         }
     }
@@ -96,7 +96,7 @@ impl From<StoredSample> for SampleResponse {
             } => Self::LastValue {
                 unit_io_uuid,
                 state,
-                last_update_datetime: legacy_timestamp(updated),
+                last_update_datetime: utc_timestamp(updated),
             },
             StoredSample::NRecords { record, max_count } => Self::NRecords {
                 record: record.into(),
@@ -104,7 +104,7 @@ impl From<StoredSample> for SampleResponse {
             },
             StoredSample::TimeWindow { record, expiration } => Self::TimeWindow {
                 record: record.into(),
-                expiration_datetime: legacy_timestamp(expiration),
+                expiration_datetime: utc_timestamp(expiration),
             },
             StoredSample::Aggregation {
                 unit_io_uuid,
@@ -119,9 +119,9 @@ impl From<StoredSample> for SampleResponse {
                 state,
                 aggregation_type: kind,
                 time_window_size,
-                create_datetime: legacy_timestamp(created),
-                start_window_datetime: legacy_timestamp(start),
-                end_window_datetime: legacy_timestamp(end),
+                create_datetime: utc_timestamp(created),
+                start_window_datetime: utc_timestamp(start),
+                end_window_datetime: utc_timestamp(end),
             },
         }
     }
@@ -139,28 +139,17 @@ where
                 &format!("{prefix}/data-pipes/{{uuid}}/samples"),
                 get(Self::list).delete(Self::clear).head(get_only),
             )
-            .route(
-                &format!("{prefix}/unit_ios/get_data_pipe_data/"),
-                get(Self::list).head(get_only),
-            )
-            .route(
-                &format!("{prefix}/unit_ios/delete_data_pipe_data/{{uuid}}"),
-                delete(Self::clear),
-            )
             .with_state(Arc::new(self))
     }
 
     async fn list(
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
-        path: Option<Path<String>>,
+        Path(uuid): Path<String>,
         RawQuery(raw_query): RawQuery,
     ) -> Result<Json<DataPipeResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
-        let (filter, page) = SampleQuery::parse(
-            raw_query.as_deref(),
-            path.as_ref().map(|path| path.as_str()),
-        )?;
+        let (filter, page) = SampleQuery::parse(raw_query.as_deref(), &uuid)?;
         let maximum = api.instance.page_limit.load(Ordering::Relaxed);
         let samples = api
             .read
@@ -203,15 +192,11 @@ impl SampleQuery {
     const RELATIVE_TIME: &str = "relative_time";
     const ORDER: &str = "order_by_create_date";
 
-    fn parse(
-        query: Option<&str>,
-        path: Option<&str>,
-    ) -> Result<(SampleFilter, PageRequest), ApiError> {
+    fn parse(query: Option<&str>, path: &str) -> Result<(SampleFilter, PageRequest), ApiError> {
         let query = Query::new(query);
         let mut detail = Vec::new();
-        let uuid = query
-            .resource_uuid(Self::UUID, path)
-            .map_err(|issue| detail.push(issue));
+        let uuid =
+            ValidationIssue::uuid("path", Self::UUID, path).map_err(|issue| detail.push(issue));
         let policy = Self::policy(&query).map_err(|issue| detail.push(issue));
         let time_window_size = query.integer(Self::TIME_WINDOW_SIZE, &mut detail);
         let mut time = |name| {

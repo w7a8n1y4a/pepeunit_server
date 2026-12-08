@@ -37,14 +37,6 @@ where
                 post(Self::validate),
             )
             .route(&format!("{prefix}/manifests/readme"), post(Self::readme))
-            .route(
-                &format!("{prefix}/unit_manifests/validate"),
-                post(Self::validate),
-            )
-            .route(
-                &format!("{prefix}/unit_manifests/readme"),
-                post(Self::readme),
-            )
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))
     }

@@ -125,11 +125,7 @@ where
                     .map(|value| (name.clone(), value.clone()))
             })
             .collect();
-        if let Some(ciphertext) = unit
-            .cipher_env_dict
-            .as_deref()
-            .filter(|value| !value.is_empty())
-        {
+        if let Some(ciphertext) = unit.cipher_env_dict.as_deref() {
             let saved = self.cipher.decrypt(ciphertext)?;
             values.extend(Self::settings_json(&saved, true)?);
         }

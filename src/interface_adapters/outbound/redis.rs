@@ -114,7 +114,6 @@ pub struct RedisTelegramLinks(redis::Client);
 impl RedisTelegramLinks {
     const PREFIX: &str = "telegram_link";
     const CODE_BYTES: usize = 24;
-    const LEGACY_LENGTH: usize = 8;
 
     pub fn new(dsn: &str) -> Result<Self> {
         Ok(Self(redis::Client::open(dsn).context("Parse Redis URL")?))
@@ -146,20 +145,10 @@ impl TelegramVerificationCodes for RedisTelegramLinks {
 
     async fn take_code(&self, code: &str) -> Result<Option<String>> {
         let mut connection = connect(&self.0).await?;
-        let value: Option<String> = connection
+        connection
             .get_del(format!("{}:{code}", Self::PREFIX))
             .await
-            .context("Consume Telegram verification code")?;
-        if value.is_none()
-            && code.len() == Self::LEGACY_LENGTH
-            && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        {
-            return connection
-                .get_del(code)
-                .await
-                .context("Consume legacy Telegram verification code");
-        }
-        Ok(value)
+            .context("Consume Telegram verification code")
     }
 }
 

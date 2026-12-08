@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use axum::http::{HeaderMap, header};
-use chrono::{DateTime, FixedOffset, NaiveDateTime, Timelike, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDateTime, SecondsFormat, Timelike, Utc};
 use num_bigint::BigInt;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -118,17 +118,6 @@ impl<'a> Query<'a> {
             .one(name)
             .ok_or_else(|| ValidationIssue::missing(["query", name], Value::Null))?;
         ValidationIssue::uuid("query", name, input)
-    }
-
-    pub fn resource_uuid(
-        &self,
-        name: &'static str,
-        path: Option<&str>,
-    ) -> Result<Uuid, ValidationIssue> {
-        match path {
-            Some(input) => ValidationIssue::uuid("path", name, input),
-            None => self.required_uuid(name),
-        }
     }
 
     pub fn datetime(&self, name: &'static str) -> Result<DateTime<Utc>, ValidationIssue> {
@@ -274,13 +263,13 @@ pub(super) struct ValidationResponse {
     pub detail: Vec<ValidationIssue>,
 }
 
-pub(super) fn legacy_timestamp(time: NaiveDateTime) -> String {
-    let pattern = if time.nanosecond() == 0 {
-        "%Y-%m-%dT%H:%M:%S"
+pub(super) fn utc_timestamp(time: NaiveDateTime) -> String {
+    let precision = if time.nanosecond() == 0 {
+        SecondsFormat::Secs
     } else {
-        "%Y-%m-%dT%H:%M:%S%.6f"
+        SecondsFormat::Micros
     };
-    format!("{}Z", time.format(pattern))
+    time.and_utc().to_rfc3339_opts(precision, true)
 }
 
 impl ValidationIssue {

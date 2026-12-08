@@ -86,18 +86,6 @@ where
                 &format!("{prefix}/instance/traffic"),
                 get(Self::traffic).head(get_only),
             )
-            .route(
-                &format!("{prefix}/instances/settings"),
-                get(Self::settings).patch(Self::change).head(get_only),
-            )
-            .route(
-                &format!("{prefix}/instances/resources"),
-                get(Self::history).head(get_only),
-            )
-            .route(
-                &format!("{prefix}/instances/resources/network_traffic"),
-                get(Self::traffic).head(get_only),
-            )
             .method_not_allowed_fallback(get_only)
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))

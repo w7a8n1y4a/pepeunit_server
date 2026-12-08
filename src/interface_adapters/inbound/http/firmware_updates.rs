@@ -64,15 +64,6 @@ where
                 post(Self::fleet),
             )
             .route(&format!("{base}/{{uuid}}"), patch(Self::change))
-            .route(
-                &format!("{base}/check_manual_update/{{uuid}}"),
-                post(Self::preview),
-            )
-            .route(
-                &format!("{base}/{{uuid}}/firmware_update"),
-                post(Self::update),
-            )
-            .route(&format!("{base}/bulk_update"), post(Self::fleet))
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))
     }

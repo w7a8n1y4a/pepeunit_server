@@ -62,7 +62,6 @@ impl Repo {
 
 impl Api {
     pub const INSTANCE: &str = "/instance";
-    pub const DISCOVERY: &str = "/instances/current";
     pub const EVENT_TIMEOUT: Duration = Duration::from_secs(35);
     const POLL_INTERVAL: Duration = Duration::from_millis(500);
 

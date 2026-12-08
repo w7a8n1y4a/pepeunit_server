@@ -45,7 +45,6 @@ where
     K: FirmwareCredentials + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
-        let base = format!("{prefix}/units/env/{{uuid}}");
         Router::new()
             .route(
                 &format!("{prefix}/units/{{uuid}}/env"),
@@ -56,17 +55,6 @@ where
             )
             .route(
                 &format!("{prefix}/units/{{uuid}}/env/max-size"),
-                get(Self::measure).head(get_only),
-            )
-            .route(
-                &base,
-                get(Self::read)
-                    .head(get_only)
-                    .patch(Self::save)
-                    .delete(Self::reset),
-            )
-            .route(
-                &format!("{base}/max_size"),
                 get(Self::measure).head(get_only),
             )
             .layer(DefaultBodyLimit::disable())

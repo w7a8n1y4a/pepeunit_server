@@ -210,11 +210,7 @@ impl HttpServer {
             CollectPeer {
                 parallel_scans: HttpLimits::UPSTREAM_MAX_IN_FLIGHT / 3,
                 store: self.postgres.clone(),
-                client: PeerHttp::new(
-                    self.postgres.clone(),
-                    published.snapshot.clone(),
-                    outbound_http,
-                ),
+                client: PeerHttp::new(self.postgres.clone(), outbound_http),
                 discovery: ImportPublicRepository {
                     creation: CreateGitRepository {
                         store: self.postgres.clone(),
@@ -245,21 +241,12 @@ impl HttpServer {
         let menus = TelegramMenuRefresh::new(self.postgres.clone(), telegram.clone());
         let redis_notifications = RedisNotifications::new(&self.redis_dsn)?;
         let telegram_links = RedisTelegramLinks::new(&self.redis_dsn)?;
-        let legacy_hash =
-            openssl::hash::hash(openssl::hash::MessageDigest::md5(), domain.as_bytes())
-                .context("Build legacy API E2E account name prefix")?
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
         let cleanup = Arc::new(TestAccountCleanup {
             store: self.postgres.clone(),
             history: resources.clone(),
             grafana: grafana.clone(),
             notifier: notifier.clone(),
-            names: ApiE2eNames::new(
-                &legacy_hash[..ApiE2eNames::LEGACY_HASH_LENGTH],
-                instance_address,
-            )?,
+            names: ApiE2eNames::new(instance_address)?,
         });
         let (mqtt, mqtt_connection) = BrokerSettings {
             domain: &domain,

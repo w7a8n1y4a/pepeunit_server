@@ -5,16 +5,16 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
     http::StatusCode,
-    routing::{get, post},
+    routing::get,
 };
 use serde::Serialize;
 use uuid::Uuid;
 
 use super::unit_io::UnitIoResponse;
-use super::validation::legacy_timestamp;
+use super::validation::utc_timestamp;
 use super::{
     ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
-    post_only, session,
+    session,
 };
 use crate::entities::devices::{
     firmware::FirmwareTag,
@@ -76,8 +76,8 @@ impl From<UnitLog> for UnitLogResponse {
             level: log.level,
             unit_uuid: log.unit_uuid,
             text: log.text,
-            create_datetime: legacy_timestamp(log.at.naive_utc()),
-            expiration_datetime: log.expires_at.map(|at| legacy_timestamp(at.naive_utc())),
+            create_datetime: utc_timestamp(log.at.naive_utc()),
+            expiration_datetime: log.expires_at.map(|at| utc_timestamp(at.naive_utc())),
         }
     }
 }
@@ -115,7 +115,7 @@ impl From<Unit> for UnitResponse {
             icon_uuid: unit.icon_uuid,
             visibility_level: unit.visibility_level,
             name: unit.name,
-            create_datetime: legacy_timestamp(unit.create_datetime),
+            create_datetime: utc_timestamp(unit.create_datetime),
             is_auto_update_unit: unit.is_auto_update_unit,
             target_firmware_asset: unit.target_firmware_asset,
             target_branch: unit.target_branch,
@@ -126,12 +126,12 @@ impl From<Unit> for UnitResponse {
             unit_state: unit.unit_state,
             current_repository_tag_uuid: unit.current_repository_tag_uuid,
             current_tag_name: unit.current_tag_name,
-            last_update_datetime: legacy_timestamp(unit.last_update_datetime),
+            last_update_datetime: utc_timestamp(unit.last_update_datetime),
             creator_uuid: unit.creator_uuid,
             repo_uuid: unit.repo_uuid,
             firmware_update_status: unit.firmware_update_status,
             firmware_update_error: unit.firmware_update_error,
-            last_firmware_update_datetime: unit.last_firmware_update_datetime.map(legacy_timestamp),
+            last_firmware_update_datetime: unit.last_firmware_update_datetime.map(utc_timestamp),
             unit_ios: Vec::new(),
         }
     }
@@ -177,26 +177,6 @@ where
             .route(
                 &format!("{prefix}/units/{{uuid}}"),
                 get(Self::details).head(get_only),
-            )
-            .route(
-                &format!("{prefix}/units/get_state_storage/{{uuid}}"),
-                get(Self::get_state).head(get_only),
-            )
-            .route(
-                &format!("{prefix}/units/set_state_storage/{{uuid}}"),
-                post(Self::update_state).fallback(post_only),
-            )
-            .route(
-                &format!("{prefix}/units/log_list/"),
-                get(Self::list_logs).head(get_only),
-            )
-            .route(
-                &format!("{prefix}/units/get_selected_version/{{uuid}}"),
-                get(Self::selected_version).head(get_only),
-            )
-            .route(
-                &format!("{prefix}/units/get_target_version/{{uuid}}"),
-                get(Self::selected_version).head(get_only),
             )
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))

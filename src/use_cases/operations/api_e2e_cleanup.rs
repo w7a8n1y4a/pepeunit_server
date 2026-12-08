@@ -4,7 +4,6 @@ use anyhow::Result;
 use futures_util::{TryStreamExt, stream};
 use regex::Regex;
 use tokio::sync::Semaphore;
-use url::Url;
 use uuid::Uuid;
 
 use crate::entities::{
@@ -23,28 +22,15 @@ use crate::use_cases::repositories::{PendingRepositoryRemoval, RepositoryRemoval
 pub struct ApiE2eNames {
     login: Regex,
     peer: Regex,
-    previous_peer: Regex,
-    legacy_login: Regex,
-    legacy_peer: Regex,
-    legacy_hash: String,
     current: String,
 }
 
 impl ApiE2eNames {
     pub const RUN_ID: &str = "[0-9a-f]{7}";
     pub const PREFIX: &str = "api_e2e_";
-    pub const LEGACY_HASH_LENGTH: usize = 5;
-    const LEGACY_USER_KEYS: [&str; 2] = [
-        "0d234c05b7db367517871a851d3817db3280ec9eb6602cd9829a1932e848b99d",
-        "94c4c414cd55998c98229b7f2f19623db25b0eb11052659ed6df6f27829a7820",
-    ];
 
-    pub fn new(legacy_hash: &str, current: String) -> Result<Self> {
-        let url = Url::parse(&current)?;
-        let path = regex::escape(url.path());
+    pub fn new(current: String) -> Result<Self> {
         let probe_path = regex::escape(PeerAddress::CURRENT_PATH);
-        let digest = legacy_hash.to_owned();
-        let legacy_hash = regex::escape(legacy_hash);
         Ok(Self {
             login: Regex::new(&format!(
                 r"\A{}({})_[a-z][0-9a-f]{{3,}}\z",
@@ -55,58 +41,31 @@ impl ApiE2eNames {
                 r"\Ahttp://api-e2e-({})\.test:1{probe_path}\z",
                 Self::RUN_ID
             ))?,
-            previous_peer: Regex::new(&format!(
-                r"\Ahttp://127\.0\.0\.1:1/(?:api-e2e/({})(?:/(?:crud|scan))?|({})(?:/scan)?)/instances/current\z",
-                Self::RUN_ID,
-                Self::RUN_ID
-            ))?,
-            legacy_login: Regex::new(&format!(
-                r"\A(?:(?:regular|admin)_{legacy_hash}|extra_{legacy_hash}_[0-9a-f]{{5}}[0-9a-fxy])\z"
-            ))?,
-            legacy_peer: Regex::new(&format!(
-                r"\A(?:https://[a-z_]+-[0-9a-f]{{6}}-{legacy_hash}\.pepeunit\.test{path}|http://127\.0\.0\.1:1/{legacy_hash}/instances/current)\z"
-            ))?,
-            legacy_hash: digest,
             current,
         })
     }
 
     fn account(&self, user: &UserProfile, run: Option<&str>) -> bool {
-        if user.role == UserRole::Owner {
+        if user.role == UserRole::Owner || user.telegram_chat_id.is_some() {
             return false;
         }
         let name = user.login.as_deref().unwrap_or_default();
-        if let Some(captures) = self.login.captures(name) {
-            return user.telegram_chat_id.is_none()
-                && run
-                    .is_none_or(|run| captures.get(1).is_some_and(|value| value.as_str() == run));
-        }
-        run.is_none()
-            && (Self::LEGACY_USER_KEYS.contains(&user.hash_public_key.as_str())
-                || self.legacy_login.is_match(name))
+        self.login.captures(name).is_some_and(|captures| {
+            run.is_none_or(|run| captures.get(1).is_some_and(|value| value.as_str() == run))
+        })
     }
 
     fn registered(&self, user: &UserProfile, key: &str) -> bool {
-        user.hash_public_key == key
-            && self
-                .login
-                .is_match(user.login.as_deref().unwrap_or_default())
-            && self.account(user, None)
+        user.hash_public_key == key && self.account(user, None)
     }
 
     fn peer(&self, url: &str, run: Option<&str>) -> bool {
         if url == self.current {
             return false;
         }
-        if let Some(captures) = self
-            .peer
-            .captures(url)
-            .or_else(|| self.previous_peer.captures(url))
-        {
-            let id = captures.get(1).or_else(|| captures.get(2));
-            return run.is_none_or(|run| id.is_some_and(|value| value.as_str() == run));
-        }
-        run.is_none() && self.legacy_peer.is_match(url)
+        self.peer.captures(url).is_some_and(|captures| {
+            run.is_none_or(|run| captures.get(1).is_some_and(|value| value.as_str() == run))
+        })
     }
 }
 
@@ -114,8 +73,6 @@ pub trait E2eCleanupStore: UserProfiles + RepositoryRemovals + GrafanaAccounts {
     fn test_accounts(
         &self,
         login_prefix: &str,
-        legacy_hash: Option<&str>,
-        legacy_keys: &[&str],
     ) -> impl Future<Output = Result<Vec<UserProfile>>> + Send;
     fn owned_unit_history(
         &self,
@@ -237,19 +194,7 @@ impl<R: E2eCleanupStore, H: UnitHistory, G: GrafanaOrganizations, P: ProcessorNo
             }
         }
         let prefix = format!("{}{}", ApiE2eNames::PREFIX, run.unwrap_or_default());
-        let (legacy_hash, legacy_keys) = if run.is_none() {
-            (
-                Some(self.cleanup.names.legacy_hash.as_str()),
-                ApiE2eNames::LEGACY_USER_KEYS.as_slice(),
-            )
-        } else {
-            (None, [].as_slice())
-        };
-        let candidates = self
-            .cleanup
-            .store
-            .test_accounts(&prefix, legacy_hash, legacy_keys)
-            .await?;
+        let candidates = self.cleanup.store.test_accounts(&prefix).await?;
         let users: Vec<_> = candidates
             .into_iter()
             .filter(|user| self.cleanup.names.account(user, run))

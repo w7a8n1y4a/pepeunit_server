@@ -9,7 +9,7 @@ use axum::{
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::validation::legacy_timestamp;
+use super::validation::utc_timestamp;
 use super::{
     ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
     session,
@@ -61,7 +61,7 @@ impl From<UserProfile> for UserResponse {
             hash_public_key: profile.hash_public_key,
             grafana_org_name: profile.grafana_org_name,
             grafana_org_id: profile.grafana_org_id,
-            create_datetime: legacy_timestamp(profile.create_datetime),
+            create_datetime: utc_timestamp(profile.create_datetime),
         }
     }
 }

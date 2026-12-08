@@ -48,14 +48,6 @@ where
                 &format!("{prefix}/auth/challenge"),
                 post(Self::issue_challenge).fallback(post_only),
             )
-            .route(
-                &format!("{prefix}/users/auth"),
-                post(Self::authenticate).fallback(post_only),
-            )
-            .route(
-                &format!("{prefix}/users/auth/challenge"),
-                post(Self::issue_challenge).fallback(post_only),
-            )
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))
     }

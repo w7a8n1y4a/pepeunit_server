@@ -312,7 +312,6 @@ api_e2e_test:image:master:
       test_env=()
       for name in \
         PU_TEST_API_E2E_CLEAR_DATA_AFTER_RUN \
-        PU_TEST_API_E2E_CLEAR_DATA \
         PU_TEST_API_E2E_GITHUB_PUBLIC_REPO_URL \
         PU_TEST_API_E2E_GITLAB_PUBLIC_REPO_URL \
         PU_TEST_API_E2E_UNIVERSAL_REPO_URL \
@@ -368,7 +367,7 @@ load_test_api:image:master:
   script:
     - |
       for i in {1..30}; do
-        if curl -s -o /dev/null -w "%{http_code}" https://$PU_DOMAIN/api/v1/instances/current | grep -q "200"; then
+        if curl -s -o /dev/null -w "%{http_code}" https://$PU_DOMAIN/api/v1/instance | grep -q "200"; then
           echo "Backend is responsive, continuing..."
           break
         else
@@ -395,7 +394,7 @@ load_test_mqtt:image:master:
   script:
     - |
       for i in {1..30}; do
-        if curl -s -o /dev/null -w "%{http_code}" https://$PU_DOMAIN/api/v1/instances/current | grep -q "200"; then
+        if curl -s -o /dev/null -w "%{http_code}" https://$PU_DOMAIN/api/v1/instance | grep -q "200"; then
           echo "Backend is responsive, continuing..."
           break
         else

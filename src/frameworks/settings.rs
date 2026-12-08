@@ -331,7 +331,6 @@ impl ApiE2eEnvironment {
     pub const BACKEND_TOKEN: &str = "PU_TEST_API_E2E_BACKEND_TOKEN";
     pub const CLEAR_DATA: &str = "PU_TEST_API_E2E_CLEAR_DATA_AFTER_RUN";
     pub(crate) const ISOLATED_DOMAIN: &str = "nginx";
-    const LEGACY_CLEAR_DATA: &str = "PU_TEST_API_E2E_CLEAR_DATA";
     const REPOSITORIES: [&str; 5] = [
         "PU_TEST_API_E2E_UNIVERSAL_REPO_URL",
         "PU_TEST_API_E2E_GITHUB_PUBLIC_REPO_URL",
@@ -372,16 +371,11 @@ impl ApiE2eEnvironment {
     }
 
     fn load(domain: String, base_url: String) -> Result<Self> {
-        let clear_flag = if env::var_os(Self::CLEAR_DATA).is_some() {
-            Self::CLEAR_DATA
-        } else {
-            Self::LEGACY_CLEAR_DATA
-        };
         Ok(Self {
             domain,
             base_url,
             metrics_origin: None,
-            clear_after: HttpEnvironment::secure(clear_flag)?,
+            clear_after: HttpEnvironment::secure(Self::CLEAR_DATA)?,
             repositories: Self::REPOSITORIES.map(|name| (name, env::var(name).unwrap_or_default())),
         })
     }

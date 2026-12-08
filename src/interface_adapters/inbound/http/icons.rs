@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::validation::legacy_timestamp;
+use super::validation::utc_timestamp;
 use super::{ApiError, ValidationIssue, ValidationResponse, get_only, request_token, upload};
 use crate::entities::identity::icons::{IconContent, IconMetadata, IconTarget, IconTargetKind};
 use crate::use_cases::identity::icons::{
@@ -38,7 +38,7 @@ impl From<IconMetadata> for IconResponse {
             uuid: icon.uuid,
             size: icon.size,
             image_hash: icon.image_hash,
-            create_datetime: legacy_timestamp(icon.create_datetime),
+            create_datetime: utc_timestamp(icon.create_datetime),
         }
     }
 }

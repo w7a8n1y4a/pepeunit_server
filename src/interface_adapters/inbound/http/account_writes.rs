@@ -5,11 +5,11 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
-    routing::{get, patch, post, put},
+    routing::{post, put},
 };
 use url::form_urlencoded;
 
-use super::{ApiError, SessionHeaders, ValidationIssue, get_only, session, users::UserResponse};
+use super::{ApiError, SessionHeaders, ValidationIssue, session, users::UserResponse};
 use crate::entities::identity::{UserRole, UserStatus};
 use crate::use_cases::identity::{
     AgentAccounts, AgentTokens, ResolveAgent,
@@ -61,17 +61,6 @@ where
                 post(Self::verification).fallback(super::post_only),
             )
             .route(&base, post(Self::register))
-            .route(&format!("{base}/grant_admin/{{uuid}}"), patch(Self::grant))
-            .route(
-                &format!("{base}/revoke_admin/{{uuid}}"),
-                patch(Self::revoke),
-            )
-            .route(&format!("{base}/block/{{uuid}}"), patch(Self::block))
-            .route(&format!("{base}/unblock/{{uuid}}"), patch(Self::unblock))
-            .route(
-                &format!("{base}/generate_verification_link/"),
-                get(Self::verification).head(get_only),
-            )
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))
     }

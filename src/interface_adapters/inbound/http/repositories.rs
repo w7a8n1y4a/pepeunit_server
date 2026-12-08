@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::validation::legacy_timestamp;
+use super::validation::utc_timestamp;
 use super::{
     ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
     session,
@@ -83,9 +83,9 @@ impl From<CatalogRow> for RepositoryResponse {
             latest_release: repo.latest_release,
             sync_status: repo.sync_status,
             sync_error: repo.sync_error,
-            sync_last_datetime: repo.sync_last_datetime.map(legacy_timestamp),
-            create_datetime: legacy_timestamp(repo.create_datetime),
-            last_update_datetime: legacy_timestamp(repo.last_update_datetime),
+            sync_last_datetime: repo.sync_last_datetime.map(utc_timestamp),
+            create_datetime: utc_timestamp(repo.create_datetime),
+            last_update_datetime: utc_timestamp(repo.last_update_datetime),
             creator_uuid: repo.creator_uuid,
             child_unit_count: details.child_unit_count,
             branches: repo.branches,
@@ -116,23 +116,6 @@ where
             )
             .route(
                 &format!("{prefix}/repos/{{uuid}}/assets"),
-                get(Self::assets).head(get_only),
-            )
-            .route(&format!("{prefix}/repo"), get(Self::list).head(get_only))
-            .route(
-                &format!("{prefix}/repo/{{uuid}}"),
-                get(Self::read).delete(Self::remove).head(get_only),
-            )
-            .route(
-                &format!("{prefix}/repo/tags/{{uuid}}"),
-                get(Self::tags).head(get_only),
-            )
-            .route(
-                &format!("{prefix}/repo/get_credentials/{{uuid}}"),
-                get(Self::credentials).head(get_only),
-            )
-            .route(
-                &format!("{prefix}/repo/available_assets/{{uuid}}"),
                 get(Self::assets).head(get_only),
             )
             .with_state(Arc::new(self))

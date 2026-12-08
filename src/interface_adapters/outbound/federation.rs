@@ -1,10 +1,6 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use arc_swap::ArcSwap;
 use axum::http::StatusCode;
 use reqwest::{Client, Url, redirect::Policy};
 use serde::de::DeserializeOwned;
@@ -20,12 +16,11 @@ use crate::use_cases::{
     federation::collection::{
         CollectionFailure, FederationSettings, PeerCollection, PeerCollector,
     },
-    instances::{HttpTimeouts, InstanceHttpRuntime, PublishedSnapshot},
+    instances::{HttpTimeouts, InstanceHttpRuntime},
 };
 
 pub struct PeerHttp<R> {
     runtime: R,
-    local: Arc<ArcSwap<PublishedSnapshot>>,
     client: Mutex<Option<(HttpTimeouts, Client)>>,
     budget: HttpBudget,
 }
@@ -37,23 +32,18 @@ enum PeerPage {
 }
 
 impl PeerPage {
-    fn endpoint(self) -> &'static str {
+    fn endpoint(self) -> (&'static str, &'static str) {
         match self {
-            Self::Addresses => "urls",
-            Self::Repositories => "repos",
+            Self::Addresses => ("addresses", "urls"),
+            Self::Repositories => ("repositories", "repos"),
         }
     }
 }
 
 impl<R: InstanceHttpRuntime> PeerHttp<R> {
-    pub(crate) fn new(
-        runtime: R,
-        local: Arc<ArcSwap<PublishedSnapshot>>,
-        budget: HttpBudget,
-    ) -> Self {
+    pub(crate) fn new(runtime: R, budget: HttpBudget) -> Self {
         Self {
             runtime,
-            local,
             client: Mutex::new(None),
             budget,
         }
@@ -135,22 +125,7 @@ impl<R: InstanceHttpRuntime> PeerHttp<R> {
         url: &str,
         maximum: usize,
     ) -> Result<Map<String, Value>, CollectionFailure> {
-        let mut document = self.read(client, url, None, maximum).await?;
-        if let Some(fields) = document.as_object_mut() {
-            let local = self.local.load();
-            let Value::Object(defaults) =
-                serde_json::to_value(&local.instance).map_err(CollectionFailure::invalid)?
-            else {
-                return Err(CollectionFailure::invalid(
-                    "Invalid published instance state",
-                ));
-            };
-            for (name, value) in defaults {
-                if !matches!(name.as_str(), "state" | "metrics") {
-                    fields.entry(name).or_insert(value);
-                }
-            }
-        }
+        let document = self.read(client, url, None, maximum).await?;
         let state: CurrentInstance =
             serde_json::from_value(document).map_err(CollectionFailure::invalid)?;
         Self::validate_state(&state).map_err(CollectionFailure::invalid)?;
@@ -191,7 +166,7 @@ impl<R: InstanceHttpRuntime> PeerHttp<R> {
         endpoint: PeerPage,
         settings: &FederationSettings,
     ) -> Result<Vec<T>, CollectionFailure> {
-        let name = endpoint.endpoint();
+        let (name, field) = endpoint.endpoint();
         let url = format!("{base}/peers/{name}");
         let mut offset = 0;
         let mut items = Vec::new();
@@ -206,9 +181,9 @@ impl<R: InstanceHttpRuntime> PeerHttp<R> {
                 .await?;
             let count = value
                 .get("total_count")
-                .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))
+                .and_then(Value::as_u64)
                 .ok_or_else(|| CollectionFailure::invalid("Invalid peer page total_count"))?;
-            let Some(Value::Array(page)) = value.get(name) else {
+            let Some(Value::Array(page)) = value.get(field) else {
                 return Err(CollectionFailure::invalid(format!(
                     "Invalid peer page {name}"
                 )));
@@ -222,7 +197,7 @@ impl<R: InstanceHttpRuntime> PeerHttp<R> {
                 }
             }
             offset += page.len();
-            if page.is_empty() || i64::try_from(offset).unwrap_or(i64::MAX) >= count {
+            if page.is_empty() || u64::try_from(offset).unwrap_or(u64::MAX) >= count {
                 return Ok(items);
             }
         }

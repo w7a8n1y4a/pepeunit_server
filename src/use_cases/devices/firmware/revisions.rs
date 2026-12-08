@@ -149,11 +149,7 @@ where
         manifest: &Manifest,
         settings: &RevisionSettings,
     ) -> Result<Option<Unit>, ApplicationError> {
-        if updated
-            .cipher_env_dict
-            .as_ref()
-            .is_some_and(|value| !value.is_empty())
-        {
+        if updated.cipher_env_dict.is_some() {
             let environment = self.environments.assemble_with_intervals(
                 &updated,
                 manifest,

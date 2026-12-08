@@ -5,7 +5,7 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, RawQuery, State},
     http::StatusCode,
-    routing::{delete, get, post},
+    routing::get,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -67,15 +67,6 @@ impl<R: PermissionStore + AgentAccounts + 'static, T: AgentTokens + 'static> Per
                     .post(Self::create)
                     .delete(Self::revoke)
                     .head(get_only),
-            )
-            .route(&format!("{prefix}/permission"), post(Self::create))
-            .route(
-                &format!("{prefix}/permission/get_resource_agents"),
-                get(Self::list).head(get_only),
-            )
-            .route(
-                &format!("{prefix}/permission/{{uuid}}"),
-                delete(Self::revoke),
             )
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))

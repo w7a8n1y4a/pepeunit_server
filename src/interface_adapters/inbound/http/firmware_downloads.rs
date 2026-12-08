@@ -54,10 +54,6 @@ where
                 &format!("{prefix}/unit-logs/{{uuid}}/export"),
                 get(Self::download).head(get_only),
             )
-            .route(
-                &format!("{prefix}/units/logs/{{uuid}}"),
-                get(Self::download).head(get_only),
-            )
             .with_state(Arc::new(self))
     }
 
@@ -100,10 +96,6 @@ where
         Router::new()
             .route(
                 &format!("{prefix}{FIRMWARE_ASSET_PATH}"),
-                get(Self::asset).head(get_only),
-            )
-            .route(
-                &format!("{prefix}/units/firmware/asset/{{uuid}}"),
                 get(Self::asset).head(get_only),
             )
             .with_state(Arc::new(self))

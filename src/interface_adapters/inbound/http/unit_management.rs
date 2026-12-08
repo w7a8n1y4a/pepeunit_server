@@ -49,10 +49,6 @@ where
             )
             .route(&base, post(Self::create))
             .route(&format!("{base}/{{uuid}}"), delete(Self::remove))
-            .route(
-                &format!("{base}/io_topics/{{uuid}}"),
-                get(Self::topics).head(get_only),
-            )
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))
     }

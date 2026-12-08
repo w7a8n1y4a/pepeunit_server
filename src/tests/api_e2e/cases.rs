@@ -95,13 +95,15 @@ impl Run {
                 "Missing {verb} {route} in OpenAPI"
             );
         }
-        let discovery = self.api.get(Api::DISCOVERY, None).await?;
-        ensure!(
-            !paths.contains_key(&format!("{prefix}{}", Api::DISCOVERY))
-                && discovery["schema_version"] == self.instance["schema_version"]
-                && discovery["swagger"] == self.instance["swagger"],
-            "Legacy federation discovery does not match the canonical instance"
-        );
+        for (method, route, status) in [
+            (Method::GET, "/instances/current", StatusCode::NOT_FOUND),
+            (Method::GET, "/error_codes", StatusCode::NOT_FOUND),
+            (Method::GET, "/unit_ios", StatusCode::NOT_FOUND),
+            (Method::GET, "/peers/urls", StatusCode::METHOD_NOT_ALLOWED),
+            (Method::POST, "/users/auth", StatusCode::METHOD_NOT_ALLOWED),
+        ] {
+            Api::expect(self.api.request(method, route, None), status).await?;
+        }
         let settings = "/instance/settings";
         Api::expect(
             self.api.request(Method::GET, settings, None),
@@ -860,7 +862,7 @@ impl Run {
             "The second Pepeunit instance did not publish its state",
             || async {
                 Ok(remote_api
-                    .get(Api::DISCOVERY, None)
+                    .get(Api::INSTANCE, None)
                     .await
                     .unwrap_or_default())
             },

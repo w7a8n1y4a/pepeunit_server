@@ -28,7 +28,7 @@ impl RepositoryCredentialVault for EncryptedRepositoryVault {
     }
 
     fn open(&self, encrypted: Option<&str>) -> Result<RepositoryCredentials, ApplicationError> {
-        let Some(encrypted) = encrypted.filter(|text| !text.is_empty()) else {
+        let Some(encrypted) = encrypted else {
             return Ok(RepositoryCredentials::default());
         };
         let cipher = self

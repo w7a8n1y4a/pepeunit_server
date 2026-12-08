@@ -180,18 +180,11 @@ impl<T: AgentTokens + 'static> Limiter<T> {
         let group = Group::for_route(path, request.method());
         let upload = matches!(
             path,
-            "/unit_ios/set_data_pipe_data_csv"
-                | "/icons"
-                | "/unit_manifests/validate"
-                | "/unit_manifests/readme"
+            "/icons"
                 | "/manifests/validate"
                 | "/manifests/readme"
-                | "/unit_ios/check_data_pipe_config"
                 | "/data-pipes/validate"
-                | "/unit_ios/set_data_pipe_config"
-                | "/units/env/{uuid}"
                 | "/units/{uuid}/env"
-                | "/units/set_state_storage/{uuid}"
         ) || match path {
             "/data-pipes/{uuid}/samples/csv" => *request.method() == Method::POST,
             "/data-pipes/{uuid}/config" | "/units/{uuid}/storage" => {
@@ -414,24 +407,16 @@ impl Group {
 
     fn for_route(path: &str, method: &Method) -> Self {
         match path {
-            "/auth/token"
-            | "/auth/challenge"
-            | "/auth/telegram-link"
-            | "/users/auth"
-            | "/users/auth/challenge"
-            | "/users/generate_verification_link/" => Self::Auth,
+            "/auth/token" | "/auth/challenge" | "/auth/telegram-link" => Self::Auth,
             "/users" if *method == Method::POST => Self::Auth,
-            "/mqtt/auth" | "/units/auth" => Self::Mqtt,
+            "/mqtt/auth" => Self::Mqtt,
             "/bot" => Self::Telegram,
-            "/grafana/datasource" | "/grafana/datasource/" => Self::GrafanaData,
-            "/grafana/login-ticket" | "/grafana/login_ticket" | "/grafana/enter" => Self::Grafana,
+            "/grafana/datasource" => Self::GrafanaData,
+            "/grafana/login-ticket" | "/grafana/enter" => Self::Grafana,
             "/notifications/stream" => Self::Stream,
-            FIRMWARE_ASSET_PATH | "/units/firmware/asset/{uuid}" => Self::Firmware,
+            FIRMWARE_ASSET_PATH => Self::Firmware,
             "/data-pipes/{uuid}/samples/csv" if *method == Method::POST => Self::Heavy,
-            "/data-pipes/{uuid}/samples/csv"
-            | "/unit-logs/{uuid}/export"
-            | "/units/logs/{uuid}"
-            | "/unit_ios/get_data_pipe_data_csv/{uuid}" => Self::Download,
+            "/data-pipes/{uuid}/samples/csv" | "/unit-logs/{uuid}/export" => Self::Download,
             "/units/{uuid}/storage" | "/data-pipes/{uuid}/config" if *method == Method::PUT => {
                 Self::Heavy
             }
@@ -445,22 +430,7 @@ impl Group {
             | "/manifests/readme"
             | "/units/{uuid}/env"
             | "/maintenance/test-data"
-            | "/maintenance/test-users/{uuid}"
-            | "/unit_ios/get_data_pipe_data/"
-            | "/unit_ios/set_data_pipe_data_csv"
-            | "/unit_ios/delete_data_pipe_data/{uuid}"
-            | "/instances/resources"
-            | "/instances/resources/network_traffic"
-            | "/units/log_list/"
-            | "/units/check_manual_update/{uuid}"
-            | "/unit_manifests/validate"
-            | "/unit_manifests/readme"
-            | "/unit_ios/check_data_pipe_config"
-            | "/unit_ios/set_data_pipe_config"
-            | "/units/env/{uuid}"
-            | "/units/set_state_storage/{uuid}"
-            | "/instances/api_e2e_data"
-            | "/users/api_e2e/{uuid}" => Self::Heavy,
+            | "/maintenance/test-users/{uuid}" => Self::Heavy,
             path if path.starts_with("/grafana/oidc/") => Self::Grafana,
             _ => Self::General,
         }

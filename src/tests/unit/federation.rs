@@ -21,9 +21,9 @@ use crate::use_cases::{
     },
 };
 
-const LOCAL: &str = "https://local.example/api/v1/instances/current";
-const REMOTE: &str = "https://remote.example/api/v1/instances/current";
-const DISCOVERED: &str = "https://discovered.example/api/v1/instances/current";
+const LOCAL: &str = "https://local.example/api/v1/instance";
+const REMOTE: &str = "https://remote.example/api/v1/instance";
+const DISCOVERED: &str = "https://discovered.example/api/v1/instance";
 const REPOSITORY: &str = "https://git.example/firmware.git";
 
 struct PeerStore {
@@ -244,10 +244,10 @@ fn accepts_only_the_fixed_peer_discovery_path() -> Result<()> {
     assert_eq!(PeerAddress::normalize(REMOTE)?, REMOTE);
     assert_eq!(PeerAddress::base(REMOTE)?, "https://remote.example/api/v1");
     for url in [
-        "https://remote.example/instances/current",
-        "https://remote.example/proxy/api/v1/instances/current",
-        "https://remote.example/proxy/../api/v1/instances/current",
-        "https://remote.example/api/v2/instances/current",
+        "https://remote.example/instance",
+        "https://remote.example/proxy/api/v1/instance",
+        "https://remote.example/proxy/../api/v1/instance",
+        "https://remote.example/api/v2/instance",
     ] {
         assert!(matches!(
             PeerAddress::normalize(url),
@@ -258,7 +258,7 @@ fn accepts_only_the_fixed_peer_discovery_path() -> Result<()> {
             Err(PeerAddressError::Endpoint)
         ));
     }
-    for suffix in ["?", "#", "?value=/instances/current", "#/instances/current"] {
+    for suffix in ["?", "#", "?value=/instance", "#/instance"] {
         let url = format!("{REMOTE}{suffix}");
         assert!(matches!(
             PeerAddress::normalize(&url),

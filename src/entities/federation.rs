@@ -68,7 +68,7 @@ pub enum PeerAddressError {
     Query,
     #[error("Peer URL must not include credentials")]
     Credentials,
-    #[error("Peer URL must point to the \"/api/v1/instances/current\" endpoint")]
+    #[error("Peer URL must point to the \"/api/v1/instance\" endpoint")]
     Endpoint,
     #[error("{0}")]
     Syntax(ParseError),
@@ -77,7 +77,7 @@ pub enum PeerAddressError {
 pub struct PeerAddress;
 
 impl PeerAddress {
-    pub const CURRENT_PATH: &str = "/api/v1/instances/current";
+    pub const CURRENT_PATH: &str = "/api/v1/instance";
 
     pub fn normalize(input: &str) -> Result<String, PeerAddressError> {
         let input = input.trim();
@@ -124,7 +124,7 @@ impl PeerAddress {
             return Err(PeerAddressError::Endpoint);
         }
         current
-            .strip_suffix("/instances/current")
+            .strip_suffix("/instance")
             .ok_or(PeerAddressError::Endpoint)
     }
 }

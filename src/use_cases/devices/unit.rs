@@ -80,11 +80,7 @@ pub(super) async fn owned_unit(
 impl<R: UnitStateStore, C: UnitStateCipher> ReadUnitState<R, C> {
     pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<String, ApplicationError> {
         let current = StoredUnitState::owned(&self.units, agent, uuid).await?;
-        let state = current
-            .ciphertext
-            .as_deref()
-            .filter(|ciphertext| !ciphertext.is_empty());
-        Ok(match state {
+        Ok(match current.ciphertext.as_deref() {
             Some(state) => self.cipher.decrypt(state)?,
             None => String::new(),
         })

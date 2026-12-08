@@ -5,7 +5,7 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
-    routing::{patch, post, put},
+    routing::{post, put},
 };
 use serde_json::Value;
 
@@ -39,7 +39,6 @@ where
     D: RepositoryScheduler + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
-        let base = format!("{prefix}/repo");
         Router::new()
             .route(&format!("{prefix}/repos"), post(Self::register))
             .route(
@@ -48,16 +47,6 @@ where
             )
             .route(&format!("{prefix}/repos/{{uuid}}/sync"), post(Self::sync))
             .route(&format!("{prefix}/repos/sync"), post(Self::fleet))
-            .route(&base, post(Self::register))
-            .route(
-                &format!("{base}/set_credentials/{{uuid}}"),
-                patch(Self::credentials),
-            )
-            .route(
-                &format!("{base}/update_local_repository/{{uuid}}"),
-                patch(Self::sync),
-            )
-            .route(&format!("{base}/update_all"), patch(Self::fleet))
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))
     }

@@ -30,11 +30,6 @@ where
                 &format!("{prefix}/maintenance/test-runs"),
                 post(Self::launch),
             )
-            .route(&format!("{prefix}/instances/reboot"), post(Self::restart))
-            .route(
-                &format!("{prefix}/instances/integration_tests"),
-                post(Self::launch),
-            )
             .with_state(Arc::new(self))
     }
 

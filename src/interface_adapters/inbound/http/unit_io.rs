@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::validation::legacy_timestamp;
+use super::validation::utc_timestamp;
 use super::{
     ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
     session,
@@ -61,12 +61,12 @@ impl From<UnitIo> for UnitIoResponse {
             visibility_level: unit_io.visibility_level,
             is_rewritable_input: unit_io.is_rewritable_input,
             topic_name: unit_io.topic_name,
-            last_update_datetime: legacy_timestamp(unit_io.last_update_datetime),
+            last_update_datetime: utc_timestamp(unit_io.last_update_datetime),
             is_data_pipe_active: unit_io.is_data_pipe_active,
             data_pipe_yml: unit_io.data_pipe_yml,
             data_pipe_status: unit_io.data_pipe_status,
             data_pipe_error: unit_io.data_pipe_error,
-            create_datetime: legacy_timestamp(unit_io.create_datetime),
+            create_datetime: utc_timestamp(unit_io.create_datetime),
             state: unit_io.state,
             last_message_error: unit_io.last_message_error,
             unit_uuid: unit_io.unit_uuid,
@@ -103,7 +103,6 @@ where
     H: TrafficHistory + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
-        let base = format!("{prefix}/unit_ios/{{uuid}}");
         Router::new()
             .route(&format!("{prefix}/unit-io"), get(Self::list).head(get_only))
             .route(
@@ -112,15 +111,6 @@ where
             )
             .route(
                 &format!("{prefix}/unit-io/{{uuid}}/resources"),
-                get(Self::resources).head(get_only),
-            )
-            .route(
-                &format!("{prefix}/unit_ios"),
-                get(Self::list).head(get_only),
-            )
-            .route(&base, get(Self::read).head(get_only))
-            .route(
-                &format!("{base}/resources"),
                 get(Self::resources).head(get_only),
             )
             .method_not_allowed_fallback(get_only)

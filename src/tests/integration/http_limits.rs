@@ -65,7 +65,7 @@ impl TestServer {
                 "/api/resource",
                 get(|| async { "ok" }).post(|body: Bytes| async move { body.len().to_string() }),
             )
-            .route("/api/users/auth", post(|| async { "ok" }))
+            .route("/api/auth/token", post(|| async { "ok" }))
             .route(
                 "/api/notifications/stream",
                 get(|| async {

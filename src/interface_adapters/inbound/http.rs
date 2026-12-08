@@ -164,24 +164,8 @@ impl<R: PeerStore + AgentAccounts + 'static, T: AgentTokens + 'static> PublicApi
                 get(Self::repositories).head(get_only),
             )
             .route(
-                &format!("{api_prefix}/error_codes"),
-                get(Self::error_codes).head(get_only),
-            )
-            .route(
-                &format!("{api_prefix}/instances/current"),
-                get(Self::instance).head(get_only),
-            )
-            .route(
                 &format!("{api_prefix}/peers"),
                 get(Self::peers).head(get_only),
-            )
-            .route(
-                &format!("{api_prefix}/peers/urls"),
-                get(Self::addresses).head(get_only),
-            )
-            .route(
-                &format!("{api_prefix}/peers/repos"),
-                get(Self::repositories).head(get_only),
             )
             .method_not_allowed_fallback(get_only)
             .fallback(Self::not_found)

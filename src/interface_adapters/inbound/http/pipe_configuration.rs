@@ -42,7 +42,6 @@ where
     P: ProcessorNotifier + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
-        let base = format!("{prefix}/unit_ios");
         Router::new()
             .route(
                 &format!("{prefix}/data-pipes/{{uuid}}/options"),
@@ -55,19 +54,6 @@ where
             .route(
                 &format!("{prefix}/data-pipes/{{uuid}}/config"),
                 get(Self::download).put(Self::save).head(get_only),
-            )
-            .route(
-                &format!("{base}/get_data_pipe_config_options/{{uuid}}"),
-                get(Self::options).head(get_only),
-            )
-            .route(
-                &format!("{base}/check_data_pipe_config"),
-                post(Self::preview),
-            )
-            .route(&format!("{base}/set_data_pipe_config"), post(Self::save))
-            .route(
-                &format!("{base}/get_data_pipe_config/{{uuid}}"),
-                get(Self::download).head(get_only),
             )
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))
@@ -103,15 +89,12 @@ where
 
     async fn save(
         State(api): State<Arc<Self>>,
-        path: Option<Path<String>>,
-        RawQuery(query): RawQuery,
+        Path(uuid): Path<String>,
         headers: SessionHeaders,
         form: Result<Multipart, MultipartRejection>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
-        let uuid = Query::new(query.as_deref())
-            .resource_uuid("uuid", path.as_ref().map(|path| path.as_str()))
-            .map_err(ValidationIssue::into_request)?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
         let yaml = upload::data_file(form).await?;
         api.save.execute(&identity.agent, uuid, yaml).await?;
         Ok(StatusCode::NO_CONTENT)

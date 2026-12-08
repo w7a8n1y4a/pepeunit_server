@@ -2,17 +2,15 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    extract::{
-        DefaultBodyLimit, Multipart, Path, RawQuery, Request, State, multipart::MultipartRejection,
-    },
+    extract::{DefaultBodyLimit, Multipart, Path, Request, State, multipart::MultipartRejection},
     http::StatusCode,
     response::Response,
-    routing::{get, post},
+    routing::get,
 };
 use tempfile::TempPath;
 
 use super::{
-    ApiError, Query, SessionHeaders, ValidationIssue, firmware_downloads::serve_download, get_only,
+    ApiError, SessionHeaders, ValidationIssue, firmware_downloads::serve_download, get_only,
     request_session, session, upload,
 };
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
@@ -39,19 +37,10 @@ where
     C: SampleCsv<Artifact = TempPath> + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
-        let base = format!("{prefix}/unit_ios");
         Router::new()
             .route(
                 &format!("{prefix}/data-pipes/{{uuid}}/samples/csv"),
                 get(Self::export).post(Self::import).head(get_only),
-            )
-            .route(
-                &format!("{base}/get_data_pipe_data_csv/{{uuid}}"),
-                get(Self::export).head(get_only),
-            )
-            .route(
-                &format!("{base}/set_data_pipe_data_csv"),
-                post(Self::import),
             )
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))
@@ -70,15 +59,12 @@ where
 
     async fn import(
         State(api): State<Arc<Self>>,
-        path: Option<Path<String>>,
-        RawQuery(query): RawQuery,
+        Path(uuid): Path<String>,
         headers: SessionHeaders,
         form: Result<Multipart, MultipartRejection>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
-        let uuid = Query::new(query.as_deref())
-            .resource_uuid("uuid", path.as_ref().map(|path| path.as_str()))
-            .map_err(ValidationIssue::into_request)?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
         let csv = upload::data_file(form).await?;
         api.import.execute(&identity.agent, uuid, csv).await?;
         Ok(StatusCode::NO_CONTENT)

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use sqlx::QueryBuilder;
+use sqlx::AssertSqlSafe;
 use uuid::Uuid;
 
 use super::{PostgresStore, users::UserRow};
@@ -7,24 +7,13 @@ use crate::entities::identity::accounts::UserProfile;
 use crate::use_cases::operations::api_e2e_cleanup::E2eCleanupStore;
 
 impl E2eCleanupStore for PostgresStore {
-    async fn test_accounts(
-        &self,
-        prefix: &str,
-        legacy_hash: Option<&str>,
-        legacy_keys: &[&str],
-    ) -> Result<Vec<UserProfile>> {
-        let mut query = QueryBuilder::new("SELECT ");
-        query
-            .push(UserRow::COLUMNS)
-            .push(" FROM users WHERE starts_with(login, ")
-            .push_bind(prefix)
-            .push(") OR strpos(login, ")
-            .push_bind(legacy_hash)
-            .push(") > 0 OR hash_public_key = ANY(")
-            .push_bind(legacy_keys)
-            .push(")");
-        let rows = query
-            .build_query_as::<UserRow>()
+    async fn test_accounts(&self, prefix: &str) -> Result<Vec<UserProfile>> {
+        let query = AssertSqlSafe(format!(
+            "SELECT {} FROM users WHERE starts_with(login, $1)",
+            UserRow::COLUMNS
+        ));
+        let rows = sqlx::query_as::<_, UserRow>(query)
+            .bind(prefix)
             .fetch_all(&self.pool)
             .await
             .context("Read API E2E account candidates")?;

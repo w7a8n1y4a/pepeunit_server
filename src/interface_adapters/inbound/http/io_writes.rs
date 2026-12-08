@@ -5,7 +5,7 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
     http::StatusCode,
-    routing::{delete, get, patch, post},
+    routing::{get, patch, post},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -96,7 +96,6 @@ where
     P: SendDeviceMessage + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
-        let base = format!("{prefix}/unit_ios");
         Router::new()
             .route(&format!("{prefix}/unit-io/{{uuid}}"), patch(Self::settings))
             .route(
@@ -125,35 +124,6 @@ where
             )
             .route(
                 &format!("{prefix}/unit-io/{{uuid}}/signals/{{signal_uuid}}"),
-                get(Self::read_signal)
-                    .put(Self::update_signal)
-                    .delete(Self::delete_signal),
-            )
-            .route(&format!("{base}/{{uuid}}"), patch(Self::settings))
-            .route(
-                &format!("{base}/check_link_compatibility"),
-                post(Self::check_link),
-            )
-            .route(&format!("{base}/create_link"), post(Self::create_link))
-            .route(&format!("{base}/delete_link"), delete(Self::remove_link))
-            .route(
-                &format!("{base}/check_input_state/{{uuid}}"),
-                post(Self::inspect_input),
-            )
-            .route(
-                &format!("{base}/set_state_input/{{uuid}}"),
-                patch(Self::send_input),
-            )
-            .route(
-                &format!("{base}/{{uuid}}/messages"),
-                post(Self::send_message),
-            )
-            .route(
-                &format!("{base}/{{uuid}}/signals"),
-                get(Self::list_signals).post(Self::create_signal),
-            )
-            .route(
-                &format!("{base}/{{uuid}}/signals/{{signal_uuid}}"),
                 get(Self::read_signal)
                     .put(Self::update_signal)
                     .delete(Self::delete_signal),

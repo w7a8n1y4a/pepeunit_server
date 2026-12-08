@@ -18,7 +18,7 @@ use chrono::{Duration, TimeZone, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-fn applies_exact_affine_ucum_coefficients_from_the_legacy_registry() -> Result<()> {
+fn applies_exact_affine_ucum_coefficients() -> Result<()> {
     let registry = UcumRegistry::new()?;
     for (source, target, scale, offset) in [
         ("s", "ms", "1000", "0"),
@@ -666,7 +666,7 @@ fn alert_target() -> AlertTarget {
 }
 
 unit_cases! {
-    sync applies_exact_affine_ucum_coefficients_from_the_legacy_registry,
+    sync applies_exact_affine_ucum_coefficients,
     sync converts_products_quotients_powers_and_groups_with_exact_ucum_coefficients,
     sync reads_versioned_manifest_defaults_and_nested_declarations,
     sync refuses_unsupported_contracts_and_invalid_field_declarations,

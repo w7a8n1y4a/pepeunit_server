@@ -3,7 +3,7 @@
   "info": {
     "title": "pepeunit-backend",
     "version": "1.6.0",
-    "description": "Pepeunit REST API v1. The local instance is available at /instance. Federation discovery addresses continue to use /instances/current."
+    "description": "Pepeunit REST API v1. Read the local instance and discover peers at /api/v1/instance."
   },
   "tags": [
     {

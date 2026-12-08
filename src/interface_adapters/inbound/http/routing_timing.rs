@@ -14,7 +14,7 @@ use crate::use_cases::telemetry::routing_timing::{
     ReadRoutingTiming, RemoveRoutingTiming, RoutingTiming, RoutingTimings, StartRoutingTiming,
 };
 
-const RESOURCE: &str = "/instances/api_e2e/mqtt_routing";
+const RESOURCE: &str = "/maintenance/mqtt-routing";
 
 pub fn path(run: Uuid) -> String {
     format!("{RESOURCE}/{run}")

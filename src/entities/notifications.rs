@@ -22,7 +22,7 @@ pub enum ActivityNotice {
     DataPipeAlert,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct NotificationMessage {
     pub uuid: Uuid,
     pub user_uuid: Uuid,

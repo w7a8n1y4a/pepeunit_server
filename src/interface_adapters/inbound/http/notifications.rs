@@ -20,7 +20,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::validation::legacy_timestamp;
+use super::validation::utc_timestamp;
 use super::{
     ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
     session,
@@ -82,13 +82,13 @@ impl From<NotificationMessage> for NotificationResponse {
     fn from(message: NotificationMessage) -> Self {
         Self {
             uuid: message.uuid,
-            create_datetime: legacy_timestamp(message.create_datetime),
+            create_datetime: utc_timestamp(message.create_datetime),
             kind: message.kind,
             small_text: message.small_text,
             table_text: message.table_text,
             big_text: message.big_text,
             is_read: message.is_read,
-            read_datetime: message.read_datetime.map(legacy_timestamp),
+            read_datetime: message.read_datetime.map(utc_timestamp),
             user_uuid: message.user_uuid,
         }
     }

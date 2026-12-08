@@ -46,11 +46,6 @@ where
                 &format!("{prefix}/peers/{{uuid}}"),
                 patch(Self::change).delete(Self::remove),
             )
-            .route(
-                &format!("{prefix}/peers/scan/{{uuid}}"),
-                post(Self::scan_one),
-            )
-            .route(&format!("{prefix}/peers/scan_all"), post(Self::scan_all))
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))
     }

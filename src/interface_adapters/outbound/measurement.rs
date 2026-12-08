@@ -15,7 +15,6 @@ pub struct UcumRegistry {
     dimensions: Vec<Option<Vec<i32>>>,
     units: HashMap<String, AtomicUnit>,
     unavailable: HashSet<String>,
-    #[serde(default)]
     annotations: HashMap<String, AtomicUnit>,
 }
 

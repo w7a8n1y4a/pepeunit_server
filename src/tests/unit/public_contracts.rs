@@ -608,9 +608,11 @@ async fn only_the_owner_can_schedule_an_api_e2e_run() -> Result<()> {
     Ok(())
 }
 
-fn reads_the_legacy_aes_gcm_credentials_in_insertion_order() -> Result<()> {
+fn reads_aes_gcm_credentials_in_insertion_order() -> Result<()> {
     let cipher = AesGcmTextCipher::new("AAECAwQFBgcICQoLDA0ODw==")?;
     let vault = EncryptedRepositoryVault::new(Some(cipher));
+    assert!(vault.open(None)?.first_valid().is_none());
+    assert!(vault.open(Some("")).is_err());
     let encrypted = concat!(
         "AAECAwQFBgcICQoL.6E6X/lYrx2R74ky6BpNAJYcWKtZ+1c3G1gzBHSR0kly1lOvHxLKV2Tv",
         "WapWl7bL8uPZ1nHelDAAMOwG32CJ3if8sz2w6LbhySlUDfVAYeDoc8/EEYvnz4Mzfob7OOv4",
@@ -661,7 +663,7 @@ fn network_traffic_period_clamps_to_the_last_day_of_short_months() -> Result<()>
     Ok(())
 }
 
-fn applies_the_legacy_offset_and_limit_errors() -> Result<()> {
+fn reports_invalid_pagination_parameters() -> Result<()> {
     let invalid = [
         (Some(-1), Some(-1), ErrorCode::PaginationOffset),
         (None, Some(-1), ErrorCode::PaginationLimitNegative),
@@ -747,9 +749,9 @@ unit_cases! {
     sync nested_link_contracts_identify_the_incompatible_field,
     async mqtt_permissions_bind_tokens_to_the_instance_unit_direction_and_action,
     async only_the_owner_can_schedule_an_api_e2e_run,
-    sync reads_the_legacy_aes_gcm_credentials_in_insertion_order,
+    sync reads_aes_gcm_credentials_in_insertion_order,
     sync network_traffic_period_clamps_to_the_last_day_of_short_months,
-    sync applies_the_legacy_offset_and_limit_errors,
+    sync reports_invalid_pagination_parameters,
     sync login_token_binds_the_challenge_to_its_instance_and_expiration,
     sync backend_tokens_preserve_claims_and_reject_another_signing_key,
 }

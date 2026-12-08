@@ -459,11 +459,10 @@ impl UnitHistory for UnitHistoryProbe {
 async fn api_e2e_cleanup_removes_previous_run_data_and_preserves_ordinary_resources() -> Result<()>
 {
     const RUN: &str = "00dcf1d";
-    const PROBE: &str = "http://api-e2e-00dcf1d.test:1/api/v1/instances/current";
-    const OLDER_PROBE: &str = "http://127.0.0.1:1/api-e2e/00dcf1d/scan/instances/current";
-    const OTHER_RUN: &str = "http://api-e2e-54f20d1.test:1/api/v1/instances/current";
-    const CURRENT: &str = "http://api-e2e-0edcc90.test:1/api/v1/instances/current";
-    const ORDINARY: &str = "http://api-e2e-00dcf1d.test:8000/api/v1/instances/current";
+    const PROBE: &str = "http://api-e2e-00dcf1d.test:1/api/v1/instance";
+    const OTHER_RUN: &str = "http://api-e2e-54f20d1.test:1/api/v1/instance";
+    const CURRENT: &str = "http://api-e2e-0edcc90.test:1/api/v1/instance";
+    const ORDINARY: &str = "http://api-e2e-00dcf1d.test:8000/api/v1/instance";
 
     let database = TestDatabase::new().await?;
     let owner = database.register(&TestDatabase::key()?).await?.uuid;
@@ -524,7 +523,7 @@ async fn api_e2e_cleanup_removes_previous_run_data_and_preserves_ordinary_resour
         "INSERT INTO peers (uuid, url, trust_status, consecutive_success_count, create_datetime)
          SELECT gen_random_uuid(), url, 'Trust', 0, now() FROM unnest($1::text[]) AS urls(url)",
     )
-    .bind([PROBE, OLDER_PROBE, OTHER_RUN, CURRENT, ORDINARY].as_slice())
+    .bind([PROBE, OTHER_RUN, CURRENT, ORDINARY].as_slice())
     .execute(&database.sql)
     .await?;
     let cleanup = ClearApiE2eData::new(Arc::new(TestAccountCleanup {
@@ -544,7 +543,7 @@ async fn api_e2e_cleanup_removes_previous_run_data_and_preserves_ordinary_resour
             database.store.clone(),
         ),
         notifier: NoProcessor,
-        names: ApiE2eNames::new("abcde", CURRENT.into())?,
+        names: ApiE2eNames::new(CURRENT.into())?,
     }));
     let peers = || {
         sqlx::query_scalar::<_, String>("SELECT url FROM peers ORDER BY url")

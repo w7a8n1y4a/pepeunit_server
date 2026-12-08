@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::{
     ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
-    session, unit_io::UnitIoResponse, validation::legacy_timestamp,
+    session, unit_io::UnitIoResponse, validation::utc_timestamp,
 };
 use crate::entities::{
     dashboards::{
@@ -79,12 +79,12 @@ impl From<Dashboard> for DashboardResponse {
             uuid: dashboard.uuid,
             grafana_uuid: dashboard.grafana_uuid,
             name: dashboard.name,
-            create_datetime: legacy_timestamp(dashboard.create_datetime),
+            create_datetime: utc_timestamp(dashboard.create_datetime),
             dashboard_url: dashboard.dashboard_url,
             inc_last_version: dashboard.inc_last_version,
             sync_status: dashboard.sync_status,
             sync_error: dashboard.sync_error,
-            sync_last_datetime: dashboard.sync_last_datetime.map(legacy_timestamp),
+            sync_last_datetime: dashboard.sync_last_datetime.map(utc_timestamp),
             creator_uuid: dashboard.creator_uuid,
         }
     }
@@ -115,7 +115,7 @@ impl From<DashboardPanelView> for PanelResponse {
             uuid: panel.uuid,
             kind: panel.kind,
             title: panel.title,
-            create_datetime: legacy_timestamp(panel.create_datetime),
+            create_datetime: utc_timestamp(panel.create_datetime),
             creator_uuid: panel.creator_uuid,
             dashboard_uuid: panel.dashboard_uuid,
             unit_ios_for_panel: view
@@ -194,7 +194,6 @@ where
     D: DataPipeDocuments + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
-        let base = format!("{prefix}/grafana");
         Router::new()
             .route(
                 &format!("{prefix}/grafana/dashboards"),
@@ -226,41 +225,6 @@ where
             )
             .route(
                 &format!("{prefix}/grafana/datasource"),
-                get(Self::datasource).head(get_only),
-            )
-            .route(&format!("{base}/create_dashboard"), post(Self::create))
-            .route(
-                &format!("{base}/create_dashboard_panel"),
-                post(Self::create_panel),
-            )
-            .route(&format!("{base}/link_unit_io_to_panel"), post(Self::link))
-            .route(
-                &format!("{base}/get_dashboard/{{uuid}}"),
-                get(Self::read).head(get_only),
-            )
-            .route(
-                &format!("{base}/get_dashboards"),
-                get(Self::list).head(get_only),
-            )
-            .route(
-                &format!("{base}/get_dashboard_panels/{{uuid}}"),
-                get(Self::panels).head(get_only),
-            )
-            .route(&format!("{base}/sync_dashboard"), post(Self::publish))
-            .route(
-                &format!("{base}/delete_dashboard/{{uuid}}"),
-                delete(Self::delete),
-            )
-            .route(
-                &format!("{base}/delete_panel/{{uuid}}"),
-                delete(Self::delete_panel),
-            )
-            .route(
-                &format!("{base}/delete_link/{{uuid}}"),
-                delete(Self::unlink),
-            )
-            .route(
-                &format!("{base}/datasource/"),
                 get(Self::datasource).head(get_only),
             )
             .layer(DefaultBodyLimit::disable())

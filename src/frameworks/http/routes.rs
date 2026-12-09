@@ -89,7 +89,7 @@ use crate::use_cases::{
         manifest::{PreviewManifest, ReadManifestDocumentation},
         messages::{SendInputMessage, SendInputState},
         unit::{ReadUnit, ReadUnitState, SetUnitState},
-        unit_io::{ChangeUnitIoSettings, ListUnitIos, ReadUnitIo},
+        unit_io::{ChangeUnitIoSettings, ListUnitIos, ReadUnitIo, ReadUnitIoSchema},
         unit_list::ListUnits,
         unit_logs::{ExportUnitLogs, ListUnitLogs},
         unit_management::{CreateUnit, ListUnitTopics, RemoveUnit},
@@ -594,6 +594,11 @@ impl HttpRoutes<'_> {
                         reserved_inputs: reserved_inputs.clone(),
                     },
                     instance: self.published.clone(),
+                    schema: ReadUnitIoSchema {
+                        unit_io: ReadUnitIo(self.postgres.clone()),
+                        tags: selected.tags.clone(),
+                        documents: selected.documents.clone(),
+                    },
                     traffic: ReadUnitIoTraffic {
                         unit_io: ReadUnitIo(self.postgres.clone()),
                         history: traffic,

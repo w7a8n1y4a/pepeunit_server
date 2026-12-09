@@ -8,6 +8,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use uuid::Uuid;
+use yaml_rust2::YamlLoader;
 
 use super::{
     Cleanup, Run,
@@ -293,6 +294,7 @@ impl Run {
             (output.uuid.as_str(), "UnitIO", "/unit-io"),
         ] {
             let endpoint = format!("{list}/{id}");
+            let schema_path = (resource == "UnitIO").then(|| format!("{endpoint}/schema"));
             let grant_path = "/permissions";
             let body = json!({"resource_type": resource, "resource_uuid": id, "agent_type": "User", "agent_uuid": other.uuid});
             ensure!(
@@ -306,6 +308,14 @@ impl Run {
                     "ACCESS_PRIVATE_VISIBILITY",
                 )
                 .await?;
+                if let Some(schema_path) = &schema_path {
+                    Api::expect_error(
+                        self.api.request(Method::GET, schema_path, Some(token)),
+                        StatusCode::FORBIDDEN,
+                        "ACCESS_PRIVATE_VISIBILITY",
+                    )
+                    .await?;
+                }
                 Api::expect_error(
                     self.api
                         .request(Method::POST, grant_path, Some(token))
@@ -369,6 +379,13 @@ impl Run {
                 self.api.get(&endpoint, Some(&other.token)).await?["uuid"] == id,
                 "Grant did not allow reading"
             );
+            if let Some(schema_path) = &schema_path {
+                let schema = self.api.get(schema_path, Some(&other.token)).await?;
+                ensure!(
+                    !Api::field(&schema, "yaml")?.is_empty(),
+                    "Grant did not give access to the topic declaration"
+                );
+            }
             Api::field(&permission, "uuid")?;
             Api::expect(
                 self.api
@@ -393,6 +410,32 @@ impl Run {
         let repo = self.universal(&user.token).await?;
         let row = self.unit(&user, &repo, "Public").await?;
         let device = Device::configure(&self.api, &user.token, &row).await?;
+        let control = device.topic("input", "control")?;
+        let schema = self
+            .api
+            .get(
+                &format!("/unit-io/{}/schema", control.uuid),
+                Some(&user.token),
+            )
+            .await?;
+        let declaration = YamlLoader::load_from_str(Api::field(&schema, "yaml")?)?;
+        let value_type = YamlLoader::load_from_str(Api::field(&schema, "value_type_yaml")?)?;
+        ensure!(
+            declaration.len() == 1
+                && declaration[0]
+                    .as_hash()
+                    .is_some_and(|topics| topics.len() == 1)
+                && declaration[0]["control"]["type"].as_str() == Some("object")
+                && declaration[0]["control"]["variants"]["set"]["value"]["type"].as_str()
+                    == Some("int"),
+            "Expected one named control topic with its nested type"
+        );
+        ensure!(
+            value_type.len() == 1
+                && value_type[0]["type"].as_str() == Some("object")
+                && value_type[0]["variants"]["set"]["value"]["max"].as_i64() == Some(10),
+            "Expected the full control value type with its nested constraint"
+        );
         let mut connection = UnitConnection::connect(&device.environment).await?;
         let binary = device.topic("input", "binary_input")?;
         connection.subscribe(&binary).await?;

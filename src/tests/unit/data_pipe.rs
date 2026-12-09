@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use crate::entities::devices::payload::{Codec, Declaration, Field, Payload, Routing};
 use crate::entities::devices::routing::{AffineConversion, UnitConversions};
@@ -11,7 +11,7 @@ use crate::entities::telemetry::data_pipe::{
 use crate::entities::telemetry::samples::StoredSample;
 use crate::interface_adapters::outbound::documents::unit_manifest::UnitManifestRepository;
 use crate::interface_adapters::outbound::measurement::UcumRegistry;
-use crate::use_cases::devices::manifest::InvalidManifest;
+use crate::use_cases::devices::manifest::{InvalidManifest, TopicSchemaDocuments};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use chrono::{Duration, TimeZone, Utc};
@@ -97,6 +97,121 @@ fn reads_versioned_manifest_defaults_and_nested_declarations() -> Result<()> {
     let invalid =
         Bytes::from_static(br#"{"action":"sequence","steps":[{"action":"wait","duration":0}]}"#);
     assert!(relay.decode(&invalid).is_err());
+    Ok(())
+}
+
+async fn renders_the_requested_topic_and_its_nested_type_from_a_valid_manifest() -> Result<()> {
+    let repository = Arc::new(UnitManifestRepository::new()?);
+    let valid = include_bytes!("../api_e2e/data/unit_manifest/nested_fields.yml");
+    let schema = repository
+        .read_topic_schema(valid.to_vec(), Direction::Input, "relay".into())
+        .await?
+        .context("Read the relay schema")?;
+    assert!(schema.yaml.starts_with("relay:\n  type: object\n  qos: 1"));
+    assert!(schema.yaml.contains("        duration:"));
+    for section in ["contract_version", "search:", "env:", "samples:", "output:"] {
+        assert!(!schema.yaml.contains(section), "Leaked section {section}");
+    }
+    assert!(schema.value_type_yaml.starts_with("type: object"));
+    assert!(schema.value_type_yaml.contains("optional: false"));
+    assert!(schema.value_type_yaml.contains("variants:"));
+    assert!(schema.value_type_yaml.contains("duration:"));
+    assert!(!schema.value_type_yaml.contains("qos:"));
+
+    let reserved = repository
+        .read_topic_schema(valid.to_vec(), Direction::Input, "reset".into())
+        .await?
+        .context("Read the reserved reset schema")?;
+    assert!(reserved.yaml.starts_with("reset:\n"));
+
+    let mut explicit = valid.to_vec();
+    explicit.extend_from_slice(b"  state: {}\n");
+    let state = repository
+        .read_topic_schema(explicit, Direction::Output, "state".into())
+        .await?
+        .context("Read the explicitly declared reserved state schema")?;
+    assert!(state.yaml.starts_with("state:\n  type: object"));
+    assert!(state.value_type_yaml.contains("fields:"));
+
+    let event = repository
+        .read_topic_schema(valid.to_vec(), Direction::Output, "event".into())
+        .await?
+        .context("Read the event schema")?;
+    assert!(event.yaml.starts_with("event:\n"));
+    assert!(event.yaml.contains("data: ~"));
+    assert!(
+        repository
+            .read_topic_schema(valid.to_vec(), Direction::Output, "relay".into())
+            .await?
+            .is_none()
+    );
+    let invalid = repository
+        .read_topic_schema(
+            b"contract_version: v2".to_vec(),
+            Direction::Input,
+            "relay".into(),
+        )
+        .await;
+    assert_eq!(
+        invalid.err().and_then(|error| error.error_code()),
+        Some(ErrorCode::GitRepoUnitManifestInvalid.number()),
+    );
+    Ok(())
+}
+
+async fn topic_yaml_preserves_scalar_types_when_reused_as_a_manifest() -> Result<()> {
+    const HEADER: &str = r#"contract_version: v1
+search:
+  type: sensor
+  name: reading
+  platforms: [linux]
+  description: Publishes a reading with a string label.
+output:
+"#;
+    const TOPIC: &str = r#"  reading:
+    type: object
+    fields:
+      label:
+        type: string
+        enum: ["0b10", "1_000", "2024-01-01", "\a", "\N"]
+      level:
+        type: float
+        min: 0.000001
+        max: 1.0e+17
+"#;
+    let repository = Arc::new(UnitManifestRepository::new()?);
+    let source = format!("{HEADER}{TOPIC}");
+    let schema = repository
+        .read_topic_schema(source.into_bytes(), Direction::Output, "reading".into())
+        .await?
+        .context("Read the output schema")?;
+    let nested = |yaml: &str, indent: &str| {
+        yaml.lines().fold(String::new(), |mut output, line| {
+            output.push_str(indent);
+            output.push_str(line);
+            output.push('\n');
+            output
+        })
+    };
+    for (topic, manifest) in [
+        (
+            "named declaration",
+            format!("{HEADER}{}", nested(&schema.yaml, "  ")),
+        ),
+        (
+            "value type",
+            format!(
+                "{HEADER}  reading:\n{}",
+                nested(&schema.value_type_yaml, "    ")
+            ),
+        ),
+    ] {
+        let copied = repository
+            .read_topic_schema(manifest.into_bytes(), Direction::Output, "reading".into())
+            .await?
+            .with_context(|| format!("Read the copied {topic}"))?;
+        assert_eq!(copied.value_type_yaml, schema.value_type_yaml, "{topic}");
+    }
     Ok(())
 }
 
@@ -669,6 +784,8 @@ unit_cases! {
     sync applies_exact_affine_ucum_coefficients,
     sync converts_products_quotients_powers_and_groups_with_exact_ucum_coefficients,
     sync reads_versioned_manifest_defaults_and_nested_declarations,
+    async renders_the_requested_topic_and_its_nested_type_from_a_valid_manifest,
+    async topic_yaml_preserves_scalar_types_when_reused_as_a_manifest,
     sync refuses_unsupported_contracts_and_invalid_field_declarations,
     sync validates_platform_identifiers_by_format,
     sync resolves_yaml_aliases_and_preserves_explicit_scalar_types,

@@ -1,10 +1,11 @@
-use std::{borrow::Cow, collections::HashMap, str::Chars};
+use std::{borrow::Cow, collections::HashMap, fmt::Write, str::Chars};
 
 use anyhow::{Context, Result, bail, ensure};
 use num_bigint::BigInt;
 use regex::Regex;
 use serde_json::{Map, Number, Value};
 use yaml_rust2::{
+    Yaml, YamlEmitter,
     parser::{Event, Parser, Tag},
     scanner::{Marker, ScanError, TScalarStyle},
 };
@@ -78,6 +79,78 @@ impl YamlDocument {
             );
         }
         Ok(document)
+    }
+
+    pub fn render(&self, value: Value) -> Result<String> {
+        let mut yaml = String::new();
+        YamlEmitter::new(&mut yaml).dump(&self.yaml(value)?)?;
+        Ok(yaml.strip_prefix("---\n").unwrap_or(&yaml).to_owned())
+    }
+
+    fn yaml(&self, value: Value) -> Result<Yaml> {
+        Ok(match value {
+            Value::Null => Yaml::Null,
+            Value::Bool(value) => Yaml::Boolean(value),
+            Value::Number(value) => Self::yaml_number(value),
+            Value::String(value) => self.yaml_string(value)?,
+            Value::Array(values) => Yaml::Array(
+                values
+                    .into_iter()
+                    .map(|value| self.yaml(value))
+                    .collect::<Result<_>>()?,
+            ),
+            Value::Object(fields) => Yaml::Hash(
+                fields
+                    .into_iter()
+                    .map(|(name, value)| Ok((self.yaml_string(name)?, self.yaml(value)?)))
+                    .collect::<Result<_>>()?,
+            ),
+        })
+    }
+
+    fn yaml_number(value: Number) -> Yaml {
+        if let Some(integer) = value.as_i64() {
+            return Yaml::Integer(integer);
+        }
+        let text = value.as_str();
+        let Some((mantissa, exponent)) = text.split_once(['e', 'E']) else {
+            return Yaml::Real(text.to_owned());
+        };
+        let fraction = if mantissa.contains('.') { "" } else { ".0" };
+        let sign = if exponent.starts_with(['+', '-']) {
+            ""
+        } else {
+            "+"
+        };
+        Yaml::Real(format!("{mantissa}{fraction}e{sign}{exponent}"))
+    }
+
+    fn yaml_string(&self, value: String) -> Result<Yaml> {
+        let escaped = |character: char| {
+            character.is_control()
+                || matches!(
+                    character,
+                    '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}'
+                )
+        };
+        if !self.integer.is_match(&value)
+            && !self.float.is_match(&value)
+            && !self.timestamp.is_match(&value)
+            && !value.chars().any(escaped)
+        {
+            return Ok(Yaml::String(value));
+        }
+
+        let quoted = serde_json::to_string(&value)?;
+        let mut scalar = String::with_capacity(quoted.len());
+        for character in quoted.chars() {
+            if escaped(character) {
+                write!(scalar, "\\u{:04x}", u32::from(character))?;
+            } else {
+                scalar.push(character);
+            }
+        }
+        Ok(Yaml::Real(scalar))
     }
 
     pub fn validation_error(error: &anyhow::Error) -> String {

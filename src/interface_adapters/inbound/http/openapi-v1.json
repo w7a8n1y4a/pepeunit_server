@@ -4293,6 +4293,75 @@
         }
       }
     },
+    "/api/v1/unit-io/{uuid}/schema": {
+      "get": {
+        "tags": [
+          "Unit I/O"
+        ],
+        "summary": "Read the manifest declaration and value type of a Unit input or output",
+        "description": "Reads one named topic from the selected repository tag after validating its unit.yml. Built-in topics use their reserved declarations.",
+        "operationId": "getUnitIoSchema",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "yaml",
+                    "value_type_yaml"
+                  ],
+                  "properties": {
+                    "yaml": {
+                      "type": "string",
+                      "description": "The named topic and its parameters as a YAML document."
+                    },
+                    "value_type_yaml": {
+                      "type": "string",
+                      "description": "The complete value type as YAML, including nested fields and constraints."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        }
+      }
+    },
     "/api/v1/unit-io/{uuid}/resources": {
       "get": {
         "tags": [

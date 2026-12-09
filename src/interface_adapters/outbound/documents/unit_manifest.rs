@@ -13,9 +13,11 @@ use crate::entities::devices::manifest::{
     Manifest, ManifestContract, ManifestDocs, ManifestKey as Key, ManifestPath, ManifestRuleError,
     ManifestVersion, UnitDefinition,
 };
+use crate::entities::devices::topics::Direction;
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::devices::manifest::{
-    InvalidManifest, ManifestDocumentation, ManifestDocuments, ManifestIssue,
+    InvalidManifest, ManifestDocumentation, ManifestDocuments, ManifestIssue, TopicSchema,
+    TopicSchemaDocuments,
 };
 use crate::use_cases::errors::ApplicationError;
 use crate::use_cases::repositories::mutation::TaggedManifestReader;
@@ -205,6 +207,49 @@ impl ManifestDocuments for Arc<UnitManifestRepository> {
         })
         .await
         .context("Join Unit manifest documentation parser")?
+    }
+}
+
+impl TopicSchemaDocuments for Arc<UnitManifestRepository> {
+    async fn read_topic_schema(
+        &self,
+        bytes: Vec<u8>,
+        direction: Direction,
+        name: String,
+    ) -> Result<Option<TopicSchema>, ApplicationError> {
+        let repository = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let parsed = repository
+                .read_validated(&bytes)
+                .map_err(InvalidManifest::fault)?;
+            let Some(declaration) = parsed.manifest.topics(direction).get(&name) else {
+                return Ok(None);
+            };
+            let source = DocumentationFields::from_document(Value::Object(parsed.source))?;
+            let reserved = match parsed.version {
+                ManifestVersion::V1 => &repository.v1_declarations,
+            };
+            let raw = reserved
+                .topic(direction, &name)
+                .or_else(|| source.topic(direction, &name))
+                .context("Missing source for a validated topic")?;
+            let mut value_type = raw.clone();
+            DocumentationFields::complete(&mut value_type, &declaration.field, false, None)?;
+            let fields = value_type
+                .as_object_mut()
+                .context("Topic declaration must be a mapping")?;
+            for key in [Key::Codec, Key::Qos, Key::Routing] {
+                fields.remove(key.as_wire());
+            }
+            Ok(Some(TopicSchema {
+                yaml: repository
+                    .yaml
+                    .render(Value::Object(Map::from_iter([(name, raw.clone())])))?,
+                value_type_yaml: repository.yaml.render(value_type)?,
+            }))
+        })
+        .await
+        .context("Join Unit I/O schema parser")?
     }
 }
 

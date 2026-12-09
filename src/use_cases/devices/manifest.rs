@@ -5,7 +5,10 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::entities::{
-    devices::manifest::{ManifestDocs, ManifestPath, ManifestSearch, ManifestVersion},
+    devices::{
+        manifest::{ManifestDocs, ManifestPath, ManifestSearch, ManifestVersion},
+        topics::Direction,
+    },
     identity::{Agent, UserRole},
     shared::error_code::ErrorCode,
 };
@@ -63,6 +66,20 @@ pub trait ManifestDocuments: Send + Sync {
         &self,
         bytes: Vec<u8>,
     ) -> impl Future<Output = Result<Result<ManifestDocumentation, InvalidManifest>>> + Send;
+}
+
+pub struct TopicSchema {
+    pub yaml: String,
+    pub value_type_yaml: String,
+}
+
+pub trait TopicSchemaDocuments: Send + Sync {
+    fn read_topic_schema(
+        &self,
+        bytes: Vec<u8>,
+        direction: Direction,
+        name: String,
+    ) -> impl Future<Output = Result<Option<TopicSchema>, ApplicationError>> + Send;
 }
 
 pub struct ManifestFile;

@@ -3,6 +3,8 @@ use std::sync::{Arc, atomic::Ordering};
 use axum::{
     Json, Router,
     extract::{Path, RawQuery, State},
+    http::header,
+    response::IntoResponse,
     routing::get,
 };
 use chrono::{DateTime, Utc};
@@ -15,14 +17,20 @@ use super::{
     session,
 };
 use crate::entities::devices::topics::{Direction, UnitIo, Visibility};
-use crate::use_cases::devices::unit_io::{ListUnitIos, UnitIoFilter, UnitIoStore};
+use crate::use_cases::devices::manifest::TopicSchemaDocuments;
+use crate::use_cases::devices::unit::UnitCatalog;
+use crate::use_cases::devices::unit_io::{
+    ListUnitIos, ReadUnitIoSchema, UnitIoFilter, UnitIoStore,
+};
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::pagination::{PageRequest, SortOrder};
+use crate::use_cases::repositories::RepositoryTags;
 use crate::use_cases::telemetry::resources::{ReadUnitIoTraffic, TrafficHistory, UnitIoTraffic};
 
-pub struct UnitIoApi<R, T, H> {
+pub struct UnitIoApi<R, T, H, W, D> {
     pub identity: ResolveAgent<T, R>,
     pub traffic: ReadUnitIoTraffic<R, H>,
+    pub schema: ReadUnitIoSchema<R, W, D>,
     pub list: ListUnitIos<R>,
     pub instance: Arc<PublishedView>,
 }
@@ -76,6 +84,12 @@ impl From<UnitIo> for UnitIoResponse {
 }
 
 #[derive(Serialize)]
+struct TopicSchemaResponse {
+    yaml: String,
+    value_type_yaml: String,
+}
+
+#[derive(Serialize)]
 struct TrafficResponse {
     start_window_datetime: DateTime<Utc>,
     end_window_datetime: DateTime<Utc>,
@@ -96,11 +110,13 @@ impl From<UnitIoTraffic> for TrafficResponse {
     }
 }
 
-impl<R, T, H> UnitIoApi<R, T, H>
+impl<R, T, H, W, D> UnitIoApi<R, T, H, W, D>
 where
-    R: UnitIoStore + AgentAccounts + 'static,
+    R: UnitIoStore + UnitCatalog + AgentAccounts + 'static,
     T: AgentTokens + 'static,
     H: TrafficHistory + 'static,
+    W: RepositoryTags + 'static,
+    D: TopicSchemaDocuments + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
         Router::new()
@@ -112,6 +128,10 @@ where
             .route(
                 &format!("{prefix}/unit-io/{{uuid}}/resources"),
                 get(Self::resources).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/unit-io/{{uuid}}/schema"),
+                get(Self::schema).head(get_only),
             )
             .method_not_allowed_fallback(get_only)
             .with_state(Arc::new(self))
@@ -152,6 +172,23 @@ where
                 .execute(&identity.agent, uuid)
                 .await?
                 .into(),
+        ))
+    }
+
+    async fn schema(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Path(uuid): Path<String>,
+    ) -> Result<impl IntoResponse, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        let schema = api.schema.execute(&identity.agent, uuid).await?;
+        Ok((
+            [(header::CACHE_CONTROL, "private, no-store")],
+            Json(TopicSchemaResponse {
+                yaml: schema.yaml,
+                value_type_yaml: schema.value_type_yaml,
+            }),
         ))
     }
 

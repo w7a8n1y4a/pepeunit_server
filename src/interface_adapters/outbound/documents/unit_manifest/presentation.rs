@@ -49,7 +49,14 @@ impl DocumentationFields {
         Ok(self)
     }
 
-    fn complete(
+    pub fn topic(&self, direction: Direction, name: &str) -> Option<&Value> {
+        match direction {
+            Direction::Input => self.input.get(name),
+            Direction::Output => self.output.get(name),
+        }
+    }
+
+    pub(super) fn complete(
         raw: &mut Value,
         field: &Field,
         env: bool,

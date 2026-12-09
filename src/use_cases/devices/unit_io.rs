@@ -5,6 +5,9 @@ use anyhow::Result;
 use chrono::{NaiveDateTime, Utc};
 use uuid::Uuid;
 
+use super::firmware::selected_tag;
+use super::manifest::{ManifestFile, TopicSchema, TopicSchemaDocuments};
+use super::unit::{UnitCatalog, unit_not_found};
 use super::unit_management::ProcessorNotifier;
 use super::visibility::VisibilityGrants;
 use crate::entities::devices::topics::{Direction, UnitIo, Visibility};
@@ -13,6 +16,7 @@ use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::authorization::Authorization;
 use crate::use_cases::pagination::{Page, PageRequest, Paged, SortOrder};
+use crate::use_cases::repositories::RepositoryTags;
 use crate::use_cases::telemetry::samples::SampleUnits;
 
 pub struct UnitIoFilter {
@@ -64,6 +68,13 @@ pub trait PendingUnitIoSettings: Send {
 }
 
 pub struct ReadUnitIo<R>(pub R);
+
+pub struct ReadUnitIoSchema<R, W, D> {
+    pub unit_io: ReadUnitIo<R>,
+    pub tags: W,
+    pub documents: D,
+}
+
 pub struct ListUnitIos<R> {
     pub units: R,
     pub reserved_inputs: Arc<[String]>,
@@ -82,6 +93,30 @@ impl<R: UnitIoStore> ReadUnitIo<R> {
             .view_device((&unit_io).into(), &self.0)
             .await?;
         Ok(unit_io)
+    }
+}
+
+impl<R: UnitIoStore + UnitCatalog, W: RepositoryTags, D: TopicSchemaDocuments>
+    ReadUnitIoSchema<R, W, D>
+{
+    pub async fn execute(
+        &self,
+        agent: &Agent,
+        uuid: Uuid,
+    ) -> Result<TopicSchema, ApplicationError> {
+        let io = self.unit_io.execute(agent, uuid).await?;
+        let unit = self
+            .unit_io
+            .0
+            .unit(io.unit_uuid)
+            .await?
+            .ok_or_else(unit_not_found)?;
+        let tag = selected_tag(&self.tags, &unit).await?;
+        ManifestFile::validate_size(tag.unit_yml_file.len())?;
+        self.documents
+            .read_topic_schema(tag.unit_yml_file, io.direction, io.topic_name)
+            .await?
+            .ok_or_else(|| unit_io_not_found().into())
     }
 }
 

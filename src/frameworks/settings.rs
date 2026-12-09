@@ -265,7 +265,6 @@ impl MonitoringEnvironment {
 pub struct ApiE2eEnvironment {
     pub domain: String,
     pub base_url: String,
-    pub metrics_origin: Option<String>,
     pub clear_after: bool,
     pub repositories: [(&'static str, String); 5],
 }
@@ -339,14 +338,12 @@ impl ApiE2eEnvironment {
         "PU_TEST_API_E2E_ASSET_REPO_JSON",
     ];
 
-    pub fn for_server(server: &HttpEnvironment, port: u16) -> Result<Self> {
+    pub fn for_server(server: &HttpEnvironment) -> Result<Self> {
         let base_url = format!(
             "{}://{}{API_V1_PATH}",
             server.firmware.http_type, server.domain
         );
-        let mut settings = Self::load(server.domain.clone(), base_url)?;
-        settings.metrics_origin = Some(format!("http://127.0.0.1:{port}"));
-        Ok(settings)
+        Self::load(server.domain.clone(), base_url)
     }
 
     pub fn for_command() -> Result<(Self, String)> {
@@ -374,7 +371,6 @@ impl ApiE2eEnvironment {
         Ok(Self {
             domain,
             base_url,
-            metrics_origin: None,
             clear_after: HttpEnvironment::secure(Self::CLEAR_DATA)?,
             repositories: Self::REPOSITORIES.map(|name| (name, env::var(name).unwrap_or_default())),
         })

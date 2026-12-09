@@ -321,9 +321,6 @@ impl SuiteLauncher {
                     .iter()
                     .map(|(name, value)| (*name, value)),
             );
-        if let Some(origin) = &self.environment.metrics_origin {
-            execution.command.arg("--metrics-origin").arg(origin);
-        }
         Ok(execution)
     }
 

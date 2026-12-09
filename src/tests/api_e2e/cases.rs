@@ -78,6 +78,7 @@ impl Run {
         for (verb, route) in [
             ("get", ""),
             ("get", Api::INSTANCE),
+            ("get", "/metrics"),
             ("post", "/instance/restart"),
             ("post", "/peers/scan"),
             ("post", "/repos/sync"),

@@ -139,7 +139,7 @@ impl HttpServer {
         let job_limits = JobLimits::new();
         let e2e_jobs = ApiE2eJobs::new(
             self.postgres.clone(),
-            ApiE2eEnvironment::for_server(&self.environment, address.port())?,
+            ApiE2eEnvironment::for_server(&self.environment)?,
             self.tokens.clone(),
             shutdown.clone(),
             publication_requested.clone(),

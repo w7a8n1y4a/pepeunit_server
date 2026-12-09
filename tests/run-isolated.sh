@@ -63,7 +63,7 @@ start_api() {
 
 run_api_e2e() {
     if ! "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit test-api-e2e \
-        --wait --isolated-instance --metrics-origin http://backend:5000 "$@"; then
+        --wait --isolated-instance "$@"; then
         "${compose[@]}" logs --tail 150 backend nginx emqx grafana peer peer-emqx
         return 1
     fi

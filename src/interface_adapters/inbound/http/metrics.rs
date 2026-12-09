@@ -71,7 +71,7 @@ struct ObservedBody {
     observation: Option<RequestObservation>,
 }
 
-pub const PATH: &str = "/metrics";
+pub const PATH: &str = "/api/v1/metrics";
 
 pub fn instrument(router: Router, mqtt: Arc<MqttMetrics>) -> Router {
     let metrics = Arc::new(HttpMetrics {

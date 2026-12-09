@@ -81,7 +81,7 @@ impl Application {
                         "  set-owner <uuid>                    Assign the instance Owner\n",
                         "  test-module                         Run unit tests\n",
                         "  test-integration --isolated-instance Run tests with disposable databases\n",
-                        "  test-api-e2e [--metrics-origin <url>] Exercise the configured instance\n",
+                        "  test-api-e2e                        Exercise the configured instance\n",
                         "  test-load-rest [--rps <rate>]        Run HTTP load\n",
                         "  test-load-mqtt                      Run MQTT load\n\n",
                         "Migration targets: both (default), postgres, clickhouse"

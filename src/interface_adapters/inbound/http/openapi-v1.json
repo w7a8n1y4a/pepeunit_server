@@ -10,6 +10,9 @@
       "name": "Instance"
     },
     {
+      "name": "Metrics"
+    },
+    {
       "name": "Peers"
     },
     {
@@ -89,6 +92,31 @@
           },
           "503": {
             "$ref": "#/components/responses/CapacityReached"
+          }
+        }
+      }
+    },
+    "/api/v1/metrics": {
+      "get": {
+        "tags": [
+          "Metrics"
+        ],
+        "summary": "Read Prometheus metrics",
+        "description": "Returns HTTP and MQTT metrics in the Prometheus 0.0.4 text exposition format when Prometheus is enabled for the instance.",
+        "operationId": "getMetrics",
+        "responses": {
+          "200": {
+            "description": "Prometheus metrics",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Prometheus is disabled for this instance"
           }
         }
       }

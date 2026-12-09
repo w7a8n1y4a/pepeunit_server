@@ -205,11 +205,8 @@ impl Run {
         Ok(())
     }
 
-    pub(super) async fn check_prometheus(&self, origin: Option<&reqwest::Url>) -> Result<()> {
+    pub(super) async fn check_prometheus(&self) -> Result<()> {
         let base = self.api.base()?;
-        let mut endpoint = origin.cloned().unwrap_or_else(|| base.clone());
-        endpoint.set_path(crate::interface_adapters::inbound::http::metrics::PATH);
-        let metrics = Api::new(endpoint.into())?;
         let account = self.account('m').await?;
         let path = format!("/users/{}", account.uuid);
         let route = format!(
@@ -218,8 +215,11 @@ impl Run {
         );
         let labels = format!("{route},method=\"GET\"");
         let scrape = || async {
-            let response =
-                Api::expect(metrics.request(Method::GET, "", None), StatusCode::OK).await?;
+            let response = Api::expect(
+                self.api.request(Method::GET, "/metrics", None),
+                StatusCode::OK,
+            )
+            .await?;
             ensure!(
                 response
                     .headers()

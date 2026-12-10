@@ -45,17 +45,23 @@ impl Run {
             StatusCode::CREATED,
         )
         .await?;
+        ensure!(
+            dashboard["time_range_seconds"] == 6 * 60 * 60,
+            "A new dashboard did not default to the last six hours"
+        );
         let id = Api::field(&dashboard, "uuid")?;
         self.track(Cleanup::Resource {
             path: format!("/dashboards/{id}"),
             token: account.token.clone(),
         });
         let tile = uuid::Uuid::new_v4();
+        let colors = json!({"start": "#2186F3", "end": "#fF6730"});
         let requested = json!({
             "name": name, "revision": dashboard["revision"],
             "time_range_seconds": 3600, "refresh_seconds": 30,
-            "tiles": [{"uuid": tile, "title": "Sensor", "type": "timeseries",
-                "x": -4, "y": -2, "w": 8, "h": 4,
+            "tiles": [{"uuid": tile, "title": "Sensor", "type": "table",
+                "x": -4, "y": -2, "w": 8, "h": 4, "show_time": false,
+                "colors": colors,
                 "sources": [{"unit_io_uuid": output.uuid, "last_only": true}]}]
         });
         let path = format!("/dashboards/{id}");
@@ -84,7 +90,35 @@ impl Run {
         };
         let saved = Api::json(save(), StatusCode::OK).await?;
         ensure!(saved["tiles"][0]["x"] == -4, "Layout was not saved");
+        let reloaded = self.api.get(&path, Some(&account.token)).await?;
+        ensure!(
+            reloaded["tiles"][0]["show_time"] == false
+                && reloaded["tiles"][0]["show_source"] == true,
+            "Column visibility was not stored with the tile"
+        );
         Api::expect_error(save(), StatusCode::CONFLICT, "DASHBOARD_REVISION_CONFLICT").await?;
+        ensure!(
+            reloaded["tiles"][0]["colors"] == colors,
+            "The tile color gradient was not stored"
+        );
+        let mut reset = requested.clone();
+        reset["revision"] = reloaded["revision"].clone();
+        reset["tiles"][0]
+            .as_object_mut()
+            .context("The saved tile is not an object")?
+            .remove("colors");
+        Api::expect(
+            self.api
+                .request(Method::PUT, &path, Some(&account.token))
+                .json(&reset),
+            StatusCode::OK,
+        )
+        .await?;
+        let automatic = self.api.get(&path, Some(&account.token)).await?;
+        ensure!(
+            automatic["tiles"][0].get("colors").is_none(),
+            "Resetting the tile did not clear its color override"
+        );
         let samples = self.api.get(&data_path, Some(&account.token)).await?;
         let points = samples["tiles"][0]["series"][0]["points"]
             .as_array()

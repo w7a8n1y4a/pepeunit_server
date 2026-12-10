@@ -10,7 +10,10 @@ use super::{
     listing::{append_page, search_patterns, sort_direction},
 };
 use crate::entities::{
-    dashboards::{Dashboard, DashboardSource, DashboardStatistic, DashboardTile, PanelType},
+    dashboards::{
+        Dashboard, DashboardSource, DashboardStatistic, DashboardTile, DashboardTileColors,
+        PanelType, table_column_visible_by_default,
+    },
     shared::error_code::ErrorCode,
 };
 use crate::use_cases::{
@@ -95,6 +98,12 @@ struct TileSettings {
     min: Option<f64>,
     max: Option<f64>,
     statistic: DashboardStatistic,
+    #[serde(default = "table_column_visible_by_default")]
+    show_time: bool,
+    #[serde(default = "table_column_visible_by_default")]
+    show_source: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    colors: Option<DashboardTileColors>,
     sources: IndexMap<Uuid, Option<String>>,
 }
 
@@ -109,6 +118,9 @@ impl TileSettings {
             min: tile.min,
             max: tile.max,
             statistic: tile.statistic,
+            show_time: tile.show_time,
+            show_source: tile.show_source,
+            colors: tile.colors.clone(),
             sources: tile
                 .sources
                 .iter()
@@ -128,6 +140,9 @@ impl TileSettings {
             min: None,
             max: None,
             statistic: DashboardStatistic::Last,
+            show_time: table_column_visible_by_default(),
+            show_source: table_column_visible_by_default(),
+            colors: None,
             sources: IndexMap::new(),
         }
     }
@@ -445,6 +460,9 @@ fn tile_from_rows(
         min: settings.min,
         max: settings.max,
         statistic: settings.statistic,
+        show_time: settings.show_time,
+        show_source: settings.show_source,
+        colors: settings.colors,
         sources,
     }
 }

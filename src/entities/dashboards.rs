@@ -16,7 +16,7 @@ pub struct Dashboard {
 }
 
 impl Dashboard {
-    pub const DEFAULT_RANGE: u32 = 3600;
+    pub const DEFAULT_RANGE: u32 = 6 * 60 * 60;
     pub const DEFAULT_REFRESH: u32 = 30;
     pub const MINIMUM_RANGE: u32 = 60;
     pub const MAXIMUM_RANGE: u32 = 90 * 24 * 3600;
@@ -82,6 +82,30 @@ pub enum DashboardStatistic {
     Count,
 }
 
+pub(crate) const fn table_column_visible_by_default() -> bool {
+    true
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardTileColors {
+    pub start: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+}
+
+impl DashboardTileColors {
+    fn valid(&self) -> bool {
+        fn is_hex_color(color: &str) -> bool {
+            color.strip_prefix('#').is_some_and(|hex| {
+                hex.len() == 6 && hex.as_bytes().iter().all(u8::is_ascii_hexdigit)
+            })
+        }
+
+        is_hex_color(&self.start) && self.end.as_deref().is_none_or(is_hex_color)
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DashboardTile {
@@ -98,6 +122,12 @@ pub struct DashboardTile {
     pub max: Option<f64>,
     #[serde(default)]
     pub statistic: DashboardStatistic,
+    #[serde(default = "table_column_visible_by_default")]
+    pub show_time: bool,
+    #[serde(default = "table_column_visible_by_default")]
+    pub show_source: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colors: Option<DashboardTileColors>,
     pub sources: Vec<DashboardSource>,
 }
 
@@ -137,6 +167,9 @@ impl DashboardTile {
             || self.min.zip(self.max).is_some_and(|(min, max)| min >= max)
         {
             return Err("The minimum axis value must be less than the maximum");
+        }
+        if self.colors.as_ref().is_some_and(|colors| !colors.valid()) {
+            return Err("Tile colors must use #RRGGBB hex notation");
         }
         if self.sources.len() > source_limit {
             return Err("The tile has too many data sources");

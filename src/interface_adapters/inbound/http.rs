@@ -4,7 +4,6 @@ pub mod documentation;
 pub mod firmware_downloads;
 pub mod firmware_environment;
 pub mod firmware_updates;
-pub mod grafana_auth;
 pub mod icons;
 pub mod instances;
 pub mod io_writes;
@@ -434,9 +433,6 @@ impl IntoResponse for ApiError {
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "DataPipe Validation Error",
                     ),
-                    FaultKind::GrafanaInvalid => {
-                        (StatusCode::UNPROCESSABLE_ENTITY, "Grafana Error")
-                    }
                     FaultKind::UnitInvalid => {
                         (StatusCode::UNPROCESSABLE_ENTITY, "Unit Validation Error")
                     }

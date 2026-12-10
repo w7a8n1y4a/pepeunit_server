@@ -25,7 +25,7 @@ use crate::use_cases::{
         collection::FederationRuntime,
         management::{FederationScheduler, PeerManagement, PeerScan, SchedulePeerScan},
     },
-    identity::{registration::GrafanaAccounts, telegram::TelegramSettings},
+    identity::telegram::TelegramSettings,
     instances::monitoring::{InstanceMetricCounts, ReadInstanceMetrics},
     notifications::NotificationInbox,
     operations::api_e2e_launch::{ApiE2eScheduler, ScheduleApiE2eTests},
@@ -69,7 +69,6 @@ where
         + UnitListStore
         + UnitIoStore
         + UnitLogTopics
-        + GrafanaAccounts
         + DashboardStore
         + PeerStore
         + PeerManagement

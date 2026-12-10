@@ -330,7 +330,7 @@ struct RepositoryRow {
     cipher_credentials_private_repository: Option<String>,
     branches: Vec<String>,
     is_have_front_unit_yml: bool,
-    front_unit_yml_search: Option<Json<Option<ManifestSearch>>>,
+    front_unit_yml_search: Option<Json<Option<StoredManifestSearch>>>,
     latest_release: Option<Json<RepositoryReleaseSummary>>,
     sync_status: Option<String>,
     sync_error: Option<String>,
@@ -346,6 +346,59 @@ struct SyncClaimRow {
     #[sqlx(flatten)]
     repository: RepositoryRow,
     claimed: bool,
+}
+
+#[derive(Deserialize)]
+struct StoredManifestSearch {
+    #[serde(rename = "type")]
+    unit_type: String,
+    name: String,
+    platforms: Vec<String>,
+    description: String,
+}
+
+impl From<StoredManifestSearch> for ManifestSearch {
+    fn from(search: StoredManifestSearch) -> Self {
+        Self {
+            unit_type: search.unit_type,
+            name: search.name,
+            platforms: search.platforms,
+            description: search.description,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_legacy_search_metadata_without_relaxing_manifest_validation() -> Result<()> {
+        let legacy = serde_json::json!({
+            "type": "sensor",
+            "name": "Meter",
+            "platforms": ["linux"],
+            "description": "Test firmware",
+            "execution_type": "interpreted",
+        });
+        let cached: Option<StoredManifestSearch> = serde_json::from_value(legacy.clone())?;
+        let search = ManifestSearch::from(cached.context("Cached metadata")?);
+        assert_eq!(
+            serde_json::to_value(search)?,
+            serde_json::json!({
+                "type": "sensor",
+                "name": "Meter",
+                "platforms": ["linux"],
+                "description": "Test firmware",
+            })
+        );
+        assert!(serde_json::from_value::<ManifestSearch>(legacy).is_err());
+        assert!(
+            serde_json::from_value::<Option<StoredManifestSearch>>(serde_json::Value::Null)?
+                .is_none()
+        );
+        Ok(())
+    }
 }
 
 impl RepositoryRow {
@@ -429,7 +482,9 @@ impl TryFrom<RepositoryRow> for CatalogRow {
                 cipher_credentials_private_repository: row.cipher_credentials_private_repository,
                 branches: row.branches,
                 is_have_front_unit_yml: row.is_have_front_unit_yml,
-                front_unit_yml_search: row.front_unit_yml_search.and_then(|value| value.0),
+                front_unit_yml_search: row
+                    .front_unit_yml_search
+                    .and_then(|value| value.0.map(ManifestSearch::from)),
                 latest_release: row.latest_release.map(|value| value.0),
                 sync_status,
                 sync_error: row.sync_error,

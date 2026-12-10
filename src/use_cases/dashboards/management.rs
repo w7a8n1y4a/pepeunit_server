@@ -1,25 +1,20 @@
-use anyhow::Result;
+use std::collections::BTreeSet;
+
 use chrono::Utc;
 use uuid::Uuid;
 
-use super::{
-    AttachPanelUnitIo, DashboardFilter, DashboardPanelStore, DashboardStore, PanelAttachment,
-};
+use super::{DashboardFilter, DashboardStore, DashboardUpdate};
 use crate::entities::{
-    dashboards::{Dashboard, DashboardPanel, DashboardPanelView, PanelType, PanelUnitIo},
+    dashboards::{Dashboard, DashboardTile},
+    devices::topics::UnitIo,
+    identity::permissions::{DeviceResource, GrantHolder},
     identity::{Agent, UserRole},
-    shared::{error_code::ErrorCode, name::NamePolicy},
+    shared::error_code::ErrorCode,
 };
 use crate::use_cases::{
-    devices::{
-        unit::{UnitCatalog, unit_not_found},
-        unit_io::{UnitIoStore, user_owned_io},
-    },
+    devices::unit_io::{UnitIoStore, unit_io_not_found},
     errors::{ApplicationError, Fault},
-    identity::{
-        authorization::Authorization, grafana::ensure_grafana_enabled,
-        registration::GrafanaAccounts,
-    },
+    identity::authorization::Authorization,
     pagination::{PageRequest, Paged},
 };
 
@@ -27,26 +22,18 @@ pub struct CreateDashboard<R>(pub R);
 pub struct ReadDashboard<R>(pub R);
 pub struct ListDashboards<R>(pub R);
 pub struct RemoveDashboard<R>(pub R);
-pub struct CreateDashboardPanel<R>(pub R);
-pub struct ReadDashboardPanels<R>(pub R);
-pub struct RemoveDashboardPanel<R>(pub R);
-pub struct LinkPanelUnitIo<R>(pub R);
-pub struct UnlinkPanelUnitIo<R>(pub R);
+pub struct UpdateDashboard<R>(pub R);
 
-impl<R: DashboardStore + GrafanaAccounts> CreateDashboard<R> {
+impl<R: DashboardStore> CreateDashboard<R> {
     pub async fn execute(
         &self,
         agent: &Agent,
         name: String,
     ) -> Result<Dashboard, ApplicationError> {
-        ensure_grafana_enabled(&self.0).await?;
         let creator = Authorization(agent).user(UserRole::User)?.uuid;
-        if !NamePolicy::allows(&name) {
-            return Err(Fault::grafana_invalid(
-                ErrorCode::GrafanaNameInvalid,
-                "Name is not correct",
-            )
-            .into());
+        let name = name.trim().to_owned();
+        if !Dashboard::permitted_name(&name) {
+            return Err(invalid_dashboard("Dashboard name must contain 1–120 characters").into());
         }
         self.0
             .insert_dashboard(Dashboard::new(name, creator, Utc::now().naive_utc()))
@@ -54,14 +41,13 @@ impl<R: DashboardStore + GrafanaAccounts> CreateDashboard<R> {
     }
 }
 
-impl<R: DashboardStore + GrafanaAccounts> ReadDashboard<R> {
+impl<R: DashboardStore> ReadDashboard<R> {
     pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<Dashboard, ApplicationError> {
-        ensure_grafana_enabled(&self.0).await?;
         read_dashboard(&self.0, agent, uuid).await
     }
 }
 
-impl<R: DashboardStore + GrafanaAccounts> ListDashboards<R> {
+impl<R: DashboardStore> ListDashboards<R> {
     pub async fn execute(
         &self,
         agent: &Agent,
@@ -70,135 +56,95 @@ impl<R: DashboardStore + GrafanaAccounts> ListDashboards<R> {
         maximum: i32,
     ) -> Result<Paged<Dashboard>, ApplicationError> {
         let page = requested.validate(maximum)?;
-        ensure_grafana_enabled(&self.0).await?;
         let creator = Authorization(agent).user(UserRole::User)?.uuid;
         Ok(self.0.list_dashboards(creator, filter, page).await?)
     }
 }
 
-impl<R: DashboardStore + GrafanaAccounts> RemoveDashboard<R> {
+impl<R: DashboardStore> RemoveDashboard<R> {
     pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<(), ApplicationError> {
-        ensure_grafana_enabled(&self.0).await?;
         let dashboard = read_dashboard(&self.0, agent, uuid).await?;
         Ok(self.0.delete_dashboard(dashboard.uuid).await?)
     }
 }
 
-pub struct NewDashboardPanel {
-    pub dashboard_uuid: Uuid,
-    pub title: String,
-    pub kind: PanelType,
-}
-
-impl<R: DashboardPanelStore + DashboardStore + GrafanaAccounts> CreateDashboardPanel<R> {
-    pub async fn execute(
-        &self,
-        agent: &Agent,
-        input: NewDashboardPanel,
-    ) -> Result<DashboardPanelView, ApplicationError> {
-        ensure_grafana_enabled(&self.0).await?;
-        let creator = Authorization(agent).user(UserRole::User)?.uuid;
-        read_dashboard(&self.0, agent, input.dashboard_uuid).await?;
-        if !NamePolicy::allows(&input.title) {
-            return Err(Fault::grafana_invalid(
-                ErrorCode::GrafanaTitleInvalid,
-                "Title is not correct",
-            )
-            .into());
-        }
-        let panel = DashboardPanel {
-            uuid: Uuid::new_v4(),
-            kind: input.kind,
-            title: input.title,
-            create_datetime: Utc::now().naive_utc(),
-            creator_uuid: Some(creator),
-            dashboard_uuid: input.dashboard_uuid,
-        };
-        Ok(DashboardPanelView {
-            panel: self.0.insert_panel(panel).await?,
-            unit_ios: Vec::new(),
-        })
-    }
-}
-
-impl<R: DashboardStore + GrafanaAccounts> ReadDashboardPanels<R> {
+impl<R: DashboardStore + UnitIoStore> UpdateDashboard<R> {
     pub async fn execute(
         &self,
         agent: &Agent,
         uuid: Uuid,
-    ) -> Result<Vec<DashboardPanelView>, ApplicationError> {
-        ensure_grafana_enabled(&self.0).await?;
+        mut update: DashboardUpdate,
+    ) -> Result<Dashboard, ApplicationError> {
+        let creator = Authorization(agent).user(UserRole::User)?.uuid;
         let dashboard = read_dashboard(&self.0, agent, uuid).await?;
-        Ok(self.0.dashboard_panels(dashboard.uuid).await?)
-    }
-}
-
-impl<R: DashboardPanelStore + GrafanaAccounts> RemoveDashboardPanel<R> {
-    pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<(), ApplicationError> {
-        ensure_grafana_enabled(&self.0).await?;
-        Authorization(agent).user(UserRole::User)?;
-        let panel = owned_panel(&self.0, agent, uuid).await?;
-        Ok(self.0.delete_panel(panel.uuid).await?)
-    }
-}
-
-impl<R: DashboardPanelStore + UnitIoStore + UnitCatalog + GrafanaAccounts> LinkPanelUnitIo<R> {
-    pub async fn execute(
-        &self,
-        agent: &Agent,
-        data: AttachPanelUnitIo,
-    ) -> Result<PanelUnitIo, ApplicationError> {
-        ensure_grafana_enabled(&self.0).await?;
-        let (creator, unit_io) = user_owned_io(&self.0, agent, data.unit_io_uuid).await?;
-        owned_panel(&self.0, agent, data.panel_uuid).await?;
-        let maximum = self.0.maximum_unit_ios_per_panel().await?;
-        match self
-            .0
-            .attach_panel_unit_io(creator, &data, maximum, Utc::now().naive_utc())
-            .await?
-        {
-            PanelAttachment::Attached => {}
-            PanelAttachment::Duplicate => {
-                return Err(Fault::grafana_invalid(
-                    ErrorCode::GrafanaUnitIoNotUnique,
-                    "This UnitIO is not unique for this Panel",
-                )
-                .into());
-            }
-            PanelAttachment::Limit => {
-                return Err(Fault::grafana_invalid(
-                    ErrorCode::GrafanaPanelUnitIoLimit,
-                    format!("Limit UnitIO for one panel is {maximum}"),
-                )
-                .into());
-            }
-            PanelAttachment::MissingPanel => return Err(panel_not_found().into()),
+        if dashboard.revision != update.revision {
+            return Err(revision_conflict().into());
         }
-        let unit = self
-            .0
-            .unit(unit_io.unit_uuid)
-            .await?
-            .ok_or_else(unit_not_found)?;
-        Ok(PanelUnitIo {
-            unit_with_unit_io_name: format!("{}@{}", unit.name, unit_io.topic_name),
-            unit_io,
-            options: data.options,
-        })
+        update.name = update.name.trim().to_owned();
+        if !Dashboard::permitted_name(&update.name) {
+            return Err(invalid_dashboard("Dashboard name must contain 1–120 characters").into());
+        }
+        if !valid_time_range(update.time_range_seconds)
+            || (update.refresh_seconds != 0 && !(5..=3600).contains(&update.refresh_seconds))
+        {
+            return Err(
+                invalid_dashboard("Invalid dashboard time range or refresh interval").into(),
+            );
+        }
+        validate_tiles(&self.0, &mut update.tiles).await?;
+        let sources = update
+            .tiles
+            .iter()
+            .flat_map(|tile| &tile.sources)
+            .map(|source| source.unit_io_uuid)
+            .collect::<BTreeSet<_>>();
+        for source in sources {
+            dashboard_source(&self.0, agent, source).await?;
+        }
+        self.0.update_dashboard(uuid, creator, update).await
     }
 }
 
-impl<R: DashboardPanelStore + UnitIoStore + GrafanaAccounts> UnlinkPanelUnitIo<R> {
-    pub async fn execute(
-        &self,
-        agent: &Agent,
-        unit_io: Uuid,
-        panel: Uuid,
-    ) -> Result<(), ApplicationError> {
-        ensure_grafana_enabled(&self.0).await?;
-        user_owned_io(&self.0, agent, unit_io).await?;
-        owned_panel(&self.0, agent, panel).await?;
-        Ok(self.0.detach_panel_unit_io(unit_io, panel).await?)
+pub(super) fn valid_time_range(seconds: u32) -> bool {
+    (Dashboard::MINIMUM_RANGE..=Dashboard::MAXIMUM_RANGE).contains(&seconds)
+}
+
+pub(super) async fn validate_tiles(
+    store: &impl DashboardStore,
+    tiles: &mut [DashboardTile],
+) -> Result<(), ApplicationError> {
+    const TILE_LIMIT: usize = 32;
+    if tiles.len() > TILE_LIMIT {
+        return Err(invalid_dashboard("The dashboard can hold up to 32 tiles").into());
     }
+    let source_limit = store.maximum_unit_ios_per_panel().await?.max(0) as usize;
+    let mut ids = BTreeSet::new();
+    for tile in tiles {
+        tile.title = tile.title.trim().to_owned();
+        tile.validate(source_limit).map_err(invalid_dashboard)?;
+        if !ids.insert(tile.uuid) {
+            return Err(invalid_dashboard("Tile identifiers must be unique").into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn dashboard_source(
+    store: &impl UnitIoStore,
+    agent: &Agent,
+    uuid: Uuid,
+) -> Result<UnitIo, ApplicationError> {
+    let auth = Authorization(agent);
+    let user = auth.user(UserRole::User)?;
+    let io = store.unit_io(uuid).await?.ok_or_else(unit_io_not_found)?;
+    if io.creator_uuid != user.uuid
+        && !store
+            .has_grant(GrantHolder::User(user.uuid), DeviceResource::UnitIo(uuid))
+            .await?
+    {
+        auth.check_creator(Some(io.creator_uuid), "UnitIO")?;
+    }
+    Ok(io)
 }
 
 pub(super) async fn read_dashboard(
@@ -216,23 +162,17 @@ pub(super) async fn read_dashboard(
     Ok(dashboard)
 }
 
-async fn owned_panel(
-    store: &impl DashboardPanelStore,
-    agent: &Agent,
-    uuid: Uuid,
-) -> Result<DashboardPanel, ApplicationError> {
-    let panel = store.find_panel(uuid).await?.ok_or_else(panel_not_found)?;
-    Authorization(agent).check_creator(panel.creator_uuid, "DashboardPanel")?;
-    Ok(panel)
-}
-
-pub(super) fn dashboard_not_found() -> Fault {
+pub(crate) fn dashboard_not_found() -> Fault {
     Fault::invalid(ErrorCode::DashboardNotFound, "Dashboard does not exist")
 }
 
-fn panel_not_found() -> Fault {
+pub(crate) fn invalid_dashboard(message: &'static str) -> Fault {
+    Fault::invalid(ErrorCode::DashboardSettingsInvalid, message)
+}
+
+pub(crate) fn revision_conflict() -> Fault {
     Fault::invalid(
-        ErrorCode::DashboardPanelNotFound,
-        "DashboardPanel does not exist",
+        ErrorCode::DashboardRevisionConflict,
+        "The dashboard has been updated",
     )
 }

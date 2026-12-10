@@ -12,8 +12,6 @@ pub struct UserProfile {
     pub telegram_chat_id: Option<String>,
     pub public_key: String,
     pub hash_public_key: String,
-    pub grafana_org_name: Uuid,
-    pub grafana_org_id: Option<String>,
     pub create_datetime: NaiveDateTime,
 }
 
@@ -33,8 +31,6 @@ impl UserProfile {
             telegram_chat_id: None,
             public_key,
             hash_public_key,
-            grafana_org_name: Uuid::new_v4(),
-            grafana_org_id: None,
             create_datetime,
         }
     }

@@ -15,33 +15,27 @@ use crate::use_cases::identity::{
     AgentAccounts, AgentTokens, ResolveAgent,
     icons::IconImages,
     registration::{
-        AccessChange, AccountAccess, AccountRegistration, ChangeAccountAccess, GrafanaAccounts,
-        GrafanaOrganizations, IdentityEnrollment, RefreshAccountMenu, RegisterUser,
+        AccessChange, AccountAccess, AccountRegistration, ChangeAccountAccess, IdentityEnrollment,
+        RefreshAccountMenu, RegisterUser,
     },
     telegram::{
         OfferTelegramVerification, START_COMMAND, TelegramRuntime, TelegramVerificationCodes,
     },
 };
 
-pub struct AccountWritesApi<R, T, V, I, G, B, C> {
+pub struct AccountWritesApi<R, T, V, I, B, C> {
     pub identity: ResolveAgent<T, R>,
-    pub register: RegisterUser<R, V, I, G>,
+    pub register: RegisterUser<R, V, I>,
     pub access: ChangeAccountAccess<R, B>,
     pub verification: OfferTelegramVerification<R, C>,
 }
 
-impl<R, T, V, I, G, B, C> AccountWritesApi<R, T, V, I, G, B, C>
+impl<R, T, V, I, B, C> AccountWritesApi<R, T, V, I, B, C>
 where
-    R: AccountRegistration
-        + AccountAccess
-        + GrafanaAccounts
-        + TelegramRuntime
-        + AgentAccounts
-        + 'static,
+    R: AccountRegistration + AccountAccess + TelegramRuntime + AgentAccounts + 'static,
     T: AgentTokens + 'static,
     V: IdentityEnrollment + 'static,
     I: IconImages + 'static,
-    G: GrafanaOrganizations + 'static,
     B: RefreshAccountMenu + 'static,
     C: TelegramVerificationCodes + 'static,
 {

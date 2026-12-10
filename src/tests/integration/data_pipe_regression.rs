@@ -60,6 +60,7 @@ search:
   name: pipe-fixture
   description: Test DataPipe history
   type: sensor
+  execution_type: interpreted
   platforms: [linux]
 output:
   reading: {type: int, min: 0, max: 100}

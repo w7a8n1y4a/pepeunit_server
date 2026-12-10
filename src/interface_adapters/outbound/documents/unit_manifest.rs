@@ -40,9 +40,15 @@ struct ParsedManifest {
     manifest: Manifest,
 }
 
+enum ManifestOrigin {
+    Upload,
+    RepositoryTag,
+}
+
 impl UnitManifestRepository {
     const VERSION_PATTERN: &str = r"^v[0-9]+(?:\.[0-9]+)?$";
     const V1_DICTIONARY: &[u8] = include_bytes!("unit_manifest/v1/dictionary.yml");
+    const LEGACY_EXECUTION_TYPE: &str = "execution_type";
 
     pub fn new() -> Result<Self> {
         let yaml = YamlDocument::new()?;
@@ -64,11 +70,23 @@ impl UnitManifestRepository {
     }
 
     pub fn read(&self, content: &[u8]) -> Result<Manifest> {
-        Ok(self.read_validated(content)?.manifest)
+        Ok(self
+            .read_validated(content, ManifestOrigin::Upload)?
+            .manifest)
     }
 
-    fn read_validated(&self, content: &[u8]) -> Result<ParsedManifest, InvalidManifest> {
-        let document = self.yaml.read(content).map_err(|error| {
+    pub(crate) fn read_tagged(&self, content: &[u8]) -> Result<Manifest, InvalidManifest> {
+        Ok(self
+            .read_validated(content, ManifestOrigin::RepositoryTag)?
+            .manifest)
+    }
+
+    fn read_validated(
+        &self,
+        content: &[u8],
+        origin: ManifestOrigin,
+    ) -> Result<ParsedManifest, InvalidManifest> {
+        let mut document = self.yaml.read(content).map_err(|error| {
             let message = YamlDocument::validation_error(&error);
             Self::invalid(
                 Vec::new(),
@@ -78,7 +96,22 @@ impl UnitManifestRepository {
         })?;
         let version = self.read_version(&document)?;
         let contract = match version {
-            ManifestVersion::V1 => &self.v1,
+            ManifestVersion::V1 => {
+                if matches!(origin, ManifestOrigin::RepositoryTag)
+                    && let Some(search) = document
+                        .get_mut(Key::Search.as_wire())
+                        .and_then(Value::as_object_mut)
+                    && matches!(
+                        search
+                            .get(Self::LEGACY_EXECUTION_TYPE)
+                            .and_then(Value::as_str),
+                        Some("interpreted" | "compiled")
+                    )
+                {
+                    search.remove(Self::LEGACY_EXECUTION_TYPE);
+                }
+                &self.v1
+            }
         };
         StructureErrors::validate_unit(&document)?;
         let mut definition: UnitDefinition =
@@ -168,7 +201,7 @@ impl ManifestDocuments for Arc<UnitManifestRepository> {
         let repository = self.clone();
         tokio::task::spawn_blocking(move || {
             repository
-                .read_validated(&bytes)
+                .read_validated(&bytes, ManifestOrigin::Upload)
                 .err()
                 .map_or_else(Vec::new, |error| error.issues)
         })
@@ -182,7 +215,7 @@ impl ManifestDocuments for Arc<UnitManifestRepository> {
     ) -> Result<Result<ManifestDocumentation, InvalidManifest>> {
         let repository = self.clone();
         tokio::task::spawn_blocking(move || {
-            let parsed = match repository.read_validated(&bytes) {
+            let parsed = match repository.read_validated(&bytes, ManifestOrigin::Upload) {
                 Ok(parsed) => parsed,
                 Err(error) => return Ok(Err(error)),
             };
@@ -220,7 +253,7 @@ impl TopicSchemaDocuments for Arc<UnitManifestRepository> {
         let repository = self.clone();
         tokio::task::spawn_blocking(move || {
             let parsed = repository
-                .read_validated(&bytes)
+                .read_validated(&bytes, ManifestOrigin::RepositoryTag)
                 .map_err(InvalidManifest::fault)?;
             let Some(declaration) = parsed.manifest.topics(direction).get(&name) else {
                 return Ok(None);
@@ -245,7 +278,8 @@ impl TopicSchemaDocuments for Arc<UnitManifestRepository> {
                 yaml: repository
                     .yaml
                     .render(Value::Object(Map::from_iter([(name, raw.clone())])))?,
-                value_type_yaml: repository.yaml.render(value_type)?,
+                value_type_yaml: repository.yaml.render(value_type.clone())?,
+                value_type,
             }))
         })
         .await
@@ -256,9 +290,9 @@ impl TopicSchemaDocuments for Arc<UnitManifestRepository> {
 impl TaggedManifestReader for Arc<UnitManifestRepository> {
     async fn parse(&self, bytes: Vec<u8>) -> Result<Manifest, ApplicationError> {
         let repository = self.clone();
-        let manifest = tokio::task::spawn_blocking(move || repository.read_validated(&bytes))
+        let manifest = tokio::task::spawn_blocking(move || repository.read_tagged(&bytes))
             .await
             .context("Join Unit manifest parser")?;
-        Ok(manifest.map_err(InvalidManifest::fault)?.manifest)
+        Ok(manifest.map_err(InvalidManifest::fault)?)
     }
 }

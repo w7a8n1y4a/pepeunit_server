@@ -5,7 +5,7 @@ use anyhow::Result;
 use uuid::Uuid;
 
 use crate::entities::devices::{topics::UnitIo, unit::Unit};
-use crate::entities::identity::{Agent, AgentType};
+use crate::entities::identity::{Agent, AgentType, UserRole};
 use crate::use_cases::errors::ApplicationError;
 use crate::use_cases::identity::authorization::Authorization;
 use crate::use_cases::pagination::{Page, PageRequest, Paged, SortOrder};
@@ -27,6 +27,7 @@ pub enum IncludedIo {
 pub struct UnitListFilter {
     pub uuids: Vec<Uuid>,
     pub creator: Option<Uuid>,
+    pub dashboard_shared: bool,
     pub repo: Option<Uuid>,
     pub auto_update: Option<bool>,
     pub visibility: Vec<String>,
@@ -61,7 +62,12 @@ impl<R: UnitListStore> ListUnits<R> {
         maximum: i32,
     ) -> Result<Paged<UnitWithIo>, ApplicationError> {
         let page = pagination.validate(maximum)?;
-        Authorization(agent).require(&[AgentType::Bot, AgentType::User, AgentType::Unit])?;
+        let authorization = Authorization(agent);
+        if filter.dashboard_shared {
+            authorization.user(UserRole::User)?;
+        } else {
+            authorization.require(&[AgentType::Bot, AgentType::User, AgentType::Unit])?;
+        }
         Ok(self
             .units
             .list_units(&filter, agent, &self.reserved_inputs, page)

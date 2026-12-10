@@ -38,8 +38,6 @@ pub(super) struct UserResponse {
     login: Option<String>,
     public_key: String,
     hash_public_key: String,
-    grafana_org_name: Uuid,
-    grafana_org_id: Option<String>,
     create_datetime: String,
 }
 
@@ -59,8 +57,6 @@ impl From<UserProfile> for UserResponse {
             login: profile.login,
             public_key: profile.public_key,
             hash_public_key: profile.hash_public_key,
-            grafana_org_name: profile.grafana_org_name,
-            grafana_org_id: profile.grafana_org_id,
             create_datetime: utc_timestamp(profile.create_datetime),
         }
     }

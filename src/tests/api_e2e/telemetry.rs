@@ -6,11 +6,9 @@ use reqwest::{Method, StatusCode};
 use serde_json::json;
 
 use super::{Cleanup, Run, client::Api, devices::Device, mqtt::UnitConnection};
-use crate::entities::dashboards::{DatasourceFormat, PanelType};
-use crate::frameworks::settings::ApiE2eEnvironment;
 
 impl Run {
-    pub(super) async fn check_grafana_dashboard(&self, isolated: bool) -> Result<()> {
+    pub(super) async fn check_dashboards(&self) -> Result<()> {
         let account = self.account('g').await?;
         let repo = self.universal(&account.token).await?;
         let unit = self.unit(&account, &repo, "Private").await?;
@@ -26,7 +24,7 @@ impl Run {
         let connection = UnitConnection::connect(&device.environment).await?;
         Api::wait(
             Api::EVENT_TIMEOUT,
-            "Grafana fixture sample was not stored",
+            "Dashboard fixture sample was not stored",
             || async {
                 connection
                     .publish(&output, Bytes::from_static(b"100"))
@@ -42,105 +40,163 @@ impl Run {
         let name = self.name('g');
         let dashboard = Api::json(
             self.api
-                .request(Method::POST, "/grafana/dashboards", Some(&account.token))
+                .request(Method::POST, "/dashboards", Some(&account.token))
                 .json(&json!({"name": name})),
             StatusCode::CREATED,
         )
         .await?;
         let id = Api::field(&dashboard, "uuid")?;
         self.track(Cleanup::Resource {
-            path: format!("/grafana/dashboards/{id}"),
+            path: format!("/dashboards/{id}"),
             token: account.token.clone(),
         });
-        let publish = || {
+        let tile = uuid::Uuid::new_v4();
+        let requested = json!({
+            "name": name, "revision": dashboard["revision"],
+            "time_range_seconds": 3600, "refresh_seconds": 30,
+            "tiles": [{"uuid": tile, "title": "Sensor", "type": "timeseries",
+                "x": -4, "y": -2, "w": 8, "h": 4,
+                "sources": [{"unit_io_uuid": output.uuid, "last_only": true}]}]
+        });
+        let path = format!("/dashboards/{id}");
+        let data_path = format!("{path}/data");
+        let draft = json!({"time_range_seconds": 3600, "tiles": requested["tiles"]});
+        let preview = Api::json(
             self.api
-                .request(
-                    Method::POST,
-                    "/grafana/dashboards/sync",
-                    Some(&account.token),
-                )
-                .query(&[("uuid", id)])
-        };
-        Api::expect_error(
-            publish(),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "GRAFANA_DASHBOARD_HAS_NO_PANELS",
+                .request(Method::POST, &data_path, Some(&account.token))
+                .json(&draft),
+            StatusCode::OK,
         )
         .await?;
-        let panel = Api::json(self.api
-            .request(Method::POST, "/grafana/panels", Some(&account.token))
-            .json(&json!({"dashboard_uuid": id, "title": "Sensor", "type": PanelType::TimeSeries.as_wire()})), StatusCode::CREATED).await?;
-        let panel_id = Api::field(&panel, "uuid")?;
-        Api::json(
+        ensure!(
+            preview["tiles"][0]["series"][0]["points"][0]["value"] == 70.0,
+            "An unsaved tile did not return its latest reading"
+        );
+        let unchanged = self.api.get(&path, Some(&account.token)).await?;
+        ensure!(
+            unchanged["tiles"] == json!([]) && unchanged["revision"] == dashboard["revision"],
+            "Reading an unsaved tile changed the dashboard"
+        );
+        let save = || {
             self.api
-                .request(Method::POST, "/grafana/panel-links", Some(&account.token))
-                .json(
-                    &json!({"unit_io_uuid": output.uuid, "dashboard_panels_uuid": panel_id,
-                "is_last_data": true, "is_forced_to_json": false}),
-                ),
+                .request(Method::PUT, &path, Some(&account.token))
+                .json(&requested)
+        };
+        let saved = Api::json(save(), StatusCode::OK).await?;
+        ensure!(saved["tiles"][0]["x"] == -4, "Layout was not saved");
+        Api::expect_error(save(), StatusCode::CONFLICT, "DASHBOARD_REVISION_CONFLICT").await?;
+        let samples = self.api.get(&data_path, Some(&account.token)).await?;
+        let points = samples["tiles"][0]["series"][0]["points"]
+            .as_array()
+            .context("Dashboard series is missing points")?;
+        ensure!(
+            points.len() == 1 && points[0]["value"].as_f64() == Some(70.0),
+            "Dashboard did not return the latest DataPipe sample"
+        );
+        let other = self.account('h').await?;
+        Api::expect(
+            self.api
+                .request(Method::POST, &data_path, Some(&other.token))
+                .json(&draft),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        let other_name = self.name('h');
+        let other_board = Api::json(
+            self.api
+                .request(Method::POST, "/dashboards", Some(&other.token))
+                .json(&json!({"name": other_name})),
             StatusCode::CREATED,
         )
         .await?;
-        let published = Api::json(publish(), StatusCode::OK).await?;
+        let other_path = format!("/dashboards/{}", Api::field(&other_board, "uuid")?);
+        self.track(Cleanup::Resource {
+            path: other_path.clone(),
+            token: other.token.clone(),
+        });
+        let other_data = format!("{other_path}/data");
+        let preview_other = || {
+            self.api
+                .request(Method::POST, &other_data, Some(&other.token))
+                .json(&draft)
+        };
+        let denied = Api::json(preview_other(), StatusCode::OK).await?;
         ensure!(
-            published["sync_status"] == "Success"
-                && published["dashboard_url"]
-                    .as_str()
-                    .is_some_and(|url| !url.is_empty())
-                && published["inc_last_version"]
-                    .as_u64()
-                    .is_some_and(|version| version > 0),
-            "Grafana publication failed: {}",
-            published["sync_error"]
+            denied["tiles"][0]["series"][0]["error"].is_string(),
+            "An unshared source was readable"
         );
-        let base = self.api.base()?;
-        if isolated && base.host_str() == Some(ApiE2eEnvironment::ISOLATED_DOMAIN) {
-            let profile = self
-                .api
-                .get(&format!("/users/{}", account.uuid), Some(&account.token))
-                .await?;
-            let org = Api::field(&profile, "grafana_org_id")?;
-            let uid = Api::field(&published, "grafana_uuid")?;
-            let grafana = Api::new(base.join("/grafana/")?.into())?;
-            let remote = Api::json(
-                grafana
-                    .request(Method::GET, &format!("/api/dashboards/uid/{uid}"), None)
-                    .basic_auth("admin", Some("pepeunit-test"))
-                    .header("X-Grafana-Org-Id", org),
-                StatusCode::OK,
-            )
-            .await?;
-            ensure!(
-                remote["dashboard"]["title"] == name,
-                "Published Grafana dashboard has the wrong title"
-            );
-            let headers = remote["dashboard"]["panels"][0]["targets"][0]["url_options"]["headers"]
-                .as_array()
-                .context("Published panel is missing datasource headers")?;
-            let token = headers
-                .iter()
-                .find(|header| header["key"] == "x-auth-token")
-                .and_then(|header| header["value"].as_str())
-                .context("Published panel has no datasource token")?;
-            let read = |token| {
+        for (resource_type, resource_uuid) in [("Unit", &device.uuid), ("UnitIO", &output.uuid)] {
+            Api::expect(
                 self.api
-                    .request(Method::GET, "/grafana/datasource", Some(token))
-                    .query(&[("format", DatasourceFormat::Timeseries.as_ref())])
-            };
-            Api::expect_error(
-                read(&account.token),
-                StatusCode::FORBIDDEN,
-                "ACCESS_AGENT_TYPE_NOT_ALLOWED",
+                    .request(Method::POST, "/permissions", Some(&account.token))
+                    .json(
+                        &json!({"resource_type": resource_type, "resource_uuid": resource_uuid,
+                    "agent_type": "User", "agent_uuid": other.uuid}),
+                    ),
+                StatusCode::CREATED,
             )
             .await?;
-            let samples = Api::json(read(token), StatusCode::OK).await?;
-            ensure!(
-                samples[0]["value"].as_f64() == Some(70.0) && samples[0]["time"].is_number(),
-                "Published datasource did not return the stored DataPipe sample"
-            );
-            let empty = Api::json(read(token).query(&[("limit", 0)]), StatusCode::OK).await?;
-            ensure!(empty == json!([]), "A zero limit must return an empty page");
         }
+        let units = Api::json(
+            self.api
+                .request(Method::GET, "/units", Some(&other.token))
+                .query(&[
+                    ("dashboard_shared", "true"),
+                    ("uuids", device.uuid.as_str()),
+                ]),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            units["units"][0]["uuid"] == device.uuid,
+            "A shared Unit was not offered in the picker"
+        );
+        let ios = Api::json(
+            self.api
+                .request(Method::GET, "/unit-io", Some(&other.token))
+                .query(&[
+                    ("dashboard_source", "true"),
+                    ("unit_uuid", device.uuid.as_str()),
+                ]),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            ios["count"] == 1 && ios["unit_ios"][0]["uuid"] == output.uuid,
+            "The picker should offer only the explicitly shared DataPipe source"
+        );
+        let shared = Api::json(preview_other(), StatusCode::OK).await?;
+        ensure!(
+            shared["tiles"][0]["series"][0]["points"][0]["value"] == 70.0,
+            "The granted source was not readable in preview"
+        );
+        let mut other_update = requested;
+        other_update["revision"] = other_board["revision"].clone();
+        other_update["name"] = json!(other_name);
+        other_update["tiles"][0]["uuid"] = json!(uuid::Uuid::new_v4());
+        Api::expect(
+            self.api
+                .request(Method::PUT, &other_path, Some(&other.token))
+                .json(&other_update),
+            StatusCode::OK,
+        )
+        .await?;
+        Api::expect(
+            self.api
+                .request(Method::DELETE, "/permissions", Some(&account.token))
+                .query(&[
+                    ("agent_uuid", other.uuid.as_str()),
+                    ("resource_uuid", output.uuid.as_str()),
+                ]),
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        let revoked = self.api.get(&other_data, Some(&other.token)).await?;
+        ensure!(
+            revoked["tiles"][0]["series"][0]["error"].is_string()
+                && revoked["tiles"][0]["series"][0]["points"] == json!([]),
+            "Saved tiles must re-check access after revocation"
+        );
         Ok(())
     }
 

@@ -11,7 +11,10 @@ use crate::entities::telemetry::data_pipe::{
 use crate::entities::telemetry::samples::StoredSample;
 use crate::interface_adapters::outbound::documents::unit_manifest::UnitManifestRepository;
 use crate::interface_adapters::outbound::measurement::UcumRegistry;
-use crate::use_cases::devices::manifest::{InvalidManifest, TopicSchemaDocuments};
+use crate::use_cases::devices::manifest::{
+    InvalidManifest, ManifestDocuments, TopicSchemaDocuments,
+};
+use crate::use_cases::repositories::mutation::TaggedManifestReader;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use chrono::{Duration, TimeZone, Utc};
@@ -117,6 +120,15 @@ async fn renders_the_requested_topic_and_its_nested_type_from_a_valid_manifest()
     assert!(schema.value_type_yaml.contains("variants:"));
     assert!(schema.value_type_yaml.contains("duration:"));
     assert!(!schema.value_type_yaml.contains("qos:"));
+    let duration = &schema.value_type["variants"]["pulse"]["duration"];
+    assert_eq!(
+        (
+            duration["unit"].as_str(),
+            duration["min"].as_i64(),
+            duration["max"].as_i64()
+        ),
+        (Some("ms"), Some(1), Some(60_000))
+    );
 
     let reserved = repository
         .read_topic_schema(valid.to_vec(), Direction::Input, "reset".into())
@@ -156,6 +168,53 @@ async fn renders_the_requested_topic_and_its_nested_type_from_a_valid_manifest()
         invalid.err().and_then(|error| error.error_code()),
         Some(ErrorCode::GitRepoUnitManifestInvalid.number()),
     );
+    Ok(())
+}
+
+async fn reads_legacy_repository_tags_and_validates_uploaded_manifests_strictly() -> Result<()> {
+    let repository = Arc::new(UnitManifestRepository::new()?);
+    let uploaded = std::str::from_utf8(include_bytes!(
+        "../api_e2e/data/unit_manifest/nested_fields.yml"
+    ))?;
+    let legacy = uploaded.replacen("search:\n", "search:\n  execution_type: interpreted\n", 1);
+    let bytes = legacy.as_bytes();
+    let manifest = repository.parse(bytes.to_vec()).await?;
+    assert_eq!(
+        manifest.search().context("Tagged search")?.unit_type,
+        "controller"
+    );
+    let stored = repository.read_tagged(bytes)?;
+    assert!(stored.topics(Direction::Input).contains_key("relay"));
+    assert!(
+        repository
+            .read_topic_schema(bytes.to_vec(), Direction::Input, "relay".into())
+            .await?
+            .is_some()
+    );
+    let uploaded_issues = repository.validate_manifest(bytes.to_vec()).await?;
+    assert_eq!(uploaded_issues.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&uploaded_issues[0].path)?,
+        json!(["search", "execution_type"])
+    );
+    assert!(
+        repository
+            .read_documentation(bytes.to_vec())
+            .await?
+            .is_err()
+    );
+
+    let compiled = legacy.replace("execution_type: interpreted", "execution_type: compiled");
+    assert!(repository.read_tagged(compiled.as_bytes()).is_ok());
+    let invalid_execution = legacy.replace("execution_type: interpreted", "execution_type: 1");
+    let unknown_field = legacy.replace(
+        "execution_type: interpreted",
+        "execution_type: interpreted\n  unexpected: true",
+    );
+    let invalid_unit_type = legacy.replace("type: controller", "type: invalid");
+    for invalid in [invalid_execution, unknown_field, invalid_unit_type] {
+        assert!(repository.read_tagged(invalid.as_bytes()).is_err());
+    }
     Ok(())
 }
 
@@ -785,6 +844,7 @@ unit_cases! {
     sync converts_products_quotients_powers_and_groups_with_exact_ucum_coefficients,
     sync reads_versioned_manifest_defaults_and_nested_declarations,
     async renders_the_requested_topic_and_its_nested_type_from_a_valid_manifest,
+    async reads_legacy_repository_tags_and_validates_uploaded_manifests_strictly,
     async topic_yaml_preserves_scalar_types_when_reused_as_a_manifest,
     sync refuses_unsupported_contracts_and_invalid_field_declarations,
     sync validates_platform_identifiers_by_format,

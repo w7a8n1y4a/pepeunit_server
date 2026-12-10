@@ -85,8 +85,7 @@ enum Case {
     FederationExchange,
     Notifications,
     Telegram,
-    Grafana,
-    GrafanaDashboard,
+    Dashboards,
     DataPipeAlert,
     Prometheus,
     FirmwareFleet,
@@ -622,7 +621,7 @@ impl Run {
 }
 
 impl Case {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 25] = [
         Self::Instance,
         Self::Account,
         Self::Roles,
@@ -643,8 +642,7 @@ impl Case {
         Self::FederationExchange,
         Self::Notifications,
         Self::Telegram,
-        Self::Grafana,
-        Self::GrafanaDashboard,
+        Self::Dashboards,
         Self::DataPipeAlert,
         Self::Prometheus,
         Self::FirmwareFleet,
@@ -673,8 +671,7 @@ impl Case {
             Self::FederationExchange => "federation_exchanges_state_with_a_second_instance",
             Self::Notifications => "repository_notifications_stream_and_read_status",
             Self::Telegram => "telegram_webhook_authentication",
-            Self::Grafana => "grafana_ticket_lifecycle",
-            Self::GrafanaDashboard => "grafana_dashboard_publication_and_datasource",
+            Self::Dashboards => "native_dashboard_configuration_and_data",
             Self::DataPipeAlert => "mqtt_data_pipe_alert_reaches_its_recipient",
             Self::Prometheus => "prometheus_dashboard_metrics",
             Self::FirmwareFleet => "bulk_firmware",
@@ -723,17 +720,10 @@ impl Case {
                 return Ok(Outcome::Skipped("Telegram is disabled"));
             }
             Self::Telegram => run.check_telegram().await?,
-            Self::Grafana if !run.feature("pu_ff_grafana_integration_enable") => {
-                return Ok(Outcome::Skipped("Grafana is disabled"));
+            Self::Dashboards if !run.feature("pu_ff_datapipe_enable") => {
+                return Ok(Outcome::Skipped("requires DataPipe"));
             }
-            Self::Grafana => run.check_grafana().await?,
-            Self::GrafanaDashboard
-                if !run.feature("pu_ff_grafana_integration_enable")
-                    || !run.feature("pu_ff_datapipe_enable") =>
-            {
-                return Ok(Outcome::Skipped("requires Grafana and DataPipe"));
-            }
-            Self::GrafanaDashboard => run.check_grafana_dashboard(options.isolated).await?,
+            Self::Dashboards => run.check_dashboards().await?,
             Self::DataPipeAlert
                 if !run.feature("pu_ff_datapipe_enable")
                     || !run.feature("pu_ff_notification_enable") =>

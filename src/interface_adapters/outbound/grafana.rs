@@ -1,21 +1,15 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::{Client, Method, Response, StatusCode, redirect::Policy};
-use serde::Deserialize;
+use reqwest::{Client, Method, Response, redirect::Policy};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
-use crate::entities::identity::accounts::UserProfile;
-use crate::use_cases::identity::registration::GrafanaOrganizations;
 use crate::use_cases::instances::{HttpTimeouts, InstanceHttpRuntime};
 
 #[derive(Clone)]
 pub struct GrafanaEnvironment {
     pub url: String,
-    pub datasource: String,
-    pub health: String,
     pub admin: String,
     pub password: String,
 }
@@ -30,18 +24,6 @@ pub struct GrafanaApi<R> {
 pub struct GrafanaSession {
     environment: Arc<GrafanaEnvironment>,
     client: Client,
-}
-
-#[derive(Deserialize)]
-struct Organization {
-    id: Option<i64>,
-    name: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreatedOrganization {
-    org_id: Option<i64>,
 }
 
 impl<R: InstanceHttpRuntime> GrafanaApi<R> {
@@ -128,59 +110,6 @@ impl<R: InstanceHttpRuntime> GrafanaApi<R> {
     }
 }
 
-impl<R: InstanceHttpRuntime> GrafanaOrganizations for GrafanaApi<R> {
-    async fn ensure_organization(&self, user: &UserProfile) -> Result<String> {
-        let session = self.session().await?;
-        if let Some(id) = user.grafana_org_id.as_deref()
-            && let Some(name) = session.org_name(id).await?
-        {
-            if name != user.hash_public_key {
-                let path = GrafanaSession::org_path(id);
-                session
-                    .request(
-                        Method::PUT,
-                        &path,
-                        Some(&json!({"name": user.hash_public_key})),
-                        None,
-                    )
-                    .await?
-                    .error_for_status()?;
-            }
-            session.ensure_member(id, user).await?;
-            return Ok(id.to_owned());
-        }
-        let org = session.ensure_org(&user.hash_public_key).await?;
-        let (membership, datasource) = tokio::join!(
-            session.ensure_member(&org, user),
-            session.ensure_datasource(&org)
-        );
-        membership?;
-        datasource?;
-        Ok(org)
-    }
-
-    async fn delete_owned_organization(&self, user: &UserProfile) -> Result<()> {
-        const MAIN_ORGANIZATION: &str = "1";
-        let Some(org) = user
-            .grafana_org_id
-            .as_deref()
-            .filter(|org| *org != MAIN_ORGANIZATION && !org.is_empty())
-        else {
-            return Ok(());
-        };
-        let session = self.session().await?;
-        if session.org_name(org).await?.as_deref() != Some(user.hash_public_key.as_str()) {
-            return Ok(());
-        }
-        let path = GrafanaSession::org_path(org);
-        let response = session.request(Method::DELETE, &path, None, None).await?;
-        if response.status() != StatusCode::NOT_FOUND {
-            response.error_for_status()?;
-        }
-        Ok(())
-    }
-}
-
 impl GrafanaSession {
     const RETRIES: usize = 3;
     const RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -218,148 +147,4 @@ impl GrafanaSession {
         }
         bail!("Grafana request retries exhausted")
     }
-
-    fn org_path(id: &str) -> String {
-        format!("/api/orgs/{}", utf8_percent_encode(id, NON_ALPHANUMERIC))
-    }
-
-    async fn org_name(&self, id: &str) -> Result<Option<String>> {
-        let response = self
-            .request(Method::GET, &Self::org_path(id), None, None)
-            .await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        Ok(response
-            .error_for_status()?
-            .json::<Organization>()
-            .await?
-            .name)
-    }
-
-    async fn find_org(&self, name: &str) -> Result<Option<i64>> {
-        let path = format!(
-            "/api/orgs/name/{}",
-            utf8_percent_encode(name, NON_ALPHANUMERIC)
-        );
-        let response = self.request(Method::GET, &path, None, None).await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        Ok(response
-            .error_for_status()?
-            .json::<Organization>()
-            .await?
-            .id)
-    }
-
-    async fn ensure_org(&self, name: &str) -> Result<String> {
-        let response = self
-            .request(
-                Method::POST,
-                "/api/orgs",
-                Some(&json!({"name": name})),
-                None,
-            )
-            .await?;
-        let id = if response.status() == StatusCode::CONFLICT {
-            self.find_org(name)
-                .await?
-                .context("Recover existing Grafana organization")?
-        } else {
-            response
-                .error_for_status()?
-                .json::<CreatedOrganization>()
-                .await?
-                .org_id
-                .context("Grafana response is missing the organization ID")?
-        };
-        Ok(id.to_string())
-    }
-
-    async fn ensure_member(&self, org: &str, user: &UserProfile) -> Result<()> {
-        let account = user
-            .login
-            .as_ref()
-            .filter(|name| !name.is_empty())
-            .cloned()
-            .unwrap_or_else(|| user.uuid.to_string());
-        let password = Self::organization_password()?;
-        let response = self
-            .request(
-                Method::POST,
-                "/api/admin/users",
-                Some(&json!({
-                    "name": account, "email": account, "login": account, "password": password
-                })),
-                None,
-            )
-            .await?;
-        if response.status() != StatusCode::PRECONDITION_FAILED {
-            response.error_for_status()?;
-        }
-        let membership = format!("{}/users", Self::org_path(org));
-        let response = self
-            .request(
-                Method::POST,
-                &membership,
-                Some(&json!({
-                    "loginOrEmail": account, "role": "Editor"
-                })),
-                None,
-            )
-            .await?;
-        if response.status() != StatusCode::CONFLICT {
-            response.error_for_status()?;
-        }
-        Ok(())
-    }
-
-    async fn ensure_datasource(&self, org: &str) -> Result<()> {
-        let response = self
-            .request(
-                Method::POST,
-                "/api/datasources",
-                Some(&json!({
-                    "name": "InfinityAPI",
-                    "type": "yesoreyeram-infinity-datasource",
-                    "access": "proxy",
-                    "url": self.environment.datasource,
-                    "jsonData": {
-                        "auth_method": null,
-                        "customHealthCheckEnabled": true,
-                        "customHealthCheckUrl": self.environment.health,
-                    },
-                })),
-                Some(org),
-            )
-            .await?;
-        if response.status() != StatusCode::CONFLICT {
-            response.error_for_status()?;
-        }
-        Ok(())
-    }
-
-    fn organization_password() -> Result<String> {
-        const PASSWORD_LENGTH: usize = 16;
-        const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        let mut password = String::with_capacity(PASSWORD_LENGTH);
-        let mut bytes = [0; PASSWORD_LENGTH];
-        let limit = 256 / CHARS.len() * CHARS.len();
-        while password.len() < PASSWORD_LENGTH {
-            openssl::rand::rand_bytes(&mut bytes).context("Generate Grafana account password")?;
-            for byte in bytes
-                .into_iter()
-                .map(usize::from)
-                .filter(|byte| *byte < limit)
-            {
-                password.push(char::from(CHARS[byte % CHARS.len()]));
-                if password.len() == PASSWORD_LENGTH {
-                    break;
-                }
-            }
-        }
-        Ok(password)
-    }
 }
-mod dashboards;

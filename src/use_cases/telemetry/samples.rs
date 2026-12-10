@@ -23,6 +23,8 @@ use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::authorization::Authorization;
 use crate::use_cases::pagination::{Page, PageRequest, Paged, SortOrder};
 
+pub(crate) const CHART_POINT_BYTES: usize = 4096;
+
 pub struct SampleFilter {
     pub uuid: Uuid,
     pub policy: Policy,
@@ -101,6 +103,12 @@ pub trait SampleHistory: Send + Sync {
         cutoff: Option<NaiveDateTime>,
         page: Page,
     ) -> impl Future<Output = Result<Vec<StoredSample>>> + Send;
+    fn list_chart_sample_rows(
+        &self,
+        filter: SampleFilter,
+        cutoff: NaiveDateTime,
+        maximum: i32,
+    ) -> impl Future<Output = Result<(Vec<StoredSample>, bool)>> + Send;
     fn clear_samples(&self, uuid: Uuid) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -158,6 +166,22 @@ pub(crate) async fn read_sample_rows(
     }
     let cutoff = filter.cutoff(maximum_days)?;
     Ok(history.list_sample_rows(filter, Some(cutoff), page).await?)
+}
+
+pub(crate) async fn read_chart_sample_rows(
+    history: &impl SampleHistory,
+    unit_io: &UnitIo,
+    filter: SampleFilter,
+    maximum_days: u32,
+    maximum: i32,
+) -> Result<(Vec<StoredSample>, bool), ApplicationError> {
+    if filter.policy == Policy::LastValue {
+        return Ok((last_value(unit_io), false));
+    }
+    let cutoff = filter.cutoff(maximum_days)?;
+    Ok(history
+        .list_chart_sample_rows(filter, cutoff, maximum)
+        .await?)
 }
 
 fn last_value(unit_io: &UnitIo) -> Vec<StoredSample> {

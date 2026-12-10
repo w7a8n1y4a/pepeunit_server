@@ -38,7 +38,7 @@ impl RepositoryDefinitions for PostgresDefinitions {
         let manifests = self.store.tagged_manifests(&tags).await?;
         stream::iter(manifests.into_iter().map(|(tag, content)| async move {
             let reader = self.manifests.clone();
-            tokio::task::spawn_blocking(move || match reader.read(&content) {
+            tokio::task::spawn_blocking(move || match reader.read_tagged(&content) {
                 Ok(manifest) => Some((tag, Arc::new(manifest))),
                 Err(error) => {
                     tracing::warn!(?tag, %error, "Invalid Unit manifest");

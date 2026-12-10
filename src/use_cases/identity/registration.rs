@@ -51,70 +51,20 @@ pub trait AccountRegistration: UserProfiles {
     ) -> impl Future<Output = Result<UserProfile, ApplicationError>> + Send;
 }
 
-pub trait GrafanaAccounts: UserProfiles {
-    fn grafana_enabled(&self) -> impl Future<Output = Result<bool>> + Send;
-    fn set_org_id(
-        &self,
-        user: Uuid,
-        org_id: &str,
-    ) -> impl Future<Output = Result<Option<UserProfile>>> + Send;
-}
-
-pub trait GrafanaOrganizations: Send + Sync {
-    fn ensure_organization(
-        &self,
-        user: &UserProfile,
-    ) -> impl Future<Output = Result<String>> + Send;
-    fn delete_owned_organization(
-        &self,
-        user: &UserProfile,
-    ) -> impl Future<Output = Result<()>> + Send;
-}
-
-pub struct EnsureGrafanaOrganization;
-
-impl EnsureGrafanaOrganization {
-    pub async fn execute(
-        accounts: &impl GrafanaAccounts,
-        grafana: &impl GrafanaOrganizations,
-        profile: UserProfile,
-    ) -> Result<UserProfile, ApplicationError> {
-        let org = grafana.ensure_organization(&profile).await?;
-        if profile.grafana_org_id.as_deref() == Some(org.as_str()) {
-            return Ok(profile);
-        }
-        Ok(accounts
-            .set_org_id(profile.uuid, &org)
-            .await?
-            .ok_or_else(user_not_found)?)
-    }
-}
-
-pub struct RegisterUser<R, V, I, G> {
+pub struct RegisterUser<R, V, I> {
     pub store: R,
     pub signatures: V,
     pub images: I,
-    pub grafana: G,
 }
 
-impl<
-    R: AccountRegistration + GrafanaAccounts,
-    V: IdentityEnrollment,
-    I: IconImages,
-    G: GrafanaOrganizations,
-> RegisterUser<R, V, I, G>
-{
+impl<R: AccountRegistration, V: IdentityEnrollment, I: IconImages> RegisterUser<R, V, I> {
     pub async fn execute(&self, agent: &Agent, key: &str) -> Result<UserProfile, ApplicationError> {
         Authorization(agent).require(&[AgentType::Bot])?;
         let identity = self.signatures.canonical_key(key)?;
         self.store.quota().await?.check()?;
         let created_at = Utc::now().naive_utc();
         let icon = self.images.generate(identity.key.clone()).await?;
-        let profile = self.store.register(identity, icon, created_at).await?;
-        if self.store.grafana_enabled().await? {
-            return EnsureGrafanaOrganization::execute(&self.store, &self.grafana, profile).await;
-        }
-        Ok(profile)
+        self.store.register(identity, icon, created_at).await
     }
 }
 

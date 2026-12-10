@@ -329,6 +329,9 @@ impl UnitListQuery {
         let filter = UnitListFilter {
             uuids: query.uuids("uuids", &mut detail),
             creator: query.uuid("creator_uuid", &mut detail),
+            dashboard_shared: query
+                .boolean("dashboard_shared", &mut detail)
+                .unwrap_or_default(),
             repo: query.uuid("repo_uuid", &mut detail),
             auto_update: query.boolean("is_auto_update_unit", &mut detail),
             visibility: query

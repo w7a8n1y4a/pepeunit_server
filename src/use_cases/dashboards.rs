@@ -1,16 +1,13 @@
 pub mod datasource;
 pub mod management;
-pub mod publication;
 
 use std::future::Future;
 
 use anyhow::Result;
-use chrono::NaiveDateTime;
+use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::entities::dashboards::{
-    Dashboard, DashboardPanel, DashboardPanelView, PanelUnitIoOptions,
-};
+use crate::entities::dashboards::{Dashboard, DashboardTile};
 use crate::use_cases::{
     errors::ApplicationError,
     pagination::{Page, Paged, SortOrder},
@@ -21,17 +18,21 @@ pub struct DashboardFilter {
     pub order: SortOrder,
 }
 
-pub struct AttachPanelUnitIo {
-    pub unit_io_uuid: Uuid,
-    pub panel_uuid: Uuid,
-    pub options: PanelUnitIoOptions,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardUpdate {
+    pub name: String,
+    pub revision: i32,
+    pub time_range_seconds: u32,
+    pub refresh_seconds: u32,
+    pub tiles: Vec<DashboardTile>,
 }
 
-pub enum PanelAttachment {
-    Attached,
-    Duplicate,
-    Limit,
-    MissingPanel,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardPreview {
+    pub time_range_seconds: u32,
+    pub tiles: Vec<DashboardTile>,
 }
 
 pub trait DashboardStore: Send + Sync {
@@ -47,40 +48,11 @@ pub trait DashboardStore: Send + Sync {
         page: Page,
     ) -> impl Future<Output = Result<Paged<Dashboard>>> + Send;
     fn delete_dashboard(&self, uuid: Uuid) -> impl Future<Output = Result<()>> + Send;
-    fn dashboard_panels(
+    fn update_dashboard(
         &self,
-        dashboard: Uuid,
-    ) -> impl Future<Output = Result<Vec<DashboardPanelView>>> + Send;
-    fn store_dashboard_publication(
-        &self,
-        dashboard: Dashboard,
-    ) -> impl Future<Output = Result<Option<Dashboard>>> + Send;
-}
-
-pub trait DashboardPanelStore: Send + Sync {
-    fn insert_panel(
-        &self,
-        panel: DashboardPanel,
-    ) -> impl Future<Output = Result<DashboardPanel, ApplicationError>> + Send;
-    fn find_panel(&self, uuid: Uuid)
-    -> impl Future<Output = Result<Option<DashboardPanel>>> + Send;
-    fn delete_panel(&self, uuid: Uuid) -> impl Future<Output = Result<()>> + Send;
-    fn maximum_unit_ios_per_panel(&self) -> impl Future<Output = Result<i32>> + Send;
-    fn attach_panel_unit_io(
-        &self,
+        uuid: Uuid,
         creator: Uuid,
-        data: &AttachPanelUnitIo,
-        maximum: i32,
-        at: NaiveDateTime,
-    ) -> impl Future<Output = Result<PanelAttachment>> + Send;
-    fn detach_panel_unit_io(
-        &self,
-        unit_io: Uuid,
-        panel: Uuid,
-    ) -> impl Future<Output = Result<()>> + Send;
-    fn panel_unit_io(
-        &self,
-        unit_io: Uuid,
-        panel: Uuid,
-    ) -> impl Future<Output = Result<Option<PanelUnitIoOptions>>> + Send;
+        update: DashboardUpdate,
+    ) -> impl Future<Output = Result<Dashboard, ApplicationError>> + Send;
+    fn maximum_unit_ios_per_panel(&self) -> impl Future<Output = Result<i32>> + Send;
 }

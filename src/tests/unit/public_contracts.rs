@@ -185,11 +185,6 @@ fn user_role_requirements_distinguish_all_agents_and_roles() {
         Agent::Bot,
         Agent::Unit(uuid),
         Agent::Backend("instance".into()),
-        Agent::Grafana(uuid),
-        Agent::GrafanaUnitIo {
-            uuid,
-            panel_uuid: uuid,
-        },
     ] {
         for required in roles {
             assert!(matches!(Authorization(&agent).user(required),
@@ -251,11 +246,6 @@ async fn unit_and_io_visibility_respect_ownership_and_scoped_grants() -> Result<
                 ),
                 (
                     Agent::Backend("instance".into()),
-                    guest_allowed,
-                    ErrorCode::AccessVisibilityLevelNotAllowed,
-                ),
-                (
-                    Agent::Grafana(visitor),
                     guest_allowed,
                     ErrorCode::AccessVisibilityLevelNotAllowed,
                 ),

@@ -4,88 +4,73 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
-    http::StatusCode,
-    routing::{delete, get, post},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
 };
-use serde::Serialize;
-use serde_json::{Map, Value};
+use num_traits::ToPrimitive;
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
-    session, unit_io::UnitIoResponse, validation::utc_timestamp,
+    ApiError, FaultResponse, PublishedView, Query, SessionHeaders, ValidationIssue,
+    ValidationResponse, get_only, session, validation::utc_timestamp,
 };
 use crate::entities::{
-    dashboards::{
-        Dashboard, DashboardPanelView, DashboardStatus, DatasourceFormat, PanelType, PanelUnitIo,
-        PanelUnitIoOptions,
-    },
-    telemetry::samples::SampleTime,
+    dashboards::{Dashboard, DashboardTile},
+    shared::error_code::ErrorCode,
 };
 use crate::use_cases::{
     dashboards::{
-        AttachPanelUnitIo, DashboardFilter, DashboardPanelStore, DashboardStore,
-        datasource::{DatasourceFilter, DatasourceSample, ReadDatasource},
+        DashboardFilter, DashboardStore,
+        datasource::ReadDashboardData,
         management::{
-            CreateDashboard, CreateDashboardPanel, LinkPanelUnitIo, ListDashboards,
-            NewDashboardPanel, ReadDashboard, ReadDashboardPanels, RemoveDashboard,
-            RemoveDashboardPanel, UnlinkPanelUnitIo,
+            CreateDashboard, ListDashboards, ReadDashboard, RemoveDashboard, UpdateDashboard,
         },
-        publication::{GrafanaDashboards, PublishDashboard},
     },
-    devices::{unit::UnitCatalog, unit_io::UnitIoStore},
+    devices::unit::UnitCatalog,
     errors::ApplicationError,
-    identity::{
-        AgentAccounts, AgentTokens, ResolveAgent, grafana::GrafanaTokens,
-        registration::GrafanaAccounts,
-    },
+    identity::{AgentAccounts, AgentTokens, ResolveAgent},
     pagination::SortOrder,
-    telemetry::{pipe_documents::DataPipeDocuments, samples::SampleHistory},
+    telemetry::{
+        pipe_documents::DataPipeDocuments,
+        samples::{SampleHistory, SampleUnits},
+    },
 };
 
-pub struct DashboardsApi<R, T, G, H, D> {
+pub struct DashboardsApi<R, T, H, D> {
     pub identity: ResolveAgent<T, R>,
     pub instance: Arc<PublishedView>,
     pub create: CreateDashboard<R>,
     pub read: ReadDashboard<R>,
     pub list: ListDashboards<R>,
     pub delete: RemoveDashboard<R>,
-    pub create_panel: CreateDashboardPanel<R>,
-    pub panels: ReadDashboardPanels<R>,
-    pub delete_panel: RemoveDashboardPanel<R>,
-    pub link: LinkPanelUnitIo<R>,
-    pub unlink: UnlinkPanelUnitIo<R>,
-    pub publish: PublishDashboard<R, G, H, D, T>,
-    pub datasource: ReadDatasource<R, H, D>,
+    pub update: UpdateDashboard<R>,
+    pub datasource: ReadDashboardData<R, H, D>,
 }
 
 #[derive(Serialize)]
 struct DashboardResponse {
     uuid: Uuid,
-    grafana_uuid: Uuid,
     name: String,
     create_datetime: String,
-    dashboard_url: Option<String>,
-    inc_last_version: Option<i32>,
-    sync_status: Option<DashboardStatus>,
-    sync_error: Option<String>,
-    sync_last_datetime: Option<String>,
-    creator_uuid: Option<Uuid>,
+    revision: i32,
+    time_range_seconds: u32,
+    refresh_seconds: u32,
+    tiles: Vec<DashboardTile>,
 }
 
 impl From<Dashboard> for DashboardResponse {
     fn from(dashboard: Dashboard) -> Self {
         Self {
             uuid: dashboard.uuid,
-            grafana_uuid: dashboard.grafana_uuid,
             name: dashboard.name,
             create_datetime: utc_timestamp(dashboard.create_datetime),
-            dashboard_url: dashboard.dashboard_url,
-            inc_last_version: dashboard.inc_last_version,
-            sync_status: dashboard.sync_status,
-            sync_error: dashboard.sync_error,
-            sync_last_datetime: dashboard.sync_last_datetime.map(utc_timestamp),
-            creator_uuid: dashboard.creator_uuid,
+            revision: dashboard.revision,
+            time_range_seconds: dashboard.time_range_seconds,
+            refresh_seconds: dashboard.refresh_seconds,
+            tiles: dashboard.tiles,
         }
     }
 }
@@ -96,138 +81,32 @@ struct DashboardListResponse {
     dashboards: Vec<DashboardResponse>,
 }
 
-#[derive(Serialize)]
-struct PanelResponse {
-    uuid: Uuid,
-    #[serde(rename = "type")]
-    kind: PanelType,
-    title: String,
-    create_datetime: String,
-    creator_uuid: Option<Uuid>,
-    dashboard_uuid: Uuid,
-    unit_ios_for_panel: Vec<PanelUnitIoResponse>,
-}
-
-impl From<DashboardPanelView> for PanelResponse {
-    fn from(view: DashboardPanelView) -> Self {
-        let panel = view.panel;
-        Self {
-            uuid: panel.uuid,
-            kind: panel.kind,
-            title: panel.title,
-            create_datetime: utc_timestamp(panel.create_datetime),
-            creator_uuid: panel.creator_uuid,
-            dashboard_uuid: panel.dashboard_uuid,
-            unit_ios_for_panel: view
-                .unit_ios
-                .into_iter()
-                .map(PanelUnitIoResponse::from)
-                .collect(),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct PanelUnitIoResponse {
-    unit_io: UnitIoResponse,
-    is_last_data: bool,
-    is_forced_to_json: bool,
-    unit_with_unit_io_name: String,
-}
-
-impl From<PanelUnitIo> for PanelUnitIoResponse {
-    fn from(link: PanelUnitIo) -> Self {
-        Self {
-            unit_io: link.unit_io.into(),
-            is_last_data: link.options.is_last_data,
-            is_forced_to_json: link.options.is_forced_to_json,
-            unit_with_unit_io_name: link.unit_with_unit_io_name,
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct PanelsResponse {
-    count: usize,
-    panels: Vec<PanelResponse>,
-}
-
-#[derive(Serialize)]
-struct DatasourceResponse {
-    time: i64,
-    value: Value,
-}
-
-impl TryFrom<DatasourceSample> for DatasourceResponse {
-    type Error = ApplicationError;
-
-    fn try_from(sample: DatasourceSample) -> Result<Self, ApplicationError> {
-        let value = match sample.value {
-            Value::Bool(value) => Value::from(f64::from(u8::from(value))),
-            Value::Number(value) => Value::from(
-                value
-                    .as_f64()
-                    .ok_or_else(|| anyhow::anyhow!("Invalid Grafana sample number"))?,
-            ),
-            value @ (Value::String(_) | Value::Object(_)) => value,
-            _ => return Err(anyhow::anyhow!("Invalid Grafana sample value").into()),
-        };
-        Ok(Self {
-            time: sample.at.and_utc().timestamp_micros() / 1_000,
-            value,
-        })
-    }
-}
-
-impl<R, T, G, H, D> DashboardsApi<R, T, G, H, D>
+impl<R, T, H, D> DashboardsApi<R, T, H, D>
 where
-    R: DashboardStore
-        + DashboardPanelStore
-        + GrafanaAccounts
-        + UnitIoStore
-        + UnitCatalog
-        + AgentAccounts
-        + 'static,
-    T: AgentTokens + GrafanaTokens + 'static,
-    G: GrafanaDashboards + 'static,
+    R: DashboardStore + SampleUnits + UnitCatalog + AgentAccounts + 'static,
+    T: AgentTokens + 'static,
     H: SampleHistory + 'static,
     D: DataPipeDocuments + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
+        const BODY_LIMIT: usize = 512 * 1024;
         Router::new()
             .route(
-                &format!("{prefix}/grafana/dashboards"),
+                &format!("{prefix}/dashboards"),
                 get(Self::list).post(Self::create).head(get_only),
             )
             .route(
-                &format!("{prefix}/grafana/panels"),
-                post(Self::create_panel),
+                &format!("{prefix}/dashboards/{{uuid}}"),
+                get(Self::read)
+                    .put(Self::update)
+                    .delete(Self::delete)
+                    .head(get_only),
             )
             .route(
-                &format!("{prefix}/grafana/panel-links"),
-                post(Self::link).delete(Self::unlink),
+                &format!("{prefix}/dashboards/{{uuid}}/data"),
+                get(Self::data).post(Self::preview).head(get_only),
             )
-            .route(
-                &format!("{prefix}/grafana/dashboards/{{uuid}}"),
-                get(Self::read).delete(Self::delete).head(get_only),
-            )
-            .route(
-                &format!("{prefix}/grafana/dashboards/{{uuid}}/panels"),
-                get(Self::panels).head(get_only),
-            )
-            .route(
-                &format!("{prefix}/grafana/dashboards/sync"),
-                post(Self::publish),
-            )
-            .route(
-                &format!("{prefix}/grafana/panels/{{uuid}}"),
-                delete(Self::delete_panel),
-            )
-            .route(
-                &format!("{prefix}/grafana/datasource"),
-                get(Self::datasource).head(get_only),
-            )
-            .layer(DefaultBodyLimit::disable())
+            .layer(DefaultBodyLimit::max(BODY_LIMIT))
             .with_state(Arc::new(self))
     }
 
@@ -248,17 +127,19 @@ where
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
         Path(uuid): Path<String>,
-    ) -> Result<Json<DashboardResponse>, ApiError> {
+    ) -> Result<impl IntoResponse, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        Ok(Json(api.read.execute(&identity.agent, uuid).await?.into()))
+        Ok(private_json(DashboardResponse::from(
+            api.read.execute(&identity.agent, uuid).await?,
+        )))
     }
 
     async fn list(
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
         RawQuery(raw): RawQuery,
-    ) -> Result<Json<DashboardListResponse>, ApiError> {
+    ) -> Result<impl IntoResponse, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let query = Query::new(raw.as_deref());
         let mut detail = Vec::new();
@@ -278,7 +159,7 @@ where
             .list
             .execute(&identity.agent, filter, page, maximum)
             .await?;
-        Ok(Json(DashboardListResponse {
+        Ok(private_json(DashboardListResponse {
             count: result.total_count,
             dashboards: result
                 .items
@@ -288,230 +169,123 @@ where
         }))
     }
 
+    async fn update(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Path(uuid): Path<String>,
+        body: Bytes,
+    ) -> Result<Response, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        let update = dashboard_body(&headers, &body)?;
+        match api.update.execute(&identity.agent, uuid, update).await {
+            Ok(dashboard) => Ok(Json(DashboardResponse::from(dashboard)).into_response()),
+            Err(ApplicationError::Fault(fault))
+                if fault.code == ErrorCode::DashboardRevisionConflict =>
+            {
+                Ok(FaultResponse::respond(
+                    StatusCode::CONFLICT,
+                    "Dashboard revision conflict",
+                    fault.code,
+                    fault.message,
+                ))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     async fn delete(
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
-        api.delete
-            .execute(&identity.agent, ValidationIssue::path_uuid("uuid", &uuid)?)
-            .await?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        api.delete.execute(&identity.agent, uuid).await?;
         Ok(StatusCode::NO_CONTENT)
     }
 
-    async fn create_panel(
-        State(api): State<Arc<Self>>,
-        headers: SessionHeaders,
-        body: Bytes,
-    ) -> Result<(StatusCode, Json<PanelResponse>), ApiError> {
-        let body = ValidationIssue::body(&headers, &body)?;
-        let identity = session(&api.identity, &headers).await?;
-        let fields = ValidationIssue::object(body).map_err(ValidationIssue::into_request)?;
-        let (dashboard, title, kind) = (
-            ValidationIssue::body_uuid(&fields, "dashboard_uuid"),
-            ValidationIssue::text(&fields, "title"),
-            panel_type(&fields),
-        );
-        let data = match (dashboard, title, kind) {
-            (Ok(dashboard_uuid), Ok(title), Ok(kind)) => NewDashboardPanel {
-                dashboard_uuid,
-                title,
-                kind,
-            },
-            (dashboard, title, kind) => {
-                let detail = [dashboard.err(), title.err(), kind.err()]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                return Err(ApiError::Request(ValidationResponse { detail }));
-            }
-        };
-        let panel = api.create_panel.execute(&identity.agent, data).await?;
-        Ok((StatusCode::CREATED, Json(panel.into())))
-    }
-
-    async fn panels(
+    async fn data(
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
         Path(uuid): Path<String>,
-    ) -> Result<Json<PanelsResponse>, ApiError> {
+        RawQuery(raw): RawQuery,
+    ) -> Result<impl IntoResponse, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        let panels = api.panels.execute(&identity.agent, uuid).await?;
-        Ok(Json(PanelsResponse {
-            count: panels.len(),
-            panels: panels.into_iter().map(PanelResponse::from).collect(),
-        }))
-    }
-
-    async fn delete_panel(
-        State(api): State<Arc<Self>>,
-        headers: SessionHeaders,
-        Path(uuid): Path<String>,
-    ) -> Result<StatusCode, ApiError> {
-        let identity = session(&api.identity, &headers).await?;
-        api.delete_panel
-            .execute(&identity.agent, ValidationIssue::path_uuid("uuid", &uuid)?)
-            .await?;
-        Ok(StatusCode::NO_CONTENT)
-    }
-
-    async fn link(
-        State(api): State<Arc<Self>>,
-        headers: SessionHeaders,
-        body: Bytes,
-    ) -> Result<(StatusCode, Json<PanelUnitIoResponse>), ApiError> {
-        let body = ValidationIssue::body(&headers, &body)?;
-        let identity = session(&api.identity, &headers).await?;
-        let fields = ValidationIssue::object(body).map_err(ValidationIssue::into_request)?;
-        let parsed = (
-            ValidationIssue::body_uuid(&fields, "unit_io_uuid"),
-            ValidationIssue::body_uuid(&fields, "dashboard_panels_uuid"),
-            boolean(&fields, "is_last_data"),
-            boolean(&fields, "is_forced_to_json"),
-        );
-        let data = match parsed {
-            (Ok(unit_io_uuid), Ok(panel_uuid), Ok(is_last_data), Ok(is_forced_to_json)) => {
-                AttachPanelUnitIo {
-                    unit_io_uuid,
-                    panel_uuid,
-                    options: PanelUnitIoOptions {
-                        is_last_data,
-                        is_forced_to_json,
-                    },
-                }
-            }
-            (io, panel, last, forced) => {
-                let detail = [io.err(), panel.err(), last.err(), forced.err()]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                return Err(ApiError::Request(ValidationResponse { detail }));
-            }
-        };
-        let link = api.link.execute(&identity.agent, data).await?;
-        Ok((StatusCode::CREATED, Json(link.into())))
-    }
-
-    async fn unlink(
-        State(api): State<Arc<Self>>,
-        headers: SessionHeaders,
-        RawQuery(raw): RawQuery,
-    ) -> Result<StatusCode, ApiError> {
-        let identity = session(&api.identity, &headers).await?;
-        let query = Query::new(raw.as_deref());
-        let io = query.required_uuid("unit_io_uuid");
-        let panel = query.required_uuid("dashboard_panel_uuid");
-        match (io, panel) {
-            (Ok(io), Ok(panel)) => api.unlink.execute(&identity.agent, io, panel).await?,
-            (io, panel) => {
-                let detail = [io.err(), panel.err()].into_iter().flatten().collect();
-                return Err(ApiError::Request(ValidationResponse { detail }));
-            }
-        }
-        Ok(StatusCode::NO_CONTENT)
-    }
-
-    async fn publish(
-        State(api): State<Arc<Self>>,
-        headers: SessionHeaders,
-        RawQuery(raw): RawQuery,
-    ) -> Result<Json<DashboardResponse>, ApiError> {
-        let identity = session(&api.identity, &headers).await?;
-        let uuid = Query::new(raw.as_deref())
-            .required_uuid("uuid")
-            .map_err(ValidationIssue::into_request)?;
-        Ok(Json(
-            api.publish.execute(&identity.agent, uuid).await?.into(),
+        let (from, to) = time_range(raw.as_deref())?;
+        Ok(private_json(
+            api.datasource
+                .execute(&identity.agent, uuid, from, to)
+                .await?,
         ))
     }
 
-    async fn datasource(
+    async fn preview(
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
+        Path(uuid): Path<String>,
         RawQuery(raw): RawQuery,
-    ) -> Result<Json<Vec<DatasourceResponse>>, ApiError> {
+        body: Bytes,
+    ) -> Result<impl IntoResponse, ApiError> {
         let identity = session(&api.identity, &headers).await?;
-        let query = Query::new(raw.as_deref());
-        let mut detail = Vec::new();
-        const FORMAT: &str = "format";
-        match query.one(FORMAT) {
-            None => detail.push(ValidationIssue::missing(["query", FORMAT], Value::Null)),
-            Some(value) if value.parse::<DatasourceFormat>().is_err() => {
-                let expected = format!("'{}'", DatasourceFormat::Timeseries.as_ref());
-                detail.push(ValidationIssue::enum_value(
-                    ["query", FORMAT],
-                    value,
-                    expected,
-                ));
-            }
-            Some(_) => {}
-        }
-        let mut time = |name| {
-            query
-                .optional_datetime(name, &mut detail)
-                .map(|(local, offset)| SampleTime { local, offset })
-        };
-        let start = time("start_agg_datetime");
-        let end = time("end_agg_datetime");
-        let _ = time("start_create_datetime");
-        let _ = time("end_create_datetime");
-        let order = query
-            .order("order_by_create_date", &mut detail)
-            .unwrap_or(SortOrder::Descending);
-        let maximum = api.instance.page_limit.load(Ordering::Relaxed);
-        let page = query.bounded_page(maximum, &mut detail);
-        if !detail.is_empty() {
-            return Err(ApiError::Request(ValidationResponse { detail }));
-        }
-        let filter = DatasourceFilter {
-            start,
-            end,
-            order,
-            page,
-            relative_time: query.one("relative_time").map(str::to_owned),
-        };
-        let samples = api
-            .datasource
-            .execute(&identity.agent, filter, maximum)
-            .await?;
-        let points = samples
-            .into_iter()
-            .map(DatasourceResponse::try_from)
-            .collect::<Result<_, _>>()?;
-        Ok(Json(points))
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        let (from, to) = time_range(raw.as_deref())?;
+        Ok(private_json(
+            api.datasource
+                .preview(
+                    &identity.agent,
+                    uuid,
+                    dashboard_body(&headers, &body)?,
+                    from,
+                    to,
+                )
+                .await?,
+        ))
     }
 }
 
-fn panel_type(fields: &Map<String, Value>) -> Result<PanelType, ValidationIssue> {
-    const KIND: &str = "type";
-    let value = ValidationIssue::required_field(fields, KIND)?;
-    value
-        .as_str()
-        .and_then(PanelType::from_wire)
-        .ok_or_else(|| {
-            let mut names = PanelType::ALL
-                .iter()
-                .map(|kind| format!("'{}'", kind.as_wire()))
-                .collect::<Vec<_>>();
-            let last = names.pop().unwrap_or_default();
-            ValidationIssue::enum_value(
-                ["body", KIND],
-                value.clone(),
-                format!("{} or {last}", names.join(", ")),
-            )
-        })
+fn dashboard_body<T: DeserializeOwned>(
+    headers: &SessionHeaders,
+    bytes: &[u8],
+) -> Result<T, ApiError> {
+    let body = ValidationIssue::body(headers, bytes)?
+        .ok_or_else(|| ValidationIssue::missing(["body"], Value::Null).into_request())?;
+    serde_json::from_value(body).map_err(|error| {
+        ValidationIssue::new(
+            "invalid_dashboard",
+            ["body"],
+            error.to_string(),
+            Value::Null,
+        )
+        .into_request()
+    })
 }
 
-fn boolean(fields: &Map<String, Value>, name: &'static str) -> Result<bool, ValidationIssue> {
-    let value = ValidationIssue::required_field(fields, name)?;
-    ValidationIssue::optional_boolean(fields, name)?.ok_or_else(|| {
-        ValidationIssue::new(
-            "bool_type",
-            ["body", name],
-            "Input should be a valid boolean",
-            value.clone(),
-        )
-    })
+fn time_range(raw: Option<&str>) -> Result<(Option<i64>, Option<i64>), ApiError> {
+    let query = Query::new(raw);
+    let mut detail = Vec::new();
+    let mut time = |name| {
+        query.integer(name, &mut detail).and_then(|value| {
+            value.to_i64().or_else(|| {
+                detail.push(ValidationIssue::new(
+                    "int_range",
+                    ["query", name],
+                    "Timestamp is outside the supported range",
+                    Value::from(value.to_string()),
+                ));
+                None
+            })
+        })
+    };
+    let from = time("from");
+    let to = time("to");
+    if !detail.is_empty() {
+        return Err(ApiError::Request(ValidationResponse { detail }));
+    }
+    Ok((from, to))
+}
+
+fn private_json(value: impl Serialize) -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "private, no-store")], Json(value))
 }

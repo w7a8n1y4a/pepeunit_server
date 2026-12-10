@@ -4,7 +4,9 @@ use sqlx::{Executor, FromRow, Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
 
 use super::PostgresStore;
-use super::device_visibility::{DeviceTable, input_allows_link, linked_to_owned_output};
+use super::device_visibility::{
+    DeviceTable, input_allows_link, linked_to_owned_output, user_has_io_grant,
+};
 use super::listing::{append_page, search_patterns, sort_direction};
 use super::units::UnitRow;
 use crate::entities::devices::topics::{Direction, UnitIo, Visibility};
@@ -140,6 +142,18 @@ impl UnitIoDetailsRow {
         }
         if let Some(unit) = filter.unit_uuid {
             query.push(" AND io.unit_uuid = ").push_bind(unit);
+        }
+        if filter.dashboard_source {
+            let Agent::User(user) = viewer else {
+                query.push(" AND FALSE");
+                return;
+            };
+            query
+                .push(" AND io.is_data_pipe_active AND io.data_pipe_yml IS NOT NULL AND (io.creator_uuid = ")
+                .push_bind(user.uuid)
+                .push(" OR ");
+            user_has_io_grant(query, user.uuid);
+            query.push(")");
         }
         let Some(output) = filter.output_uuid else {
             query.push(" AND ");

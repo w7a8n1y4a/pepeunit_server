@@ -1,142 +1,451 @@
-use anyhow::Result;
-use chrono::NaiveDateTime;
-use serde_json::{Number, Value};
+use std::collections::HashMap;
 
-use super::DashboardPanelStore;
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
+use serde::Serialize;
+use serde_json::{Number, Value};
+use uuid::Uuid;
+
+use super::{
+    DashboardPreview, DashboardStore,
+    management::{
+        dashboard_source, invalid_dashboard, read_dashboard, valid_time_range, validate_tiles,
+    },
+};
 use crate::entities::{
-    identity::{Agent, AgentType},
-    shared::error_code::ErrorCode,
+    dashboards::{Dashboard, DashboardSource, DashboardStatistic, DashboardTile},
+    identity::Agent,
     telemetry::{
-        data_pipe::ValueType,
+        data_pipe::{Policy, ValueType},
         samples::{SampleTime, StoredSample},
     },
 };
 use crate::use_cases::{
-    devices::unit_io::{UnitIoStore, unit_io_not_found},
+    devices::unit::UnitCatalog,
     errors::{ApplicationError, Fault},
-    identity::{
-        authorization::Authorization, grafana::ensure_grafana_enabled,
-        registration::GrafanaAccounts,
-    },
-    pagination::{PageRequest, SortOrder},
+    pagination::{Page, SortOrder},
     telemetry::{
         pipe_documents::{DataPipeDocuments, require_active, require_config},
-        samples::{SampleFilter, SampleHistory, read_sample_rows},
+        samples::{
+            CHART_POINT_BYTES, SampleFilter, SampleHistory, SampleUnits, read_chart_sample_rows,
+            read_sample_rows,
+        },
     },
 };
 
-pub struct DatasourceFilter {
-    pub start: Option<SampleTime>,
-    pub end: Option<SampleTime>,
-    pub relative_time: Option<String>,
-    pub order: SortOrder,
-    pub page: PageRequest,
+#[derive(Serialize)]
+pub struct DashboardData {
+    pub tiles: Vec<TileData>,
 }
 
-pub struct DatasourceSample {
-    pub at: NaiveDateTime,
+#[derive(Serialize)]
+pub struct TileData {
+    pub uuid: Uuid,
+    pub series: Vec<SeriesData>,
+}
+
+#[derive(Serialize)]
+pub struct SeriesData {
+    pub unit_io_uuid: Uuid,
+    pub name: String,
+    pub data_type: &'static str,
+    pub points: Vec<DashboardPoint>,
+    pub sample_count: Option<i64>,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct DashboardPoint {
+    pub time: i64,
     pub value: Value,
+    #[serde(skip)]
+    omitted: bool,
 }
 
-impl DatasourceSample {
-    pub(super) fn from_record(
-        record: StoredSample,
-        kind: ValueType,
-        forced_json: bool,
-    ) -> Result<Self, Fault> {
-        let (at, state) = match record {
-            StoredSample::LastValue { state, updated, .. } => (updated, state),
-            StoredSample::NRecords { record, .. } | StoredSample::TimeWindow { record, .. } => {
-                (record.created, record.state)
+impl DashboardPoint {
+    fn from_record(record: StoredSample, kind: ValueType) -> Self {
+        let (at, state, kind, size) = match record {
+            StoredSample::LastValue { state, updated, .. } => {
+                let size = state.len();
+                (updated, state, kind, size)
             }
+            StoredSample::NRecords { record, .. } | StoredSample::TimeWindow { record, .. } => (
+                record.created,
+                record.state,
+                record.kind,
+                record.size as usize,
+            ),
             StoredSample::Aggregation { state, end, .. } => {
-                let value = Number::from_f64(state).map_or(Value::Null, Value::Number);
-                return Ok(Self { at: end, value });
+                return Self {
+                    time: end.and_utc().timestamp_millis(),
+                    value: Number::from_f64(state).map_or(Value::Null, Value::Number),
+                    omitted: false,
+                };
             }
         };
-        let value = if forced_json {
-            serde_json::from_str(&state).map_err(|_| Self::invalid_value())?
-        } else {
-            match kind {
-                ValueType::Text => Value::String(state),
-                ValueType::Number => {
-                    let value = state
-                        .trim()
-                        .parse::<f64>()
-                        .map_err(|_| Self::invalid_value())?;
-                    Number::from_f64(value).map_or(Value::Null, Value::Number)
-                }
+        let omitted = size > CHART_POINT_BYTES;
+        if omitted {
+            return Self {
+                time: at.and_utc().timestamp_millis(),
+                value: Value::Null,
+                omitted,
+            };
+        }
+        let value = match kind {
+            ValueType::Number => {
+                let state = state.trim();
+                serde_json::from_str::<Number>(state)
+                    .ok()
+                    .or_else(|| state.parse::<f64>().ok().and_then(Number::from_f64))
+                    .map_or(Value::Null, Value::Number)
             }
+            ValueType::Text => Value::String(state),
         };
-        Ok(Self { at, value })
+        Self {
+            time: at.and_utc().timestamp_millis(),
+            value,
+            omitted,
+        }
     }
 
-    fn invalid_value() -> Fault {
-        Fault::grafana_invalid(
-            ErrorCode::GrafanaValueNotSupported,
-            "Invalid DataPipe sample value",
-        )
+    fn field(&self, path: &str) -> Option<Value> {
+        let value = serde_json::from_str::<Value>(self.value.as_str()?).ok()?;
+        path.split('.')
+            .try_fold(&value, |value, segment| match value {
+                Value::Array(values) => values.get(segment.parse::<usize>().ok()?),
+                _ => value.get(segment),
+            })
+            .cloned()
     }
 }
 
-pub struct ReadDatasource<R, H, D> {
+struct ReadSeries {
+    name: String,
+    kind: ValueType,
+    points: Vec<DashboardPoint>,
+    sample_count: Option<i64>,
+    truncated: bool,
+}
+
+impl ReadSeries {
+    fn for_source(&self, source: &DashboardSource) -> SeriesData {
+        let points: Vec<_> = self
+            .points
+            .iter()
+            .map(|point| {
+                let value = match &source.field_path {
+                    Some(path) => point.field(path).unwrap_or(Value::Null),
+                    None => point.value.clone(),
+                };
+                DashboardPoint {
+                    time: point.time,
+                    value,
+                    omitted: point.omitted,
+                }
+            })
+            .collect();
+        let data_type = match points.iter().rev().find(|point| !point.value.is_null()) {
+            Some(point) => match &point.value {
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Bool(_) => "boolean",
+                Value::Object(_) => "object",
+                Value::Array(_) => "array",
+                Value::Null => unreachable!(),
+            },
+            None if self.kind == ValueType::Number => "number",
+            None => "string",
+        };
+        let name = match &source.field_path {
+            Some(path) => format!("{}.{}", self.name, path),
+            None => self.name.clone(),
+        };
+        SeriesData {
+            unit_io_uuid: source.unit_io_uuid,
+            name,
+            data_type,
+            points,
+            sample_count: self.sample_count,
+            truncated: self.truncated,
+            error: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SeriesMode {
+    History,
+    Last,
+    Count,
+}
+
+struct DashboardWindow {
+    from: NaiveDateTime,
+    to: NaiveDateTime,
+    limit: i32,
+    text_limit: i32,
+}
+
+impl DashboardWindow {
+    fn from_query(
+        from: Option<i64>,
+        to: Option<i64>,
+        time_range_seconds: u32,
+        tiles: &[DashboardTile],
+    ) -> Result<Self, Fault> {
+        const TEXT_BYTES: usize = 8 * 1024 * 1024;
+        let now = Utc::now();
+        let to = match to {
+            Some(to) => DateTime::from_timestamp_millis(to)
+                .ok_or_else(|| invalid_dashboard("Invalid end of the dashboard time range"))?
+                .min(now),
+            None => now,
+        };
+        let from = match from {
+            Some(from) => DateTime::from_timestamp_millis(from)
+                .ok_or_else(|| invalid_dashboard("Invalid start of the dashboard time range"))?,
+            None => to
+                .checked_sub_signed(TimeDelta::seconds(i64::from(time_range_seconds)))
+                .ok_or_else(|| invalid_dashboard("Invalid start of the dashboard time range"))?,
+        };
+        if from.timestamp() < 0
+            || from >= to
+            || to - from > TimeDelta::seconds(i64::from(Dashboard::MAXIMUM_RANGE))
+        {
+            return Err(invalid_dashboard("Invalid dashboard time range"));
+        }
+        let source_count = tiles
+            .iter()
+            .map(|tile| tile.sources.len())
+            .sum::<usize>()
+            .max(1);
+        let limit = (8192 / source_count).clamp(1, 512);
+        let text_limit = (TEXT_BYTES / CHART_POINT_BYTES / source_count).clamp(1, limit);
+        Ok(Self {
+            from: from.naive_utc(),
+            to: to.naive_utc(),
+            limit: limit as i32,
+            text_limit: text_limit as i32,
+        })
+    }
+
+    fn filter(&self, uuid: Uuid, policy: Policy) -> SampleFilter {
+        let mut filter = SampleFilter::latest(uuid, policy);
+        let from = Some(SampleTime {
+            local: self.from,
+            offset: None,
+        });
+        let to = Some(SampleTime {
+            local: self.to,
+            offset: None,
+        });
+        if policy == Policy::Aggregation {
+            filter.start_aggregation = from;
+            filter.end_aggregation = to;
+        } else {
+            filter.created_from = from;
+            filter.created_until = to;
+        }
+        filter.order = SortOrder::Descending;
+        filter
+    }
+
+    fn includes(&self, point: &DashboardPoint) -> bool {
+        (self.from.and_utc().timestamp_millis()..=self.to.and_utc().timestamp_millis())
+            .contains(&point.time)
+    }
+}
+
+pub struct ReadDashboardData<R, H, D> {
     pub store: R,
     pub history: H,
     pub documents: D,
     pub maximum_days: u32,
 }
 
-impl<R: DashboardPanelStore + UnitIoStore + GrafanaAccounts, H: SampleHistory, D: DataPipeDocuments>
-    ReadDatasource<R, H, D>
+impl<R: DashboardStore + SampleUnits + UnitCatalog, H: SampleHistory, D: DataPipeDocuments>
+    ReadDashboardData<R, H, D>
 {
     pub async fn execute(
         &self,
         agent: &Agent,
-        filter: DatasourceFilter,
-        maximum: i32,
-    ) -> Result<Vec<DatasourceSample>, ApplicationError> {
-        let page = filter.page.validate(maximum)?;
-        ensure_grafana_enabled(&self.store).await?;
-        Authorization(agent).require(&[AgentType::GrafanaUnitIo])?;
-        let Agent::GrafanaUnitIo { uuid, panel_uuid } = *agent else {
-            unreachable!("Grafana datasource agent passed authorization");
-        };
-        let io = self
-            .store
-            .unit_io(uuid)
-            .await?
-            .ok_or_else(unit_io_not_found)?;
-        let assignment = self
-            .store
-            .panel_unit_io(uuid, panel_uuid)
-            .await?
-            .ok_or_else(|| {
-                Fault::invalid(
-                    ErrorCode::PanelsUnitIosNotFound,
-                    "PanelsUnitIOs does not exist",
-                )
-            })?;
+        uuid: Uuid,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<DashboardData, ApplicationError> {
+        let dashboard = read_dashboard(&self.store, agent, uuid).await?;
+        self.read_tiles(
+            agent,
+            dashboard.tiles,
+            dashboard.time_range_seconds,
+            from,
+            to,
+        )
+        .await
+    }
+
+    pub async fn preview(
+        &self,
+        agent: &Agent,
+        uuid: Uuid,
+        mut draft: DashboardPreview,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<DashboardData, ApplicationError> {
+        read_dashboard(&self.store, agent, uuid).await?;
+        if !valid_time_range(draft.time_range_seconds) {
+            return Err(invalid_dashboard("Invalid dashboard time range").into());
+        }
+        validate_tiles(&self.store, &mut draft.tiles).await?;
+        self.read_tiles(agent, draft.tiles, draft.time_range_seconds, from, to)
+            .await
+    }
+
+    async fn read_tiles(
+        &self,
+        agent: &Agent,
+        draft_tiles: Vec<DashboardTile>,
+        time_range_seconds: u32,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<DashboardData, ApplicationError> {
+        if !self.store.data_pipe_enabled().await? {
+            return Err(Fault::feature_disabled().into());
+        }
+        let window = DashboardWindow::from_query(from, to, time_range_seconds, &draft_tiles)?;
+        let mut cached = HashMap::new();
+        let mut tiles = Vec::with_capacity(draft_tiles.len());
+        for tile in draft_tiles {
+            let mut series = Vec::with_capacity(tile.sources.len());
+            for source in tile.sources {
+                let mode = if tile.statistic == DashboardStatistic::Count {
+                    SeriesMode::Count
+                } else if source.last_only {
+                    SeriesMode::Last
+                } else {
+                    SeriesMode::History
+                };
+                let io = source.unit_io_uuid;
+                let entry = match cached.entry((io, mode)) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let result = match self.read_series(agent, io, mode, &window).await {
+                            Ok(series) => Ok(series),
+                            Err(ApplicationError::Fault(fault)) => Err(fault.message.into_owned()),
+                            Err(error) => return Err(error),
+                        };
+                        entry.insert(result)
+                    }
+                };
+                let values = match entry {
+                    Ok(values) => values.for_source(&source),
+                    Err(message) => SeriesData {
+                        unit_io_uuid: io,
+                        name: io.to_string(),
+                        data_type: "unknown",
+                        points: Vec::new(),
+                        sample_count: None,
+                        truncated: false,
+                        error: Some(message.clone()),
+                    },
+                };
+                series.push(values);
+            }
+            tiles.push(TileData {
+                uuid: tile.uuid,
+                series,
+            });
+        }
+        Ok(DashboardData { tiles })
+    }
+
+    async fn read_series(
+        &self,
+        agent: &Agent,
+        uuid: Uuid,
+        mode: SeriesMode,
+        window: &DashboardWindow,
+    ) -> Result<ReadSeries, ApplicationError> {
+        let io = dashboard_source(&self.store, agent, uuid).await?;
         require_active(&io)?;
         let config = self.documents.load(require_config(&io)?)?;
-        let sample_filter = SampleFilter {
-            start_aggregation: filter.start,
-            end_aggregation: filter.end,
-            relative_time: filter.relative_time,
-            order: filter.order,
-            ..SampleFilter::latest(uuid, config.policy())
+        let policy = config.policy();
+        let kind = if policy == Policy::Aggregation {
+            ValueType::Number
+        } else {
+            config.input_type()
         };
-        let records =
-            read_sample_rows(&self.history, &io, sample_filter, page, self.maximum_days).await?;
-        records
+        let name = self.store.unit(io.unit_uuid).await?.map_or_else(
+            || io.topic_name.clone(),
+            |unit| format!("{} · {}", unit.name, io.topic_name),
+        );
+        let mut filter = window.filter(uuid, policy);
+        if mode == SeriesMode::Last {
+            filter.created_from = None;
+            filter.start_aggregation = None;
+        }
+        let page = Page {
+            offset: 0,
+            limit: match mode {
+                SeriesMode::History => window.limit,
+                SeriesMode::Last => 1,
+                SeriesMode::Count => 0,
+            },
+        };
+        if mode == SeriesMode::Count && policy != Policy::LastValue {
+            let cutoff = window
+                .from
+                .max(window.to - TimeDelta::days(i64::from(self.maximum_days)));
+            let count = self
+                .history
+                .list_samples(filter, Some(cutoff), page)
+                .await?
+                .total_count;
+            return Ok(ReadSeries {
+                name,
+                kind,
+                points: Vec::new(),
+                sample_count: Some(count),
+                truncated: false,
+            });
+        }
+        let (records, sampled) = if mode == SeriesMode::History {
+            let limit = if kind == ValueType::Text {
+                window.text_limit
+            } else {
+                window.limit
+            };
+            read_chart_sample_rows(&self.history, &io, filter, self.maximum_days, limit).await?
+        } else {
+            (
+                read_sample_rows(&self.history, &io, filter, page, self.maximum_days).await?,
+                false,
+            )
+        };
+        let mut points = records
             .into_iter()
-            .map(|record| {
-                DatasourceSample::from_record(
-                    record,
-                    config.input_type(),
-                    assignment.is_forced_to_json,
-                )
-                .map_err(ApplicationError::from)
+            .map(|record| DashboardPoint::from_record(record, kind))
+            .filter(|point| {
+                if mode == SeriesMode::Last {
+                    point.time <= window.to.and_utc().timestamp_millis()
+                } else {
+                    window.includes(point)
+                }
             })
-            .collect()
+            .collect::<Vec<_>>();
+        let count = (mode == SeriesMode::Count).then_some(points.len() as i64);
+        let truncated = sampled || points.iter().any(|point| point.omitted);
+        if mode == SeriesMode::Count {
+            points.clear();
+        }
+        points.sort_by_key(|point| point.time);
+        Ok(ReadSeries {
+            name,
+            kind,
+            points,
+            sample_count: count,
+            truncated,
+        })
     }
 }

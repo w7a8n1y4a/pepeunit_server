@@ -13,7 +13,7 @@ use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::OwnerAccount;
 use crate::use_cases::identity::accounts::{InstanceOwnerStore, UserFilter, UserProfiles};
 use crate::use_cases::identity::registration::{
-    AccessChange, AccountAccess, AccountRegistration, GrafanaAccounts, PublicIdentity, UserQuota,
+    AccessChange, AccountAccess, AccountRegistration, PublicIdentity, UserQuota,
 };
 use crate::use_cases::identity::telegram::{TelegramAccounts, TelegramRuntime, TelegramSettings};
 use crate::use_cases::pagination::{Page, Paged};
@@ -71,8 +71,6 @@ pub(super) struct UserRow {
     telegram_chat_id: Option<String>,
     public_key: String,
     hash_public_key: String,
-    grafana_org_name: Uuid,
-    grafana_org_id: Option<String>,
     create_datetime: NaiveDateTime,
 }
 
@@ -89,8 +87,6 @@ impl TryFrom<UserRow> for UserProfile {
             telegram_chat_id: row.telegram_chat_id,
             public_key: row.public_key,
             hash_public_key: row.hash_public_key,
-            grafana_org_name: row.grafana_org_name,
-            grafana_org_id: row.grafana_org_id,
             create_datetime: row.create_datetime,
         })
     }
@@ -98,7 +94,7 @@ impl TryFrom<UserRow> for UserProfile {
 
 impl UserRow {
     pub(super) const COLUMNS: &str = "uuid, icon_uuid, role, status, login, telegram_chat_id,
-         public_key, hash_public_key, grafana_org_name, grafana_org_id, create_datetime";
+         public_key, hash_public_key, create_datetime";
 
     fn filter_list(query: &mut QueryBuilder<Postgres>, filter: &UserFilter, search: &[String]) {
         query
@@ -184,7 +180,7 @@ impl UserProfiles for PostgresStore {
         let row: Option<UserRow> = sqlx::query_as(
             "UPDATE users SET login = $2 WHERE uuid = $1
              RETURNING uuid, icon_uuid, role, status, login, telegram_chat_id, public_key, hash_public_key,
-                       grafana_org_name, grafana_org_id, create_datetime",
+                       create_datetime",
         )
         .bind(uuid)
         .bind(login)
@@ -225,8 +221,8 @@ impl AccountRegistration for PostgresStore {
         let icon = stage_icon(&mut transaction, icon, at).await?;
         let profile = UserProfile::registered(key.key, key.digest, icon.uuid, at);
         let write = sqlx::query(
-            "INSERT INTO users (uuid, icon_uuid, role, status, public_key, hash_public_key, grafana_org_name, create_datetime)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            "INSERT INTO users (uuid, icon_uuid, role, status, public_key, hash_public_key, create_datetime)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(profile.uuid)
         .bind(profile.icon_uuid)
@@ -234,7 +230,6 @@ impl AccountRegistration for PostgresStore {
         .bind(profile.status.as_wire())
         .bind(&profile.public_key)
         .bind(&profile.hash_public_key)
-        .bind(profile.grafana_org_name)
         .bind(profile.create_datetime)
         .execute(&mut *transaction)
         .await;
@@ -286,34 +281,6 @@ impl AccountAccess for PostgresStore {
             .fetch_optional(&self.pool)
             .await
             .context("Change user role or status")?;
-        row.map(UserProfile::try_from).transpose()
-    }
-}
-
-impl GrafanaAccounts for PostgresStore {
-    async fn grafana_enabled(&self) -> Result<bool> {
-        sqlx::query_scalar(
-            "SELECT pu_ff_grafana_integration_enable FROM instance_settings WHERE uuid = $1",
-        )
-        .bind(Self::SETTINGS_UUID)
-        .fetch_one(&self.pool)
-        .await
-        .context("Read Grafana feature flag")
-    }
-
-    async fn set_org_id(&self, user: Uuid, org_id: &str) -> Result<Option<UserProfile>> {
-        let mut query = QueryBuilder::new("UPDATE users SET grafana_org_id = ");
-        query
-            .push_bind(org_id)
-            .push(" WHERE uuid = ")
-            .push_bind(user)
-            .push(" RETURNING ")
-            .push(UserRow::COLUMNS);
-        let row = query
-            .build_query_as::<UserRow>()
-            .fetch_optional(&self.pool)
-            .await
-            .context("Store user Grafana organization")?;
         row.map(UserProfile::try_from).transpose()
     }
 }

@@ -34,7 +34,6 @@ use crate::interface_adapters::inbound::{
     http::{
         API_V1_PATH, PublishedView, access_log,
         documentation::ApiDocumentation,
-        grafana_auth::GrafanaSessionCookie,
         metrics, rate_limit,
         telegram_webhook::{TELEGRAM_WEBHOOK_PATH, TelegramWebhook},
     },
@@ -61,8 +60,8 @@ use crate::interface_adapters::outbound::{
     postgres::PostgresStore,
     processor_configuration::PostgresDefinitions,
     redis::{
-        ProcessorReload, RedisChallenges, RedisTelegramLinks, grafana::RedisGrafanaAccess,
-        notifications::RedisNotifications, telegram_state::RedisTelegramState,
+        ProcessorReload, RedisChallenges, RedisTelegramLinks, notifications::RedisNotifications,
+        telegram_state::RedisTelegramState,
     },
     routing_meter::RoutingMeter,
     security::{
@@ -228,14 +227,6 @@ impl HttpServer {
         );
         let has_grafana_credentials = !self.environment.grafana.admin.is_empty()
             && !self.environment.grafana.password.is_empty();
-        let grafana_access = RedisGrafanaAccess::new(&self.redis_dsn)?;
-        let secure = self.environment.firmware.http_type == "https";
-        let grafana_redirect = format!(
-            "{}://{}{}",
-            self.environment.firmware.http_type,
-            domain,
-            GrafanaSessionCookie::CALLBACK
-        );
         let grafana = GrafanaApi::new(self.environment.grafana, self.postgres.clone());
         let telegram = TelegramApi::new(self.postgres.clone());
         let menus = TelegramMenuRefresh::new(self.postgres.clone(), telegram.clone());
@@ -244,7 +235,6 @@ impl HttpServer {
         let cleanup = Arc::new(TestAccountCleanup {
             store: self.postgres.clone(),
             history: resources.clone(),
-            grafana: grafana.clone(),
             notifier: notifier.clone(),
             names: ApiE2eNames::new(instance_address)?,
         });
@@ -406,20 +396,13 @@ impl HttpServer {
             .merge(ApiDocumentation::router(bot_identity.is_some())?)
             .merge(bot_routes)
             .merge(routes.accounts(
-                &grafana,
                 &menus,
                 telegram_links,
                 pending,
                 &redis_notifications,
                 &shutdown,
             ))
-            .merge(routes.dashboards(
-                &grafana,
-                grafana_access,
-                grafana_redirect,
-                secure,
-                &pipe_documents,
-            ))
+            .merge(routes.dashboards(&pipe_documents))
             .merge(routes.repositories(
                 manifests,
                 platforms.clone(),

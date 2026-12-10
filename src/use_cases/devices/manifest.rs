@@ -71,6 +71,7 @@ pub trait ManifestDocuments: Send + Sync {
 pub struct TopicSchema {
     pub yaml: String,
     pub value_type_yaml: String,
+    pub value_type: Value,
 }
 
 pub trait TopicSchemaDocuments: Send + Sync {

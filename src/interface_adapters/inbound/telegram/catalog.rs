@@ -34,9 +34,7 @@ use crate::use_cases::{
         collection::FederationRuntime,
         management::{PeerManagement, ReadPeer, ReadPeerScanAccess},
     },
-    identity::{
-        authorization::Authorization, registration::GrafanaAccounts, telegram::TelegramSettings,
-    },
+    identity::{authorization::Authorization, telegram::TelegramSettings},
     notifications::{
         ListNotifications, MarkNotificationRead, NotificationFilter, NotificationInbox,
     },
@@ -64,7 +62,6 @@ where
         + UnitListStore
         + UnitIoStore
         + UnitLogTopics
-        + GrafanaAccounts
         + DashboardStore
         + PeerStore
         + PeerManagement
@@ -151,6 +148,7 @@ where
                         UnitListFilter {
                             uuids: Vec::new(),
                             creator,
+                            dashboard_shared: false,
                             repo: None,
                             auto_update: None,
                             visibility: filters.visibility_levels.clone(),
@@ -206,6 +204,7 @@ where
                             uuids: Vec::new(),
                             unit_uuid: Some(unit.uuid),
                             output_uuid: None,
+                            dashboard_source: false,
                             search,
                             directions: filters.unit_types.clone(),
                             visibility: filters.visibility_levels.clone(),

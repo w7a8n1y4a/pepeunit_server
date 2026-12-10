@@ -5,7 +5,7 @@ use crate::entities::telemetry::data_pipe::{
     AggregatedPoint, Aggregation, Alert, Policy, Sample, StatePoint, ValueType,
 };
 use crate::entities::telemetry::logs::{LogSamples, LogTopic};
-use crate::entities::telemetry::samples::{StoredSample, StoredState};
+use crate::entities::telemetry::samples::{SampleTime, StoredSample, StoredState};
 use crate::interface_adapters::outbound::clickhouse::ClickHouseStore;
 use crate::use_cases::devices::unit_logs::UnitLogHistory;
 use crate::use_cases::instances::monitoring::{
@@ -180,6 +180,51 @@ async fn recovers_a_data_pipe_batch_after_storage_failure_and_a_lost_acknowledge
         .await;
     result?;
     cleanup?;
+    Ok(())
+}
+
+async fn dense_dashboard_history_retains_early_and_late_time_buckets() -> Result<()> {
+    let (store, _) = connect().await?;
+    let uuid = Uuid::new_v4();
+    let start = (Utc::now() - TimeDelta::minutes(2))
+        .with_nanosecond(0)
+        .context("Chart start")?;
+    let sources = [-2, 0, 5, 75, 90, 105].map(|seconds| WindowRecord {
+        unit_io_uuid: uuid,
+        point: StatePoint {
+            value: Bytes::from(seconds.to_string()),
+            kind: ValueType::Number,
+            at: start + TimeDelta::seconds(seconds),
+        },
+        expires_at: start + TimeDelta::hours(1),
+    });
+    store.insert_window(Uuid::new_v4(), &sources).await?;
+    let filter = || {
+        let mut filter = SampleFilter::latest(uuid, Policy::TimeWindow);
+        filter.created_from = Some(SampleTime {
+            local: start.naive_utc(),
+            offset: None,
+        });
+        filter.created_until = Some(SampleTime {
+            local: (start + TimeDelta::seconds(100)).naive_utc(),
+            offset: None,
+        });
+        filter
+    };
+    let (sampled, truncated) = store
+        .list_chart_sample_rows(filter(), start.naive_utc(), 2)
+        .await?;
+    assert!(truncated);
+    assert!(matches!(
+        sampled.as_slice(),
+        [StoredSample::TimeWindow { record: late, .. }, StoredSample::TimeWindow { record: early, .. }]
+            if late.state == "90" && early.state == "5"
+    ));
+    let (complete, truncated) = store
+        .list_chart_sample_rows(filter(), start.naive_utc(), 4)
+        .await?;
+    assert!(!truncated);
+    assert_eq!(complete.len(), 4);
     Ok(())
 }
 
@@ -562,6 +607,7 @@ fn test_url() -> Result<Url> {
 
 cases! {
     async recovers_a_data_pipe_batch_after_storage_failure_and_a_lost_acknowledgement,
+    async dense_dashboard_history_retains_early_and_late_time_buckets,
     async stores_instance_resources_and_reads_network_traffic,
     async initializes_rolls_back_and_restores_clickhouse_schema,
     async writes_records_and_windows_in_the_existing_schema,

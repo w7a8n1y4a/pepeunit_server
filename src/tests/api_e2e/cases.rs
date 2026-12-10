@@ -924,66 +924,6 @@ impl Run {
         Ok(())
     }
 
-    pub(super) async fn check_grafana(&self) -> Result<()> {
-        let user = self.account('g').await?;
-        let profile = self
-            .api
-            .get(&format!("/users/{}", user.uuid), Some(&user.token))
-            .await?;
-        let organization: u64 = Api::field(&profile, "grafana_org_id")?
-            .parse()
-            .context("Read the Grafana organization ID")?;
-        ensure!(
-            organization > 1,
-            "Grafana did not create an organization for the test account"
-        );
-        let path = "/grafana/login-ticket";
-        Api::expect_error(
-            self.api.request(Method::POST, path, None).json(&json!({})),
-            StatusCode::FORBIDDEN,
-            "ACCESS_AGENT_TYPE_NOT_ALLOWED",
-        )
-        .await?;
-        Api::expect(
-            self.api
-                .request(Method::POST, path, Some(&user.token))
-                .json(&json!({"path": "https://example.invalid/"})),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-        .await?;
-        let ticket = Api::json(
-            self.api
-                .request(Method::POST, path, Some(&user.token))
-                .json(&json!({"path": "/grafana/dashboards"})),
-            StatusCode::CREATED,
-        )
-        .await?;
-        let ticket = Api::field(&ticket, "ticket")?;
-        let exchange = || {
-            self.api
-                .request(Method::GET, "/grafana/enter", None)
-                .query(&[("ticket", ticket)])
-        };
-        let enter = Api::expect(exchange(), StatusCode::SEE_OTHER).await?;
-        ensure!(
-            enter
-                .headers()
-                .get("set-cookie")
-                .is_some_and(|cookie| cookie.as_bytes().starts_with(b"PepeunitGrafana=")),
-            "Missing Grafana session cookie"
-        );
-        let replay = Api::expect(exchange(), StatusCode::SEE_OTHER).await?;
-        ensure!(
-            replay
-                .headers()
-                .get("location")
-                .is_some_and(|value| value == "/grafana/login")
-                && !replay.headers().contains_key("set-cookie"),
-            "Grafana accepted a ticket twice"
-        );
-        Ok(())
-    }
-
     pub(super) async fn check_launcher(&self) -> Result<()> {
         let before = self.api.get(Api::INSTANCE, None).await?["state"].clone();
         let lists_notifications = self.feature("pu_ff_notification_enable");

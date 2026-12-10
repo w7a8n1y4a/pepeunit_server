@@ -20,7 +20,6 @@ use crate::interface_adapters::inbound::http::{
     firmware_downloads::{FirmwareDownloadsApi, UnitLogDownloadsApi},
     firmware_environment::FirmwareEnvironmentApi,
     firmware_updates::FirmwareUpdatesApi,
-    grafana_auth::{GrafanaAuthApi, GrafanaSessionCookie},
     icons::IconsApi,
     instance_operations::InstanceOperationsApi,
     instances::InstanceOwnerApi,
@@ -50,12 +49,10 @@ use crate::interface_adapters::outbound::{
         unit_logs::LocalUnitLogWriter, unit_manifest::UnitManifestRepository,
     },
     git::hosting::HostingApi,
-    grafana::GrafanaApi,
     postgres::PostgresStore,
     processor_configuration::PostgresDefinitions,
     redis::{
-        ProcessorReload, RedisChallenges, RedisTelegramLinks, grafana::RedisGrafanaAccess,
-        notifications::RedisNotifications,
+        ProcessorReload, RedisChallenges, RedisTelegramLinks, notifications::RedisNotifications,
     },
     routing_meter::RoutingMeter,
     security::{jwt::JwtTokens, repository_vault::EncryptedRepositoryVault, signatures::Mldsa87},
@@ -63,12 +60,10 @@ use crate::interface_adapters::outbound::{
 };
 use crate::use_cases::{
     dashboards::{
-        datasource::ReadDatasource,
+        datasource::ReadDashboardData,
         management::{
-            CreateDashboard, CreateDashboardPanel, LinkPanelUnitIo, ListDashboards, ReadDashboard,
-            ReadDashboardPanels, RemoveDashboard, RemoveDashboardPanel, UnlinkPanelUnitIo,
+            CreateDashboard, ListDashboards, ReadDashboard, RemoveDashboard, UpdateDashboard,
         },
-        publication::PublishDashboard,
     },
     devices::{
         access::AuthorizeMqttTopic,
@@ -103,10 +98,6 @@ use crate::use_cases::{
     identity::{
         ResolveAgent,
         accounts::{ChangeLogin, ListUsers, ReadUser},
-        grafana::{
-            AuthorizeGrafanaClient, ExchangeGrafanaCode, GrafanaClient, IssueGrafanaTicket,
-            ReadGrafanaProfile, RedeemGrafanaTicket,
-        },
         icons::{ReadIcon, UploadIcon},
         login::{AuthenticateUser, IssueLoginChallenge},
         permissions::{GrantResourcePermission, ListResourcePermissions, RevokeResourcePermission},
@@ -147,8 +138,7 @@ use crate::use_cases::{
     },
 };
 
-type TestCleanup =
-    TestAccountCleanup<PostgresStore, ClickHouseStore, GrafanaApi<PostgresStore>, ProcessorReload>;
+type TestCleanup = TestAccountCleanup<PostgresStore, ClickHouseStore, ProcessorReload>;
 type PipeDocuments =
     PipeConfiguration<PostgresStore, PostgresStore, Arc<UnitManifestRepository>, YamlDataPipe>;
 type InputMessages =
@@ -266,7 +256,6 @@ impl HttpRoutes<'_> {
 
     pub(super) fn accounts(
         &self,
-        grafana: &GrafanaApi<PostgresStore>,
         menus: &TelegramMenuRefresh<PostgresStore>,
         telegram_links: RedisTelegramLinks,
         pending: RedisChallenges,
@@ -292,7 +281,6 @@ impl HttpRoutes<'_> {
                         store: self.postgres.clone(),
                         signatures: Mldsa87,
                         images: PngIcons,
-                        grafana: grafana.clone(),
                     },
                     access: ChangeAccountAccess {
                         store: self.postgres.clone(),
@@ -364,76 +352,23 @@ impl HttpRoutes<'_> {
             )
     }
 
-    pub(super) fn dashboards(
-        &self,
-        grafana: &GrafanaApi<PostgresStore>,
-        grafana_access: RedisGrafanaAccess,
-        grafana_redirect: String,
-        secure: bool,
-        pipe_documents: &YamlDataPipe,
-    ) -> Router {
-        Router::new()
-            .merge(
-                GrafanaAuthApi {
-                    identity: self.identity(),
-                    issue: IssueGrafanaTicket {
-                        runtime: self.postgres.clone(),
-                        tokens: self.tokens.clone(),
-                        tickets: grafana_access.clone(),
-                    },
-                    redeem: RedeemGrafanaTicket {
-                        runtime: self.postgres.clone(),
-                        tickets: grafana_access.clone(),
-                    },
-                    authorize: AuthorizeGrafanaClient {
-                        configured: GrafanaClient {
-                            client_id: GrafanaClient::ID.into(),
-                            redirect_uri: grafana_redirect,
-                        },
-                        accounts: self.postgres.clone(),
-                        users: ReadUser(self.postgres.clone()),
-                        grafana: grafana.clone(),
-                        grants: grafana_access.clone(),
-                    },
-                    token: ExchangeGrafanaCode(grafana_access.clone()),
-                    profile: ReadGrafanaProfile {
-                        runtime: self.postgres.clone(),
-                        grants: grafana_access,
-                    },
-                    cookie: GrafanaSessionCookie::new(API_V1_PATH, secure),
-                }
-                .router(API_V1_PATH),
-            )
-            .merge(
-                DashboardsApi {
-                    identity: self.identity(),
-                    instance: self.published.clone(),
-                    create: CreateDashboard(self.postgres.clone()),
-                    read: ReadDashboard(self.postgres.clone()),
-                    list: ListDashboards(self.postgres.clone()),
-                    delete: RemoveDashboard(self.postgres.clone()),
-                    create_panel: CreateDashboardPanel(self.postgres.clone()),
-                    panels: ReadDashboardPanels(self.postgres.clone()),
-                    delete_panel: RemoveDashboardPanel(self.postgres.clone()),
-                    link: LinkPanelUnitIo(self.postgres.clone()),
-                    unlink: UnlinkPanelUnitIo(self.postgres.clone()),
-                    publish: PublishDashboard {
-                        maximum_days: HttpLimits::HISTORY_MAX_DAYS,
-                        store: self.postgres.clone(),
-                        grafana: grafana.clone(),
-                        history: self.samples.clone(),
-                        documents: pipe_documents.clone(),
-                        tokens: self.tokens.clone(),
-                    },
-                    datasource: ReadDatasource {
-                        maximum_days: HttpLimits::HISTORY_MAX_DAYS,
-                        store: self.postgres.clone(),
-                        history: self.samples.clone(),
-                        documents: pipe_documents.clone(),
-                    },
-                }
-                .router(API_V1_PATH),
-            )
+    pub(super) fn dashboards(&self, pipe_documents: &YamlDataPipe) -> Router {
+        DashboardsApi {
+            identity: self.identity(),
+            instance: self.published.clone(),
+            create: CreateDashboard(self.postgres.clone()),
+            read: ReadDashboard(self.postgres.clone()),
+            list: ListDashboards(self.postgres.clone()),
+            delete: RemoveDashboard(self.postgres.clone()),
+            update: UpdateDashboard(self.postgres.clone()),
+            datasource: ReadDashboardData {
+                maximum_days: HttpLimits::HISTORY_MAX_DAYS,
+                store: self.postgres.clone(),
+                history: self.samples.clone(),
+                documents: pipe_documents.clone(),
+            },
+        }
+        .router(API_V1_PATH)
     }
 
     pub(super) fn repositories(

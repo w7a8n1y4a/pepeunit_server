@@ -10,25 +10,22 @@ use serde_json::Value;
 
 use super::{ApiError, Query, SessionHeaders, ValidationIssue, session};
 use crate::use_cases::devices::unit_management::{ProcessorNotifier, UnitHistory};
-use crate::use_cases::identity::{
-    AgentAccounts, AgentTokens, ResolveAgent, registration::GrafanaOrganizations,
-};
+use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::operations::api_e2e_cleanup::{
     ApiE2eNames, ClearApiE2eData, E2eCleanupStore, RemoveTestAccount,
 };
 
-pub struct ApiE2eCleanupApi<R, T, H, G, P> {
+pub struct ApiE2eCleanupApi<R, T, H, P> {
     pub identity: ResolveAgent<T, R>,
-    pub remove_account: RemoveTestAccount<R, H, G, P>,
-    pub clear: ClearApiE2eData<R, H, G, P>,
+    pub remove_account: RemoveTestAccount<R, H, P>,
+    pub clear: ClearApiE2eData<R, H, P>,
 }
 
-impl<R, T, H, G, P> ApiE2eCleanupApi<R, T, H, G, P>
+impl<R, T, H, P> ApiE2eCleanupApi<R, T, H, P>
 where
     R: E2eCleanupStore + AgentAccounts + 'static,
     T: AgentTokens + 'static,
     H: UnitHistory + 'static,
-    G: GrafanaOrganizations + 'static,
     P: ProcessorNotifier + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {

@@ -57,7 +57,7 @@ impl<R: UserProfiles> ReadUser<R> {
         agent: &Agent,
         uuid: Uuid,
     ) -> Result<UserProfile, ApplicationError> {
-        Authorization(agent).require(&[AgentType::User, AgentType::Grafana])?;
+        Authorization(agent).require(&[AgentType::User])?;
         self.0
             .find(uuid)
             .await?

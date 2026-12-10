@@ -87,6 +87,7 @@ impl From<UnitIo> for UnitIoResponse {
 struct TopicSchemaResponse {
     yaml: String,
     value_type_yaml: String,
+    value_type: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -188,6 +189,7 @@ where
             Json(TopicSchemaResponse {
                 yaml: schema.yaml,
                 value_type_yaml: schema.value_type_yaml,
+                value_type: schema.value_type,
             }),
         ))
     }
@@ -217,6 +219,9 @@ impl UnitIoQuery {
             uuids: query.uuids("uuids", &mut detail),
             unit_uuid: query.uuid("unit_uuid", &mut detail),
             output_uuid: query.uuid("output_uuid", &mut detail),
+            dashboard_source: query
+                .boolean("dashboard_source", &mut detail)
+                .unwrap_or_default(),
             search: query.one("search_string").unwrap_or_default().to_owned(),
             directions: query.values_or("type", Direction::ALL.map(Direction::as_wire)),
             visibility: query

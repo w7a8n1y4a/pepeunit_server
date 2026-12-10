@@ -10,7 +10,6 @@ use crate::entities::identity::AgentType;
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::devices::environment::FirmwareCredentials;
 use crate::use_cases::errors::Fault;
-use crate::use_cases::identity::grafana::GrafanaTokens;
 use crate::use_cases::identity::login::{Challenge, LoginTokens};
 use crate::use_cases::identity::{AgentClaims, AgentTokens};
 
@@ -56,14 +55,6 @@ struct UnitClaims {
     uuid: Uuid,
 }
 
-#[derive(Serialize)]
-struct GrafanaDatasourceClaims {
-    #[serde(rename = "type")]
-    kind: AgentType,
-    uuid: Uuid,
-    panel_uuid: Uuid,
-}
-
 #[derive(Serialize, Deserialize)]
 enum TokenType {
     #[serde(rename = "challenge")]
@@ -87,7 +78,6 @@ struct SignedClaims {
     kind: Option<AgentType>,
     uuid: Option<Uuid>,
     domain: Option<String>,
-    panel_uuid: Option<Uuid>,
     exp: Option<i64>,
     nbf: Option<i64>,
     iat: Option<i64>,
@@ -177,7 +167,6 @@ impl AgentTokens for JwtTokens {
             kind: claims.kind.unwrap_or(AgentType::Unknown),
             uuid: claims.uuid,
             domain: claims.domain,
-            panel_uuid: claims.panel_uuid,
             has_expiration: claims.exp.is_some(),
         })
     }
@@ -258,28 +247,6 @@ impl LoginTokens for JwtTokens {
             kind: AgentType::User,
             uuid,
             exp: expires,
-        })
-    }
-}
-
-impl GrafanaTokens for JwtTokens {
-    fn login_ticket(&self) -> Result<String> {
-        self.nonce()
-    }
-
-    fn grafana_session(&self, uuid: Uuid, exp: i64) -> Result<String> {
-        self.sign(&SessionClaims {
-            kind: AgentType::Grafana,
-            uuid,
-            exp,
-        })
-    }
-
-    fn grafana_datasource(&self, uuid: Uuid, panel_uuid: Uuid) -> Result<String> {
-        self.sign(&GrafanaDatasourceClaims {
-            kind: AgentType::GrafanaUnitIo,
-            uuid,
-            panel_uuid,
         })
     }
 }

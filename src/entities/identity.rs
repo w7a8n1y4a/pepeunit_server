@@ -14,9 +14,6 @@ pub enum AgentType {
     User,
     Unit,
     Backend,
-    Grafana,
-    #[serde(rename = "GrafanaUnitIO")]
-    GrafanaUnitIo,
     #[serde(other)]
     Unknown,
 }
@@ -46,8 +43,6 @@ pub enum Agent {
     User(UserAgent),
     Unit(Uuid),
     Backend(String),
-    Grafana(Uuid),
-    GrafanaUnitIo { uuid: Uuid, panel_uuid: Uuid },
 }
 
 impl Agent {
@@ -57,8 +52,6 @@ impl Agent {
             Self::User(_) => AgentType::User,
             Self::Unit(_) => AgentType::Unit,
             Self::Backend(_) => AgentType::Backend,
-            Self::Grafana(_) => AgentType::Grafana,
-            Self::GrafanaUnitIo { .. } => AgentType::GrafanaUnitIo,
         }
     }
 
@@ -68,8 +61,6 @@ impl Agent {
             Self::User(_) => "AgentUser",
             Self::Unit(_) => "AgentUnit",
             Self::Backend(_) => "AgentBackend",
-            Self::Grafana(_) => "AgentGrafana",
-            Self::GrafanaUnitIo { .. } => "AgentGrafanaUnitIO",
         }
     }
 }
@@ -81,8 +72,6 @@ impl AgentType {
             Self::User => "<AgentType.USER: 'User'>",
             Self::Unit => "<AgentType.UNIT: 'Unit'>",
             Self::Backend => "<AgentType.BACKEND: 'Backend'>",
-            Self::Grafana => "<AgentType.GRAFANA: 'Grafana'>",
-            Self::GrafanaUnitIo => "<AgentType.GRAFANA_UNIT_IO: 'GrafanaUnitIO'>",
             Self::Unknown => "<AgentType.UNKNOWN: 'Unknown'>",
         }
     }

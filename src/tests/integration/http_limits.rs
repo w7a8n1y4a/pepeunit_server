@@ -52,7 +52,6 @@ impl AgentTokens for Tokens {
             kind: AgentType::User,
             uuid: Some(uuid),
             domain: None,
-            panel_uuid: None,
             has_expiration: true,
         })
     }

@@ -1,6 +1,7 @@
 use super::Case;
 use super::api_e2e::mqtt_load;
 
+mod dashboards;
 mod data_pipe;
 mod datapipe_writer;
 mod federation;
@@ -9,6 +10,7 @@ mod message_processing;
 mod public_contracts;
 
 pub(super) const SUITES: &[&[Case]] = &[
+    dashboards::CASES,
     data_pipe::CASES,
     datapipe_writer::CASES,
     federation::CASES,

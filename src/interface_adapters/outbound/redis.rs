@@ -1,5 +1,4 @@
 pub mod broker_acl;
-pub mod grafana;
 pub mod notifications;
 pub mod telegram_state;
 

@@ -1,7 +1,6 @@
 use std::{env, sync::Arc, time::Duration};
 
 use crate::entities::{
-    dashboards::{PanelType, PanelUnitIoOptions},
     devices::{
         manifest::Manifest,
         topics::{Direction, TopicLink, Visibility},
@@ -18,13 +17,9 @@ use crate::interface_adapters::{
     inbound::presentation::notifications::RenderNotification,
     outbound::{
         documents::{images::PngIcons, unit_manifest::UnitManifestRepository},
-        grafana::{GrafanaApi, GrafanaEnvironment},
         postgres::PostgresStore,
         processor_configuration::PostgresDefinitions,
-        redis::{
-            RedisChallenges, RedisTelegramLinks, grafana::RedisGrafanaAccess,
-            notifications::RedisNotifications,
-        },
+        redis::{RedisChallenges, RedisTelegramLinks, notifications::RedisNotifications},
         security::{
             jwt::JwtTokens, repository_vault::EncryptedRepositoryVault, signatures::Mldsa87,
         },
@@ -32,11 +27,8 @@ use crate::interface_adapters::{
 };
 use crate::use_cases::{
     dashboards::{
-        AttachPanelUnitIo, DashboardFilter,
-        management::{
-            CreateDashboard, CreateDashboardPanel, LinkPanelUnitIo, ListDashboards,
-            NewDashboardPanel, ReadDashboardPanels, UnlinkPanelUnitIo,
-        },
+        DashboardFilter,
+        management::{CreateDashboard, ListDashboards, ReadDashboard},
     },
     devices::{
         links::{
@@ -51,7 +43,6 @@ use crate::use_cases::{
     identity::{
         OwnerAccount,
         accounts::AssignInstanceOwner,
-        grafana::{IssueGrafanaTicket, RedeemGrafanaTicket},
         icons::IconImages,
         login::{AuthenticateUser, IssueLoginChallenge},
         permissions::{GrantRequest, GrantResourcePermission, RevokeResourcePermission},
@@ -179,16 +170,6 @@ impl TestDatabase {
             store: self.store.clone(),
             signatures: Mldsa87,
             images: PngIcons,
-            grafana: GrafanaApi::new(
-                GrafanaEnvironment {
-                    url: String::new(),
-                    datasource: String::new(),
-                    health: String::new(),
-                    admin: String::new(),
-                    password: String::new(),
-                },
-                self.store.clone(),
-            ),
         };
         let public = key.raw_public_key().context("Export the test public key")?;
         enrollment
@@ -357,6 +338,7 @@ async fn unit_io_filters_grants_and_linked_inputs_before_paginating() -> Result<
         uuids: vec![],
         unit_uuid: Some(sink),
         output_uuid,
+        dashboard_source: false,
         search: "target".into(),
         directions: vec![Direction::Input.as_wire().to_owned()],
         visibility: Visibility::ALL
@@ -532,16 +514,6 @@ async fn api_e2e_cleanup_removes_previous_run_data_and_preserves_ordinary_resour
             topics: vec![topic, other_topic],
             available: true,
         },
-        grafana: GrafanaApi::new(
-            GrafanaEnvironment {
-                url: String::new(),
-                datasource: String::new(),
-                health: String::new(),
-                admin: String::new(),
-                password: String::new(),
-            },
-            database.store.clone(),
-        ),
         notifier: NoProcessor,
         names: ApiE2eNames::new(CURRENT.into())?,
     }));
@@ -950,6 +922,7 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
     let filter = || UnitListFilter {
         uuids: vec![hidden, visible, internal, granted],
         creator: None,
+        dashboard_shared: false,
         repo: Some(repo),
         auto_update: None,
         visibility: [
@@ -1228,7 +1201,7 @@ async fn log_datapipe_migration_enables_missing_configs_and_preserves_custom_pip
     Ok(())
 }
 
-async fn dashboards_apply_creator_uniqueness_and_the_persisted_panel_limit() -> Result<()> {
+async fn dashboards_apply_creator_uniqueness_and_ownership() -> Result<()> {
     let database = TestDatabase::new().await?;
     let alice = database.register(&TestDatabase::key()?).await?;
     let bob = database.register(&TestDatabase::key()?).await?;
@@ -1241,22 +1214,15 @@ async fn dashboards_apply_creator_uniqueness_and_the_persisted_panel_limit() -> 
         uuid: bob.uuid,
         role: bob.role,
     });
-    sqlx::query(
-        "UPDATE instance_settings SET pu_ff_grafana_integration_enable = true,
-        pu_datapipe_limit_unit_io_per_one_panel = 1",
-    )
-    .execute(&database.sql)
-    .await?;
     let dashboards = CreateDashboard(database.store.clone());
     let dashboard = dashboards.execute(&alice_agent, "dashboard".into()).await?;
     let duplicate = dashboards
         .execute(&alice_agent, dashboard.name.clone())
         .await;
     assert!(
-        matches!(duplicate, Err(ApplicationError::Fault(error)) if error.code == ErrorCode::GrafanaNameNotUnique)
+        matches!(duplicate, Err(ApplicationError::Fault(error)) if error.code == ErrorCode::DashboardNameNotUnique)
     );
-    let another = dashboards.execute(&alice_agent, "other".into()).await?;
-    let shared_name = dashboards
+    let _shared_name = dashboards
         .execute(&bob_agent, dashboard.name.clone())
         .await?;
     let list = ListDashboards(database.store.clone());
@@ -1280,85 +1246,9 @@ async fn dashboards_apply_creator_uniqueness_and_the_persisted_panel_limit() -> 
         assert_eq!(ids.as_slice(), expected.as_slice());
     }
 
-    let panels = CreateDashboardPanel(database.store.clone());
-    let new_panel = |dashboard_uuid| NewDashboardPanel {
-        dashboard_uuid,
-        title: "sensor".into(),
-        kind: PanelType::TimeSeries,
-    };
-    let panel = panels
-        .execute(&alice_agent, new_panel(dashboard.uuid))
-        .await?
-        .panel;
-    let duplicate = panels.execute(&alice_agent, new_panel(another.uuid)).await;
-    assert!(
-        matches!(duplicate, Err(ApplicationError::Fault(error)) if error.code == ErrorCode::GrafanaTitleNotUnique)
-    );
-    let shared_title = panels
-        .execute(&bob_agent, new_panel(shared_name.uuid))
-        .await?;
-    assert_eq!(shared_title.panel.creator_uuid, Some(bob.uuid));
-
-    let (repo, unit, first, second) = (
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-    );
-    let mut transaction = database.sql.begin().await?;
-    sqlx::query("INSERT INTO repo (uuid, icon_uuid, platform, repository_url, is_public_repository,
-                 branches, is_have_front_unit_yml, create_datetime, last_update_datetime, creator_uuid)
-                 VALUES ($1, (SELECT icon_uuid FROM users WHERE uuid = $2), 'Github', $3,
-                 true, ARRAY['main'], false, now(), now(), $2)")
-        .bind(repo).bind(creator).bind("https://github.com/w7a8n1y4a/github_unit_pub_test.git")
-        .execute(&mut *transaction).await?;
-    sqlx::query("INSERT INTO units (uuid, icon_uuid, visibility_level, name, create_datetime,
-                 is_auto_update_unit, target_branch, target_firmware_asset, last_update_datetime, creator_uuid, repo_uuid)
-                 VALUES ($1, (SELECT icon_uuid FROM users WHERE uuid = $2), 'Private', 'controller', now(),
-                 true, 'main', 'fixture.zip', now(), $2, $3)")
-        .bind(unit).bind(creator).bind(repo).execute(&mut *transaction).await?;
-    for (io, name) in [(first, "first"), (second, "second")] {
-        sqlx::query("INSERT INTO units_io (uuid, type, topic_name, is_data_pipe_active,
-                     visibility_level, is_rewritable_input, create_datetime,
-                     last_update_datetime, data_pipe_status, creator_uuid, unit_uuid)
-                     VALUES ($1, 'Output', $2, false, 'Private', false, now(), now(), 'Inactive', $3, $4)")
-            .bind(io).bind(name).bind(creator).bind(unit).execute(&mut *transaction).await?;
-    }
-    transaction.commit().await?;
-
-    let link = LinkPanelUnitIo(database.store.clone());
-    let attachment = |unit_io_uuid| AttachPanelUnitIo {
-        unit_io_uuid,
-        panel_uuid: panel.uuid,
-        options: PanelUnitIoOptions {
-            is_last_data: false,
-            is_forced_to_json: false,
-        },
-    };
-    link.execute(&alice_agent, attachment(first)).await?;
-    let over_limit = link.execute(&alice_agent, attachment(second)).await;
-    assert!(
-        matches!(over_limit, Err(ApplicationError::Fault(error)) if error.code == ErrorCode::GrafanaPanelUnitIoLimit)
-    );
-    let read = ReadDashboardPanels(database.store.clone());
-    let views = read.execute(&alice_agent, dashboard.uuid).await?;
-    assert_eq!(views.len(), 1);
-    assert_eq!(
-        views[0]
-            .unit_ios
-            .iter()
-            .map(|entry| entry.unit_io.uuid)
-            .collect::<Vec<_>>(),
-        [first]
-    );
-    UnlinkPanelUnitIo(database.store.clone())
-        .execute(&alice_agent, first, panel.uuid)
-        .await?;
-    assert!(
-        read.execute(&alice_agent, dashboard.uuid).await?[0]
-            .unit_ios
-            .is_empty()
-    );
+    let read = ReadDashboard(database.store.clone());
+    assert!(read.execute(&alice_agent, dashboard.uuid).await.is_ok());
+    assert!(read.execute(&bob_agent, dashboard.uuid).await.is_err());
     Ok(())
 }
 
@@ -1396,7 +1286,7 @@ async fn registration_quota_serializes_writes_and_owner_assignment_is_atomic() -
     Ok(())
 }
 
-async fn auth_challenges_grafana_tickets_and_telegram_codes_are_consumed_once() -> Result<()> {
+async fn auth_challenges_and_telegram_codes_are_consumed_once() -> Result<()> {
     let database = TestDatabase::new().await?;
     let key = TestDatabase::key()?;
     let profile = database.register(&key).await?;
@@ -1435,35 +1325,8 @@ async fn auth_challenges_grafana_tickets_and_telegram_codes_are_consumed_once() 
         matches!(rejected, ApplicationError::Fault(error) if error.code == ErrorCode::AccessChallengeUsedOrExpired)
     );
 
-    sqlx::query("UPDATE instance_settings SET pu_ff_grafana_integration_enable = true, pu_ff_telegram_bot_enable = true, pu_telegram_bot_link = 'https://t.me/test_bot'")
+    sqlx::query("UPDATE instance_settings SET pu_ff_telegram_bot_enable = true, pu_telegram_bot_link = 'https://t.me/test_bot'")
         .execute(&database.sql).await?;
-    let tickets = RedisGrafanaAccess::new(&database.redis)?;
-    let issued = IssueGrafanaTicket {
-        runtime: database.store.clone(),
-        tokens,
-        tickets: tickets.clone(),
-    }
-    .execute(&agent, Some("/grafana/".into()))
-    .await?;
-    let redeem = RedeemGrafanaTicket {
-        runtime: database.store.clone(),
-        tickets,
-    };
-    let (first, second) = tokio::join!(
-        redeem.execute(&issued.ticket),
-        redeem.execute(&issued.ticket)
-    );
-    let (first, second) = (first?, second?);
-    assert_ne!(first.is_some(), second.is_some());
-    assert_eq!(
-        first
-            .or(second)
-            .context("No redeemed ticket")?
-            .path
-            .as_deref(),
-        Some("/grafana/")
-    );
-
     let codes = RedisTelegramLinks::new(&database.redis)?;
     let verification = OfferTelegramVerification {
         runtime: database.store.clone(),
@@ -1873,18 +1736,23 @@ impl GitHosting for VersionCatalogFixture {
                 }],
             }
         };
-        let manifest = |name: &str| {
+        let manifest = |name: &str, additional_search_fields: &str| {
             Some(format!(
-            "contract_version: v1\nsearch: {{name: {name}, type: sensor, description: Test firmware, platforms: [linux]}}\n"
+            "contract_version: v1\nsearch: {{name: {name}, type: sensor, description: Test firmware, platforms: [linux]{additional_search_fields}}}\n"
         ).into_bytes())
         };
         Ok(RepositorySnapshot {
             branches: vec!["main".into()],
             tag_groups: vec![
                 group("v3-bad", Some(-1), 1, Some(b"not a manifest".to_vec())),
-                group("v2-empty", Some(-2), 0, manifest("empty-release")),
-                group("dev", None, 0, manifest("development")),
-                group("v1-good", Some(-3), 2, manifest("published-firmware")),
+                group("v2-empty", Some(-2), 0, manifest("empty-release", "")),
+                group("dev", None, 0, manifest("development", "")),
+                group(
+                    "v1-good",
+                    Some(-3),
+                    2,
+                    manifest("published-firmware", ", execution_type: interpreted"),
+                ),
                 group("missing", None, 0, None),
             ],
         })
@@ -1894,6 +1762,7 @@ impl GitHosting for VersionCatalogFixture {
 async fn repository_catalog_versions_use_the_same_manifest_for_search_and_the_release_summary()
 -> Result<()> {
     use crate::use_cases::pagination::Page;
+    use crate::use_cases::repositories::mutation::SyncClaim;
     use crate::use_cases::repositories::{RepositoryCatalog, RepositoryFilter};
 
     let database = TestDatabase::new().await?;
@@ -1910,6 +1779,14 @@ async fn repository_catalog_versions_use_the_same_manifest_for_search_and_the_re
         refresh.execute(repo, Some(user.uuid)).await?,
         RepoStatus::Updated
     ));
+    sqlx::query(
+        "UPDATE repo
+         SET front_unit_yml_search = front_unit_yml_search || '{\"execution_type\": \"interpreted\"}'::jsonb
+         WHERE uuid = $1",
+    )
+    .bind(repo)
+    .execute(&database.sql)
+    .await?;
     let filter = RepositoryFilter {
         uuids: vec![repo],
         creator_uuid: None,
@@ -1938,10 +1815,29 @@ async fn repository_catalog_versions_use_the_same_manifest_for_search_and_the_re
         .context("Repo release summary")?;
     assert_eq!(release.tag_name, "v1-good");
     assert_eq!(release.asset_count, 2);
+    let search = details
+        .front_unit_yml_search
+        .as_ref()
+        .context("Search metadata")?;
+    assert_eq!(search.name, "published-firmware");
+    assert_eq!(search.unit_type, "sensor");
+    assert_eq!(search.platforms, ["linux"]);
+    assert_eq!(search.description, "Test firmware");
+    let details = database
+        .store
+        .find(repo)
+        .await?
+        .context("Repository details")?;
     assert_eq!(
-        details.front_unit_yml_search.as_ref().unwrap().name,
-        "published-firmware"
+        details.repository.front_unit_yml_search.unwrap().name,
+        search.name
     );
+    let now = Utc::now().naive_utc();
+    let SyncClaim::Started(snapshot) = database.store.claim_repository_sync(repo, now, now).await?
+    else {
+        anyhow::bail!("The stored search metadata must not block synchronization");
+    };
+    assert_eq!(snapshot.front_unit_yml_search.unwrap().name, search.name);
     let other = RepositoryFilter {
         search: "development".into(),
         ..filter
@@ -1957,6 +1853,7 @@ async fn repository_catalog_versions_use_the_same_manifest_for_search_and_the_re
         )
         .await?;
     assert_eq!(page.total_count, 0);
+    assert!(page.items.is_empty());
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM repository_tags WHERE repo_uuid = $1")
             .bind(repo)
@@ -2190,9 +2087,9 @@ cases! {
     async scheduled_reports_are_delivered_once_per_recipient_and_slot,
     async postgres_migrations_initialize_roll_back_and_recreate_the_schema,
     async log_datapipe_migration_enables_missing_configs_and_preserves_custom_pipes,
-    async dashboards_apply_creator_uniqueness_and_the_persisted_panel_limit,
+    async dashboards_apply_creator_uniqueness_and_ownership,
     async registration_quota_serializes_writes_and_owner_assignment_is_atomic,
-    async auth_challenges_grafana_tickets_and_telegram_codes_are_consumed_once,
+    async auth_challenges_and_telegram_codes_are_consumed_once,
     async repository_snapshot_selects_releases_by_publication_and_confirms_reported_tags,
     async repository_catalog_versions_use_the_same_manifest_for_search_and_the_release_summary,
     async repository_sync_failure_persists_the_error_and_terminal_notice,

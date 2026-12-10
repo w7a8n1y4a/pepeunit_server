@@ -81,8 +81,6 @@ enum Group {
     Stream,
     Mqtt,
     Telegram,
-    Grafana,
-    GrafanaData,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -91,8 +89,6 @@ enum Caller {
     User(Uuid),
     Unit(Uuid),
     Backend(Arc<str>),
-    Grafana(Uuid),
-    GrafanaUnitIo(Uuid),
     Service,
 }
 
@@ -391,7 +387,7 @@ impl<T: AgentTokens + 'static> Limiter<T> {
 }
 
 impl Group {
-    const COUNT: usize = 10;
+    const COUNT: usize = 8;
     const ALL: [Self; Self::COUNT] = [
         Self::General,
         Self::Auth,
@@ -401,8 +397,6 @@ impl Group {
         Self::Stream,
         Self::Mqtt,
         Self::Telegram,
-        Self::Grafana,
-        Self::GrafanaData,
     ];
 
     fn for_route(path: &str, method: &Method) -> Self {
@@ -411,8 +405,6 @@ impl Group {
             "/users" if *method == Method::POST => Self::Auth,
             "/mqtt/auth" => Self::Mqtt,
             "/bot" => Self::Telegram,
-            "/grafana/datasource" => Self::GrafanaData,
-            "/grafana/login-ticket" | "/grafana/enter" => Self::Grafana,
             "/notifications/stream" => Self::Stream,
             FIRMWARE_ASSET_PATH => Self::Firmware,
             "/data-pipes/{uuid}/samples/csv" if *method == Method::POST => Self::Heavy,
@@ -421,6 +413,7 @@ impl Group {
                 Self::Heavy
             }
             "/data-pipes/{uuid}/samples"
+            | "/dashboards/{uuid}/data"
             | "/data-pipes/validate"
             | "/instance/resources"
             | "/instance/traffic"
@@ -431,7 +424,6 @@ impl Group {
             | "/units/{uuid}/env"
             | "/maintenance/test-data"
             | "/maintenance/test-users/{uuid}" => Self::Heavy,
-            path if path.starts_with("/grafana/oidc/") => Self::Grafana,
             _ => Self::General,
         }
     }
@@ -440,19 +432,14 @@ impl Group {
         match self {
             Self::General => 0,
             Self::Auth => HttpLimits::AUTH_MAX_IN_FLIGHT,
-            Self::Heavy | Self::Download | Self::Firmware | Self::GrafanaData => {
-                HttpLimits::HEAVY_MAX_IN_FLIGHT
-            }
+            Self::Heavy | Self::Download | Self::Firmware => HttpLimits::HEAVY_MAX_IN_FLIGHT,
             Self::Stream => HttpLimits::SSE_MAX_CONNECTIONS,
-            Self::Mqtt | Self::Telegram | Self::Grafana => HttpLimits::SERVICE_MAX_IN_FLIGHT,
+            Self::Mqtt | Self::Telegram => HttpLimits::SERVICE_MAX_IN_FLIGHT,
         }
     }
 
     fn service(self) -> bool {
-        matches!(
-            self,
-            Self::Mqtt | Self::Telegram | Self::Grafana | Self::GrafanaData
-        )
+        matches!(self, Self::Mqtt | Self::Telegram)
     }
 
     fn holds_body(self) -> bool {
@@ -469,8 +456,6 @@ impl Group {
             Self::Stream => "stream",
             Self::Mqtt => "mqtt_auth",
             Self::Telegram => "telegram",
-            Self::Grafana => "grafana_auth",
-            Self::GrafanaData => "grafana_data",
         }
     }
 }
@@ -482,8 +467,6 @@ impl Caller {
             Some((AgentType::User, Some(uuid), _)) => Self::User(uuid),
             Some((AgentType::Unit, Some(uuid), _)) => Self::Unit(uuid),
             Some((AgentType::Backend, _, Some(domain))) => Self::Backend(Arc::from(domain)),
-            Some((AgentType::Grafana, Some(uuid), _)) => Self::Grafana(uuid),
-            Some((AgentType::GrafanaUnitIo, Some(uuid), _)) => Self::GrafanaUnitIo(uuid),
             _ => Self::Ip(ip),
         }
     }

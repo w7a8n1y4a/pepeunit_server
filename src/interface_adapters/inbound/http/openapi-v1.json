@@ -52,7 +52,7 @@
       "name": "Permissions"
     },
     {
-      "name": "Grafana"
+      "name": "Dashboards"
     },
     {
       "name": "Notifications"
@@ -79,9 +79,13 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["version"],
+                  "required": [
+                    "version"
+                  ],
                   "properties": {
-                    "version": {"type": "string"}
+                    "version": {
+                      "type": "string"
+                    }
                   }
                 }
               }
@@ -2860,6 +2864,16 @@
               ],
               "title": "Limit"
             }
+          },
+          {
+            "name": "dashboard_shared",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "List visible units belonging to other users that contain an explicitly shared, active DataPipe I/O."
           }
         ],
         "responses": {
@@ -4142,6 +4156,16 @@
               ],
               "title": "Limit"
             }
+          },
+          {
+            "name": "dashboard_source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "List active configured DataPipe I/O that the signed-in user owns or has an explicit grant to read in dashboards."
           }
         ],
         "responses": {
@@ -4327,7 +4351,8 @@
                   "type": "object",
                   "required": [
                     "yaml",
-                    "value_type_yaml"
+                    "value_type_yaml",
+                    "value_type"
                   ],
                   "properties": {
                     "yaml": {
@@ -4337,6 +4362,10 @@
                     "value_type_yaml": {
                       "type": "string",
                       "description": "The complete value type as YAML, including nested fields and constraints."
+                    },
+                    "value_type": {
+                      "type": "object",
+                      "description": "The resolved Unit YAML payload definition"
                     }
                   }
                 }
@@ -5968,1065 +5997,6 @@
         }
       }
     },
-    "/api/v1/grafana/dashboards": {
-      "get": {
-        "tags": [
-          "Grafana"
-        ],
-        "summary": "List dashboards",
-        "operationId": "listDashboards",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "search_string",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Search String"
-            }
-          },
-          {
-            "name": "order_by_create_date",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/OrderByDate"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": "desc",
-              "title": "Order By Create Date"
-            }
-          },
-          {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Offset"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Limit"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DashboardsResult"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          }
-        }
-      },
-      "post": {
-        "tags": [
-          "Grafana"
-        ],
-        "summary": "Create a dashboard",
-        "operationId": "createDashboard",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DashboardCreate"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DashboardRead"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          },
-          "413": {
-            "$ref": "#/components/responses/BodyTooLarge"
-          }
-        },
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ]
-      }
-    },
-    "/api/v1/grafana/dashboards/{uuid}": {
-      "get": {
-        "tags": [
-          "Grafana"
-        ],
-        "summary": "Read a dashboard",
-        "operationId": "getDashboard",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DashboardRead"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          }
-        }
-      },
-      "delete": {
-        "tags": [
-          "Grafana"
-        ],
-        "summary": "Delete a dashboard",
-        "operationId": "deleteDashboard",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          },
-          "413": {
-            "$ref": "#/components/responses/BodyTooLarge"
-          }
-        }
-      }
-    },
-    "/api/v1/grafana/dashboards/sync": {
-      "post": {
-        "tags": [
-          "Grafana"
-        ],
-        "summary": "Publish a dashboard to Grafana",
-        "operationId": "syncDashboard",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "uuid",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DashboardRead"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          },
-          "413": {
-            "$ref": "#/components/responses/BodyTooLarge"
-          }
-        }
-      }
-    },
-    "/api/v1/grafana/dashboards/{uuid}/panels": {
-      "get": {
-        "tags": [
-          "Grafana"
-        ],
-        "summary": "List dashboard panels",
-        "operationId": "listDashboardPanels",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DashboardPanelsResult"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          }
-        }
-      }
-    },
-    "/api/v1/grafana/panels": {
-      "post": {
-        "tags": [
-          "Grafana"
-        ],
-        "summary": "Create a dashboard panel",
-        "operationId": "createDashboardPanel",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DashboardPanelCreate"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DashboardPanelRead"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          },
-          "413": {
-            "$ref": "#/components/responses/BodyTooLarge"
-          }
-        },
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ]
-      }
-    },
-    "/api/v1/grafana/panels/{uuid}": {
-      "delete": {
-        "tags": [
-          "Grafana"
-        ],
-        "summary": "Delete a dashboard panel",
-        "operationId": "deleteDashboardPanel",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          },
-          "413": {
-            "$ref": "#/components/responses/BodyTooLarge"
-          }
-        }
-      }
-    },
-    "/api/v1/grafana/panel-links": {
-      "post": {
-        "tags": [
-          "Grafana"
-        ],
-        "summary": "Link Unit I/O to a panel",
-        "operationId": "createPanelLink",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/LinkUnitIOToPanel"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UnitIOForPanel"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          },
-          "413": {
-            "$ref": "#/components/responses/BodyTooLarge"
-          }
-        },
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ]
-      },
-      "delete": {
-        "tags": [
-          "Grafana"
-        ],
-        "summary": "Unlink Unit I/O from a panel",
-        "operationId": "deletePanelLink",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "unit_io_uuid",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Unit Io Uuid"
-            }
-          },
-          {
-            "name": "dashboard_panel_uuid",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Dashboard Panel Uuid"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          },
-          "413": {
-            "$ref": "#/components/responses/BodyTooLarge"
-          }
-        }
-      }
-    },
-    "/api/v1/grafana/login-ticket": {
-      "post": {
-        "tags": [
-          "Grafana"
-        ],
-        "summary": "Create a Grafana login ticket",
-        "operationId": "createGrafanaLoginTicket",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/GrafanaLoginTicketCreate"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GrafanaLoginTicketRead"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          },
-          "413": {
-            "$ref": "#/components/responses/BodyTooLarge"
-          }
-        },
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ]
-      }
-    },
-    "/api/v1/grafana/enter": {
-      "get": {
-        "tags": [
-          "Grafana"
-        ],
-        "summary": "Redeem a Grafana login ticket",
-        "operationId": "redeemGrafanaLoginTicket",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "ticket",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Ticket"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          }
-        }
-      }
-    },
-    "/api/v1/grafana/oidc/authorize": {
-      "get": {
-        "tags": [
-          "Grafana"
-        ],
-        "summary": "Authorize the Grafana OIDC client",
-        "operationId": "authorizeGrafanaOidc",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "client_id",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Client Id"
-            }
-          },
-          {
-            "name": "redirect_uri",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Redirect Uri"
-            }
-          },
-          {
-            "name": "scope",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Scope"
-            }
-          },
-          {
-            "name": "state",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "State"
-            }
-          },
-          {
-            "name": "nonce",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Nonce"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          }
-        }
-      }
-    },
-    "/api/v1/grafana/oidc/token": {
-      "post": {
-        "tags": [
-          "Grafana"
-        ],
-        "summary": "Exchange a Grafana OIDC authorization code",
-        "operationId": "exchangeGrafanaOidcCode",
-        "requestBody": {
-          "content": {
-            "application/x-www-form-urlencoded": {
-              "schema": {
-                "$ref": "#/components/schemas/GrafanaOidcTokenForm"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GrafanaAccessTokenRead"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          },
-          "413": {
-            "$ref": "#/components/responses/BodyTooLarge"
-          }
-        },
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ]
-      }
-    },
-    "/api/v1/grafana/oidc/userinfo": {
-      "get": {
-        "tags": [
-          "Grafana"
-        ],
-        "summary": "Read Grafana OIDC user information",
-        "operationId": "getGrafanaOidcUserInfo",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GrafanaProfileRead"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          },
-          {
-            "APIKeyHeader": []
-          }
-        ]
-      }
-    },
-    "/api/v1/grafana/datasource": {
-      "get": {
-        "tags": [
-          "Grafana"
-        ],
-        "summary": "Read samples for a Grafana dashboard",
-        "operationId": "getGrafanaDataSource",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "format",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/DatasourceFormat"
-            }
-          },
-          {
-            "name": "start_agg_datetime",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "format": "date-time"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Start Agg Datetime"
-            }
-          },
-          {
-            "name": "end_agg_datetime",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "format": "date-time"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "End Agg Datetime"
-            }
-          },
-          {
-            "name": "start_create_datetime",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "format": "date-time"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Start Create Datetime"
-            }
-          },
-          {
-            "name": "end_create_datetime",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "format": "date-time"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "End Create Datetime"
-            }
-          },
-          {
-            "name": "relative_time",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Relative Time"
-            }
-          },
-          {
-            "name": "order_by_create_date",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/OrderByDate"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": "desc",
-              "title": "Order By Create Date"
-            }
-          },
-          {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Offset"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Limit"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/DatasourceTimeSeriesData"
-                  }
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          }
-        }
-      }
-    },
     "/api/v1/notifications": {
       "get": {
         "tags": [
@@ -7610,6 +6580,487 @@
           }
         }
       }
+    },
+    "/api/v1/dashboards": {
+      "get": {
+        "tags": [
+          "Dashboards"
+        ],
+        "summary": "List dashboards",
+        "operationId": "listDashboards",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "search_string",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Search String"
+            }
+          },
+          {
+            "name": "order_by_create_date",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/OrderByDate"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": "desc",
+              "title": "Order By Create Date"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardsResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Dashboards"
+        ],
+        "summary": "Create a dashboard",
+        "operationId": "createDashboard",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DashboardCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ]
+      }
+    },
+    "/api/v1/dashboards/{uuid}": {
+      "get": {
+        "tags": [
+          "Dashboards"
+        ],
+        "summary": "Read a dashboard",
+        "operationId": "getDashboard",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Dashboards"
+        ],
+        "summary": "Delete a dashboard",
+        "operationId": "deleteDashboard",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Dashboards"
+        ],
+        "summary": "Save dashboard and tile layout",
+        "operationId": "updateDashboard",
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Uuid"
+            }
+          }
+        ],
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DashboardUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardRead"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Dashboard revision changed"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        }
+      }
+    },
+    "/api/v1/dashboards/{uuid}/data": {
+      "get": {
+        "tags": [
+          "Dashboards"
+        ],
+        "summary": "Read the dashboard DataPipe series",
+        "operationId": "getDashboardData",
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Uuid"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "Unix time in milliseconds"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "Unix time in milliseconds"
+            }
+          }
+        ],
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardData"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Dashboards"
+        ],
+        "summary": "Read DataPipe series for unsaved dashboard tiles",
+        "operationId": "previewDashboardData",
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Uuid"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "Unix time in milliseconds"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "Unix time in milliseconds"
+            }
+          }
+        ],
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardData"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          },
+          "403": {
+            "description": "The dashboard belongs to another user"
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DashboardPreview"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -8127,89 +7578,17 @@
         "title": "CurrentInstanceStateV1"
       },
       "DashboardCreate": {
+        "type": "object",
         "properties": {
           "name": {
             "type": "string",
-            "title": "Name"
+            "minLength": 1,
+            "maxLength": 120
           }
         },
-        "type": "object",
         "required": [
           "name"
-        ],
-        "title": "DashboardCreate"
-      },
-      "DashboardPanelCreate": {
-        "properties": {
-          "dashboard_uuid": {
-            "type": "string",
-            "format": "uuid",
-            "title": "Dashboard Uuid"
-          },
-          "title": {
-            "type": "string",
-            "title": "Title"
-          },
-          "type": {
-            "$ref": "#/components/schemas/DashboardPanelTypeEnum"
-          }
-        },
-        "type": "object",
-        "required": [
-          "dashboard_uuid",
-          "title",
-          "type"
-        ],
-        "title": "DashboardPanelCreate"
-      },
-      "DashboardPanelRead": {
-        "properties": {
-          "uuid": {
-            "type": "string",
-            "format": "uuid",
-            "title": "Uuid"
-          },
-          "type": {
-            "$ref": "#/components/schemas/DashboardPanelTypeEnum"
-          },
-          "title": {
-            "type": "string",
-            "title": "Title"
-          },
-          "create_datetime": {
-            "type": "string",
-            "format": "date-time",
-            "title": "Create Datetime"
-          },
-          "creator_uuid": {
-            "type": "string",
-            "format": "uuid",
-            "title": "Creator Uuid"
-          },
-          "dashboard_uuid": {
-            "type": "string",
-            "format": "uuid",
-            "title": "Dashboard Uuid"
-          },
-          "unit_ios_for_panel": {
-            "items": {
-              "$ref": "#/components/schemas/UnitIOForPanel"
-            },
-            "type": "array",
-            "title": "Unit Ios For Panel"
-          }
-        },
-        "type": "object",
-        "required": [
-          "uuid",
-          "type",
-          "title",
-          "create_datetime",
-          "creator_uuid",
-          "dashboard_uuid",
-          "unit_ios_for_panel"
-        ],
-        "title": "DashboardPanelRead"
+        ]
       },
       "DashboardPanelTypeEnum": {
         "type": "string",
@@ -8222,150 +7601,58 @@
           "table",
           "piechart",
           "state-timeline",
-          "heatmap",
           "status-history",
+          "heatmap",
           "histogram",
           "text",
-          "alertlist",
-          "dashlist",
-          "news",
-          "annolist",
-          "candlestick",
-          "canvas",
-          "flamegraph",
-          "geomap",
           "logs",
-          "marcusolsson-hourly-heatmap-panel",
-          "nodeGraph",
-          "traces",
+          "candlestick",
+          "hourly-heatmap",
           "trend",
           "xychart"
-        ],
-        "title": "DashboardPanelTypeEnum",
-        "description": "All dashboard panel types"
-      },
-      "DashboardPanelsResult": {
-        "properties": {
-          "count": {
-            "type": "integer",
-            "title": "Count"
-          },
-          "panels": {
-            "items": {
-              "$ref": "#/components/schemas/DashboardPanelRead"
-            },
-            "type": "array",
-            "title": "Panels"
-          }
-        },
-        "type": "object",
-        "required": [
-          "count",
-          "panels"
-        ],
-        "title": "DashboardPanelsResult"
+        ]
       },
       "DashboardRead": {
+        "type": "object",
         "properties": {
           "uuid": {
             "type": "string",
-            "format": "uuid",
-            "title": "Uuid"
-          },
-          "grafana_uuid": {
-            "type": "string",
-            "format": "uuid",
-            "title": "Grafana Uuid"
-          },
-          "name": {
-            "type": "string",
-            "title": "Name"
+            "format": "uuid"
           },
           "create_datetime": {
             "type": "string",
-            "format": "date-time",
-            "title": "Create Datetime"
+            "format": "date-time"
           },
-          "dashboard_url": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Dashboard Url"
-          },
-          "inc_last_version": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Inc Last Version"
-          },
-          "sync_status": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/DashboardStatus"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "sync_error": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Sync Error"
-          },
-          "sync_last_datetime": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date-time"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Sync Last Datetime"
-          },
-          "creator_uuid": {
+          "name": {
             "type": "string",
-            "format": "uuid",
-            "title": "Creator Uuid"
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "time_range_seconds": {
+            "type": "integer"
+          },
+          "refresh_seconds": {
+            "type": "integer"
+          },
+          "tiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DashboardTile"
+            }
           }
         },
-        "type": "object",
         "required": [
           "uuid",
-          "grafana_uuid",
-          "name",
           "create_datetime",
-          "creator_uuid"
-        ],
-        "title": "DashboardRead"
-      },
-      "DashboardStatus": {
-        "type": "string",
-        "enum": [
-          "Success",
-          "Processing",
-          "Error"
-        ],
-        "title": "DashboardStatus",
-        "description": "Types of state Dashboard sync"
+          "name",
+          "revision",
+          "time_range_seconds",
+          "refresh_seconds",
+          "tiles"
+        ]
       },
       "DashboardsResult": {
         "properties": {
@@ -8545,42 +7832,6 @@
         ],
         "title": "DataPipeValidationErrorRead"
       },
-      "DatasourceFormat": {
-        "type": "string",
-        "enum": [
-          "timeseries"
-        ],
-        "title": "DatasourceFormat"
-      },
-      "DatasourceTimeSeriesData": {
-        "properties": {
-          "time": {
-            "type": "integer",
-            "title": "Time"
-          },
-          "value": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "number"
-              },
-              {
-                "additionalProperties": true,
-                "type": "object"
-              }
-            ],
-            "title": "Value"
-          }
-        },
-        "type": "object",
-        "required": [
-          "time",
-          "value"
-        ],
-        "title": "DatasourceTimeSeriesData"
-      },
       "EnvJsonString": {
         "properties": {
           "env_json_string": {
@@ -8663,112 +7914,6 @@
         ],
         "title": "GitPlatform",
         "description": "Types git platforms"
-      },
-      "GrafanaAccessTokenRead": {
-        "properties": {
-          "access_token": {
-            "type": "string",
-            "title": "Access Token"
-          },
-          "token_type": {
-            "$ref": "#/components/schemas/GrafanaTokenType",
-            "default": "Bearer"
-          },
-          "expires_in": {
-            "type": "integer",
-            "title": "Expires In"
-          }
-        },
-        "type": "object",
-        "required": [
-          "access_token",
-          "expires_in"
-        ],
-        "title": "GrafanaAccessTokenRead"
-      },
-      "GrafanaLoginTicketCreate": {
-        "properties": {
-          "path": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Path"
-          }
-        },
-        "type": "object",
-        "title": "GrafanaLoginTicketCreate"
-      },
-      "GrafanaLoginTicketRead": {
-        "properties": {
-          "ticket": {
-            "type": "string",
-            "title": "Ticket"
-          },
-          "expires_in": {
-            "type": "integer",
-            "title": "Expires In"
-          }
-        },
-        "type": "object",
-        "required": [
-          "ticket",
-          "expires_in"
-        ],
-        "title": "GrafanaLoginTicketRead"
-      },
-      "GrafanaProfileRead": {
-        "properties": {
-          "sub": {
-            "type": "string",
-            "format": "uuid",
-            "title": "Sub"
-          },
-          "name": {
-            "type": "string",
-            "title": "Name"
-          },
-          "email": {
-            "type": "string",
-            "title": "Email"
-          },
-          "role": {
-            "$ref": "#/components/schemas/GrafanaUserRole",
-            "default": "Editor"
-          },
-          "organization": {
-            "type": "string",
-            "title": "Organization"
-          }
-        },
-        "type": "object",
-        "required": [
-          "sub",
-          "name",
-          "email",
-          "organization"
-        ],
-        "title": "GrafanaProfileRead"
-      },
-      "GrafanaTokenType": {
-        "type": "string",
-        "enum": [
-          "Bearer"
-        ],
-        "title": "GrafanaTokenType"
-      },
-      "GrafanaUserRole": {
-        "type": "string",
-        "enum": [
-          "Viewer",
-          "Editor",
-          "Admin"
-        ],
-        "title": "GrafanaUserRole"
       },
       "HTTPValidationError": {
         "properties": {
@@ -10185,36 +9330,6 @@
         ],
         "title": "LinkRead"
       },
-      "LinkUnitIOToPanel": {
-        "properties": {
-          "unit_io_uuid": {
-            "type": "string",
-            "format": "uuid",
-            "title": "Unit Io Uuid"
-          },
-          "dashboard_panels_uuid": {
-            "type": "string",
-            "format": "uuid",
-            "title": "Dashboard Panels Uuid"
-          },
-          "is_last_data": {
-            "type": "boolean",
-            "title": "Is Last Data"
-          },
-          "is_forced_to_json": {
-            "type": "boolean",
-            "title": "Is Forced To Json"
-          }
-        },
-        "type": "object",
-        "required": [
-          "unit_io_uuid",
-          "dashboard_panels_uuid",
-          "is_last_data",
-          "is_forced_to_json"
-        ],
-        "title": "LinkUnitIOToPanel"
-      },
       "LogFormat": {
         "type": "string",
         "enum": [
@@ -11296,33 +10411,6 @@
         ],
         "title": "UnitIOCompatibilityIssue"
       },
-      "UnitIOForPanel": {
-        "properties": {
-          "unit_io": {
-            "$ref": "#/components/schemas/UnitIORead"
-          },
-          "is_last_data": {
-            "type": "boolean",
-            "title": "Is Last Data"
-          },
-          "is_forced_to_json": {
-            "type": "boolean",
-            "title": "Is Forced To Json"
-          },
-          "unit_with_unit_io_name": {
-            "type": "string",
-            "title": "Unit With Unit Io Name"
-          }
-        },
-        "type": "object",
-        "required": [
-          "unit_io",
-          "is_last_data",
-          "is_forced_to_json",
-          "unit_with_unit_io_name"
-        ],
-        "title": "UnitIOForPanel"
-      },
       "UnitIORead": {
         "properties": {
           "uuid": {
@@ -12165,22 +11253,6 @@
             "type": "string",
             "title": "Hash Public Key"
           },
-          "grafana_org_name": {
-            "type": "string",
-            "format": "uuid",
-            "title": "Grafana Org Name"
-          },
-          "grafana_org_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Grafana Org Id"
-          },
           "create_datetime": {
             "type": "string",
             "format": "date-time",
@@ -12195,7 +11267,6 @@
           "status",
           "public_key",
           "hash_public_key",
-          "grafana_org_name",
           "create_datetime"
         ],
         "title": "UserRead"
@@ -12496,18 +11567,234 @@
         ],
         "title": "ManifestValidationUpload"
       },
-      "GrafanaOidcTokenForm": {
+      "DashboardSource": {
+        "type": "object",
         "properties": {
-          "code": {
+          "unit_io_uuid": {
             "type": "string",
-            "title": "Code"
+            "format": "uuid"
+          },
+          "last_only": {
+            "type": "boolean"
+          },
+          "field_path": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "type": "object",
         "required": [
-          "code"
-        ],
-        "title": "GrafanaOidcTokenForm"
+          "unit_io_uuid",
+          "last_only"
+        ]
+      },
+      "DashboardTile": {
+        "type": "object",
+        "properties": {
+          "uuid": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "$ref": "#/components/schemas/DashboardPanelTypeEnum"
+          },
+          "x": {
+            "type": "integer"
+          },
+          "y": {
+            "type": "integer"
+          },
+          "w": {
+            "type": "integer"
+          },
+          "h": {
+            "type": "integer"
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "min": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "statistic": {
+            "type": "string",
+            "enum": [
+              "last",
+              "count"
+            ],
+            "default": "last"
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DashboardSource"
+            }
+          }
+        },
+        "required": [
+          "uuid",
+          "title",
+          "type",
+          "x",
+          "y",
+          "w",
+          "h",
+          "sources"
+        ]
+      },
+      "DashboardUpdate": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "time_range_seconds": {
+            "type": "integer"
+          },
+          "refresh_seconds": {
+            "type": "integer"
+          },
+          "tiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DashboardTile"
+            }
+          }
+        },
+        "required": [
+          "name",
+          "revision",
+          "time_range_seconds",
+          "refresh_seconds",
+          "tiles"
+        ]
+      },
+      "DashboardPreview": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "time_range_seconds": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 7776000
+          },
+          "tiles": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "$ref": "#/components/schemas/DashboardTile"
+            }
+          }
+        },
+        "required": [
+          "time_range_seconds",
+          "tiles"
+        ]
+      },
+      "DashboardPoint": {
+        "type": "object",
+        "properties": {
+          "time": {
+            "type": "integer",
+            "description": "Unix time in milliseconds"
+          },
+          "value": {}
+        },
+        "required": [
+          "time",
+          "value"
+        ]
+      },
+      "DashboardSeries": {
+        "type": "object",
+        "properties": {
+          "unit_io_uuid": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "data_type": {
+            "type": "string"
+          },
+          "points": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DashboardPoint"
+            }
+          },
+          "sample_count": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "unit_io_uuid",
+          "name",
+          "data_type",
+          "points",
+          "truncated"
+        ]
+      },
+      "DashboardData": {
+        "type": "object",
+        "properties": {
+          "tiles": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "uuid": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "series": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DashboardSeries"
+                  }
+                }
+              },
+              "required": [
+                "uuid",
+                "series"
+              ]
+            }
+          }
+        },
+        "required": [
+          "tiles"
+        ]
       }
     },
     "securitySchemes": {

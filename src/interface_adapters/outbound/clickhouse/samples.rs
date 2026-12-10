@@ -11,7 +11,7 @@ use crate::entities::telemetry::samples::{SampleTime, StoredSample, StoredState}
 use crate::use_cases::devices::unit_management::UnitHistory;
 use crate::use_cases::pagination::{Page, Paged, SortOrder};
 use crate::use_cases::telemetry::sample_archives::SampleArchiveStore;
-use crate::use_cases::telemetry::samples::{SampleFilter, SampleHistory};
+use crate::use_cases::telemetry::samples::{CHART_POINT_BYTES, SampleFilter, SampleHistory};
 
 pub(super) const RECORDS_TABLE: &str = "n_last_entry";
 pub(super) const WINDOW_TABLE: &str = "window_entry";
@@ -22,7 +22,7 @@ const DATE_TIME_FRACTION_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.6f";
 #[derive(Row)]
 struct StateRow {
     unit_io_uuid: Uuid,
-    state: String,
+    sample_state: String,
     kind: String,
     created: String,
     size: u32,
@@ -66,16 +66,74 @@ struct SampleConditions {
 enum SampleSelection {
     Counted(Page),
     Page(Page),
+    ChartPage(Page),
+    Chart(ChartBuckets),
+}
+
+struct ChartBuckets {
+    timestamp: &'static str,
+    start: i64,
+    width: i64,
+    maximum: i32,
+}
+
+impl ChartBuckets {
+    fn new(filter: &SampleFilter, maximum: i32) -> Result<Self> {
+        let (timestamp, from, to) = if filter.policy == Policy::Aggregation {
+            (
+                "end_window_datetime",
+                filter.start_aggregation.as_ref(),
+                filter.end_aggregation.as_ref(),
+            )
+        } else {
+            (
+                "create_datetime",
+                filter.created_from.as_ref(),
+                filter.created_until.as_ref(),
+            )
+        };
+        let millis = |value: Option<&SampleTime>| {
+            value
+                .and_then(SampleTime::utc)
+                .map(|value| value.and_utc().timestamp_millis())
+        };
+        let start = millis(from).context("Missing start for chart query")?;
+        let end = millis(to).context("Missing end for chart query")?;
+        ensure!(maximum > 0 && end >= start, "Invalid DataPipe chart range");
+        let duration = end - start + 1;
+        let width = (duration - 1) / i64::from(maximum) + 1;
+        Ok(Self {
+            timestamp,
+            start,
+            width,
+            maximum,
+        })
+    }
+
+    fn limit(&self) -> String {
+        format!(
+            "LIMIT 1 BY intDiv(toUnixTimestamp64Milli({}) - {}, {}) LIMIT {}",
+            self.timestamp, self.start, self.width, self.maximum,
+        )
+    }
 }
 
 impl StateRow {
-    const COLUMNS: &str = "unit_io_uuid, state, toString(state_type) AS kind,
+    const COLUMNS: &str = "unit_io_uuid, state AS sample_state, toString(state_type) AS kind,
         toString(create_datetime) AS created, size";
+
+    fn chart_columns() -> String {
+        format!(
+            "unit_io_uuid, if(length(state) <= {CHART_POINT_BYTES}, state, '') AS sample_state,
+             toString(state_type) AS kind, toString(create_datetime) AS created,
+             toUInt32(length(state)) AS size",
+        )
+    }
 
     fn into_state(self) -> Result<StoredState> {
         Ok(StoredState {
             unit_io_uuid: self.unit_io_uuid,
-            state: self.state,
+            state: self.sample_state,
             kind: ValueType::from_wire(&self.kind).context("Decode DataPipe state type")?,
             created: sample_datetime(&self.created)?,
             size: self.size,
@@ -130,7 +188,7 @@ impl SampleHistory for ClickHouseStore {
         page: Page,
     ) -> Result<Paged<StoredSample>> {
         let (count, items) = self
-            .stored_samples(filter, cutoff, SampleSelection::Counted(page))
+            .stored_samples(&filter, cutoff, SampleSelection::Counted(page))
             .await?;
         Ok(Paged {
             total_count: count
@@ -148,9 +206,36 @@ impl SampleHistory for ClickHouseStore {
         page: Page,
     ) -> Result<Vec<StoredSample>> {
         let (_, items) = self
-            .stored_samples(filter, cutoff, SampleSelection::Page(page))
+            .stored_samples(&filter, cutoff, SampleSelection::ChartPage(page))
             .await?;
         Ok(items)
+    }
+
+    async fn list_chart_sample_rows(
+        &self,
+        filter: SampleFilter,
+        cutoff: NaiveDateTime,
+        maximum: i32,
+    ) -> Result<(Vec<StoredSample>, bool)> {
+        let buckets = ChartBuckets::new(&filter, maximum)?;
+        let cutoff = Some(cutoff);
+        let (_, rows) = self
+            .stored_samples(
+                &filter,
+                cutoff,
+                SampleSelection::ChartPage(Page {
+                    offset: 0,
+                    limit: maximum.saturating_add(1),
+                }),
+            )
+            .await?;
+        if rows.len() <= maximum as usize {
+            return Ok((rows, false));
+        }
+        let (_, rows) = self
+            .stored_samples(&filter, cutoff, SampleSelection::Chart(buckets))
+            .await?;
+        Ok((rows, true))
     }
 
     async fn clear_samples(&self, uuid: Uuid) -> Result<()> {
@@ -187,7 +272,7 @@ impl SampleArchiveStore for ClickHouseStore {
         };
         let (_, items) = self
             .stored_samples(
-                filter,
+                &filter,
                 None,
                 SampleSelection::Page(Page {
                     offset: 0,
@@ -221,15 +306,21 @@ impl SampleArchiveStore for ClickHouseStore {
 impl ClickHouseStore {
     async fn stored_samples(
         &self,
-        filter: SampleFilter,
+        filter: &SampleFilter,
         cutoff: Option<NaiveDateTime>,
         selection: SampleSelection,
     ) -> Result<(Option<u64>, Vec<StoredSample>)> {
-        let conditions = SampleConditions::new(&filter, cutoff)?;
+        let conditions = SampleConditions::new(filter, cutoff)?;
         let order = match filter.order {
             SortOrder::Ascending => "ASC",
             SortOrder::Descending => "DESC",
         };
+        let chart = matches!(
+            selection,
+            SampleSelection::Chart(_) | SampleSelection::ChartPage(_)
+        )
+        .then(StateRow::chart_columns);
+        let state_columns = chart.as_deref().unwrap_or(StateRow::COLUMNS);
         match filter.policy {
             Policy::NRecords => {
                 let select = format!(
@@ -237,8 +328,7 @@ impl ClickHouseStore {
                         SELECT *, row_number() OVER (ORDER BY create_datetime ASC) AS entry_order
                         FROM {RECORDS_TABLE} WHERE unit_io_uuid = $1
                      ) {} ORDER BY entry_order {order}",
-                    StateRow::COLUMNS,
-                    conditions.clause,
+                    state_columns, conditions.clause,
                 );
                 self.read_samples::<RecordsRow>(RECORDS_TABLE, conditions, &select, selection)
                     .await
@@ -247,8 +337,7 @@ impl ClickHouseStore {
                 let select = format!(
                     "SELECT {}, toString(expiration_datetime) AS expiration FROM {WINDOW_TABLE}
                      {} ORDER BY create_datetime {order}",
-                    StateRow::COLUMNS,
-                    conditions.clause,
+                    state_columns, conditions.clause,
                 );
                 self.read_samples::<TimeWindowRow>(WINDOW_TABLE, conditions, &select, selection)
                     .await
@@ -323,14 +412,32 @@ impl ClickHouseStore {
     where
         R: Row + TryInto<StoredSample, Error = anyhow::Error> + Send + 'static,
     {
-        let (page, counted) = match selection {
-            SampleSelection::Page(Page { limit: 0, .. }) => return Ok((None, Vec::new())),
-            SampleSelection::Counted(page) => (page, true),
-            SampleSelection::Page(page) => (page, false),
+        let count_page = match &selection {
+            SampleSelection::Counted(page) => Some((page.offset, page.limit)),
+            _ => None,
         };
-        let count = format!("SELECT count() AS count FROM {table} {}", conditions.clause);
-        let select = format!("{select} LIMIT {} OFFSET {}", page.limit, page.offset);
-        let count = counted.then(|| QueryBuilder::new(&count).args(conditions.arguments.clone()));
+        let limit = match selection {
+            SampleSelection::Page(Page { limit: 0, .. })
+            | SampleSelection::ChartPage(Page { limit: 0, .. }) => return Ok((None, Vec::new())),
+            SampleSelection::Counted(page)
+            | SampleSelection::Page(page)
+            | SampleSelection::ChartPage(page) => {
+                format!("LIMIT {} OFFSET {}", page.limit, page.offset)
+            }
+            SampleSelection::Chart(buckets) => buckets.limit(),
+        };
+        let count_query = count_page
+            .map(|_| format!("SELECT count() AS count FROM {table} {}", conditions.clause));
+        let count = count_page
+            .zip(count_query.as_deref())
+            .map(|((offset, limit), query)| {
+                (
+                    QueryBuilder::new(query).args(conditions.arguments.clone()),
+                    offset,
+                    limit,
+                )
+            });
+        let select = format!("{select} {limit}");
         let select = QueryBuilder::new(&select).args(conditions.arguments);
         let (count, rows) = self
             .connection
@@ -338,9 +445,9 @@ impl ClickHouseStore {
                 let count = count.clone();
                 let select = select.clone();
                 async move {
-                    let total = if let Some(count) = count {
+                    let total = if let Some((count, offset, limit)) = count {
                         let total: SampleCount = client.query_one(count).await?;
-                        if page.limit == 0 || page.offset as u64 >= total.count {
+                        if limit == 0 || offset as u64 >= total.count {
                             return Ok((Some(total.count), Vec::new()));
                         }
                         Some(total.count)

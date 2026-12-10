@@ -432,8 +432,6 @@ impl HttpEnvironment {
             },
             grafana: GrafanaEnvironment {
                 url: format!("{origin}/grafana"),
-                datasource: format!("{origin}{API_V1_PATH}/grafana/datasource"),
-                health: format!("{origin}{API_V1_PATH}"),
                 admin: env::var(Self::GRAFANA_USER).unwrap_or_default(),
                 password: env::var(Self::GRAFANA_PASSWORD).unwrap_or_default(),
             },

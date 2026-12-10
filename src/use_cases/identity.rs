@@ -1,6 +1,5 @@
 pub mod accounts;
 pub mod authorization;
-pub mod grafana;
 pub mod icons;
 pub mod login;
 pub mod permissions;
@@ -21,7 +20,6 @@ pub struct AgentClaims {
     pub kind: AgentType,
     pub uuid: Option<Uuid>,
     pub domain: Option<String>,
-    pub panel_uuid: Option<Uuid>,
     pub has_expiration: bool,
 }
 
@@ -115,14 +113,6 @@ impl<T: AgentTokens, A: AgentAccounts> ResolveAgent<T, A> {
                 .filter(|domain| !domain.is_empty())
                 .map(Agent::Backend)
                 .ok_or_else(|| Self::invalid_type().into()),
-            AgentType::Grafana if claims.uuid.is_some() => {
-                Ok(Agent::Grafana(claims.uuid.ok_or_else(Self::invalid_type)?))
-            }
-            AgentType::GrafanaUnitIo => {
-                let uuid = claims.uuid.ok_or_else(Self::invalid_type)?;
-                let panel_uuid = claims.panel_uuid.ok_or_else(Self::invalid_type)?;
-                Ok(Agent::GrafanaUnitIo { uuid, panel_uuid })
-            }
             _ => Err(Self::invalid_type().into()),
         }
     }

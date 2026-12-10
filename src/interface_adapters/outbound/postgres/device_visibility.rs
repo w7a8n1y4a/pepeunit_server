@@ -86,6 +86,16 @@ impl DeviceTable {
     }
 }
 
+pub(super) fn user_has_io_grant(query: &mut QueryBuilder<Postgres>, user: Uuid) {
+    query
+        .push(
+            "EXISTS (SELECT 1 FROM permissions WHERE resource_unit_io_uuid = io.uuid
+            AND resource_unit_uuid IS NULL AND agent_unit_uuid IS NULL AND agent_user_uuid = ",
+        )
+        .push_bind(user)
+        .push(")");
+}
+
 pub(super) fn input_allows_link(query: &mut QueryBuilder<Postgres>, reserved_inputs: &[String]) {
     query
         .push("(NOT (io.topic_name = ANY(")

@@ -23,6 +23,7 @@ pub struct UnitIoFilter {
     pub uuids: Vec<Uuid>,
     pub unit_uuid: Option<Uuid>,
     pub output_uuid: Option<Uuid>,
+    pub dashboard_source: bool,
     pub search: String,
     pub directions: Vec<String>,
     pub visibility: Vec<String>,
@@ -192,7 +193,12 @@ impl<R: UnitIoStore> ListUnitIos<R> {
         maximum: i32,
     ) -> Result<Paged<UnitIo>, ApplicationError> {
         let page = pagination.validate(maximum)?;
-        Authorization(agent).require(&[AgentType::Bot, AgentType::User, AgentType::Unit])?;
+        let authorization = Authorization(agent);
+        if filter.dashboard_source {
+            authorization.user(UserRole::User)?;
+        } else {
+            authorization.require(&[AgentType::Bot, AgentType::User, AgentType::Unit])?;
+        }
         Ok(self
             .units
             .list_unit_ios(&filter, agent, &self.reserved_inputs, page)

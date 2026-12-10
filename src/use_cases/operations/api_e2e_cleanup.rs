@@ -12,11 +12,7 @@ use crate::entities::{
 };
 use crate::use_cases::devices::unit_management::{ProcessorNotifier, UnitHistory};
 use crate::use_cases::errors::ApplicationError;
-use crate::use_cases::identity::{
-    accounts::UserProfiles,
-    authorization::Authorization,
-    registration::{GrafanaAccounts, GrafanaOrganizations},
-};
+use crate::use_cases::identity::{accounts::UserProfiles, authorization::Authorization};
 use crate::use_cases::repositories::{PendingRepositoryRemoval, RepositoryRemovals};
 
 pub struct ApiE2eNames {
@@ -69,7 +65,7 @@ impl ApiE2eNames {
     }
 }
 
-pub trait E2eCleanupStore: UserProfiles + RepositoryRemovals + GrafanaAccounts {
+pub trait E2eCleanupStore: UserProfiles + RepositoryRemovals {
     fn test_accounts(
         &self,
         login_prefix: &str,
@@ -92,23 +88,20 @@ pub trait E2eCleanupStore: UserProfiles + RepositoryRemovals + GrafanaAccounts {
     fn delete_test_peer(&self, uuid: Uuid, url: &str) -> impl Future<Output = Result<()>> + Send;
 }
 
-pub struct TestAccountCleanup<R, H, G, P> {
+pub struct TestAccountCleanup<R, H, P> {
     pub store: R,
     pub history: H,
-    pub grafana: G,
     pub notifier: P,
     pub names: ApiE2eNames,
 }
 
-pub struct RemoveTestAccount<R, H, G, P>(pub Arc<TestAccountCleanup<R, H, G, P>>);
-pub struct ClearApiE2eData<R, H, G, P> {
-    cleanup: Arc<TestAccountCleanup<R, H, G, P>>,
+pub struct RemoveTestAccount<R, H, P>(pub Arc<TestAccountCleanup<R, H, P>>);
+pub struct ClearApiE2eData<R, H, P> {
+    cleanup: Arc<TestAccountCleanup<R, H, P>>,
     sweep: Semaphore,
 }
 
-impl<R: E2eCleanupStore, H: UnitHistory, G: GrafanaOrganizations, P: ProcessorNotifier>
-    TestAccountCleanup<R, H, G, P>
-{
+impl<R: E2eCleanupStore, H: UnitHistory, P: ProcessorNotifier> TestAccountCleanup<R, H, P> {
     async fn delete_units(&self, accounts: &[Uuid]) -> Result<()> {
         let (units, topics) = self.store.owned_unit_history(accounts).await?;
         if !units.is_empty() {
@@ -119,12 +112,7 @@ impl<R: E2eCleanupStore, H: UnitHistory, G: GrafanaOrganizations, P: ProcessorNo
         Ok(())
     }
 
-    async fn delete_account(
-        &self,
-        account: Uuid,
-        run: Option<&str>,
-        grafana_enabled: bool,
-    ) -> Result<()> {
+    async fn delete_account(&self, account: Uuid, run: Option<&str>) -> Result<()> {
         for repository in self.store.owned_repositories(account).await? {
             let Some(mut pending) = self.store.lock_for_removal(repository).await? else {
                 continue;
@@ -141,18 +129,11 @@ impl<R: E2eCleanupStore, H: UnitHistory, G: GrafanaOrganizations, P: ProcessorNo
         else {
             return Ok(());
         };
-        if grafana_enabled
-            && let Err(error) = self.grafana.delete_owned_organization(&profile).await
-        {
-            tracing::warn!(%error, user = %account, "Could not remove API E2E Grafana organization");
-        }
         self.store.delete_test_account(&profile).await
     }
 }
 
-impl<R: E2eCleanupStore, H: UnitHistory, G: GrafanaOrganizations, P: ProcessorNotifier>
-    RemoveTestAccount<R, H, G, P>
-{
+impl<R: E2eCleanupStore, H: UnitHistory, P: ProcessorNotifier> RemoveTestAccount<R, H, P> {
     pub async fn execute(
         &self,
         agent: &Agent,
@@ -167,18 +148,15 @@ impl<R: E2eCleanupStore, H: UnitHistory, G: GrafanaOrganizations, P: ProcessorNo
             return Ok(());
         }
         self.0.delete_units(&[uuid]).await?;
-        let grafana_enabled = self.0.store.grafana_enabled().await?;
-        self.0.delete_account(uuid, None, grafana_enabled).await?;
+        self.0.delete_account(uuid, None).await?;
         Ok(())
     }
 }
 
-impl<R: E2eCleanupStore, H: UnitHistory, G: GrafanaOrganizations, P: ProcessorNotifier>
-    ClearApiE2eData<R, H, G, P>
-{
+impl<R: E2eCleanupStore, H: UnitHistory, P: ProcessorNotifier> ClearApiE2eData<R, H, P> {
     const ACCOUNT_CONCURRENCY: usize = 8;
 
-    pub fn new(cleanup: Arc<TestAccountCleanup<R, H, G, P>>) -> Self {
+    pub fn new(cleanup: Arc<TestAccountCleanup<R, H, P>>) -> Self {
         Self {
             cleanup,
             sweep: Semaphore::new(1),
@@ -202,10 +180,9 @@ impl<R: E2eCleanupStore, H: UnitHistory, G: GrafanaOrganizations, P: ProcessorNo
             .collect();
         if !users.is_empty() {
             self.cleanup.delete_units(&users).await?;
-            let grafana_enabled = self.cleanup.store.grafana_enabled().await?;
             stream::iter(users.into_iter().map(Ok))
                 .try_for_each_concurrent(Self::ACCOUNT_CONCURRENCY, |user| {
-                    self.cleanup.delete_account(user, run, grafana_enabled)
+                    self.cleanup.delete_account(user, run)
                 })
                 .await?;
         }

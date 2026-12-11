@@ -4,6 +4,8 @@ use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::devices::payload::Codec;
+
 pub struct Dashboard {
     pub uuid: Uuid,
     pub name: String,
@@ -72,6 +74,9 @@ pub enum PanelType {
     #[serde(rename = "xychart")]
     #[strum(serialize = "xychart")]
     XyChart,
+    Image,
+    Controls,
+    Link,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -80,6 +85,13 @@ pub enum DashboardStatistic {
     #[default]
     Last,
     Count,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DashboardImageFormat {
+    Png,
+    Jpeg,
 }
 
 pub(crate) const fn table_column_visible_by_default() -> bool {
@@ -96,13 +108,211 @@ pub struct DashboardTileColors {
 
 impl DashboardTileColors {
     fn valid(&self) -> bool {
-        fn is_hex_color(color: &str) -> bool {
-            color.strip_prefix('#').is_some_and(|hex| {
-                hex.len() == 6 && hex.as_bytes().iter().all(u8::is_ascii_hexdigit)
-            })
-        }
-
         is_hex_color(&self.start) && self.end.as_deref().is_none_or(is_hex_color)
+    }
+}
+
+fn is_hex_color(color: &str) -> bool {
+    color
+        .strip_prefix('#')
+        .is_some_and(|hex| hex.len() == 6 && hex.as_bytes().iter().all(u8::is_ascii_hexdigit))
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DashboardControlMode {
+    Buttons,
+    Toggle,
+    Select,
+    Number,
+    Message,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardControlButton {
+    pub label: String,
+    pub payload: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_commands: Vec<DashboardControlCommand>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardControlCommand {
+    pub unit_io_uuid: Uuid,
+    pub payload: String,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardControlNumber {
+    pub minimum: f64,
+    pub maximum: f64,
+    pub step: f64,
+    pub initial: f64,
+    #[serde(default)]
+    pub integer: bool,
+}
+
+impl DashboardControlNumber {
+    fn is_valid(self) -> bool {
+        const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+        let values = [self.minimum, self.maximum, self.step, self.initial];
+        let span = self.maximum - self.minimum;
+        values.iter().all(|value| value.is_finite())
+            && span.is_finite()
+            && self.step > 0.0
+            && self.minimum < self.minimum + self.step
+            && self.step <= span
+            && (span / self.step).is_finite()
+            && (self.minimum..=self.maximum).contains(&self.initial)
+            && (!self.integer
+                || values
+                    .iter()
+                    .all(|value| value.abs() <= MAX_SAFE_INTEGER && value.fract() == 0.0))
+    }
+
+    pub fn validation_payloads(self) -> [String; 4] {
+        [
+            self.minimum,
+            self.maximum,
+            self.initial,
+            self.minimum + self.step,
+        ]
+        .map(|value| value.to_string())
+    }
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardControl {
+    pub unit_io_uuid: Uuid,
+    pub mode: DashboardControlMode,
+    pub buttons: Vec<DashboardControlButton>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<DashboardControlNumber>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_codec: Option<Codec>,
+}
+
+impl DashboardControl {
+    const MAX_BUTTONS: usize = 16;
+    const MAX_PAYLOAD_BYTES: usize = 4096;
+    const MAX_LINKED_COMMANDS: usize = 8;
+
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.unit_io_uuid.is_nil() {
+            return Err("A control tile needs an input");
+        }
+        if self.mode == DashboardControlMode::Message {
+            return if self.buttons.is_empty()
+                && self.number.is_none()
+                && self.message_codec.is_some()
+            {
+                Ok(())
+            } else {
+                Err("A message control needs an input codec and no buttons or range")
+            };
+        }
+        if self.message_codec.is_some() {
+            return Err("An input codec is used only by message controls");
+        }
+        if self.mode == DashboardControlMode::Number {
+            return if self.buttons.is_empty() && self.number.is_some_and(|number| number.is_valid())
+            {
+                Ok(())
+            } else {
+                Err("A numeric control needs a valid range and no buttons")
+            };
+        }
+        if self.number.is_some() || !(1..=Self::MAX_BUTTONS).contains(&self.buttons.len()) {
+            return Err("A control tile needs an input and 1–16 buttons");
+        }
+        if self.mode == DashboardControlMode::Toggle
+            && !matches!(self.buttons.as_slice(), [off, on] if off.payload != on.payload)
+        {
+            return Err("A toggle needs two different payloads for its off and on positions");
+        }
+        if self.buttons.iter().any(|button| {
+            !Dashboard::permitted_name(&button.label) || button.label.trim().is_empty()
+        }) {
+            return Err("Each button needs a label of 1–120 characters");
+        }
+        if self
+            .buttons
+            .iter()
+            .any(|button| button.payload.len() > Self::MAX_PAYLOAD_BYTES)
+        {
+            return Err("A button payload can contain up to 4096 bytes");
+        }
+        if self.buttons.iter().any(|button| {
+            button
+                .color
+                .as_deref()
+                .is_some_and(|color| !is_hex_color(color))
+        }) {
+            return Err("Button colors must use #RRGGBB hex notation");
+        }
+        if self.buttons.iter().any(|button| {
+            button.linked_commands.len() > Self::MAX_LINKED_COMMANDS
+                || button.linked_commands.iter().any(|command| {
+                    command.unit_io_uuid.is_nil() || command.payload.len() > Self::MAX_PAYLOAD_BYTES
+                })
+        }) {
+            return Err("A button can link up to eight commands with valid inputs and payloads");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardLink {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl DashboardLink {
+    const MAX_URL_BYTES: usize = 2048;
+
+    fn validate(&self) -> Result<(), &'static str> {
+        if !Self::valid_url(&self.url) {
+            return Err("A link must point to an application path, a tile, or an HTTP(S) address");
+        }
+        if self
+            .label
+            .as_ref()
+            .is_some_and(|label| !Dashboard::permitted_name(label) || label.trim().is_empty())
+        {
+            return Err("A link label can contain 1–120 characters");
+        }
+        Ok(())
+    }
+
+    fn valid_url(value: &str) -> bool {
+        if value.len() > Self::MAX_URL_BYTES
+            || value.contains(|ch: char| ch.is_control() || ch.is_whitespace() || ch == '\\')
+        {
+            return false;
+        }
+        if let Some(uuid) = value.strip_prefix("#tile=") {
+            return Uuid::parse_str(uuid)
+                .is_ok_and(|parsed| !parsed.is_nil() && parsed.hyphenated().to_string() == uuid);
+        }
+        if value.starts_with('/') {
+            return !value.starts_with("//");
+        }
+        value
+            .strip_prefix("https://")
+            .or_else(|| value.strip_prefix("http://"))
+            .is_some_and(|authority| !authority.starts_with('/'))
+            && url::Url::parse(value).is_ok_and(|url| {
+                url.has_host() && url.username().is_empty() && url.password().is_none()
+            })
     }
 }
 
@@ -124,10 +334,16 @@ pub struct DashboardTile {
     pub statistic: DashboardStatistic,
     #[serde(default = "table_column_visible_by_default")]
     pub show_time: bool,
-    #[serde(default = "table_column_visible_by_default")]
+    #[serde(default)]
     pub show_source: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colors: Option<DashboardTileColors>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<DashboardControl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<DashboardLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_format: Option<DashboardImageFormat>,
     pub sources: Vec<DashboardSource>,
 }
 
@@ -176,6 +392,25 @@ impl DashboardTile {
         }
         if self.statistic == DashboardStatistic::Count && self.kind != PanelType::Stat {
             return Err("The sample count requires a stat tile");
+        }
+        if self.image_format.is_some() && self.kind != PanelType::Image {
+            return Err("An image format requires an image tile");
+        }
+        match (self.kind, &self.control, &self.link) {
+            (PanelType::Controls, Some(control), None) if self.sources.is_empty() => {
+                control.validate()?;
+            }
+            (PanelType::Link, None, Some(link)) if self.sources.is_empty() => link.validate()?,
+            (PanelType::Controls | PanelType::Link, _, _) => {
+                return Err("Control and link tiles need matching settings and no data sources");
+            }
+            (_, Some(_), _) | (_, _, Some(_)) => {
+                return Err("Control and link settings require their matching tile type");
+            }
+            (PanelType::Image, _, _) if self.sources.len() != 1 => {
+                return Err("An image tile needs one data source");
+            }
+            _ => {}
         }
         let mut sources = BTreeSet::new();
         if self.sources.iter().any(|source| {

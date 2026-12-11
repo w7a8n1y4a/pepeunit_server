@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::Serialize;
 use serde_json::{Number, Value};
 use uuid::Uuid;
@@ -12,7 +13,7 @@ use super::{
     },
 };
 use crate::entities::{
-    dashboards::{Dashboard, DashboardSource, DashboardStatistic, DashboardTile},
+    dashboards::{Dashboard, DashboardSource, DashboardStatistic, DashboardTile, PanelType},
     identity::Agent,
     telemetry::{
         data_pipe::{Policy, ValueType},
@@ -180,6 +181,18 @@ enum SeriesMode {
     Count,
 }
 
+impl SeriesMode {
+    fn for_source(tile: &DashboardTile, source: &DashboardSource) -> Self {
+        if tile.statistic == DashboardStatistic::Count {
+            Self::Count
+        } else if source.last_only || tile.kind == PanelType::Image {
+            Self::Last
+        } else {
+            Self::History
+        }
+    }
+}
+
 struct DashboardWindow {
     from: NaiveDateTime,
     to: NaiveDateTime,
@@ -267,6 +280,8 @@ pub struct ReadDashboardData<R, H, D> {
 impl<R: DashboardStore + SampleUnits + UnitCatalog, H: SampleHistory, D: DataPipeDocuments>
     ReadDashboardData<R, H, D>
 {
+    const CONCURRENT_SERIES: usize = 4;
+
     pub async fn execute(
         &self,
         agent: &Agent,
@@ -310,36 +325,41 @@ impl<R: DashboardStore + SampleUnits + UnitCatalog, H: SampleHistory, D: DataPip
         from: Option<i64>,
         to: Option<i64>,
     ) -> Result<DashboardData, ApplicationError> {
-        if !self.store.data_pipe_enabled().await? {
+        if draft_tiles.iter().any(|tile| !tile.sources.is_empty())
+            && !self.store.data_pipe_enabled().await?
+        {
             return Err(Fault::feature_disabled().into());
         }
         let window = DashboardWindow::from_query(from, to, time_range_seconds, &draft_tiles)?;
-        let mut cached = HashMap::new();
+        let window = &window;
+        let sources: HashSet<_> = draft_tiles
+            .iter()
+            .flat_map(|tile| {
+                tile.sources
+                    .iter()
+                    .map(move |source| (source.unit_io_uuid, SeriesMode::for_source(tile, source)))
+            })
+            .collect();
+        let series_cache: HashMap<_, _> = stream::iter(sources)
+            .map(|(io, mode)| async move {
+                let result = match self.read_series(agent, io, mode, window).await {
+                    Ok(series) => Ok(series),
+                    Err(ApplicationError::Fault(fault)) => Err(fault.message.into_owned()),
+                    Err(error) => return Err(error),
+                };
+                Ok(((io, mode), result))
+            })
+            .buffer_unordered(Self::CONCURRENT_SERIES)
+            .try_collect()
+            .await?;
         let mut tiles = Vec::with_capacity(draft_tiles.len());
         for tile in draft_tiles {
             let mut series = Vec::with_capacity(tile.sources.len());
-            for source in tile.sources {
-                let mode = if tile.statistic == DashboardStatistic::Count {
-                    SeriesMode::Count
-                } else if source.last_only {
-                    SeriesMode::Last
-                } else {
-                    SeriesMode::History
-                };
+            for source in &tile.sources {
                 let io = source.unit_io_uuid;
-                let entry = match cached.entry((io, mode)) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let result = match self.read_series(agent, io, mode, &window).await {
-                            Ok(series) => Ok(series),
-                            Err(ApplicationError::Fault(fault)) => Err(fault.message.into_owned()),
-                            Err(error) => return Err(error),
-                        };
-                        entry.insert(result)
-                    }
-                };
-                let values = match entry {
-                    Ok(values) => values.for_source(&source),
+                let mode = SeriesMode::for_source(&tile, source);
+                let values = match &series_cache[&(io, mode)] {
+                    Ok(values) => values.for_source(source),
                     Err(message) => SeriesData {
                         unit_io_uuid: io,
                         name: io.to_string(),

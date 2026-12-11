@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::Utc;
 use uuid::Uuid;
@@ -6,23 +6,30 @@ use uuid::Uuid;
 use super::{DashboardFilter, DashboardStore, DashboardUpdate};
 use crate::entities::{
     dashboards::{Dashboard, DashboardTile},
-    devices::topics::UnitIo,
+    devices::{firmware::BackendCommand, topics::UnitIo},
     identity::permissions::{DeviceResource, GrantHolder},
     identity::{Agent, UserRole},
     shared::error_code::ErrorCode,
 };
 use crate::use_cases::{
-    devices::unit_io::{UnitIoStore, unit_io_not_found},
+    devices::{
+        messages::{InputStateStore, InspectInputState},
+        unit_io::{UnitIoStore, unit_io_not_found},
+    },
     errors::{ApplicationError, Fault},
     identity::authorization::Authorization,
     pagination::{PageRequest, Paged},
+    repositories::{RepositoryTags, mutation::TaggedManifestReader},
 };
 
 pub struct CreateDashboard<R>(pub R);
 pub struct ReadDashboard<R>(pub R);
 pub struct ListDashboards<R>(pub R);
 pub struct RemoveDashboard<R>(pub R);
-pub struct UpdateDashboard<R>(pub R);
+pub struct UpdateDashboard<R, W, M> {
+    pub store: R,
+    pub inputs: InspectInputState<R, W, M>,
+}
 
 impl<R: DashboardStore> CreateDashboard<R> {
     pub async fn execute(
@@ -68,7 +75,12 @@ impl<R: DashboardStore> RemoveDashboard<R> {
     }
 }
 
-impl<R: DashboardStore + UnitIoStore> UpdateDashboard<R> {
+impl<R, W, M> UpdateDashboard<R, W, M>
+where
+    R: DashboardStore + InputStateStore,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
+{
     pub async fn execute(
         &self,
         agent: &Agent,
@@ -76,7 +88,7 @@ impl<R: DashboardStore + UnitIoStore> UpdateDashboard<R> {
         mut update: DashboardUpdate,
     ) -> Result<Dashboard, ApplicationError> {
         let creator = Authorization(agent).user(UserRole::User)?.uuid;
-        let dashboard = read_dashboard(&self.0, agent, uuid).await?;
+        let dashboard = read_dashboard(&self.store, agent, uuid).await?;
         if dashboard.revision != update.revision {
             return Err(revision_conflict().into());
         }
@@ -91,7 +103,7 @@ impl<R: DashboardStore + UnitIoStore> UpdateDashboard<R> {
                 invalid_dashboard("Invalid dashboard time range or refresh interval").into(),
             );
         }
-        validate_tiles(&self.0, &mut update.tiles).await?;
+        validate_tiles(&self.store, &mut update.tiles).await?;
         let sources = update
             .tiles
             .iter()
@@ -99,9 +111,51 @@ impl<R: DashboardStore + UnitIoStore> UpdateDashboard<R> {
             .map(|source| source.unit_io_uuid)
             .collect::<BTreeSet<_>>();
         for source in sources {
-            dashboard_source(&self.0, agent, source).await?;
+            dashboard_source(&self.store, agent, source).await?;
         }
-        self.0.update_dashboard(uuid, creator, update).await
+        let previous_controls = dashboard
+            .tiles
+            .iter()
+            .filter_map(|tile| tile.control.as_ref().map(|control| (tile.uuid, control)))
+            .collect::<BTreeMap<_, _>>();
+        for tile in &update.tiles {
+            let Some(control) = tile.control.as_ref() else {
+                continue;
+            };
+            if previous_controls.get(&tile.uuid).copied() == Some(control) {
+                continue;
+            }
+            let numeric_payloads = control.number.map(|number| number.validation_payloads());
+            let mut messages = BTreeMap::<Uuid, Vec<&str>>::new();
+            let primary = messages.entry(control.unit_io_uuid).or_default();
+            primary.extend(control.buttons.iter().map(|button| button.payload.as_str()));
+            if let Some(payloads) = &numeric_payloads {
+                primary.extend(payloads.iter().map(String::as_str));
+            }
+            for command in control
+                .buttons
+                .iter()
+                .flat_map(|button| &button.linked_commands)
+            {
+                messages
+                    .entry(command.unit_io_uuid)
+                    .or_default()
+                    .push(&command.payload);
+            }
+            for (input, payloads) in messages {
+                let io = self.inputs.authorize(agent, input).await?;
+                if io.topic_name == BackendCommand::Update.topic() {
+                    return Err(invalid_dashboard(
+                        "Use the firmware update operation for this input",
+                    )
+                    .into());
+                }
+                self.inputs
+                    .validate_many(&io, payloads.into_iter(), control.message_codec)
+                    .await?;
+            }
+        }
+        self.store.update_dashboard(uuid, creator, update).await
     }
 }
 

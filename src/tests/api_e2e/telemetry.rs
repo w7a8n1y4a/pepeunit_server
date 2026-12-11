@@ -14,6 +14,7 @@ impl Run {
         let unit = self.unit(&account, &repo, "Private").await?;
         let device = Device::configure(&self.api, &account.token, &unit).await?;
         let output = device.topic("output", "output_counter")?;
+        let input = device.topic("input", "bounded_counter")?;
         Self::configure_pipe(
             &self.api,
             &account.token,
@@ -55,14 +56,25 @@ impl Run {
             token: account.token.clone(),
         });
         let tile = uuid::Uuid::new_v4();
+        let image = uuid::Uuid::new_v4();
+        let control = uuid::Uuid::new_v4();
         let colors = json!({"start": "#2186F3", "end": "#fF6730"});
+        let button_color = "#2186F3";
         let requested = json!({
             "name": name, "revision": dashboard["revision"],
             "time_range_seconds": 3600, "refresh_seconds": 30,
             "tiles": [{"uuid": tile, "title": "Sensor", "type": "table",
                 "x": -4, "y": -2, "w": 8, "h": 4, "show_time": false,
                 "colors": colors,
-                "sources": [{"unit_io_uuid": output.uuid, "last_only": true}]}]
+                "sources": [{"unit_io_uuid": output.uuid, "last_only": true}]},
+                {"uuid": image, "title": "Image", "type": "image", "image_format": "jpeg",
+                "x": 4, "y": -2, "w": 8, "h": 4,
+                "sources": [{"unit_io_uuid": output.uuid, "last_only": true}]},
+                {"uuid": control, "title": "Controls", "type": "controls",
+                "x": -4, "y": 2, "w": 8, "h": 4, "sources": [],
+                "control": {"unit_io_uuid": input.uuid, "mode": "buttons", "buttons": [
+                    {"label": "Set counter", "payload": "5", "color": button_color}
+                ]}}]
         });
         let path = format!("/dashboards/{id}");
         let data_path = format!("{path}/data");
@@ -93,13 +105,21 @@ impl Run {
         let reloaded = self.api.get(&path, Some(&account.token)).await?;
         ensure!(
             reloaded["tiles"][0]["show_time"] == false
-                && reloaded["tiles"][0]["show_source"] == true,
-            "Column visibility was not stored with the tile"
+                && reloaded["tiles"][0]["show_source"] == false,
+            "The time override or hidden-by-default source was not stored"
         );
         Api::expect_error(save(), StatusCode::CONFLICT, "DASHBOARD_REVISION_CONFLICT").await?;
         ensure!(
             reloaded["tiles"][0]["colors"] == colors,
             "The tile color gradient was not stored"
+        );
+        ensure!(
+            reloaded["tiles"][1]["image_format"] == "jpeg",
+            "The JPEG setting did not survive reloading the dashboard"
+        );
+        ensure!(
+            reloaded["tiles"][2]["control"]["buttons"][0]["color"] == button_color,
+            "The button color did not survive reloading the dashboard"
         );
         let mut reset = requested.clone();
         reset["revision"] = reloaded["revision"].clone();
@@ -107,6 +127,15 @@ impl Run {
             .as_object_mut()
             .context("The saved tile is not an object")?
             .remove("colors");
+        reset["tiles"][0]["show_source"] = json!(true);
+        reset["tiles"][1]
+            .as_object_mut()
+            .context("The image tile is not an object")?
+            .remove("image_format");
+        reset["tiles"][2]["control"]["buttons"][0]
+            .as_object_mut()
+            .context("The control button is not an object")?
+            .remove("color");
         Api::expect(
             self.api
                 .request(Method::PUT, &path, Some(&account.token))
@@ -118,6 +147,20 @@ impl Run {
         ensure!(
             automatic["tiles"][0].get("colors").is_none(),
             "Resetting the tile did not clear its color override"
+        );
+        ensure!(
+            automatic["tiles"][0]["show_source"] == true,
+            "The explicit source visibility override was not stored"
+        );
+        ensure!(
+            automatic["tiles"][1].get("image_format").is_none(),
+            "Resetting the image tile did not restore the default format"
+        );
+        ensure!(
+            automatic["tiles"][2]["control"]["buttons"][0]
+                .get("color")
+                .is_none(),
+            "Resetting the control button did not clear its color"
         );
         let samples = self.api.get(&data_path, Some(&account.token)).await?;
         let points = samples["tiles"][0]["series"][0]["points"]
@@ -207,7 +250,12 @@ impl Run {
         let mut other_update = requested;
         other_update["revision"] = other_board["revision"].clone();
         other_update["name"] = json!(other_name);
+        other_update["tiles"]
+            .as_array_mut()
+            .context("The dashboard tiles are not an array")?
+            .truncate(2);
         other_update["tiles"][0]["uuid"] = json!(uuid::Uuid::new_v4());
+        other_update["tiles"][1]["uuid"] = json!(uuid::Uuid::new_v4());
         Api::expect(
             self.api
                 .request(Method::PUT, &other_path, Some(&other.token))

@@ -29,24 +29,25 @@ use crate::use_cases::{
             CreateDashboard, ListDashboards, ReadDashboard, RemoveDashboard, UpdateDashboard,
         },
     },
-    devices::unit::UnitCatalog,
+    devices::messages::InputStateStore,
     errors::ApplicationError,
     identity::{AgentAccounts, AgentTokens, ResolveAgent},
     pagination::SortOrder,
+    repositories::{RepositoryTags, mutation::TaggedManifestReader},
     telemetry::{
         pipe_documents::DataPipeDocuments,
         samples::{SampleHistory, SampleUnits},
     },
 };
 
-pub struct DashboardsApi<R, T, H, D> {
+pub struct DashboardsApi<R, T, H, D, W, M> {
     pub identity: ResolveAgent<T, R>,
     pub instance: Arc<PublishedView>,
     pub create: CreateDashboard<R>,
     pub read: ReadDashboard<R>,
     pub list: ListDashboards<R>,
     pub delete: RemoveDashboard<R>,
-    pub update: UpdateDashboard<R>,
+    pub update: UpdateDashboard<R, W, M>,
     pub datasource: ReadDashboardData<R, H, D>,
 }
 
@@ -81,12 +82,14 @@ struct DashboardListResponse {
     dashboards: Vec<DashboardResponse>,
 }
 
-impl<R, T, H, D> DashboardsApi<R, T, H, D>
+impl<R, T, H, D, W, M> DashboardsApi<R, T, H, D, W, M>
 where
-    R: DashboardStore + SampleUnits + UnitCatalog + AgentAccounts + 'static,
+    R: DashboardStore + SampleUnits + InputStateStore + AgentAccounts + 'static,
     T: AgentTokens + 'static,
     H: SampleHistory + 'static,
     D: DataPipeDocuments + 'static,
+    W: RepositoryTags + 'static,
+    M: TaggedManifestReader + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
         const BODY_LIMIT: usize = 512 * 1024;

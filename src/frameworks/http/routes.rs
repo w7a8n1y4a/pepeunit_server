@@ -82,7 +82,7 @@ use crate::use_cases::{
             CheckLinkCompatibility, CompareLinkContracts, CreateLink, ReadLinkEndpoints, RemoveLink,
         },
         manifest::{PreviewManifest, ReadManifestDocumentation},
-        messages::{SendInputMessage, SendInputState},
+        messages::{InspectInputState, SendInputMessage, SendInputState},
         unit::{ReadUnit, ReadUnitState, SetUnitState},
         unit_io::{ChangeUnitIoSettings, ListUnitIos, ReadUnitIo, ReadUnitIoSchema},
         unit_list::ListUnits,
@@ -352,7 +352,11 @@ impl HttpRoutes<'_> {
             )
     }
 
-    pub(super) fn dashboards(&self, pipe_documents: &YamlDataPipe) -> Router {
+    pub(super) fn dashboards(
+        &self,
+        pipe_documents: &YamlDataPipe,
+        inputs: InspectInputState<PostgresStore, PostgresStore, Arc<UnitManifestRepository>>,
+    ) -> Router {
         DashboardsApi {
             identity: self.identity(),
             instance: self.published.clone(),
@@ -360,7 +364,10 @@ impl HttpRoutes<'_> {
             read: ReadDashboard(self.postgres.clone()),
             list: ListDashboards(self.postgres.clone()),
             delete: RemoveDashboard(self.postgres.clone()),
-            update: UpdateDashboard(self.postgres.clone()),
+            update: UpdateDashboard {
+                store: self.postgres.clone(),
+                inputs,
+            },
             datasource: ReadDashboardData {
                 maximum_days: HttpLimits::HISTORY_MAX_DAYS,
                 store: self.postgres.clone(),

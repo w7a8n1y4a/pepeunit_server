@@ -26,6 +26,9 @@ fn validates_dashboard_tile_layout_and_source_choices() {
         show_time: true,
         show_source: true,
         colors: None,
+        control: None,
+        link: None,
+        image_format: None,
         sources: vec![source.clone()],
     };
     assert!(tile.validate(3).is_ok());
@@ -100,7 +103,145 @@ fn validates_dashboard_tile_colors_and_omits_absent_overrides() -> anyhow::Resul
     Ok(())
 }
 
+fn validates_dashboard_control_link_and_image_tiles() -> anyhow::Result<()> {
+    let id = Uuid::new_v4();
+    let mut wire = json!({
+        "uuid": id, "title": "Control", "type": "controls", "x": 0, "y": 0, "w": 5, "h": 3,
+        "sources": [],
+        "control": {"unit_io_uuid": Uuid::new_v4(), "mode": "toggle",
+            "buttons": [{"label": "Low", "payload": "0"}, {"label": "High", "payload": "10"}]}
+    });
+    let mut tile = serde_json::from_value::<DashboardTile>(wire.clone())?;
+    assert!(tile.validate(3).is_ok());
+    assert_eq!(serde_json::to_value(&tile)?["control"], wire["control"]);
+    let mut colored = wire.clone();
+    colored["control"]["buttons"][0]["color"] = json!("#fFa35B");
+    let colored_tile = serde_json::from_value::<DashboardTile>(colored.clone())?;
+    assert!(colored_tile.validate(3).is_ok());
+    assert_eq!(
+        serde_json::to_value(&colored_tile)?["control"],
+        colored["control"]
+    );
+    for invalid in ["red", "#abc", "#aBc1234", "#aBc123\n", "#gBc123"] {
+        colored["control"]["buttons"][0]["color"] = json!(invalid);
+        let colored_tile = serde_json::from_value::<DashboardTile>(colored.clone())?;
+        assert!(colored_tile.validate(3).is_err());
+    }
+    let button = &mut tile.control.as_mut().unwrap().buttons[1];
+    button.payload = "0".into();
+    assert!(tile.validate(3).is_err());
+    tile.control.as_mut().unwrap().buttons[1].payload = "я".repeat(2049);
+    assert!(tile.validate(3).is_err());
+    tile.kind = PanelType::Stat;
+    assert!(tile.validate(3).is_err());
+
+    let input = wire["control"]["unit_io_uuid"].clone();
+    wire["control"] = json!({
+        "unit_io_uuid": input, "mode": "number", "buttons": [],
+        "number": {"minimum": -10.0, "maximum": 10.0, "step": 0.5, "initial": 2.5}
+    });
+    assert!(
+        serde_json::from_value::<DashboardTile>(wire.clone())?
+            .validate(3)
+            .is_ok()
+    );
+    wire["control"]["number"]["integer"] = json!(true);
+    assert!(
+        serde_json::from_value::<DashboardTile>(wire.clone())?
+            .validate(3)
+            .is_err()
+    );
+    wire["control"] = json!({
+        "unit_io_uuid": input, "mode": "message", "buttons": [], "message_codec": "raw"
+    });
+    assert!(
+        serde_json::from_value::<DashboardTile>(wire.clone())?
+            .validate(3)
+            .is_ok()
+    );
+    wire["control"] = json!({
+        "unit_io_uuid": input, "mode": "select", "buttons": [{
+            "label": "Run", "payload": "0", "linked_commands": [{
+                "unit_io_uuid": Uuid::new_v4(), "payload": "AAE="
+            }]
+        }]
+    });
+    let linked = serde_json::from_value::<DashboardTile>(wire.clone())?;
+    assert!(linked.validate(3).is_ok());
+    assert_eq!(serde_json::to_value(&linked)?["control"], wire["control"]);
+    wire["control"]["buttons"][0]["linked_commands"][0]["unit_io_uuid"] = json!(Uuid::nil());
+    assert!(
+        serde_json::from_value::<DashboardTile>(wire.clone())?
+            .validate(3)
+            .is_err()
+    );
+
+    wire.as_object_mut().unwrap().remove("control");
+    wire["type"] = json!("link");
+    for url in [
+        "/library/docs?lang=ru",
+        "https://example.org/",
+        "http://localhost/",
+    ] {
+        wire["link"] = json!({"url": url});
+        let tile = serde_json::from_value::<DashboardTile>(wire.clone())?;
+        assert!(tile.validate(3).is_ok(), "Link should be valid: {url}");
+    }
+    wire["link"] = json!({"url": format!("#tile={id}")});
+    assert!(
+        serde_json::from_value::<DashboardTile>(wire.clone())?
+            .validate(3)
+            .is_ok()
+    );
+    for url in [
+        "javascript:alert(1)",
+        "//example.org/",
+        "https:///example.org/",
+        "https://user:pass@example.org/",
+        "https://example.org/\n",
+        "/\\example.org",
+        "#tile=invalid",
+    ] {
+        wire["link"] = json!({"url": url});
+        let tile = serde_json::from_value::<DashboardTile>(wire.clone())?;
+        assert!(tile.validate(3).is_err(), "Link should be rejected: {url}");
+    }
+
+    wire.as_object_mut().unwrap().remove("link");
+    wire["type"] = json!("image");
+    assert!(
+        serde_json::from_value::<DashboardTile>(wire.clone())?
+            .validate(3)
+            .is_err()
+    );
+    wire["sources"] = json!([{"unit_io_uuid": Uuid::new_v4(), "last_only": true}]);
+    let default_image = serde_json::from_value::<DashboardTile>(wire.clone())?;
+    assert!(default_image.validate(3).is_ok());
+    assert!(
+        serde_json::to_value(&default_image)?
+            .get("image_format")
+            .is_none()
+    );
+    for format in ["png", "jpeg"] {
+        wire["image_format"] = json!(format);
+        let image = serde_json::from_value::<DashboardTile>(wire.clone())?;
+        assert!(image.validate(3).is_ok());
+        assert_eq!(serde_json::to_value(&image)?["image_format"], format);
+    }
+    wire["image_format"] = json!("gif");
+    assert!(serde_json::from_value::<DashboardTile>(wire.clone()).is_err());
+    wire["image_format"] = json!("jpeg");
+    wire["type"] = json!("stat");
+    assert!(
+        serde_json::from_value::<DashboardTile>(wire)?
+            .validate(3)
+            .is_err()
+    );
+    Ok(())
+}
+
 unit_cases!(
     sync validates_dashboard_tile_layout_and_source_choices,
     sync validates_dashboard_tile_colors_and_omits_absent_overrides,
+    sync validates_dashboard_control_link_and_image_tiles,
 );

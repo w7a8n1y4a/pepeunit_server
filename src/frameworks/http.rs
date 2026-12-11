@@ -402,7 +402,7 @@ impl HttpServer {
                 &redis_notifications,
                 &shutdown,
             ))
-            .merge(routes.dashboards(&pipe_documents))
+            .merge(routes.dashboards(&pipe_documents, messages.inspect.clone()))
             .merge(routes.repositories(
                 manifests,
                 platforms.clone(),

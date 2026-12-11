@@ -14,7 +14,7 @@ use super::unit_io::{UnitIoStore, require_direction, unit_io_not_found};
 use super::unit_management::ReadSelectedManifest;
 use crate::entities::devices::firmware::BackendCommand;
 use crate::entities::devices::literal::{JsonLiteralError, ManifestLiteral};
-use crate::entities::devices::payload::{Codec, Payload};
+use crate::entities::devices::payload::{Codec, Declaration, Payload};
 use crate::entities::devices::topics::{Direction, MqttQos, UnitIo};
 use crate::entities::identity::permissions::{DeviceResource, ResourceOwners};
 use crate::entities::identity::{Agent, AgentType};
@@ -56,6 +56,7 @@ pub struct InputMessage {
     pub qos: MqttQos,
 }
 
+#[derive(Clone)]
 pub struct InspectInputState<R, W, M> {
     pub store: R,
     pub selected: ReadSelectedManifest<W, M>,
@@ -91,7 +92,7 @@ where
         self.validate(&io, state).await
     }
 
-    pub(super) async fn authorize(
+    pub(crate) async fn authorize(
         &self,
         agent: &Agent,
         uuid: Uuid,
@@ -127,7 +128,45 @@ where
         io: &UnitIo,
         state: &str,
     ) -> Result<InputMessage, ApplicationError> {
+        let (field, limit) = self.input_constraints(io).await?;
+        Self::validate_payload(io.uuid, &field, state, limit)
+    }
+
+    pub(crate) async fn validate_many<'a>(
+        &self,
+        io: &UnitIo,
+        states: impl Iterator<Item = &'a str> + Send,
+        expected_codec: Option<Codec>,
+    ) -> Result<(), ApplicationError> {
+        let (field, limit) = self.input_constraints(io).await?;
+        if expected_codec.is_some_and(|codec| codec != field.codec) {
+            return Err(Fault::unit_io_invalid(
+                ErrorCode::UnitIoStateInvalid,
+                "The selected message codec does not match the UnitIO input",
+            )
+            .into());
+        }
+        for state in states {
+            Self::validate_payload(io.uuid, &field, state, limit)?;
+        }
+        Ok(())
+    }
+
+    async fn input_constraints(
+        &self,
+        io: &UnitIo,
+    ) -> Result<(Arc<Declaration>, i64), ApplicationError> {
         let field = self.selected.field_for_io(&self.store, io).await?;
+        let limit = i64::from(self.store.mqtt_payload_kib().await?.max(0)) * BYTES_PER_KIB;
+        Ok((field, limit))
+    }
+
+    fn validate_payload(
+        uuid: Uuid,
+        field: &Declaration,
+        state: &str,
+        limit: i64,
+    ) -> Result<InputMessage, ApplicationError> {
         let payload = match field.codec {
             Codec::Raw => {
                 let bytes = Self::BASE64.decode(state).map_err(|_| {
@@ -140,7 +179,6 @@ where
             }
             Codec::Json | Codec::Utf8 => Bytes::copy_from_slice(state.as_bytes()),
         };
-        let limit = i64::from(self.store.mqtt_payload_kib().await?.max(0)) * BYTES_PER_KIB;
         if payload.len() as u64 > limit as u64 {
             return Err(Fault::mqtt_invalid(
                 ErrorCode::MqttPayloadTooLarge,
@@ -181,7 +219,7 @@ where
             .try_into()
             .context("Invalid input QoS")?;
         Ok(InputMessage {
-            io_uuid: io.uuid,
+            io_uuid: uuid,
             payload,
             qos,
         })

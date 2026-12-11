@@ -11,8 +11,9 @@ use super::{
 };
 use crate::entities::{
     dashboards::{
-        Dashboard, DashboardSource, DashboardStatistic, DashboardTile, DashboardTileColors,
-        PanelType, table_column_visible_by_default,
+        Dashboard, DashboardControl, DashboardImageFormat, DashboardLink, DashboardSource,
+        DashboardStatistic, DashboardTile, DashboardTileColors, PanelType,
+        table_column_visible_by_default,
     },
     shared::error_code::ErrorCode,
 };
@@ -100,10 +101,16 @@ struct TileSettings {
     statistic: DashboardStatistic,
     #[serde(default = "table_column_visible_by_default")]
     show_time: bool,
-    #[serde(default = "table_column_visible_by_default")]
+    #[serde(default)]
     show_source: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     colors: Option<DashboardTileColors>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    control: Option<DashboardControl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<DashboardLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_format: Option<DashboardImageFormat>,
     sources: IndexMap<Uuid, Option<String>>,
 }
 
@@ -121,6 +128,9 @@ impl TileSettings {
             show_time: tile.show_time,
             show_source: tile.show_source,
             colors: tile.colors.clone(),
+            control: tile.control.clone(),
+            link: tile.link.clone(),
+            image_format: tile.image_format,
             sources: tile
                 .sources
                 .iter()
@@ -141,8 +151,11 @@ impl TileSettings {
             max: None,
             statistic: DashboardStatistic::Last,
             show_time: table_column_visible_by_default(),
-            show_source: table_column_visible_by_default(),
+            show_source: false,
             colors: None,
+            control: None,
+            link: None,
+            image_format: None,
             sources: IndexMap::new(),
         }
     }
@@ -463,6 +476,9 @@ fn tile_from_rows(
         show_time: settings.show_time,
         show_source: settings.show_source,
         colors: settings.colors,
+        control: settings.control,
+        link: settings.link,
+        image_format: settings.image_format,
         sources,
     }
 }

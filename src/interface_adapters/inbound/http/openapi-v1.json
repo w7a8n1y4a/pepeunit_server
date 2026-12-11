@@ -7609,7 +7609,10 @@
           "candlestick",
           "hourly-heatmap",
           "trend",
-          "xychart"
+          "xychart",
+          "image",
+          "controls",
+          "link"
         ]
       },
       "DashboardRead": {
@@ -11589,6 +11592,139 @@
           "last_only"
         ]
       },
+      "DashboardControlButton": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "payload": {
+            "type": "string",
+            "description": "Encoded input message as accepted by the Unit I/O messages API. Up to 4096 UTF-8 bytes."
+          },
+          "color": {
+            "type": "string",
+            "minLength": 7,
+            "maxLength": 7,
+            "pattern": "^#[0-9A-Fa-f]{6}$",
+            "description": "Optional dashboard button color in #RRGGBB notation."
+          },
+          "linked_commands": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "$ref": "#/components/schemas/DashboardControlCommand"
+            },
+            "description": "Additional input messages sent in order after the button payload."
+          }
+        },
+        "required": [
+          "label",
+          "payload"
+        ]
+      },
+      "DashboardControlCommand": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "unit_io_uuid": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "payload": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "unit_io_uuid",
+          "payload"
+        ]
+      },
+      "DashboardControlNumber": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "minimum": { "type": "number" },
+          "maximum": { "type": "number" },
+          "step": { "type": "number", "exclusiveMinimum": 0 },
+          "initial": { "type": "number" },
+          "integer": { "type": "boolean", "default": false }
+        },
+        "required": [
+          "minimum",
+          "maximum",
+          "step",
+          "initial"
+        ]
+      },
+      "DashboardControl": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "unit_io_uuid": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "buttons",
+              "toggle",
+              "select",
+              "number",
+              "message"
+            ]
+          },
+          "buttons": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "$ref": "#/components/schemas/DashboardControlButton"
+            },
+            "description": "A toggle requires two distinct payloads in off, on order. A numeric or message control uses an empty array."
+          },
+          "number": {
+            "$ref": "#/components/schemas/DashboardControlNumber",
+            "description": "Numeric range required in number mode."
+          },
+          "message_codec": {
+            "type": "string",
+            "enum": ["json", "utf8", "raw"],
+            "description": "Input codec required in message mode."
+          }
+        },
+        "required": [
+          "unit_io_uuid",
+          "mode",
+          "buttons"
+        ]
+      },
+      "DashboardLink": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "url": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048,
+            "description": "An application path starting with a single slash, #tile=<uuid>, or an HTTP(S) address without credentials."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 120
+          }
+        },
+        "required": [
+          "url"
+        ]
+      },
       "DashboardTile": {
         "type": "object",
         "properties": {
@@ -11639,6 +11775,18 @@
               "count"
             ],
             "default": "last"
+          },
+          "control": {
+            "$ref": "#/components/schemas/DashboardControl"
+          },
+          "link": {
+            "$ref": "#/components/schemas/DashboardLink"
+          },
+          "image_format": {
+            "description": "Format of Base64 data for an image tile",
+            "type": "string",
+            "enum": ["png", "jpeg"],
+            "default": "png"
           },
           "sources": {
             "type": "array",

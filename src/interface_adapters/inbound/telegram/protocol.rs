@@ -103,10 +103,8 @@ impl BotCommand {
                 (Command::Repo, "Browse repositories"),
                 (Command::Unit, "Browse units, topics and logs"),
                 (Command::Peers, "Browse known peers"),
+                (Command::Dashboard, "Browse your dashboards"),
             ]);
-        }
-        if access.dashboards {
-            entries.push((Command::Dashboard, "Browse your dashboards"));
         }
         if access.notifications {
             entries.push((Command::Alerts, "Alerts and operation results"));

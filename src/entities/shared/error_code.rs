@@ -153,7 +153,6 @@ error_catalog! {
     InstanceSettingsTelegramTokenInvalid => ("INSTANCE_SETTINGS_TELEGRAM_TOKEN_INVALID", 495_121),
     InstanceSettingsCountRateInvalid => ("INSTANCE_SETTINGS_COUNT_RATE_INVALID", 495_122),
     InstanceSettingsBytesRateInvalid => ("INSTANCE_SETTINGS_BYTES_RATE_INVALID", 495_123),
-    InstanceSettingsGrafanaCredentials => ("INSTANCE_SETTINGS_GRAFANA_CREDENTIALS", 495_124),
     InstanceSettingsGithubTokenPair => ("INSTANCE_SETTINGS_GITHUB_TOKEN_PAIR", 495_125),
     LinkNotFound => ("LINK_NOT_FOUND", 509_100),
     LinkExists => ("LINK_EXISTS", 509_101),

@@ -100,9 +100,6 @@ impl TestDatabase {
     async fn new() -> Result<Self> {
         let database = Self::empty().await?;
         database.migrate("migration-upgrade").await?;
-        sqlx::query("UPDATE instance_settings SET pu_ff_grafana_integration_enable = false")
-            .execute(&database.sql)
-            .await?;
         Ok(database)
     }
 

@@ -287,10 +287,10 @@ impl AccountAccess for PostgresStore {
 
 impl TelegramRuntime for PostgresStore {
     async fn telegram_settings(&self) -> Result<TelegramSettings> {
-        let (enabled, link, token, proxy, dashboards, notifications, mode, items_per_page, header_length, commit_length, alert_length):
-            (bool, String, String, String, bool, bool, String, i32, i32, i32, i32) = sqlx::query_as(
+        let (enabled, link, token, proxy, notifications, mode, items_per_page, header_length, commit_length, alert_length):
+            (bool, String, String, String, bool, String, i32, i32, i32, i32) = sqlx::query_as(
             "SELECT pu_ff_telegram_bot_enable, pu_telegram_bot_link, pu_telegram_token, pu_telegram_proxy_url,
-                    pu_ff_grafana_integration_enable, pu_ff_notification_enable, pu_telegram_bot_mode,
+                    pu_ff_notification_enable, pu_telegram_bot_mode,
                     pu_telegram_items_per_page, pu_telegram_header_entity_length, pu_telegram_git_hash_length,
                     pu_notification_telegram_alert_text_limit
              FROM instance_settings WHERE uuid = $1",
@@ -300,7 +300,6 @@ impl TelegramRuntime for PostgresStore {
             link,
             token,
             proxy,
-            dashboards,
             notifications,
             mode: mode.parse().context("Invalid stored Telegram mode")?,
             items_per_page,

@@ -244,7 +244,6 @@ impl SettingField {
         ),
         Self::required("pu_ff_datapipe_enable", SettingKind::Boolean),
         Self::required("pu_ff_federation_enable", SettingKind::Boolean),
-        Self::required("pu_ff_grafana_integration_enable", SettingKind::Boolean),
         Self::required("pu_ff_notification_enable", SettingKind::Boolean),
         Self::required("pu_ff_prometheus_enable", SettingKind::Boolean),
         Self::required("pu_ff_telegram_bot_enable", SettingKind::Boolean),

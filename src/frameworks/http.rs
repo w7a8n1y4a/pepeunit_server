@@ -55,7 +55,6 @@ use crate::interface_adapters::outbound::{
     },
     federation::PeerHttp,
     git::hosting::HostingApi,
-    grafana::GrafanaApi,
     http_budget::HttpBudget,
     postgres::PostgresStore,
     processor_configuration::PostgresDefinitions,
@@ -146,7 +145,6 @@ impl HttpServer {
         );
         let mqtt_endpoint = self.environment.mqtt_endpoint.clone();
         let swagger = self.environment.descriptor.swagger.clone();
-        let grafana_url = self.environment.descriptor.grafana.clone();
         let mut publisher =
             PublishInstance::new(self.postgres.clone(), self.environment.descriptor);
         let first = tokio::select! {
@@ -158,10 +156,6 @@ impl HttpServer {
             .settings
             .instance
             .pu_instance_max_pagination_size;
-        let grafana_enabled = first
-            .instance
-            .feature_flags
-            .pu_ff_grafana_integration_enable;
         let mqtt_keep_alive = first
             .instance
             .settings
@@ -204,7 +198,8 @@ impl HttpServer {
         );
         let domain = self.environment.domain;
         let frontend = format!("{}://{domain}", self.environment.firmware.http_type);
-        let instance_address = format!("{frontend}{}", PeerAddress::CURRENT_PATH);
+        let instance_address =
+            normalize_peer_address(&format!("{frontend}{}", PeerAddress::CURRENT_PATH))?;
         let federation_jobs = FederationJobs::new(
             CollectPeer {
                 parallel_scans: HttpLimits::UPSTREAM_MAX_IN_FLIGHT / 3,
@@ -219,15 +214,12 @@ impl HttpServer {
                     },
                     refresh: refresh_repository,
                 },
-                local_address: normalize_peer_address(&instance_address)?,
+                local_address: instance_address.clone(),
             },
             publication_requested.clone(),
             shutdown.clone(),
             job_limits.clone(),
         );
-        let has_grafana_credentials = !self.environment.grafana.admin.is_empty()
-            && !self.environment.grafana.password.is_empty();
-        let grafana = GrafanaApi::new(self.environment.grafana, self.postgres.clone());
         let telegram = TelegramApi::new(self.postgres.clone());
         let menus = TelegramMenuRefresh::new(self.postgres.clone(), telegram.clone());
         let redis_notifications = RedisNotifications::new(&self.redis_dsn)?;
@@ -236,7 +228,7 @@ impl HttpServer {
             store: self.postgres.clone(),
             history: resources.clone(),
             notifier: notifier.clone(),
-            names: ApiE2eNames::new(instance_address)?,
+            names: ApiE2eNames::new(instance_address.clone())?,
         });
         let (mqtt, mqtt_connection) = BrokerSettings {
             domain: &domain,
@@ -306,7 +298,6 @@ impl HttpServer {
                 version: env!("CARGO_PKG_VERSION"),
                 frontend: frontend.clone(),
                 swagger,
-                grafana: grafana_url,
             });
             let dispatcher = Arc::new(DispatchBot::new(
                 self.postgres.clone(),
@@ -386,14 +377,10 @@ impl HttpServer {
             notifier: &notifier,
         };
         let router = routes
-            .instances(
-                federation_jobs.clone(),
-                cleanup,
-                &e2e_jobs,
-                self.restart,
-                has_grafana_credentials,
-            )?
+            .instances(federation_jobs.clone(), cleanup, &e2e_jobs, self.restart)?
+            .merge(routes.public_dashboard(instance_address))
             .merge(ApiDocumentation::router(bot_identity.is_some())?)
+            .merge(routes.instance_dashboard(&self.environment.monitoring))
             .merge(bot_routes)
             .merge(routes.accounts(
                 &menus,
@@ -441,19 +428,6 @@ impl HttpServer {
         federation_jobs.start_periodic();
         firmware_jobs.start_periodic();
         repository_jobs.start_periodic();
-        let grafana_shutdown = shutdown.clone();
-        let grafana_task = tokio::spawn(async move {
-            if grafana_enabled {
-                tokio::select! {
-                    () = grafana_shutdown.cancelled() => {}
-                    result = grafana.configure_admin_dashboards() => {
-                        if let Err(error) = result {
-                            tracing::warn!(%error, "Grafana startup configuration failed");
-                        }
-                    }
-                }
-            }
-        });
         let notification_jobs = NotificationJobs::start(
             self.postgres.clone(),
             redis_notifications,
@@ -499,9 +473,6 @@ impl HttpServer {
         );
         mqtt_loop.await.context("Join HTTP MQTT publisher")??;
         refresh.await.context("Join the publication refresh task")?;
-        grafana_task
-            .await
-            .context("Join the Grafana startup task")?;
         if let Some(task) = bot_task {
             task.await.context("Join the Telegram bot task")?;
         }

@@ -26,6 +26,52 @@ impl Run {
             metrics.values().all(|count| count.as_u64().is_some()),
             "Invalid metric count"
         );
+        let dashboard_path = "/instance/dashboard/public";
+        let dashboard = self.api.get(dashboard_path, None).await?;
+        if isolated {
+            let authenticated = self.api.get(dashboard_path, Some(&self.owner)).await?;
+            ensure!(
+                dashboard == authenticated,
+                "Public dashboard cache varies with the session"
+            );
+        }
+        DateTime::parse_from_rfc3339(Api::field(&dashboard, "generated_at")?)?;
+        for count in ["user_count", "repo_count", "unit_count"] {
+            ensure!(
+                dashboard["totals"][count].as_u64().is_some(),
+                "Invalid public dashboard total {count}"
+            );
+        }
+        ensure!(
+            dashboard["instances"][0]["version"] == self.instance["version"],
+            "Public dashboard does not show the current instance"
+        );
+        for (series, fields) in [
+            (
+                "instance_load",
+                &[
+                    "timestamp",
+                    "cpu_percent",
+                    "ram_percent",
+                    "network_width_percent",
+                ][..],
+            ),
+            ("device_activity", &["timestamp", "requests", "bytes"][..]),
+        ] {
+            let points = dashboard[series].as_array().context("Dashboard series")?;
+            ensure!(
+                points.len() <= 168,
+                "Public dashboard history exceeds seven days"
+            );
+            for point in points {
+                let point = point.as_object().context("Dashboard point")?;
+                ensure!(
+                    point.len() == fields.len()
+                        && fields.iter().all(|field| point.contains_key(*field)),
+                    "Unexpected fields in public dashboard series {series}"
+                );
+            }
+        }
         let catalog = self.api.get("/error-codes", None).await?;
         for (name, number) in Api::error_codes()
             .as_object()
@@ -78,6 +124,7 @@ impl Run {
         for (verb, route) in [
             ("get", ""),
             ("get", Api::INSTANCE),
+            ("get", dashboard_path),
             ("get", "/metrics"),
             ("post", "/instance/restart"),
             ("post", "/peers/scan"),

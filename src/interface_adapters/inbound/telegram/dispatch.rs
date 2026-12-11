@@ -30,7 +30,6 @@ pub struct BotPresentation {
     pub version: &'static str,
     pub frontend: String,
     pub swagger: String,
-    pub grafana: String,
 }
 
 pub trait BotOperations: Send + Sync {
@@ -400,9 +399,7 @@ where
             }
             TelegramCommand::Start | TelegramCommand::Help => {
                 self.state.clear_search(chat).await?;
-                output
-                    .reply(self.help(menu, output.settings), None, false)
-                    .await?;
+                output.reply(self.help(menu), None, false).await?;
             }
             TelegramCommand::Info => {
                 self.state.clear_search(chat).await?;
@@ -437,7 +434,7 @@ where
         Ok(())
     }
 
-    fn help(&self, menu: &CommandMenu<'_>, settings: &TelegramSettings) -> BotReply {
+    fn help(&self, menu: &CommandMenu<'_>) -> BotReply {
         let mut rows = vec![["Command".into(), "Description".into()]];
         rows.extend(menu.commands.iter().map(|entry| {
             [
@@ -452,15 +449,13 @@ where
             body.push_str("\nOpen your Pepeunit profile to link your Telegram account.");
         }
         let links = &self.presentation;
-        let mut keyboard = vec![vec![
-            Button::link("Frontend", links.frontend.clone()),
-            Button::link("Documentation", "https://pepeunit.com"),
-        ]];
-        let mut row = vec![Button::link("Swagger", links.swagger.clone())];
-        if settings.dashboards {
-            row.push(Button::link("Grafana", links.grafana.clone()));
-        }
-        keyboard.push(row);
+        let keyboard = vec![
+            vec![
+                Button::link("Frontend", links.frontend.clone()),
+                Button::link("Documentation", "https://pepeunit.com"),
+            ],
+            vec![Button::link("Swagger", links.swagger.clone())],
+        ];
         BotReply {
             title: format!("Pepeunit {}", links.version),
             body,

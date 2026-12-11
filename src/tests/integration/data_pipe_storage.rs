@@ -11,6 +11,7 @@ use crate::use_cases::devices::unit_logs::UnitLogHistory;
 use crate::use_cases::instances::monitoring::{
     InstanceResourceHistory, collection::WriteResourceHistory,
 };
+use crate::use_cases::instances::public_dashboard::PublicDashboardHistory;
 use crate::use_cases::notifications::reports::UnitErrorLogs;
 use crate::use_cases::pagination::{Page, SortOrder};
 use crate::use_cases::telemetry::buffers::{
@@ -22,7 +23,7 @@ use crate::use_cases::telemetry::sample_archives::SampleArchiveStore;
 use crate::use_cases::telemetry::samples::{SampleFilter, SampleHistory};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use chrono::{DateTime, TimeDelta, Timelike, Utc};
+use chrono::{DateTime, DurationRound, TimeDelta, Timelike, Utc};
 use klickhouse::{Client, QueryBuilder, Row};
 use tokio::{
     io::copy_bidirectional,
@@ -258,6 +259,62 @@ async fn stores_instance_resources_and_reads_network_traffic() -> Result<()> {
         (1, 30_720.0),
     );
     Ok(())
+}
+
+async fn aggregates_public_dashboard_history_by_hour() -> Result<()> {
+    let (_, admin) = connect().await?;
+    let mut url = test_url()?;
+    let database = format!("pepeunit_dashboard_{}", Uuid::new_v4().simple());
+    url.set_path(&database);
+    let result = async {
+        let store = ClickHouseStore::new(url.as_str())?;
+        store.upgrade_schema().await?;
+        let hour = Utc::now().duration_trunc(TimeDelta::hours(1))? - TimeDelta::hours(1);
+        for (minute, value) in [(0, 10.0), (1, 30.0)] {
+            store
+                .append_resource_sample(InstanceResourceSample {
+                    create_datetime: hour + TimeDelta::minutes(minute),
+                    cpu_percent: value,
+                    ram_percent: value + 5.0,
+                    network_width_percent: value + 10.0,
+                    pu_instance_network_speed_limit: 4096,
+                    pg_disk_percent: 1.0,
+                    cc_disk_percent: 2.0,
+                })
+                .await?;
+        }
+        let window = |offset, requests| ResourceWindow {
+            unit_io_uuid: Uuid::new_v4(),
+            start: hour + TimeDelta::hours(offset),
+            requests,
+            bytes: requests * 8,
+            data_pipe_bytes: 0,
+        };
+        store
+            .insert_resources(
+                Uuid::new_v4(),
+                &[window(-1, 100), window(0, 2), window(0, 3)],
+            )
+            .await?;
+        let end = hour + TimeDelta::minutes(59);
+        let loads = store.instance_load(hour, end).await?;
+        let activity = store.device_activity(hour, end).await?;
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0].timestamp, hour);
+        assert_eq!(loads[0].cpu_percent, 20.0);
+        assert_eq!(loads[0].ram_percent, 25.0);
+        assert_eq!(loads[0].network_width_percent, 30.0);
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].timestamp, hour);
+        assert_eq!(activity[0].requests, 5);
+        assert_eq!(activity[0].bytes, 40);
+        Ok(())
+    }
+    .await;
+    let cleanup = admin
+        .execute(format!("DROP DATABASE IF EXISTS {database}"))
+        .await;
+    result.and(cleanup.map_err(anyhow::Error::from))
 }
 
 async fn initializes_rolls_back_and_restores_clickhouse_schema() -> Result<()> {
@@ -609,6 +666,7 @@ cases! {
     async recovers_a_data_pipe_batch_after_storage_failure_and_a_lost_acknowledgement,
     async dense_dashboard_history_retains_early_and_late_time_buckets,
     async stores_instance_resources_and_reads_network_traffic,
+    async aggregates_public_dashboard_history_by_hour,
     async initializes_rolls_back_and_restores_clickhouse_schema,
     async writes_records_and_windows_in_the_existing_schema,
     async reads_data_pipe_samples_after_the_cached_clickhouse_connection_closes,

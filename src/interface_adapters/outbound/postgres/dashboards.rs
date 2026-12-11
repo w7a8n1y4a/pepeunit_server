@@ -178,9 +178,9 @@ struct PanelSourceRow {
 impl DashboardStore for PostgresStore {
     async fn insert_dashboard(&self, dashboard: Dashboard) -> Result<Dashboard, ApplicationError> {
         let inserted = sqlx::query(
-            "INSERT INTO dashboards (uuid, grafana_uuid, name, create_datetime, creator_uuid,
+            "INSERT INTO dashboards (uuid, name, create_datetime, creator_uuid,
                 sync_status, inc_last_version, sync_error)
-             VALUES ($1, $1, $2, $3, $4, 'Native', 0, $5)
+             VALUES ($1, $2, $3, $4, 'Native', 0, $5)
              ON CONFLICT ON CONSTRAINT dashboards_creator_name_key DO NOTHING",
         )
         .bind(dashboard.uuid)

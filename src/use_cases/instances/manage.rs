@@ -36,7 +36,6 @@ pub trait LockedInstanceSettings: Send + Sync {
 pub struct ChangeInstanceSettings<R, P> {
     pub store: R,
     pub documents: P,
-    pub has_grafana_credentials: bool,
 }
 
 pub(super) fn settings_not_found() -> Fault {
@@ -62,13 +61,6 @@ impl<R: InstanceSettingsWrites, P: InstanceSettingsPatch> ChangeInstanceSettings
         updated
             .normalize()
             .map_err(|(code, message)| Fault::instance_invalid(code, message))?;
-        if updated.grafana_enabled() && !self.has_grafana_credentials {
-            return Err(Fault::instance_invalid(
-                ErrorCode::InstanceSettingsGrafanaCredentials,
-                "Grafana admin credentials are empty, pu_ff_grafana_integration_enable stays off",
-            )
-            .into());
-        }
         Ok(locked.save(updated).await?)
     }
 }

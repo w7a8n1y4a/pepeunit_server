@@ -5,7 +5,6 @@ use ipnet::IpNet;
 
 use crate::interface_adapters::inbound::http::{API_V1_PATH, documentation::ApiDocumentation};
 use crate::interface_adapters::outbound::emqx::{EmqxEnvironment, EmqxManagement};
-use crate::interface_adapters::outbound::grafana::GrafanaEnvironment;
 use crate::interface_adapters::outbound::postgres::DataPipeSettingsRow;
 use crate::use_cases::devices::environment::FirmwareEnvironment;
 use crate::use_cases::telemetry::process_message::ProcessingOptions;
@@ -189,7 +188,6 @@ pub struct HttpEnvironment {
     pub descriptor: crate::use_cases::instances::InstanceDescriptor,
     pub mqtt_endpoint: MqttEndpoint,
     pub firmware: FirmwareEnvironment,
-    pub grafana: GrafanaEnvironment,
     pub emqx: EmqxEnvironment,
     pub monitoring: MonitoringEnvironment,
 }
@@ -238,16 +236,19 @@ pub(crate) fn http_origin(value: &str) -> Result<url::Url> {
 pub struct MonitoringEnvironment {
     pub logporter_url: String,
     pub loki_url: String,
+    pub prometheus_url: String,
 }
 
 impl MonitoringEnvironment {
     const LOGPORTER: &str = "PU_LOGPORTER_URL";
     const LOKI: &str = "PU_NOTIFICATION_LOKI_URL";
+    const PROMETHEUS: &str = "PU_DASHBOARD_PROMETHEUS_URL";
 
     fn load() -> Result<Self> {
         Ok(Self {
             logporter_url: Self::endpoint(Self::LOGPORTER, "http://logporter:9333")?,
             loki_url: Self::endpoint(Self::LOKI, "http://loki:3100")?,
+            prometheus_url: Self::endpoint(Self::PROMETHEUS, "http://prometheus:9090")?,
         })
     }
 
@@ -386,8 +387,6 @@ impl HttpEnvironment {
     const MQTT_REDIS_AUTH: &str = "PU_MQTT_REDIS_AUTH_URL";
     const DEFAULT_MQTT_API_PORT: u16 = 18_083;
     const ENCRYPT_KEY: &str = "PU_ENCRYPT_KEY";
-    const GRAFANA_USER: &str = "PU_GRAFANA_ADMIN_USER";
-    const GRAFANA_PASSWORD: &str = "PU_GRAFANA_ADMIN_PASSWORD";
 
     pub(super) fn load(network: &DataPipeEnvironment, overrides: HttpOverrides) -> Result<Self> {
         let protocol = if Self::secure(Self::SECURE)? {
@@ -409,7 +408,6 @@ impl HttpEnvironment {
             description: "Pepeunit - Federated IoT Platform",
             license: "AGPL v3 License",
             swagger: format!("{origin}{}", ApiDocumentation::SWAGGER_PATH),
-            grafana: format!("{origin}/grafana/"),
             mqtt_host: network.mqtt_host.clone(),
             mqtt_port: network.mqtt_port,
             mqtt_secure,
@@ -429,11 +427,6 @@ impl HttpEnvironment {
                     .ok()
                     .filter(|url| !url.is_empty())
                     .unwrap_or_else(|| network.redis_dsn.clone()),
-            },
-            grafana: GrafanaEnvironment {
-                url: format!("{origin}/grafana"),
-                admin: env::var(Self::GRAFANA_USER).unwrap_or_default(),
-                password: env::var(Self::GRAFANA_PASSWORD).unwrap_or_default(),
             },
             firmware: FirmwareEnvironment {
                 domain: network.domain.clone(),

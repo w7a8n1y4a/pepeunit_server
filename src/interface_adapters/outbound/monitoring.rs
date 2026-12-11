@@ -1,5 +1,7 @@
+mod dashboard_logs;
 pub mod logporter;
 pub mod loki;
+pub mod prometheus;
 pub(crate) mod readiness;
 
 use anyhow::{Context, Result};

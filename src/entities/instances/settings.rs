@@ -53,10 +53,6 @@ impl InstanceSettings {
         &self.http_limits
     }
 
-    pub fn grafana_enabled(&self) -> bool {
-        self.feature_flags.pu_ff_grafana_integration_enable
-    }
-
     pub fn normalize(&mut self) -> Result<(), (ErrorCode, String)> {
         const HTTP: &[&str] = &["http", "https"];
         const PROXY: &[&str] = &["http", "https", "socks5", "socks5h"];

@@ -48,7 +48,6 @@ impl Runtime {
             link: String::new(),
             token: TOKEN.to_owned(),
             proxy,
-            dashboards: false,
             notifications: false,
             mode,
             items_per_page: 5,

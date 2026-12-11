@@ -1,0 +1,44 @@
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+  refresh_interval = "10s"
+}
+
+discovery.relabel "application_logs" {
+  targets = discovery.docker.containers.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex = "/(pepeunit-backend-dev|pu-web-dev)"
+    action = "keep"
+  }
+
+  rule {
+    target_label = "pepeunit_stack"
+    replacement = "true"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex = "/(.*)"
+    target_label = "job"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex = "/pepeunit-backend-dev"
+    target_label = "app"
+    replacement = "backend"
+  }
+}
+
+loki.source.docker "applications" {
+  host = "unix:///var/run/docker.sock"
+  targets = discovery.relabel.application_logs.output
+  forward_to = [loki.write.dev.receiver]
+}
+
+loki.write "dev" {
+  endpoint {
+    url = sys.env("PEPEUNIT_DEV_LOKI_PUSH_URL")
+  }
+}

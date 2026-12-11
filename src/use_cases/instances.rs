@@ -1,4 +1,5 @@
 pub mod monitoring;
+pub mod public_dashboard;
 
 use std::future::Future;
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use uuid::Uuid;
 use crate::entities::instances::{
     CurrentInstance, FeatureFlags, InstanceState, IntegrationTestsStatus, OperationStatus,
     OperationType, PublicContacts, PublicMetrics, PublicRepository, PublicSettings,
-    PublishedOperation, RuntimePublicSettings, SchemaVersion,
+    PublishedFeatureFlags, PublishedOperation, RuntimePublicSettings, SchemaVersion,
 };
 use crate::entities::operations::integration_tests::IntegrationTestsStats;
 
@@ -31,7 +32,6 @@ pub struct InstanceDescriptor {
     pub description: &'static str,
     pub license: &'static str,
     pub swagger: String,
-    pub grafana: String,
     pub mqtt_host: String,
     pub mqtt_port: u16,
     pub mqtt_secure: bool,
@@ -92,9 +92,12 @@ impl<R: PublicationStore> PublishInstance<R> {
             description: descriptor.description.to_owned(),
             license: descriptor.license.to_owned(),
             swagger: descriptor.swagger.clone(),
-            grafana: descriptor.grafana.clone(),
+            grafana: String::new(),
             telegram_bot: data.telegram_bot,
-            feature_flags: data.flags,
+            feature_flags: PublishedFeatureFlags {
+                flags: data.flags,
+                pu_ff_grafana_integration_enable: false,
+            },
             settings: PublicSettings {
                 instance: data.settings,
                 pu_mqtt_host: descriptor.mqtt_host.clone(),

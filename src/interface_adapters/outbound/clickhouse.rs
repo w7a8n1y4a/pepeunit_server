@@ -1,4 +1,5 @@
 mod monitoring;
+mod public_dashboard;
 mod samples;
 mod schema;
 mod unit_logs;

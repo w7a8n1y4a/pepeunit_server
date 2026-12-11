@@ -41,17 +41,15 @@ start_api() {
     "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit migration-upgrade
     if [[ "$suite" = load ]]; then
         "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_test --set ON_ERROR_STOP=1 \
-            --command "UPDATE instance_settings SET pu_ff_grafana_integration_enable = false, pu_http_limit_mode = 'observe'"
+            --command "UPDATE instance_settings SET pu_http_limit_mode = 'observe'"
     else
-        if ! "${compose[@]}" up -d --wait --wait-timeout 120 grafana peer-emqx peer-redis; then
-            "${compose[@]}" logs --tail 60 grafana peer-emqx peer-redis
+        if ! "${compose[@]}" up -d --wait --wait-timeout 120 peer-emqx peer-redis; then
+            "${compose[@]}" logs --tail 60 peer-emqx peer-redis
             return 1
         fi
         "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_test --set ON_ERROR_STOP=1 \
             --command 'CREATE DATABASE pepeunit_peer'
         "${compose[@]}" run --rm --no-deps peer /app/bin/pepeunit migration-upgrade
-        "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_peer --set ON_ERROR_STOP=1 \
-            --command 'UPDATE instance_settings SET pu_ff_grafana_integration_enable = false'
         "${compose[@]}" up -d --no-deps peer
     fi
     "${compose[@]}" up -d --no-deps backend nginx
@@ -64,7 +62,7 @@ start_api() {
 run_api_e2e() {
     if ! "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit test-api-e2e \
         --wait --isolated-instance "$@"; then
-        "${compose[@]}" logs --tail 150 backend nginx emqx grafana peer peer-emqx
+        "${compose[@]}" logs --tail 150 backend nginx emqx peer peer-emqx
         return 1
     fi
 }

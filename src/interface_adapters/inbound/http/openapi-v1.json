@@ -157,6 +157,98 @@
         ]
       }
     },
+    "/api/v1/instance/dashboard/public": {
+      "get": {
+        "tags": [
+          "Instance"
+        ],
+        "summary": "Read the public instance dashboard",
+        "description": "Cached instance and trusted peer overview. History contains up to seven days of hourly aggregates. Device activity is available when at least three devices are public.",
+        "operationId": "getPublicInstanceDashboard",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Public dashboard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["generated_at", "totals", "instance_load", "device_activity", "instances", "versions"],
+                  "properties": {
+                    "generated_at": {"type": "string", "format": "date-time"},
+                    "totals": {
+                      "type": "object",
+                      "required": ["user_count", "repo_count", "unit_count"],
+                      "properties": {
+                        "user_count": {"type": "integer", "minimum": 0},
+                        "repo_count": {"type": "integer", "minimum": 0},
+                        "unit_count": {"type": "integer", "minimum": 0}
+                      }
+                    },
+                    "instance_load": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": ["timestamp", "cpu_percent", "ram_percent", "network_width_percent"],
+                        "properties": {
+                          "timestamp": {"type": "string", "format": "date-time"},
+                          "cpu_percent": {"type": "number"},
+                          "ram_percent": {"type": "number"},
+                          "network_width_percent": {"type": "number"}
+                        }
+                      }
+                    },
+                    "device_activity": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": ["timestamp", "requests", "bytes"],
+                        "properties": {
+                          "timestamp": {"type": "string", "format": "date-time"},
+                          "requests": {"type": "integer", "minimum": 0},
+                          "bytes": {"type": "integer", "minimum": 0}
+                        }
+                      }
+                    },
+                    "instances": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": ["url", "version", "last_scraped_at", "user_count", "unit_count"],
+                        "properties": {
+                          "url": {"type": "string", "format": "uri"},
+                          "version": {"type": ["string", "null"]},
+                          "last_scraped_at": {"type": ["string", "null"], "format": "date-time"},
+                          "user_count": {"type": ["integer", "null"], "minimum": 0},
+                          "unit_count": {"type": ["integer", "null"], "minimum": 0}
+                        }
+                      }
+                    },
+                    "versions": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": ["version", "count"],
+                        "properties": {
+                          "version": {"type": "string"},
+                          "count": {"type": "integer", "minimum": 1}
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        }
+      }
+    },
     "/api/v1/instance/settings": {
       "get": {
         "tags": [
@@ -240,6 +332,176 @@
             "APIKeyHeader": []
           }
         ]
+      }
+    },
+    "/api/v1/instance/dashboard": {
+      "get": {
+        "tags": [
+          "Instance"
+        ],
+        "summary": "Read instance dashboard metrics as an Admin or Owner",
+        "operationId": "getInstanceDashboard",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "window",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1h",
+                "6h",
+                "24h",
+                "7d"
+              ],
+              "default": "6h"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceDashboard"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the required role"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        }
+      }
+    },
+    "/api/v1/instance/dashboard/logs": {
+      "get": {
+        "tags": [
+          "Instance"
+        ],
+        "summary": "Search instance logs as the Owner",
+        "operationId": "getInstanceDashboardLogs",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "window",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1h",
+                "6h",
+                "24h",
+                "7d"
+              ],
+              "default": "6h"
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "backend",
+                "docker"
+              ],
+              "default": "backend"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            },
+            "description": "Literal text to find in log lines"
+          },
+          {
+            "name": "container",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "description": "Exact container name for the Docker source"
+          },
+          {
+            "name": "level",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "DEBUG",
+                "INFO",
+                "WARNING",
+                "ERROR",
+                "CRITICAL"
+              ]
+            },
+            "description": "Limit entries and groups to one severity"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceDashboardLogs"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the required role"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          },
+          "500": {
+            "description": "Log history could not be loaded"
+          }
+        }
       }
     },
     "/api/v1/instance/resources": {
@@ -7303,6 +7565,7 @@
           },
           "grafana": {
             "type": "string",
+            "deprecated": true,
             "title": "Grafana"
           },
           "telegram_bot": {
@@ -7860,6 +8123,7 @@
           },
           "pu_ff_grafana_integration_enable": {
             "type": "boolean",
+            "deprecated": true,
             "title": "Pu Ff Grafana Integration Enable"
           },
           "pu_ff_notification_enable": {
@@ -8040,6 +8304,218 @@
         ],
         "title": "InstanceNetworkTrafficRead"
       },
+      "InstanceDashboard": {
+        "type": "object",
+        "properties": {
+          "metrics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InstanceDashboardMetric"
+            }
+          },
+          "status": {
+            "type": "object",
+            "properties": {
+              "prometheus": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "prometheus"
+            ]
+          }
+        },
+        "required": [
+          "metrics",
+          "status"
+        ]
+      },
+      "InstanceDashboardMetric": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "group": {
+            "type": "string",
+            "enum": [
+              "backend",
+              "docker",
+              "emqx"
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "stat",
+              "series",
+              "heatmap"
+            ]
+          },
+          "unit": {
+            "type": "string",
+            "enum": [
+              "count",
+              "per_second",
+              "seconds",
+              "ratio",
+              "bytes",
+              "bytes_per_second"
+            ]
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "series": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "points": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "timestamp": {
+                        "type": "string",
+                        "format": "date-time"
+                      },
+                      "value": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "timestamp",
+                      "value"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "name",
+                "points"
+              ]
+            }
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "group",
+          "kind",
+          "unit",
+          "available",
+          "series"
+        ]
+      },
+      "InstanceDashboardLogs": {
+        "type": "object",
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "timestamp": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "container": {
+                  "type": "string"
+                },
+                "level": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "message": {
+                  "type": "string"
+                },
+                "logger": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "traceback": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "timestamp",
+                "container",
+                "level",
+                "message",
+                "logger",
+                "traceback"
+              ]
+            }
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "level": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "message": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "logger": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "traceback": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "level",
+                "message",
+                "count",
+                "logger",
+                "traceback"
+              ]
+            },
+            "description": "Most frequent backend log messages at the chosen severity. Defaults to errors and critical events."
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "aggregation_available": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "entries",
+          "groups",
+          "truncated",
+          "aggregation_available"
+        ]
+      },
       "InstanceResourceSample": {
         "properties": {
           "create_datetime": {
@@ -8138,10 +8614,6 @@
           "pu_ff_federation_enable": {
             "type": "boolean",
             "title": "Pu Ff Federation Enable"
-          },
-          "pu_ff_grafana_integration_enable": {
-            "type": "boolean",
-            "title": "Pu Ff Grafana Integration Enable"
           },
           "pu_ff_notification_enable": {
             "type": "boolean",
@@ -8471,7 +8943,6 @@
           "pu_datapipe_nrecords_cleanup_interval",
           "pu_ff_datapipe_enable",
           "pu_ff_federation_enable",
-          "pu_ff_grafana_integration_enable",
           "pu_ff_notification_enable",
           "pu_ff_prometheus_enable",
           "pu_ff_telegram_bot_enable",
@@ -8624,17 +9095,6 @@
               }
             ],
             "title": "Pu Ff Federation Enable"
-          },
-          "pu_ff_grafana_integration_enable": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Pu Ff Grafana Integration Enable"
           },
           "pu_ff_notification_enable": {
             "anyOf": [

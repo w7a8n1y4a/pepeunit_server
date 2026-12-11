@@ -62,25 +62,6 @@ services:
       timeout: 5s
       retries: 30
 
-  grafana:
-    profiles: [api-e2e]
-    image: grafana/grafana:13.3.0
-    environment:
-      GF_SECURITY_ADMIN_USER: admin
-      GF_SECURITY_ADMIN_PASSWORD: pepeunit-test
-      GF_USERS_ALLOW_SIGN_UP: "false"
-      GF_SERVER_ROOT_URL: http://nginx/grafana/
-      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
-      GF_PLUGINS_PREINSTALL_SYNC: yesoreyeram-infinity-datasource
-    volumes:
-      - ./data/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/pepeunit-test.yml:ro
-      - ./data/grafana/dashboards:/var/lib/grafana/pepeunit-dashboards:ro
-    healthcheck:
-      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:3000/grafana/api/health]
-      interval: 2s
-      timeout: 5s
-      retries: 40
-
   nginx:
     profiles: [api-e2e]
     image: nginx:1.31.8
@@ -106,8 +87,6 @@ services:
       PU_MQTT_SECURE: "False"
       PU_MQTT_USERNAME: admin
       PU_MQTT_PASSWORD: public
-      PU_GRAFANA_ADMIN_USER: admin
-      PU_GRAFANA_ADMIN_PASSWORD: pepeunit-test
       PU_TEST_API_E2E_UNIVERSAL_REPO_URL: ${PU_TEST_API_E2E_UNIVERSAL_REPO_URL:-}
       PU_TEST_API_E2E_GITHUB_PUBLIC_REPO_URL: ${PU_TEST_API_E2E_GITHUB_PUBLIC_REPO_URL:-}
       PU_TEST_API_E2E_GITLAB_PUBLIC_REPO_URL: ${PU_TEST_API_E2E_GITLAB_PUBLIC_REPO_URL:-}

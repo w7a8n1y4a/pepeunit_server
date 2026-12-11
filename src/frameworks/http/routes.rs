@@ -10,6 +10,7 @@ use crate::frameworks::{
     firmware_jobs::{FirmwareJobs, RevisionWorkflow},
     lifecycle::RestartRequest,
     repository_jobs::RepositoryJobs,
+    settings::MonitoringEnvironment,
 };
 use crate::interface_adapters::inbound::http::{
     API_V1_PATH, PublicApi, PublishedView,
@@ -21,6 +22,7 @@ use crate::interface_adapters::inbound::http::{
     firmware_environment::FirmwareEnvironmentApi,
     firmware_updates::FirmwareUpdatesApi,
     icons::IconsApi,
+    instance_dashboard::InstanceDashboardApi,
     instance_operations::InstanceOperationsApi,
     instances::InstanceOwnerApi,
     io_writes::UnitIoWritesApi,
@@ -30,6 +32,7 @@ use crate::interface_adapters::inbound::http::{
     notifications::NotificationsApi,
     permissions::PermissionsApi,
     pipe_configuration::DataPipeConfigApi,
+    public_dashboard::PublicDashboardApi,
     repositories::RepositoriesApi,
     repository_writes::RepositoryWritesApi,
     routing_timing::RoutingTimingApi,
@@ -49,6 +52,7 @@ use crate::interface_adapters::outbound::{
         unit_logs::LocalUnitLogWriter, unit_manifest::UnitManifestRepository,
     },
     git::hosting::HostingApi,
+    monitoring::{loki::Loki, prometheus::Prometheus},
     postgres::PostgresStore,
     processor_configuration::PostgresDefinitions,
     redis::{
@@ -106,7 +110,11 @@ use crate::use_cases::{
     },
     instances::{
         manage::ChangeInstanceSettings,
-        monitoring::{ReadInstanceResources, ReadInstanceSettings, ReadInstanceTraffic},
+        monitoring::{
+            ReadInstanceResources, ReadInstanceSettings, ReadInstanceTraffic,
+            dashboard::{ReadDashboardLogs, ReadDashboardMonitoring},
+        },
+        public_dashboard::ReadPublicDashboard,
     },
     notifications::{
         ChangeNotificationSettings, ListNotifications, MarkAllNotificationsRead,
@@ -173,11 +181,38 @@ pub(super) struct DeviceRoutes<'a> {
 }
 
 impl HttpRoutes<'_> {
+    pub(super) fn public_dashboard(&self, local_address: String) -> Router {
+        PublicDashboardApi {
+            dashboard: ReadPublicDashboard::new(
+                self.resources.clone(),
+                self.postgres.clone(),
+                local_address,
+            ),
+            published: self.published.clone(),
+        }
+        .router(API_V1_PATH)
+    }
+
     fn identity(&self) -> ResolveAgent<JwtTokens, PostgresStore> {
         ResolveAgent {
             accounts: self.postgres.clone(),
             tokens: self.tokens.clone(),
         }
+    }
+
+    pub(super) fn instance_dashboard(&self, environment: &MonitoringEnvironment) -> Router {
+        InstanceDashboardApi {
+            identity: self.identity(),
+            monitoring: ReadDashboardMonitoring(Prometheus {
+                base_url: environment.prometheus_url.clone(),
+                runtime: self.postgres.clone(),
+            }),
+            logs: ReadDashboardLogs(Loki {
+                base_url: environment.loki_url.clone(),
+                runtime: self.postgres.clone(),
+            }),
+        }
+        .router(API_V1_PATH)
     }
 
     pub(super) fn instances(
@@ -186,7 +221,6 @@ impl HttpRoutes<'_> {
         cleanup: Arc<TestCleanup>,
         e2e_jobs: &ApiE2eJobs,
         restart: RestartRequest,
-        has_grafana_credentials: bool,
     ) -> Result<Router> {
         Ok(PublicApi {
             identity: self.identity(),
@@ -242,7 +276,6 @@ impl HttpRoutes<'_> {
                 change: ChangeInstanceSettings {
                     store: self.postgres.clone(),
                     documents: SettingsDocuments::new()?,
-                    has_grafana_credentials,
                 },
                 history: ReadInstanceResources(self.resources.clone()),
                 traffic: ReadInstanceTraffic {

@@ -159,3 +159,4 @@ impl<S: InstanceSettingsStore, R: InstanceResourceHistory> ReadInstanceTraffic<S
     }
 }
 pub mod collection;
+pub mod dashboard;

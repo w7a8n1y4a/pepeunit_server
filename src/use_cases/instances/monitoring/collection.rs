@@ -13,7 +13,7 @@ use crate::use_cases::{
     },
 };
 
-pub struct ContainerResources {
+pub struct HostResources {
     pub cpu_percent: f64,
     pub ram_percent: f64,
     pub network_bytes_per_second: f64,
@@ -23,6 +23,7 @@ pub struct ResourceQuotas {
     pub postgres_bytes: u64,
     pub clickhouse_bytes: u64,
     pub network_bytes_per_second: u64,
+    pub network_interfaces: Vec<String>,
     pub notifications: bool,
 }
 
@@ -34,7 +35,8 @@ pub trait ResourceMeasurements: Send + Sync {
     fn measure(
         &mut self,
         moment: DateTime<Utc>,
-    ) -> impl Future<Output = Result<Option<ContainerResources>>> + Send;
+        network_interfaces: &[String],
+    ) -> impl Future<Output = Result<Option<HostResources>>> + Send;
 }
 
 pub trait DatabaseSize: Send + Sync {
@@ -69,7 +71,7 @@ where
             .and_then(|time| time.with_nanosecond(0))
             .context("Resource sample time")?;
         let limits = self.store.resource_quotas().await?;
-        let Some(usage) = self.monitor.measure(at).await? else {
+        let Some(usage) = self.monitor.measure(at, &limits.network_interfaces).await? else {
             return Ok(());
         };
         let postgres_bytes = self.store.database_size().await?;

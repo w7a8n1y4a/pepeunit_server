@@ -256,6 +256,13 @@ impl SettingField {
             SettingKind::Integer(1, i64::MAX),
         ),
         Self::required(
+            "pu_instance_network_interfaces",
+            SettingKind::Text(
+                InstanceSettings::NETWORK_INTERFACES_MAX_LENGTH,
+                TextRule::Plain,
+            ),
+        ),
+        Self::required(
             "pu_instance_network_speed_limit",
             SettingKind::Integer(1, i64::MAX),
         ),

@@ -8639,6 +8639,12 @@
             "minimum": 1.0,
             "title": "Pu Instance Cc Size Limit"
           },
+          "pu_instance_network_interfaces": {
+            "type": "string",
+            "maxLength": 512,
+            "default": "",
+            "description": "Comma-separated Linux interface names for traffic accounting. An empty string selects interfaces automatically."
+          },
           "pu_instance_network_speed_limit": {
             "type": "integer",
             "maximum": 9.223372036854776e+18,
@@ -8948,6 +8954,7 @@
           "pu_ff_telegram_bot_enable",
           "pu_instance_pg_size_limit",
           "pu_instance_cc_size_limit",
+          "pu_instance_network_interfaces",
           "pu_instance_network_speed_limit",
           "pu_instance_network_monthly_traffic_limit",
           "pu_instance_network_traffic_reset_day",
@@ -9150,6 +9157,11 @@
               }
             ],
             "title": "Pu Instance Cc Size Limit"
+          },
+          "pu_instance_network_interfaces": {
+            "type": "string",
+            "maxLength": 512,
+            "description": "Comma-separated Linux interface names for traffic accounting. Set to an empty string to select interfaces automatically."
           },
           "pu_instance_network_speed_limit": {
             "anyOf": [

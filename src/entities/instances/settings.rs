@@ -20,6 +20,7 @@ pub struct InstanceSettings {
     pu_datapipe_nrecords_cleanup_interval: i32,
     pu_instance_pg_size_limit: i64,
     pu_instance_cc_size_limit: i64,
+    pu_instance_network_interfaces: String,
     pu_instance_network_speed_limit: i64,
     pu_instance_network_monthly_traffic_limit: i64,
     pu_instance_network_traffic_reset_day: i32,
@@ -49,6 +50,8 @@ pub struct InstanceSettings {
 }
 
 impl InstanceSettings {
+    pub const NETWORK_INTERFACES_MAX_LENGTH: usize = 512;
+
     pub fn http_limits(&self) -> &HttpLimits {
         &self.http_limits
     }
@@ -68,6 +71,10 @@ impl InstanceSettings {
         {
             return Err((ErrorCode::InstanceSettingsGithubTokenPair, "pu_instance_github_token_name and pu_instance_github_token_pat must be set together".into()));
         }
+        self.pu_instance_network_interfaces =
+            parse_network_interfaces(&self.pu_instance_network_interfaces)
+                .map_err(|message| (ErrorCode::InstanceSettingsInvalid, message.into()))?
+                .join(",");
         self.pu_telegram_items_per_page = self
             .pu_telegram_items_per_page
             .min(self.public.pu_instance_max_pagination_size);
@@ -98,6 +105,33 @@ impl InstanceSettings {
         }
         Ok(())
     }
+}
+
+pub(crate) fn parse_network_interfaces(value: &str) -> Result<Vec<&str>, &'static str> {
+    const MAX_NAME_BYTES: usize = 15;
+    const INVALID: &str = "pu_instance_network_interfaces must be empty or a comma-separated list of Linux interface names";
+
+    if value.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    value
+        .split(',')
+        .map(str::trim)
+        .map(|name| {
+            if name.is_empty()
+                || name.len() > MAX_NAME_BYTES
+                || matches!(name, "." | "..")
+                || name.chars().any(|character| {
+                    character.is_whitespace()
+                        || character.is_control()
+                        || matches!(character, '/' | ':')
+                })
+            {
+                return Err(INVALID);
+            }
+            Ok(name)
+        })
+        .collect()
 }
 
 #[derive(Deserialize, Serialize)]

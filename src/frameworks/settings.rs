@@ -1,4 +1,4 @@
-use std::{env, net::IpAddr, time::Duration};
+use std::{env, net::IpAddr, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use ipnet::IpNet;
@@ -234,19 +234,25 @@ pub(crate) fn http_origin(value: &str) -> Result<url::Url> {
 
 #[derive(Clone)]
 pub struct MonitoringEnvironment {
-    pub logporter_url: String,
+    pub host_proc_root: PathBuf,
     pub loki_url: String,
     pub prometheus_url: String,
 }
 
 impl MonitoringEnvironment {
-    const LOGPORTER: &str = "PU_LOGPORTER_URL";
+    const HOST_PROC_ROOT: &str = "PU_HOST_PROC_ROOT";
     const LOKI: &str = "PU_NOTIFICATION_LOKI_URL";
     const PROMETHEUS: &str = "PU_DASHBOARD_PROMETHEUS_URL";
 
     fn load() -> Result<Self> {
+        let host_proc_root = DataPipeEnvironment::optional_nonempty(Self::HOST_PROC_ROOT)?
+            .map_or_else(|| PathBuf::from("/proc"), PathBuf::from);
+        ensure!(
+            host_proc_root.is_absolute(),
+            "PU_HOST_PROC_ROOT must be an absolute path"
+        );
         Ok(Self {
-            logporter_url: Self::endpoint(Self::LOGPORTER, "http://logporter:9333")?,
+            host_proc_root,
             loki_url: Self::endpoint(Self::LOKI, "http://loki:3100")?,
             prometheus_url: Self::endpoint(Self::PROMETHEUS, "http://prometheus:9090")?,
         })

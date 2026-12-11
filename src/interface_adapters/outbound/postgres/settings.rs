@@ -3,7 +3,7 @@ use sqlx::{Postgres, QueryBuilder, Transaction, types::Json};
 
 use super::PostgresStore;
 use crate::entities::instances::monitoring::TrafficLimits;
-use crate::entities::instances::settings::InstanceSettings;
+use crate::entities::instances::settings::{InstanceSettings, parse_network_interfaces};
 use crate::interface_adapters::instance_settings::SettingField;
 use crate::use_cases::instances::manage::{InstanceSettingsWrites, LockedInstanceSettings};
 use crate::use_cases::instances::monitoring::InstanceSettingsStore;
@@ -147,10 +147,10 @@ use crate::use_cases::instances::monitoring::collection::{
 
 impl ResourceQuotasStore for PostgresStore {
     async fn resource_quotas(&self) -> anyhow::Result<ResourceQuotas> {
-        let (postgres, clickhouse, network, notifications): (i64, i64, i64, bool) = sqlx::query_as(
+        let (postgres, clickhouse, network, interfaces, notifications): (i64, i64, i64, String, bool) = sqlx::query_as(
             "SELECT pu_instance_pg_size_limit, pu_instance_cc_size_limit, pu_instance_network_speed_limit,
-                    pu_ff_notification_enable FROM instance_settings WHERE uuid = $1",
-        ).bind(Self::SETTINGS_UUID).fetch_one(&self.pool).await.context("Read resource limits")?;
+                    pu_instance_network_interfaces, pu_ff_notification_enable FROM instance_settings WHERE uuid = $1",
+        ).bind(Self::SETTINGS_UUID).fetch_one(&self.pool).await.context("Read resource settings")?;
         anyhow::ensure!(
             postgres > 0 && clickhouse > 0 && network > 0,
             "Resource limits must be positive"
@@ -159,6 +159,11 @@ impl ResourceQuotasStore for PostgresStore {
             postgres_bytes: postgres as u64,
             clickhouse_bytes: clickhouse as u64,
             network_bytes_per_second: network as u64,
+            network_interfaces: parse_network_interfaces(&interfaces)
+                .map_err(anyhow::Error::msg)?
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             notifications,
         })
     }

@@ -4,7 +4,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use super::{lifecycle, settings::MonitoringEnvironment};
 use crate::interface_adapters::outbound::{
     clickhouse::ClickHouseStore,
-    monitoring::{logporter::Logporter, loki::Loki},
+    monitoring::{linux::LinuxResources, loki::Loki},
     postgres::PostgresStore,
 };
 use crate::use_cases::{
@@ -25,7 +25,7 @@ impl MonitoringJobs {
         let mut collect = CollectInstanceResources {
             store: store.clone(),
             history: clickhouse.clone(),
-            monitor: Logporter::new(environment.logporter_url, store.clone()),
+            monitor: LinuxResources::new(environment.host_proc_root),
             alerts: NotifyResourceLimits(store.clone()),
         };
         let collect_stop = shutdown.clone();

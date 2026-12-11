@@ -7,6 +7,7 @@ mod datapipe_writer;
 mod federation;
 mod firmware_environment;
 mod instance_dashboard;
+mod instance_resources;
 mod message_processing;
 mod public_contracts;
 
@@ -17,6 +18,7 @@ pub(super) const SUITES: &[&[Case]] = &[
     federation::CASES,
     firmware_environment::CASES,
     instance_dashboard::CASES,
+    instance_resources::CASES,
     message_processing::CASES,
     mqtt_load::tests::CASES,
     public_contracts::CASES,

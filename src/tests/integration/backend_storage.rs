@@ -15,6 +15,7 @@ use crate::entities::{
 };
 use crate::interface_adapters::{
     inbound::presentation::notifications::RenderNotification,
+    instance_settings::SettingsDocuments,
     outbound::{
         documents::{images::PngIcons, unit_manifest::UnitManifestRepository},
         postgres::PostgresStore,
@@ -49,7 +50,11 @@ use crate::use_cases::{
         registration::RegisterUser,
         telegram::{OfferTelegramVerification, TelegramAccounts, VerifyTelegramAccount},
     },
-    instances::PublicationStore,
+    instances::{
+        PublicationStore,
+        manage::{ChangeInstanceSettings, InstanceSettingsChanges},
+        monitoring::collection::ResourceQuotasStore,
+    },
     notifications::{
         NotificationCursor, NotificationStream,
         delivery::{DeleteExpiredDataPipeAlerts, DeliverPendingNotifications, TelegramAlerts},
@@ -2074,6 +2079,66 @@ async fn pending_notifications_skip_locked_rows_and_keep_terminal_reports() -> R
     Ok(())
 }
 
+async fn stores_network_interfaces_for_the_next_resource_collection() -> Result<()> {
+    const FIELD: &str = "pu_instance_network_interfaces";
+    let database = TestDatabase::new().await?;
+    let owner = Agent::User(UserAgent {
+        uuid: Uuid::new_v4(),
+        role: UserRole::Owner,
+    });
+    let change = ChangeInstanceSettings {
+        store: database.store.clone(),
+        documents: SettingsDocuments::new()?,
+    };
+    let interfaces = |value: &str| {
+        InstanceSettingsChanges(
+            [(FIELD.into(), serde_json::Value::from(value))]
+                .into_iter()
+                .collect(),
+        )
+    };
+    assert!(
+        database
+            .store
+            .resource_quotas()
+            .await?
+            .network_interfaces
+            .is_empty()
+    );
+
+    let updated = change.execute(&owner, interfaces("ens3, vlan10 ")).await?;
+    assert_eq!(serde_json::to_value(updated)?[FIELD], "ens3,vlan10");
+    assert_eq!(
+        database.store.resource_quotas().await?.network_interfaces,
+        ["ens3", "vlan10"]
+    );
+
+    let error = change
+        .execute(&owner, interfaces("ens3, /etc"))
+        .await
+        .err()
+        .context("Invalid interface names must be rejected")?;
+    assert_eq!(
+        error.error_code(),
+        Some(ErrorCode::InstanceSettingsInvalid.number())
+    );
+    assert_eq!(
+        database.store.resource_quotas().await?.network_interfaces,
+        ["ens3", "vlan10"]
+    );
+
+    change.execute(&owner, interfaces("")).await?;
+    assert!(
+        database
+            .store
+            .resource_quotas()
+            .await?
+            .network_interfaces
+            .is_empty()
+    );
+    Ok(())
+}
+
 cases! {
     async api_e2e_cleanup_removes_previous_run_data_and_preserves_ordinary_resources,
     async unit_io_filters_grants_and_linked_inputs_before_paginating,
@@ -2083,6 +2148,7 @@ cases! {
     async unit_visibility_and_explicit_grants_filter_the_count_before_pagination,
     async scheduled_reports_are_delivered_once_per_recipient_and_slot,
     async postgres_migrations_initialize_roll_back_and_recreate_the_schema,
+    async stores_network_interfaces_for_the_next_resource_collection,
     async log_datapipe_migration_enables_missing_configs_and_preserves_custom_pipes,
     async dashboards_apply_creator_uniqueness_and_ownership,
     async registration_quota_serializes_writes_and_owner_assignment_is_atomic,

@@ -6,6 +6,7 @@ use crate::entities::{
         topics::{Direction, TopicLink, Visibility},
         unit::UnitId,
     },
+    federation::PeerTrust,
     identity::permissions::PermissionEntity,
     identity::{Agent, UserAgent, UserRole, accounts::UserProfile},
     notifications::{ActivityNotice, activity::BackendErrorGroup},
@@ -41,6 +42,10 @@ use crate::use_cases::{
         unit_management::{ProcessorNotifier, ReadSelectedManifest, RemoveUnit, UnitHistory},
     },
     errors::{ApplicationError, Fault},
+    federation::{
+        collection::PeerCollections,
+        management::{EnsureLocalPeer, PeerManagement},
+    },
     identity::{
         OwnerAccount,
         accounts::AssignInstanceOwner,
@@ -1064,6 +1069,45 @@ async fn scheduled_reports_are_delivered_once_per_recipient_and_slot() -> Result
     );
     assert_eq!(rows[1].2["units"][0]["unit_name"], "sensor");
     assert_eq!(rows[1].2["units"][0]["error_count"], 3);
+    Ok(())
+}
+
+async fn startup_keeps_an_existing_peer_and_its_collection() -> Result<()> {
+    const ADDRESS: &str = "https://instance.test/api/v1/instance";
+    let database = TestDatabase::new().await?;
+    let ensure = EnsureLocalPeer(database.store.clone());
+    ensure
+        .execute("https://INSTANCE.TEST/api/v1/instance/")
+        .await?;
+
+    let uuid = sqlx::query_scalar::<_, Uuid>("SELECT uuid FROM peers WHERE url = $1")
+        .bind(ADDRESS)
+        .fetch_one(&database.sql)
+        .await?;
+    let store = &database.store;
+    let at = Utc::now();
+    let mut collected = store
+        .begin_peer_collection(uuid, at)
+        .await?
+        .context("The startup peer is available for collection")?;
+    assert_eq!(collected.trust_status, PeerTrust::Trust);
+    collected.record_collection(
+        serde_json::Map::from_iter([("name".to_owned(), "Collected instance".into())]),
+        12.0,
+        at,
+    );
+    assert!(store.store_peer_collection(&collected).await?);
+    store.update_peer_trust(uuid, PeerTrust::Blocking).await?;
+
+    ensure.execute(ADDRESS).await?;
+    let peer = store
+        .find_peer(uuid)
+        .await?
+        .context("The same peer remains")?;
+    assert_eq!(peer.url, ADDRESS);
+    assert_eq!(peer.trust_status, PeerTrust::Blocking);
+    assert_eq!(peer.consecutive_success_count, 1);
+    assert_eq!(peer.state, collected.state);
     Ok(())
 }
 
@@ -2147,6 +2191,7 @@ cases! {
     async links_can_exceed_ten_connections_and_concurrent_duplicates_still_fail,
     async unit_visibility_and_explicit_grants_filter_the_count_before_pagination,
     async scheduled_reports_are_delivered_once_per_recipient_and_slot,
+    async startup_keeps_an_existing_peer_and_its_collection,
     async postgres_migrations_initialize_roll_back_and_recreate_the_schema,
     async stores_network_interfaces_for_the_next_resource_collection,
     async log_datapipe_migration_enables_missing_configs_and_preserves_custom_pipes,

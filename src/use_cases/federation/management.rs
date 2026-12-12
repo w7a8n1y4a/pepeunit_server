@@ -53,6 +53,7 @@ pub trait FederationScheduler: Send + Sync {
 }
 
 pub struct RegisterPeer<R>(pub R);
+pub struct EnsureLocalPeer<R>(pub R);
 pub struct ReadPeer<R>(pub R);
 pub struct ReadPeerScanAccess<R>(pub R);
 pub struct ChangePeerTrust<R>(pub R);
@@ -60,6 +61,15 @@ pub struct RemovePeer<R>(pub R);
 pub struct SchedulePeerScan<R, S> {
     pub store: R,
     pub scheduler: S,
+}
+
+impl<R: PeerManagement> EnsureLocalPeer<R> {
+    pub async fn execute(&self, address: &str) -> Result<(), ApplicationError> {
+        let url = normalize_peer_address(address)?;
+        let peer = Peer::new(url, PeerTrust::Trust, Utc::now());
+        self.0.insert_peer(&peer).await?;
+        Ok(())
+    }
 }
 
 impl<R: PeerManagement> RegisterPeer<R> {

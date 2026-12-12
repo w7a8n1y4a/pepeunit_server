@@ -816,6 +816,40 @@ impl Run {
     }
 
     pub(super) async fn check_federation(&self, isolated: bool) -> Result<()> {
+        let local = if isolated {
+            let origin = Api::field(&self.instance, "swagger")?
+                .strip_suffix(ApiDocumentation::SWAGGER_PATH)
+                .context("The instance Swagger URL does not identify its origin")?;
+            let local = PeerAddress::normalize(&format!("{origin}{}", PeerAddress::CURRENT_PATH))?;
+            let peers = self.api.get("/peers", None).await?;
+            let addresses = self.api.get("/peers/addresses", None).await?;
+            let mut local_rows = peers["peers"]
+                .as_array()
+                .context("The public peer list is missing its peers")?
+                .iter()
+                .filter(|peer| peer["url"].as_str() == Some(local.as_str()));
+            let local_row = local_rows
+                .next()
+                .context("The public peer list does not advertise the local instance")?;
+            ensure!(
+                local_rows.next().is_none() && local_row["trust_status"] == "Trust",
+                "The public peer list must advertise the local instance once as trusted"
+            );
+            ensure!(
+                addresses["urls"].as_array().is_some_and(|urls| urls
+                    .iter()
+                    .filter(|url| url.as_str() == Some(local.as_str()))
+                    .count()
+                    == 1),
+                "The public address list must advertise the local instance once"
+            );
+            Some((
+                Api::field(local_row, "uuid")?.to_owned(),
+                local_row["last_success_datetime"].clone(),
+            ))
+        } else {
+            None
+        };
         let user = self.account('f').await?;
         let maximum = self.instance["settings"]["pu_instance_max_pagination_size"]
             .as_i64()
@@ -870,6 +904,33 @@ impl Run {
                 "FEATURE_DISABLED",
             )
             .await;
+        }
+        if let Some((local_id, last_success)) = local {
+            Api::expect(
+                self.api.request(
+                    Method::POST,
+                    &format!("/peers/{local_id}/scan"),
+                    Some(&admin.token),
+                ),
+                StatusCode::NO_CONTENT,
+            )
+            .await?;
+            Api::wait(
+                Api::EVENT_TIMEOUT,
+                "The local peer did not publish a successful scan",
+                || self.api.get("/peers", None),
+                |page| {
+                    page["peers"].as_array().is_some_and(|peers| {
+                        peers.iter().any(|peer| {
+                            peer["uuid"] == local_id
+                                && peer["last_collection_status"] == "Success"
+                                && peer["last_success_datetime"] != last_success
+                                && peer["state"]["version"] == self.instance["version"]
+                        })
+                    })
+                },
+            )
+            .await?;
         }
         let id = self
             .create_peer(

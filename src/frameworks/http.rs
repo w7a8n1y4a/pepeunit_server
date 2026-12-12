@@ -85,7 +85,7 @@ use crate::use_cases::{
     },
     federation::{
         collection::CollectPeer,
-        management::{SchedulePeerScan, normalize_peer_address},
+        management::{EnsureLocalPeer, SchedulePeerScan, normalize_peer_address},
     },
     identity::telegram::{ReadTelegramUpdateSettings, TelegramRuntime},
     instances::{PublishInstance, monitoring::ReadInstanceMetrics},
@@ -200,6 +200,10 @@ impl HttpServer {
         let frontend = format!("{}://{domain}", self.environment.firmware.http_type);
         let instance_address =
             normalize_peer_address(&format!("{frontend}{}", PeerAddress::CURRENT_PATH))?;
+        EnsureLocalPeer(self.postgres.clone())
+            .execute(&instance_address)
+            .await
+            .context("Register the local instance as a peer")?;
         let federation_jobs = FederationJobs::new(
             CollectPeer {
                 parallel_scans: HttpLimits::UPSTREAM_MAX_IN_FLIGHT / 3,

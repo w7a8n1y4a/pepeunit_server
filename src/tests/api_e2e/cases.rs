@@ -228,6 +228,22 @@ impl Run {
             "Resource history response is not an array"
         );
         self.api.get("/instance/traffic", Some(&self.owner)).await?;
+        Api::expect(
+            self.api.request(Method::GET, "/instance/storage", None),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        let storage = self.api.get("/instance/storage", Some(&self.owner)).await?;
+        for (database, limit) in [
+            ("postgres", "pu_instance_pg_size_limit"),
+            ("clickhouse", "pu_instance_cc_size_limit"),
+        ] {
+            ensure!(
+                storage[database]["used_bytes"].as_u64().is_some()
+                    && storage[database]["limit_bytes"] == current[limit],
+                "Invalid storage usage for {database}"
+            );
+        }
         let icon = Api::expect(
             self.api.request(
                 Method::GET,

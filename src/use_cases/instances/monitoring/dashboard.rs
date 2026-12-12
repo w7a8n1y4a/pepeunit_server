@@ -7,7 +7,8 @@ use serde::Serialize;
 use crate::entities::{
     identity::{Agent, UserRole},
     instances::dashboard::{
-        DashboardLogLevel, DashboardLogSource, DashboardLogs, DashboardMetric, DashboardWindow,
+        DashboardLogLevel, DashboardLogSource, DashboardLogView, DashboardLogs, DashboardMetric,
+        DashboardWindow, MetricGroup,
     },
 };
 use crate::use_cases::{errors::ApplicationError, identity::authorization::Authorization};
@@ -28,12 +29,14 @@ pub struct DashboardLogFilter {
     pub source: DashboardLogSource,
     pub search: Option<String>,
     pub container: Option<String>,
-    pub level: Option<DashboardLogLevel>,
+    pub levels: Vec<DashboardLogLevel>,
+    pub view: Option<DashboardLogView>,
 }
 
 impl DashboardLogFilter {
     pub const SEARCH_LIMIT: usize = 200;
     pub const CONTAINER_LIMIT: usize = 128;
+    pub const LEVELS_LIMIT: usize = 64;
     pub const ENTRY_LIMIT: usize = 200;
     pub const GROUP_LIMIT: usize = 30;
 }
@@ -42,6 +45,7 @@ pub trait DashboardMetricSource: Send + Sync {
     fn metrics(
         &self,
         window: DashboardWindow,
+        group: Option<MetricGroup>,
         end: DateTime<Utc>,
     ) -> impl Future<Output = Vec<DashboardMetric>> + Send;
 }
@@ -61,10 +65,11 @@ impl<S: DashboardMetricSource> ReadDashboardMonitoring<S> {
         &self,
         agent: &Agent,
         window: DashboardWindow,
+        group: Option<MetricGroup>,
         now: DateTime<Utc>,
     ) -> Result<DashboardMonitoring, ApplicationError> {
         Authorization(agent).user(UserRole::Admin)?;
-        let metrics = self.0.metrics(window, now).await;
+        let metrics = self.0.metrics(window, group, now).await;
         let status = DashboardStatus {
             prometheus: metrics.iter().any(|metric| metric.available),
         };

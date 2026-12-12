@@ -14,13 +14,16 @@ use super::manage::settings_not_found;
 use crate::entities::identity::{Agent, UserRole};
 use crate::entities::instances::PublicMetrics;
 use crate::entities::instances::monitoring::{
-    InstanceNetworkTraffic, InstanceResourceSample, TrafficLimits, TrafficPeriod,
+    DatabaseStorageUsage, InstanceNetworkTraffic, InstanceResourceSample, InstanceStorageUsage,
+    TrafficLimits, TrafficPeriod,
 };
 use crate::entities::instances::settings::InstanceSettings;
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::authorization::Authorization;
 use crate::use_cases::instances::PublicationStore;
+
+use self::collection::{DatabaseSize, ResourceQuotasStore};
 
 pub trait InstanceSettingsStore: Send + Sync {
     fn settings(&self) -> impl Future<Output = Result<Option<InstanceSettings>>> + Send;
@@ -80,6 +83,11 @@ impl<R: InstanceMetricCounts> ReadInstanceMetrics<R> {
     }
 }
 pub struct ReadInstanceResources<R>(pub R);
+pub struct ReadInstanceStorage<P, C> {
+    pub postgres: P,
+    pub clickhouse: C,
+}
+
 pub struct ReadInstanceTraffic<S, R> {
     pub settings: S,
     pub resources: R,
@@ -119,6 +127,25 @@ impl<R: InstanceResourceHistory> ReadInstanceResources<R> {
             return Ok(Vec::new());
         }
         Ok(self.0.samples(start, end).await?)
+    }
+}
+
+impl<P: DatabaseSize + ResourceQuotasStore, C: DatabaseSize> ReadInstanceStorage<P, C> {
+    pub async fn execute(&self, agent: &Agent) -> Result<InstanceStorageUsage, ApplicationError> {
+        Authorization(agent).user(UserRole::Owner)?;
+        let limits = self.postgres.resource_quotas().await?;
+        let postgres_bytes = self.postgres.database_size().await?;
+        let clickhouse_bytes = self.clickhouse.database_size().await?;
+        Ok(InstanceStorageUsage {
+            postgres: DatabaseStorageUsage {
+                used_bytes: postgres_bytes,
+                limit_bytes: limits.postgres_bytes,
+            },
+            clickhouse: DatabaseStorageUsage {
+                used_bytes: clickhouse_bytes,
+                limit_bytes: limits.clickhouse_bytes,
+            },
+        })
     }
 }
 

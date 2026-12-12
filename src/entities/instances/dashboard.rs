@@ -4,6 +4,10 @@ use strum::EnumString;
 
 #[derive(Clone, Copy, Default, EnumString)]
 pub enum DashboardWindow {
+    #[strum(serialize = "5m")]
+    FiveMinutes,
+    #[strum(serialize = "20m")]
+    TwentyMinutes,
     #[strum(serialize = "1h")]
     Hour,
     #[default]
@@ -18,6 +22,8 @@ pub enum DashboardWindow {
 impl DashboardWindow {
     pub fn duration(self) -> Duration {
         match self {
+            Self::FiveMinutes => Duration::minutes(5),
+            Self::TwentyMinutes => Duration::minutes(20),
             Self::Hour => Duration::hours(1),
             Self::SixHours => Duration::hours(6),
             Self::Day => Duration::days(1),
@@ -27,6 +33,8 @@ impl DashboardWindow {
 
     pub fn step_seconds(self) -> i64 {
         match self {
+            Self::FiveMinutes => 5,
+            Self::TwentyMinutes => 10,
             Self::Hour => 15,
             Self::SixHours => 60,
             Self::Day => 300,
@@ -35,8 +43,9 @@ impl DashboardWindow {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize)]
+#[derive(Clone, Copy, EnumString, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum MetricGroup {
     Backend,
     Docker,
@@ -93,7 +102,14 @@ pub enum DashboardLogSource {
     Docker,
 }
 
-#[derive(Clone, Copy, EnumString)]
+#[derive(Clone, Copy, EnumString, PartialEq)]
+#[strum(serialize_all = "snake_case")]
+pub enum DashboardLogView {
+    Full,
+    Grouped,
+}
+
+#[derive(Clone, Copy, EnumString, PartialEq)]
 #[strum(ascii_case_insensitive, serialize_all = "UPPERCASE")]
 pub enum DashboardLogLevel {
     Debug,
@@ -109,7 +125,7 @@ impl DashboardLogLevel {
         match self {
             Self::Debug => "DEBUG",
             Self::Info => "INFO",
-            Self::Warning => "WARNING",
+            Self::Warning => "WARNING|WARN",
             Self::Error => "ERROR",
             Self::Critical => "CRITICAL",
         }
@@ -137,6 +153,7 @@ pub struct DashboardLogGroup {
 
 #[derive(Serialize)]
 pub struct DashboardLogs {
+    pub containers: Vec<String>,
     pub entries: Vec<DashboardLogEntry>,
     pub groups: Vec<DashboardLogGroup>,
     pub truncated: bool,

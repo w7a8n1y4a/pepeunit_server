@@ -6,7 +6,9 @@ use uuid::Uuid;
 
 use crate::entities::{
     identity::{Agent, UserAgent, UserRole},
-    instances::dashboard::{DashboardLogSource, DashboardLogs, DashboardMetric, DashboardWindow},
+    instances::dashboard::{
+        DashboardLogSource, DashboardLogs, DashboardMetric, DashboardWindow, MetricGroup,
+    },
     shared::error_code::ErrorCode,
 };
 use crate::use_cases::instances::monitoring::dashboard::{
@@ -20,7 +22,12 @@ struct MonitoringSource {
 }
 
 impl DashboardMetricSource for MonitoringSource {
-    async fn metrics(&self, _: DashboardWindow, _: DateTime<Utc>) -> Vec<DashboardMetric> {
+    async fn metrics(
+        &self,
+        _: DashboardWindow,
+        _: Option<MetricGroup>,
+        _: DateTime<Utc>,
+    ) -> Vec<DashboardMetric> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         Vec::new()
     }
@@ -30,6 +37,7 @@ impl DashboardLogsSource for MonitoringSource {
     async fn logs(&self, _: DashboardLogFilter, _: DateTime<Utc>) -> Result<DashboardLogs> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         Ok(DashboardLogs {
+            containers: Vec::new(),
             entries: Vec::new(),
             groups: Vec::new(),
             truncated: false,
@@ -48,7 +56,7 @@ async fn instance_dashboard_checks_roles_before_accessing_monitoring() -> Result
             role,
         });
         let metrics = monitoring
-            .execute(&agent, DashboardWindow::default(), now)
+            .execute(&agent, DashboardWindow::default(), None, now)
             .await;
         if role >= UserRole::Admin {
             assert!(!metrics?.status.prometheus);
@@ -64,7 +72,8 @@ async fn instance_dashboard_checks_roles_before_accessing_monitoring() -> Result
                 source,
                 search: None,
                 container: None,
-                level: None,
+                levels: Vec::new(),
+                view: None,
             };
             let entries = logs.execute(&agent, filter, now).await;
             if role == UserRole::Owner {

@@ -14,6 +14,18 @@ pub struct InstanceResourceSample {
     pub cc_disk_percent: f64,
 }
 
+#[derive(Serialize)]
+pub struct InstanceStorageUsage {
+    pub postgres: DatabaseStorageUsage,
+    pub clickhouse: DatabaseStorageUsage,
+}
+
+#[derive(Serialize)]
+pub struct DatabaseStorageUsage {
+    pub used_bytes: u64,
+    pub limit_bytes: u64,
+}
+
 #[derive(Clone, Copy, Deserialize, Eq, Hash, PartialEq, Serialize, strum::AsRefStr)]
 pub enum ResourceMetric {
     #[serde(rename = "CPU")]

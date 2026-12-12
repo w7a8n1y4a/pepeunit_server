@@ -111,7 +111,7 @@ use crate::use_cases::{
     instances::{
         manage::ChangeInstanceSettings,
         monitoring::{
-            ReadInstanceResources, ReadInstanceSettings, ReadInstanceTraffic,
+            ReadInstanceResources, ReadInstanceSettings, ReadInstanceStorage, ReadInstanceTraffic,
             dashboard::{ReadDashboardLogs, ReadDashboardMonitoring},
         },
         public_dashboard::ReadPublicDashboard,
@@ -278,6 +278,10 @@ impl HttpRoutes<'_> {
                     documents: SettingsDocuments::new()?,
                 },
                 history: ReadInstanceResources(self.resources.clone()),
+                storage: ReadInstanceStorage {
+                    postgres: self.postgres.clone(),
+                    clickhouse: self.resources.clone(),
+                },
                 traffic: ReadInstanceTraffic {
                     settings: self.postgres.clone(),
                     resources: self.resources.clone(),

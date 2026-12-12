@@ -96,31 +96,12 @@ const PANELS: &[Panel] = &[
         &["handler"],
     ),
     Panel::new(
-        "http_p50",
-        "Request duration p50",
+        "http_p95",
+        "Request duration P95",
         Backend,
         Series,
         Seconds,
-        r#"histogram_quantile(0.5, sum by (le, handler) (rate(http_request_duration_seconds_bucket{job="app",handler!="none",handler!~".*/stream/?"}[1m])))"#,
-        &["handler"],
-    ),
-    Panel::new(
-        "http_under_100ms",
-        "Requests under 100 ms",
-        Backend,
-        Series,
-        Ratio,
-        r#"sum by (handler) (rate(http_request_duration_seconds_bucket{job="app",le="0.1",handler!="none",handler!~".*/stream/?"}[1m])) /
-           sum by (handler) (rate(http_request_duration_seconds_count{job="app",handler!="none",handler!~".*/stream/?"}[1m]))"#,
-        &["handler"],
-    ),
-    Panel::new(
-        "http_p90",
-        "Request duration p90",
-        Backend,
-        Series,
-        Seconds,
-        r#"histogram_quantile(0.9, sum by (le, handler) (rate(http_request_duration_seconds_bucket{job="app",handler!="none",handler!~".*/stream/?"}[1m])))"#,
+        r#"histogram_quantile(0.95, sum by (le, handler) (rate(http_request_duration_seconds_bucket{job="app",handler!="none",handler!~".*/stream/?"}[1m])))"#,
         &["handler"],
     ),
     Panel::new(
@@ -182,24 +163,49 @@ const PANELS: &[Panel] = &[
         &[],
     ),
     Panel::new(
-        "docker_network",
-        "Docker network",
+        "docker_network_received",
+        "Docker network received",
         Docker,
         Stat,
         BytesPerSecond,
-        r#"label_replace(sum(rate(docker_network_received_bytes{job="logporter"}[1m])), "direction", "Received", "__name__", ".*")
-           or label_replace(sum(rate(docker_network_transmit_bytes{job="logporter"}[1m])), "direction", "Sent", "__name__", ".*")"#,
-        &["direction"],
+        r#"sum(rate(docker_network_received_bytes{job="logporter"}[1m]))"#,
+        &[],
     ),
     Panel::new(
-        "docker_disk",
-        "Docker disk I/O",
+        "docker_network_sent",
+        "Docker network sent",
         Docker,
         Stat,
         BytesPerSecond,
-        r#"label_replace(sum(rate(docker_io_read_bytes{job="logporter"}[1m])), "direction", "Read", "__name__", ".*")
-           or label_replace(sum(rate(docker_io_write_bytes{job="logporter"}[1m])), "direction", "Written", "__name__", ".*")"#,
-        &["direction"],
+        r#"sum(rate(docker_network_transmit_bytes{job="logporter"}[1m]))"#,
+        &[],
+    ),
+    Panel::new(
+        "docker_disk_read",
+        "Docker disk read throughput",
+        Docker,
+        Stat,
+        BytesPerSecond,
+        r#"sum(rate(docker_io_read_bytes{job="logporter"}[1m]))"#,
+        &[],
+    ),
+    Panel::new(
+        "docker_disk_write",
+        "Docker disk write throughput",
+        Docker,
+        Stat,
+        BytesPerSecond,
+        r#"sum(rate(docker_io_write_bytes{job="logporter"}[1m]))"#,
+        &[],
+    ),
+    Panel::new(
+        "docker_cpu_heatmap",
+        "CPU usage by container",
+        Docker,
+        Heatmap,
+        Ratio,
+        r#"sum by (containerName, hostname) (rate(docker_cpu_usage_total{job="logporter"}[1m]))"#,
+        &["containerName", "hostname"],
     ),
     Panel::new(
         "docker_memory_heatmap",
@@ -211,12 +217,23 @@ const PANELS: &[Panel] = &[
         &["containerName", "hostname"],
     ),
     Panel::new(
-        "docker_network_rx",
-        "Network received by container",
+        "docker_network_heatmap",
+        "Network traffic by container",
         Docker,
-        Series,
+        Heatmap,
         BytesPerSecond,
-        r#"sum by (containerName, hostname) (rate(docker_network_received_bytes{job="logporter"}[1m]))"#,
+        r#"sum by (containerName, hostname) (rate(docker_network_received_bytes{job="logporter"}[1m])) +
+           sum by (containerName, hostname) (rate(docker_network_transmit_bytes{job="logporter"}[1m]))"#,
+        &["containerName", "hostname"],
+    ),
+    Panel::new(
+        "docker_disk_heatmap",
+        "Disk I/O throughput by container",
+        Docker,
+        Heatmap,
+        BytesPerSecond,
+        r#"sum by (containerName, hostname) (rate(docker_io_read_bytes{job="logporter"}[1m])) +
+           sum by (containerName, hostname) (rate(docker_io_write_bytes{job="logporter"}[1m]))"#,
         &["containerName", "hostname"],
     ),
     Panel::new(
@@ -284,23 +301,12 @@ const PANELS: &[Panel] = &[
     ),
     Panel::new(
         "emqx_message_rate",
-        "MQTT messages per second",
+        "Received messages per second",
         Emqx,
         Series,
         PerSecond,
-        r#"label_replace(sum(rate(emqx_messages_received{job="emqx"}[1m])), "direction", "Received", "__name__", ".*")
-           or label_replace(sum(rate(emqx_messages_sent{job="emqx"}[1m])), "direction", "Sent", "__name__", ".*")"#,
-        &["direction"],
-    ),
-    Panel::new(
-        "emqx_traffic",
-        "MQTT traffic",
-        Emqx,
-        Series,
-        BytesPerSecond,
-        r#"label_replace(sum(rate(emqx_bytes_received{job="emqx"}[1m])), "direction", "Received", "__name__", ".*")
-           or label_replace(sum(rate(emqx_bytes_sent{job="emqx"}[1m])), "direction", "Sent", "__name__", ".*")"#,
-        &["direction"],
+        r#"sum(rate(emqx_messages_received{job="emqx"}[1m]))"#,
+        &[],
     ),
 ];
 
@@ -338,17 +344,26 @@ struct QuerySeries {
 }
 
 impl<R: InstanceHttpRuntime> DashboardMetricSource for Prometheus<R> {
-    async fn metrics(&self, window: DashboardWindow, end: DateTime<Utc>) -> Vec<DashboardMetric> {
+    async fn metrics(
+        &self,
+        window: DashboardWindow,
+        group: Option<MetricGroup>,
+        end: DateTime<Utc>,
+    ) -> Vec<DashboardMetric> {
         const PARALLEL_QUERIES: usize = 6;
+        let panels = PANELS
+            .iter()
+            .copied()
+            .filter(|panel| group.is_none_or(|group| panel.group == group));
         let client = match super::client(&self.runtime).await {
             Ok(client) => client,
             Err(error) => {
                 tracing::warn!(%error, "Cannot connect to Prometheus for instance dashboard");
-                return PANELS.iter().map(|panel| panel.response(None)).collect();
+                return panels.map(|panel| panel.response(None)).collect();
             }
         };
         let client = &client;
-        stream::iter(PANELS.iter().copied().map(move |panel| async move {
+        stream::iter(panels.map(move |panel| async move {
             let result = self.query(client, &panel, window, end).await;
             match result {
                 Ok(series) => panel.response(Some(series)),
@@ -373,21 +388,23 @@ impl<R> Prometheus<R> {
         end: DateTime<Utc>,
     ) -> Result<Vec<MetricSeries>> {
         const SERIES_LIMIT: usize = 64;
-        let instant = panel.kind == Stat && panel.group != Docker;
+        const ROUTE_SERIES_LIMIT: usize = 256;
+        let limit = if panel.labels.contains(&"handler") {
+            ROUTE_SERIES_LIMIT
+        } else {
+            SERIES_LIMIT
+        };
+        let instant = panel.kind == Stat;
         let endpoint = if instant { "query" } else { "query_range" };
         let url = format!("{}/api/v1/{endpoint}", self.base_url.trim_end_matches('/'));
         let step = window.step_seconds();
         let end_seconds = end.timestamp();
-        let range_end = if panel.kind == Stat {
-            end_seconds
-        } else {
-            end_seconds - end_seconds.rem_euclid(step)
-        };
+        let range_end = end_seconds - end_seconds.rem_euclid(step);
         let response: QueryReply = client
             .get(url)
             .query(&QueryParameters {
                 query: panel.query,
-                limit: SERIES_LIMIT,
+                limit,
                 time: instant.then_some(end_seconds),
                 start: (!instant).then_some(range_end - window.duration().num_seconds()),
                 end: (!instant).then_some(range_end),
@@ -405,7 +422,7 @@ impl<R> Prometheus<R> {
             .data
             .result
             .into_iter()
-            .take(SERIES_LIMIT)
+            .take(limit)
             .filter_map(|row| row.into_series(panel))
             .collect();
         series.sort_unstable_by(|left, right| left.name.cmp(&right.name));

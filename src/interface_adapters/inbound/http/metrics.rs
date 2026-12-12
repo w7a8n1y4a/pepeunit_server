@@ -28,7 +28,9 @@ const HIGH_RES_BOUNDS: [f64; 21] = [
     0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1., 1.5, 2., 2.5, 3., 3.5, 4., 4.5, 5., 7.5,
     10., 30., 60.,
 ];
-const LOW_RES_BOUNDS: [f64; 3] = [0.1, 0.5, 1.];
+const ROUTE_BOUNDS: [f64; 13] = [
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 15., 60.,
+];
 
 struct HttpMetrics {
     counts: Mutex<Counters>,
@@ -53,7 +55,7 @@ struct RouteMetrics {
 #[derive(Clone, Default)]
 struct MethodMetrics {
     requests: BTreeMap<u16, u64>,
-    latency: Histogram<{ LOW_RES_BOUNDS.len() }>,
+    latency: Histogram<{ ROUTE_BOUNDS.len() }>,
 }
 
 struct RequestObservation {
@@ -189,7 +191,7 @@ impl RequestObservation {
         route.request_bytes += self.request_size;
         route.response_bytes += self.response_size;
         if let Some(elapsed) = elapsed {
-            method.latency.record(elapsed, &LOW_RES_BOUNDS);
+            method.latency.record(elapsed, &ROUTE_BOUNDS);
             counters.total_latency.record(elapsed, &HIGH_RES_BOUNDS);
         }
     }
@@ -275,7 +277,7 @@ impl Counters {
             (
                 Self::ROUTE_DURATION,
                 "histogram",
-                "Latency with few buckets by method and handler.",
+                "Latency by method and handler.",
             ),
         ] {
             writeln!(output, "# HELP {name} {description}\n# TYPE {name} {kind}")
@@ -319,7 +321,7 @@ impl Counters {
                             let labels = format!("handler={handler},method=\"{method}\"");
                             samples
                                 .latency
-                                .render(&mut output, name, &labels, &LOW_RES_BOUNDS);
+                                .render(&mut output, name, &labels, &ROUTE_BOUNDS);
                         }
                     }
                 }

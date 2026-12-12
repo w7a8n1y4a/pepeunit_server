@@ -416,6 +416,7 @@ impl Group {
             | "/dashboards/{uuid}/data"
             | "/data-pipes/validate"
             | "/instance/resources"
+            | "/instance/storage"
             | "/instance/traffic"
             | "/unit-logs"
             | "/units/{uuid}/firmware/preview"

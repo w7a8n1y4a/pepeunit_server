@@ -10,7 +10,7 @@ use axum::{
 use chrono::Utc;
 
 use super::{ApiError, Query, SessionHeaders, ValidationIssue, get_only, session};
-use crate::entities::instances::dashboard::DashboardWindow;
+use crate::entities::instances::dashboard::{DashboardLogLevel, DashboardWindow};
 use crate::use_cases::{
     identity::{AgentAccounts, AgentTokens, ResolveAgent},
     instances::monitoring::dashboard::{
@@ -52,10 +52,12 @@ where
         RawQuery(raw): RawQuery,
     ) -> Result<impl IntoResponse, ApiError> {
         let identity = session(&api.identity, &headers).await?;
-        let window = window(&Query::new(raw.as_deref()))?;
+        let query = Query::new(raw.as_deref());
+        let window = window(&query)?;
+        let group = read_choice(&query, "group", "'backend', 'docker' or 'emqx'")?;
         let response = api
             .monitoring
-            .execute(&identity.agent, window, Utc::now())
+            .execute(&identity.agent, window, group, Utc::now())
             .await?;
         Ok((
             [(header::CACHE_CONTROL, "private, no-store")],
@@ -73,13 +75,10 @@ where
         let filter = DashboardLogFilter {
             window: window(&query)?,
             source: read_choice(&query, "source", "'backend' or 'docker'")?.unwrap_or_default(),
-            level: read_choice(
-                &query,
-                "level",
-                "'DEBUG', 'INFO', 'WARNING', 'ERROR' or 'CRITICAL'",
-            )?,
+            levels: log_levels(&query)?,
             search: read_text(&query, "search", DashboardLogFilter::SEARCH_LIMIT)?,
             container: read_text(&query, "container", DashboardLogFilter::CONTAINER_LIMIT)?,
+            view: read_choice(&query, "view", "'full' or 'grouped'")?,
         };
         let response = api
             .logs
@@ -92,8 +91,26 @@ where
     }
 }
 
+fn log_levels(query: &Query<'_>) -> Result<Vec<DashboardLogLevel>, ApiError> {
+    const CHOICES: &str = "'DEBUG', 'INFO', 'WARNING', 'ERROR' or 'CRITICAL'";
+    let Some(raw) = read_text(query, "levels", DashboardLogFilter::LEVELS_LIMIT)? else {
+        return Ok(read_choice(query, "level", CHOICES)?.into_iter().collect());
+    };
+    let mut levels = Vec::new();
+    for input in raw.split(',').map(str::trim) {
+        let level = input.parse().map_err(|_| {
+            ValidationIssue::enum_value(["query", "levels"], input, CHOICES.to_owned())
+                .into_request()
+        })?;
+        if !levels.contains(&level) {
+            levels.push(level);
+        }
+    }
+    Ok(levels)
+}
+
 fn window(query: &Query<'_>) -> Result<DashboardWindow, ApiError> {
-    Ok(read_choice(query, "window", "'1h', '6h', '24h' or '7d'")?.unwrap_or_default())
+    Ok(read_choice(query, "window", "'5m', '20m', '1h', '6h', '24h' or '7d'")?.unwrap_or_default())
 }
 
 fn read_choice<T: std::str::FromStr>(

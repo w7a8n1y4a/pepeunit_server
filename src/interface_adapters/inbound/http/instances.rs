@@ -13,7 +13,9 @@ use serde_json::{Map, Number, Value};
 use super::{
     ApiError, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only, session,
 };
-use crate::entities::instances::monitoring::{InstanceNetworkTraffic, InstanceResourceSample};
+use crate::entities::instances::monitoring::{
+    InstanceNetworkTraffic, InstanceResourceSample, InstanceStorageUsage,
+};
 use crate::entities::instances::settings::InstanceSettings;
 use crate::interface_adapters::instance_settings::{SettingField, SettingKind, SettingsDocuments};
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
@@ -22,13 +24,15 @@ use crate::use_cases::instances::manage::{
 };
 use crate::use_cases::instances::monitoring::{
     InstanceResourceHistory, InstanceSettingsStore, ReadInstanceResources, ReadInstanceSettings,
-    ReadInstanceTraffic,
+    ReadInstanceStorage, ReadInstanceTraffic,
+    collection::{DatabaseSize, ResourceQuotasStore},
 };
 
 pub struct InstanceOwnerApi<S, T, H, P> {
     pub identity: ResolveAgent<T, S>,
     pub settings: ReadInstanceSettings<S>,
     pub history: ReadInstanceResources<H>,
+    pub storage: ReadInstanceStorage<S, H>,
     pub traffic: ReadInstanceTraffic<S, H>,
     pub change: ChangeInstanceSettings<S, P>,
 }
@@ -67,9 +71,14 @@ impl TryFrom<InstanceNetworkTraffic> for NetworkTrafficResponse {
 
 impl<S, T, H, P> InstanceOwnerApi<S, T, H, P>
 where
-    S: InstanceSettingsStore + InstanceSettingsWrites + AgentAccounts + 'static,
+    S: InstanceSettingsStore
+        + InstanceSettingsWrites
+        + AgentAccounts
+        + DatabaseSize
+        + ResourceQuotasStore
+        + 'static,
     T: AgentTokens + 'static,
-    H: InstanceResourceHistory + 'static,
+    H: InstanceResourceHistory + DatabaseSize + 'static,
     P: InstanceSettingsPatch + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
@@ -85,6 +94,10 @@ where
             .route(
                 &format!("{prefix}/instance/traffic"),
                 get(Self::traffic).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/instance/storage"),
+                get(Self::storage).head(get_only),
             )
             .method_not_allowed_fallback(get_only)
             .layer(DefaultBodyLimit::disable())
@@ -192,5 +205,13 @@ where
         let identity = session(&api.identity, &headers).await?;
         let traffic = api.traffic.execute(&identity.agent, Utc::now()).await?;
         Ok(Json(traffic.try_into()?))
+    }
+
+    async fn storage(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+    ) -> Result<Json<InstanceStorageUsage>, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        Ok(Json(api.storage.execute(&identity.agent).await?))
     }
 }

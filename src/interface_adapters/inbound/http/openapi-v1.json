@@ -353,12 +353,22 @@
             "schema": {
               "type": "string",
               "enum": [
+                "5m",
+                "20m",
                 "1h",
                 "6h",
                 "24h",
                 "7d"
               ],
               "default": "6h"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": ["backend", "docker", "emqx"]
             }
           }
         ],
@@ -414,6 +424,8 @@
             "schema": {
               "type": "string",
               "enum": [
+                "5m",
+                "20m",
                 "1h",
                 "6h",
                 "24h",
@@ -466,6 +478,27 @@
               ]
             },
             "description": "Limit entries and groups to one severity"
+          },
+          {
+            "name": "levels",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "description": "Comma-separated severities. Omit to include all levels. Overrides level when nonempty"
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "full",
+                "grouped"
+              ]
+            },
+            "description": "Return recent log entries in chronological order or count matching messages over the selected window"
           }
         ],
         "responses": {
@@ -588,6 +621,41 @@
                 }
               }
             }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ]
+      }
+    },
+    "/api/v1/instance/storage": {
+      "get": {
+        "tags": [
+          "Instance"
+        ],
+        "summary": "Read current instance database usage and limits",
+        "operationId": "getInstanceStorage",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceStorageUsage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Instance Owner required"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -8417,6 +8485,13 @@
       "InstanceDashboardLogs": {
         "type": "object",
         "properties": {
+          "containers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Container names present in the selected time window, independent of other filters"
+          },
           "entries": {
             "type": "array",
             "items": {
@@ -8500,7 +8575,7 @@
                 "traceback"
               ]
             },
-            "description": "Most frequent backend log messages at the chosen severity. Defaults to errors and critical events."
+            "description": "Most frequent messages after applying the selected source, levels, and search"
           },
           "truncated": {
             "type": "boolean"
@@ -8510,6 +8585,7 @@
           }
         },
         "required": [
+          "containers",
           "entries",
           "groups",
           "truncated",
@@ -8559,6 +8635,38 @@
           "cc_disk_percent"
         ],
         "title": "InstanceResourceSample"
+      },
+      "InstanceStorageUsage": {
+        "type": "object",
+        "properties": {
+          "postgres": {
+            "$ref": "#/components/schemas/DatabaseStorageUsage"
+          },
+          "clickhouse": {
+            "$ref": "#/components/schemas/DatabaseStorageUsage"
+          }
+        },
+        "required": [
+          "postgres",
+          "clickhouse"
+        ]
+      },
+      "DatabaseStorageUsage": {
+        "type": "object",
+        "properties": {
+          "used_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "limit_bytes": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "used_bytes",
+          "limit_bytes"
+        ]
       },
       "InstanceSettingsRead": {
         "properties": {

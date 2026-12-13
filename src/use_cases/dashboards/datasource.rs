@@ -25,7 +25,7 @@ use crate::use_cases::{
     errors::{ApplicationError, Fault},
     pagination::{Page, SortOrder},
     telemetry::{
-        pipe_documents::{DataPipeDocuments, require_active, require_config},
+        pipe_documents::{DataPipeDocuments, require_active, require_config, require_data_pipe},
         samples::{
             CHART_POINT_BYTES, SampleFilter, SampleHistory, SampleUnits, read_chart_sample_rows,
             read_sample_rows,
@@ -289,6 +289,7 @@ impl<R: DashboardStore + SampleUnits + UnitCatalog, H: SampleHistory, D: DataPip
         from: Option<i64>,
         to: Option<i64>,
     ) -> Result<DashboardData, ApplicationError> {
+        require_data_pipe(&self.store).await?;
         let dashboard = read_dashboard(&self.store, agent, uuid).await?;
         self.read_tiles(
             agent,
@@ -308,6 +309,7 @@ impl<R: DashboardStore + SampleUnits + UnitCatalog, H: SampleHistory, D: DataPip
         from: Option<i64>,
         to: Option<i64>,
     ) -> Result<DashboardData, ApplicationError> {
+        require_data_pipe(&self.store).await?;
         read_dashboard(&self.store, agent, uuid).await?;
         if !valid_time_range(draft.time_range_seconds) {
             return Err(invalid_dashboard("Invalid dashboard time range").into());
@@ -325,11 +327,6 @@ impl<R: DashboardStore + SampleUnits + UnitCatalog, H: SampleHistory, D: DataPip
         from: Option<i64>,
         to: Option<i64>,
     ) -> Result<DashboardData, ApplicationError> {
-        if draft_tiles.iter().any(|tile| !tile.sources.is_empty())
-            && !self.store.data_pipe_enabled().await?
-        {
-            return Err(Fault::feature_disabled().into());
-        }
         let window = DashboardWindow::from_query(from, to, time_range_seconds, &draft_tiles)?;
         let window = &window;
         let sources: HashSet<_> = draft_tiles

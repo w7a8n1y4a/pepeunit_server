@@ -6,64 +6,48 @@ use std::{
 };
 
 use anyhow::Result;
-use chrono::{DateTime, DurationRound, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
 use super::PublishedSnapshot;
-use crate::entities::{federation::Peer, instances::PublicMetrics};
+use crate::entities::federation::{CollectionStatus, Peer};
 use crate::use_cases::federation::collection::PeerCollections;
 
 #[derive(Serialize)]
 pub struct PublicDashboard {
     pub generated_at: DateTime<Utc>,
-    pub totals: DashboardTotals,
-    pub instance_load: Vec<InstanceLoadPoint>,
-    pub device_activity: Vec<DeviceActivityPoint>,
     pub instances: Vec<DashboardInstance>,
-    pub versions: Vec<VersionCount>,
-}
-
-#[derive(Serialize)]
-pub struct DashboardTotals {
-    pub user_count: i64,
-    pub repo_count: i64,
-    pub unit_count: i64,
-}
-
-impl From<PublicMetrics> for DashboardTotals {
-    fn from(metrics: PublicMetrics) -> Self {
-        Self {
-            user_count: metrics.user_count,
-            repo_count: metrics.repo_count,
-            unit_count: metrics.unit_count,
-        }
-    }
-}
-
-#[derive(Serialize)]
-pub struct InstanceLoadPoint {
-    pub timestamp: DateTime<Utc>,
-    pub cpu_percent: f64,
-    pub ram_percent: f64,
-    pub network_width_percent: f64,
-}
-
-#[derive(Serialize)]
-pub struct DeviceActivityPoint {
-    pub timestamp: DateTime<Utc>,
-    pub requests: u64,
-    pub bytes: u64,
 }
 
 #[derive(Serialize)]
 pub struct DashboardInstance {
     pub url: String,
+    pub is_up: Option<bool>,
     pub version: Option<String>,
     pub last_scraped_at: Option<DateTime<Utc>>,
+    pub first_seen_at: Option<DateTime<Utc>>,
     pub user_count: Option<i64>,
     pub unit_count: Option<i64>,
+    pub repo_count: Option<i64>,
+    pub flags: BTreeMap<&'static str, bool>,
+}
+
+impl DashboardInstance {
+    const FLAG_KEYS: [&str; 4] = [
+        "pu_ff_datapipe_enable",
+        "pu_ff_federation_enable",
+        "pu_ff_notification_enable",
+        "pu_ff_telegram_bot_enable",
+    ];
+
+    fn flags(value: Option<&Value>) -> BTreeMap<&'static str, bool> {
+        Self::FLAG_KEYS
+            .into_iter()
+            .filter_map(|key| Some((key, value?.get(key)?.as_bool()?)))
+            .collect()
+    }
 }
 
 impl From<Peer> for DashboardInstance {
@@ -84,83 +68,108 @@ impl From<Peer> for DashboardInstance {
         };
         Self {
             url: peer.url,
+            is_up: peer
+                .last_collection_status
+                .map(|status| status == CollectionStatus::Success),
             version,
             last_scraped_at: peer.last_success_datetime,
+            first_seen_at: Some(peer.create_datetime),
             user_count: count("user_count"),
             unit_count: count("unit_count"),
+            repo_count: count("repo_count"),
+            flags: Self::flags(
+                peer.state
+                    .as_ref()
+                    .and_then(|state| state.get("feature_flags")),
+            ),
         }
     }
 }
 
 #[derive(Serialize)]
-pub struct VersionCount {
-    pub version: String,
-    pub count: usize,
+pub struct DashboardVersions {
+    pub version_history: Option<Vec<VersionDay>>,
 }
 
-pub trait PublicDashboardHistory: Send + Sync {
-    fn instance_load(
-        &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-    ) -> impl Future<Output = Result<Vec<InstanceLoadPoint>>> + Send;
-
-    fn device_activity(
-        &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-    ) -> impl Future<Output = Result<Vec<DeviceActivityPoint>>> + Send;
+#[derive(Serialize)]
+pub struct VersionDay {
+    pub date: NaiveDate,
+    pub counts: BTreeMap<String, i64>,
 }
 
-struct CacheEntry {
+pub trait DashboardVersionHistory: Send + Sync {
+    fn version_days(
+        &self,
+        first: NaiveDate,
+        last: NaiveDate,
+    ) -> impl Future<Output = Result<Vec<VersionDay>>> + Send;
+
+    fn record_version_day(
+        &self,
+        at: DateTime<Utc>,
+        counts: &BTreeMap<String, i64>,
+        first: NaiveDate,
+    ) -> impl Future<Output = Result<()>> + Send;
+}
+
+const VERSION_HISTORY_DAYS: i64 = 90;
+
+fn first_version_day(today: NaiveDate) -> NaiveDate {
+    today - TimeDelta::days(VERSION_HISTORY_DAYS - 1)
+}
+
+struct CacheEntry<T> {
     expires_at: Instant,
-    dashboard: Arc<OnceCell<Arc<PublicDashboard>>>,
+    value: Arc<OnceCell<Arc<T>>>,
 }
 
-pub struct ReadPublicDashboard<H, P> {
-    history: H,
-    peers: P,
-    local_address: String,
-    cache: Mutex<Option<CacheEntry>>,
-}
+struct DashboardCache<T>(Mutex<Option<CacheEntry<T>>>);
 
-impl<H: PublicDashboardHistory, P: PeerCollections> ReadPublicDashboard<H, P> {
-    pub const CACHE_TTL: Duration = Duration::from_secs(300);
-    const HISTORY: TimeDelta = TimeDelta::days(7);
-    const BUCKET: TimeDelta = TimeDelta::hours(1);
-    const MIN_PUBLIC_UNITS: i64 = 3;
-
-    pub fn new(history: H, peers: P, local_address: String) -> Self {
-        Self {
-            history,
-            peers,
-            local_address,
-            cache: Mutex::new(None),
-        }
+impl<T> DashboardCache<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
     }
 
-    pub async fn execute(&self, snapshot: &PublishedSnapshot) -> Result<Arc<PublicDashboard>> {
-        let cached = self.cache_entry();
-        let dashboard = cached
-            .get_or_try_init(|| async { self.read(snapshot, Utc::now()).await.map(Arc::new) })
-            .await?;
-        Ok(dashboard.clone())
-    }
-
-    fn cache_entry(&self) -> Arc<OnceCell<Arc<PublicDashboard>>> {
-        let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+    fn entry(&self, ttl: Duration) -> Arc<OnceCell<Arc<T>>> {
+        let mut cache = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let now = Instant::now();
         if let Some(entry) = cache.as_ref()
             && now < entry.expires_at
         {
-            return entry.dashboard.clone();
+            return entry.value.clone();
         }
-        let dashboard = Arc::new(OnceCell::new());
+        let value = Arc::new(OnceCell::new());
         *cache = Some(CacheEntry {
-            expires_at: now + Self::CACHE_TTL,
-            dashboard: dashboard.clone(),
+            expires_at: now + ttl,
+            value: value.clone(),
         });
-        dashboard
+        value
+    }
+}
+
+pub struct ReadPublicDashboard<P> {
+    peers: P,
+    local_address: String,
+    cache: DashboardCache<PublicDashboard>,
+}
+
+impl<P: PeerCollections> ReadPublicDashboard<P> {
+    const CACHE_TTL: Duration = Duration::from_secs(300);
+
+    pub fn new(peers: P, local_address: String) -> Self {
+        Self {
+            peers,
+            local_address,
+            cache: DashboardCache::new(),
+        }
+    }
+
+    pub async fn execute(&self, snapshot: &PublishedSnapshot) -> Result<Arc<PublicDashboard>> {
+        let cached = self.cache.entry(Self::CACHE_TTL);
+        let dashboard = cached
+            .get_or_try_init(|| async { self.read(snapshot, Utc::now()).await.map(Arc::new) })
+            .await?;
+        Ok(dashboard.clone())
     }
 
     async fn read(
@@ -169,64 +178,91 @@ impl<H: PublicDashboardHistory, P: PeerCollections> ReadPublicDashboard<H, P> {
         now: DateTime<Utc>,
     ) -> Result<PublicDashboard> {
         let instance = &snapshot.instance;
-        let totals = DashboardTotals::from(instance.metrics);
-        let start = now.duration_trunc(Self::BUCKET)? - Self::HISTORY + Self::BUCKET;
-        let (instance_load, device_activity, peers) = tokio::try_join!(
-            self.history.instance_load(start, now),
-            async {
-                if totals.unit_count < Self::MIN_PUBLIC_UNITS {
-                    return Ok(Vec::new());
-                }
-                self.history.device_activity(start, now).await
-            },
-            async {
-                if !instance.feature_flags.flags.pu_ff_federation_enable {
-                    return Ok(Vec::new());
-                }
-                self.peers.trusted_peers().await
-            },
-        )?;
+        let peers = self.peers.trusted_peers().await?;
+        let local_peer = peers.iter().find(|peer| peer.url == self.local_address);
+        let flags = serde_json::to_value(&instance.feature_flags)?;
         let local = DashboardInstance {
             url: self.local_address.clone(),
+            is_up: Some(true),
             version: Some(instance.version.clone()),
-            last_scraped_at: Some(instance.state.instance_datetime),
-            user_count: Some(totals.user_count),
-            unit_count: Some(totals.unit_count),
+            last_scraped_at: local_peer.and_then(|peer| peer.last_success_datetime),
+            first_seen_at: local_peer.map(|peer| peer.create_datetime),
+            user_count: Some(instance.metrics.user_count),
+            unit_count: Some(instance.metrics.unit_count),
+            repo_count: Some(instance.metrics.repo_count),
+            flags: DashboardInstance::flags(Some(&flags)),
         };
         let instances: Vec<_> = std::iter::once(local)
             .chain(
                 peers
                     .into_iter()
-                    .filter(|peer| peer.url != self.local_address)
+                    .filter(|peer| {
+                        instance.feature_flags.pu_ff_federation_enable
+                            && peer.url != self.local_address
+                    })
                     .map(DashboardInstance::from),
             )
             .collect();
-        let mut counts = BTreeMap::new();
-        for instance in &instances {
-            if let Some(version) = &instance.version {
-                *counts.entry(version).or_insert(0) += 1;
-            }
-        }
-        let mut versions: Vec<_> = counts
-            .into_iter()
-            .map(|(version, count)| VersionCount {
-                version: version.clone(),
-                count,
-            })
-            .collect();
-        versions.sort_by(|left, right| {
-            right
-                .count
-                .cmp(&left.count)
-                .then(left.version.cmp(&right.version))
-        });
         Ok(PublicDashboard {
             generated_at: now,
-            totals,
-            instance_load,
-            device_activity,
             instances,
-            versions,
         })
+    }
+}
+
+pub struct ReadDashboardVersions<V> {
+    version_history: V,
+    cache: DashboardCache<DashboardVersions>,
+}
+
+impl<V: DashboardVersionHistory> ReadDashboardVersions<V> {
+    const CACHE_TTL: Duration = Duration::from_secs(60);
+
+    pub fn new(version_history: V) -> Self {
+        Self {
+            version_history,
+            cache: DashboardCache::new(),
+        }
+    }
+
+    pub async fn execute(&self) -> Arc<DashboardVersions> {
+        let cached = self.cache.entry(Self::CACHE_TTL);
+        cached
+            .get_or_init(|| async {
+                Arc::new(DashboardVersions {
+                    version_history: self.read_versions(Utc::now().date_naive()).await,
+                })
+            })
+            .await
+            .clone()
+    }
+
+    async fn read_versions(&self, today: NaiveDate) -> Option<Vec<VersionDay>> {
+        match self
+            .version_history
+            .version_days(first_version_day(today), today)
+            .await
+        {
+            Ok(days) => Some(days),
+            Err(error) => {
+                tracing::warn!(%error, "Cannot read federation version history");
+                None
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RecordDashboardVersions<V>(pub V);
+
+impl<V: DashboardVersionHistory> RecordDashboardVersions<V> {
+    pub async fn execute(&self, snapshot: &PublishedSnapshot, at: DateTime<Utc>) -> Result<()> {
+        self.0
+            .record_version_day(
+                at,
+                &snapshot.network_version_counts,
+                first_version_day(at.date_naive()),
+            )
+            .await
     }
 }

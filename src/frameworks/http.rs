@@ -12,6 +12,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
+use chrono::Utc;
 use tokio::{net::TcpListener, sync::Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -88,7 +89,9 @@ use crate::use_cases::{
         management::{EnsureLocalPeer, SchedulePeerScan, normalize_peer_address},
     },
     identity::telegram::{ReadTelegramUpdateSettings, TelegramRuntime},
-    instances::{PublishInstance, monitoring::ReadInstanceMetrics},
+    instances::{
+        PublishInstance, monitoring::ReadInstanceMetrics, public_dashboard::RecordDashboardVersions,
+    },
     operations::{
         api_e2e_cleanup::{ApiE2eNames, TestAccountCleanup},
         api_e2e_launch::ScheduleApiE2eTests,
@@ -109,7 +112,7 @@ pub struct HttpServer {
     pub temporary: PathBuf,
     pub tokens: JwtTokens,
     pub routing_meter: RoutingMeter,
-    pub mqtt_metrics: Option<Arc<MqttMetrics>>,
+    pub mqtt_metrics: Arc<MqttMetrics>,
     pub restart: RestartRequest,
     pub started: Arc<Notify>,
     pub listener: TcpListener,
@@ -118,6 +121,7 @@ pub struct HttpServer {
 impl HttpServer {
     const PUBLICATION_INTERVAL: Duration = Duration::from_secs(60);
     const SETTINGS_INTERVAL: Duration = Duration::from_secs(5);
+    const VERSION_HISTORY_MINUTE: u32 = 0;
 
     pub async fn serve(self, shutdown: CancellationToken) -> Result<()> {
         let address = self
@@ -145,8 +149,15 @@ impl HttpServer {
         );
         let mqtt_endpoint = self.environment.mqtt_endpoint.clone();
         let swagger = self.environment.descriptor.swagger.clone();
-        let mut publisher =
-            PublishInstance::new(self.postgres.clone(), self.environment.descriptor);
+        let domain = self.environment.domain;
+        let frontend = format!("{}://{domain}", self.environment.firmware.http_type);
+        let instance_address =
+            normalize_peer_address(&format!("{frontend}{}", PeerAddress::CURRENT_PATH))?;
+        let mut publisher = PublishInstance::new(
+            self.postgres.clone(),
+            self.environment.descriptor,
+            instance_address.clone(),
+        );
         let first = tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
             first = publisher.execute() => first.context("Build the initial published instance")?,
@@ -196,10 +207,6 @@ impl HttpServer {
             shutdown.clone(),
             job_limits.clone(),
         );
-        let domain = self.environment.domain;
-        let frontend = format!("{}://{domain}", self.environment.firmware.http_type);
-        let instance_address =
-            normalize_peer_address(&format!("{frontend}{}", PeerAddress::CURRENT_PATH))?;
         EnsureLocalPeer(self.postgres.clone())
             .execute(&instance_address)
             .await
@@ -382,7 +389,7 @@ impl HttpServer {
         };
         let router = routes
             .instances(federation_jobs.clone(), cleanup, &e2e_jobs, self.restart)?
-            .merge(routes.public_dashboard(instance_address))
+            .merge(routes.public_dashboard(instance_address.clone()))
             .merge(ApiDocumentation::router(bot_identity.is_some())?)
             .merge(routes.instance_dashboard(&self.environment.monitoring))
             .merge(bot_routes)
@@ -419,14 +426,36 @@ impl HttpServer {
             http_limits,
             self.tokens.clone(),
         );
-        let router = if let Some(mqtt_metrics) = self.mqtt_metrics {
-            metrics::instrument(router, mqtt_metrics)
-        } else {
-            router
-        };
+        let router = metrics::instrument(
+            router,
+            self.mqtt_metrics,
+            Some((instance_address, published.clone())),
+        );
         RecordInstanceStarted(self.postgres.clone())
             .execute()
             .await?;
+        let record_versions = {
+            let recorder = RecordDashboardVersions(self.postgres.clone());
+            let published = published.clone();
+            move || {
+                let snapshot = published.snapshot.load_full();
+                let recorder = recorder.clone();
+                async move {
+                    if let Err(error) = recorder.execute(&snapshot, Utc::now()).await {
+                        tracing::warn!(%error, "Cannot record federation version history");
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            () = record_versions() => {}
+        }
+        let version_history = tokio::spawn(lifecycle::hourly(
+            Self::VERSION_HISTORY_MINUTE,
+            shutdown.clone(),
+            record_versions,
+        ));
         publication_requested.notify_one();
         self.started.notify_one();
         federation_jobs.start_periodic();
@@ -477,6 +506,9 @@ impl HttpServer {
         );
         mqtt_loop.await.context("Join HTTP MQTT publisher")??;
         refresh.await.context("Join the publication refresh task")?;
+        version_history
+            .await
+            .context("Join the version history task")?;
         if let Some(task) = bot_task {
             task.await.context("Join the Telegram bot task")?;
         }

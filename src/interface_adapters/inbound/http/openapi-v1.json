@@ -106,8 +106,9 @@
           "Metrics"
         ],
         "summary": "Read Prometheus metrics",
-        "description": "Returns HTTP and MQTT metrics in the Prometheus 0.0.4 text exposition format when Prometheus is enabled for the instance.",
+        "description": "Returns HTTP and MQTT metrics and the pepeunit_federation_instances_by_version gauge in the Prometheus 0.0.4 text exposition format.",
         "operationId": "getMetrics",
+        "security": [],
         "responses": {
           "200": {
             "description": "Prometheus metrics",
@@ -118,9 +119,6 @@
                 }
               }
             }
-          },
-          "404": {
-            "description": "Prometheus is disabled for this instance"
           }
         }
       }
@@ -163,7 +161,7 @@
           "Instance"
         ],
         "summary": "Read the public instance dashboard",
-        "description": "Cached instance and trusted peer overview. History contains up to seven days of hourly aggregates. Device activity is available when at least three devices are public.",
+        "description": "Cached table of the local instance and its trusted peers. The local instance is listed first.",
         "operationId": "getPublicInstanceDashboard",
         "security": [],
         "responses": {
@@ -173,65 +171,87 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["generated_at", "totals", "instance_load", "device_activity", "instances", "versions"],
+                  "required": ["generated_at", "instances"],
+                  "additionalProperties": false,
                   "properties": {
                     "generated_at": {"type": "string", "format": "date-time"},
-                    "totals": {
-                      "type": "object",
-                      "required": ["user_count", "repo_count", "unit_count"],
-                      "properties": {
-                        "user_count": {"type": "integer", "minimum": 0},
-                        "repo_count": {"type": "integer", "minimum": 0},
-                        "unit_count": {"type": "integer", "minimum": 0}
-                      }
-                    },
-                    "instance_load": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "required": ["timestamp", "cpu_percent", "ram_percent", "network_width_percent"],
-                        "properties": {
-                          "timestamp": {"type": "string", "format": "date-time"},
-                          "cpu_percent": {"type": "number"},
-                          "ram_percent": {"type": "number"},
-                          "network_width_percent": {"type": "number"}
-                        }
-                      }
-                    },
-                    "device_activity": {
-                      "type": "array",
-                      "items": {
-                        "type": "object",
-                        "required": ["timestamp", "requests", "bytes"],
-                        "properties": {
-                          "timestamp": {"type": "string", "format": "date-time"},
-                          "requests": {"type": "integer", "minimum": 0},
-                          "bytes": {"type": "integer", "minimum": 0}
-                        }
-                      }
-                    },
                     "instances": {
                       "type": "array",
+                      "minItems": 1,
                       "items": {
                         "type": "object",
-                        "required": ["url", "version", "last_scraped_at", "user_count", "unit_count"],
+                        "required": ["url", "is_up", "version", "last_scraped_at", "first_seen_at", "user_count", "unit_count", "repo_count", "flags"],
+                        "additionalProperties": false,
                         "properties": {
                           "url": {"type": "string", "format": "uri"},
+                          "is_up": {"type": ["boolean", "null"]},
                           "version": {"type": ["string", "null"]},
-                          "last_scraped_at": {"type": ["string", "null"], "format": "date-time"},
+                          "last_scraped_at": {"type": ["string", "null"], "format": "date-time", "description": "Completion time of the last successful collection."},
+                          "first_seen_at": {"type": ["string", "null"], "format": "date-time"},
                           "user_count": {"type": ["integer", "null"], "minimum": 0},
-                          "unit_count": {"type": ["integer", "null"], "minimum": 0}
+                          "unit_count": {"type": ["integer", "null"], "minimum": 0},
+                          "repo_count": {"type": ["integer", "null"], "minimum": 0},
+                          "flags": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "pu_ff_datapipe_enable": {"type": "boolean"},
+                              "pu_ff_federation_enable": {"type": "boolean"},
+                              "pu_ff_notification_enable": {"type": "boolean"},
+                              "pu_ff_telegram_bot_enable": {"type": "boolean"}
+                            }
+                          }
                         }
                       }
-                    },
-                    "versions": {
-                      "type": "array",
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        }
+      }
+    },
+    "/api/v1/instance/dashboard/public/versions": {
+      "get": {
+        "tags": [
+          "Instance"
+        ],
+        "summary": "Read public federation version history",
+        "description": "Latest daily UTC counts of active instances by version, including the local instance. The current day is refreshed hourly.",
+        "operationId": "getPublicInstanceVersionHistory",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Public federation version history",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["version_history"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "version_history": {
+                      "type": ["array", "null"],
+                      "maxItems": 90,
+                      "description": "Stored daily UTC snapshots from the latest 90 calendar days. Missing days are omitted. Null when history is unavailable.",
                       "items": {
                         "type": "object",
-                        "required": ["version", "count"],
+                        "required": ["date", "counts"],
+                        "additionalProperties": false,
                         "properties": {
-                          "version": {"type": "string"},
-                          "count": {"type": "integer", "minimum": 1}
+                          "date": {"type": "string", "format": "date"},
+                          "counts": {
+                            "type": "object",
+                            "minProperties": 1,
+                            "additionalProperties": {"type": "integer", "minimum": 1}
+                          }
                         }
                       }
                     }
@@ -5497,6 +5517,9 @@
               }
             }
           },
+          "405": {
+            "$ref": "#/components/responses/DataPipeDisabled"
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -5571,6 +5594,9 @@
               }
             }
           },
+          "405": {
+            "$ref": "#/components/responses/DataPipeDisabled"
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -5628,6 +5654,9 @@
               }
             }
           },
+          "405": {
+            "$ref": "#/components/responses/DataPipeDisabled"
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -5682,6 +5711,9 @@
         "responses": {
           "204": {
             "description": "Successful Response"
+          },
+          "405": {
+            "$ref": "#/components/responses/DataPipeDisabled"
           },
           "422": {
             "description": "Validation Error",
@@ -5932,6 +5964,9 @@
               }
             }
           },
+          "405": {
+            "$ref": "#/components/responses/DataPipeDisabled"
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -5976,6 +6011,9 @@
         "responses": {
           "204": {
             "description": "Successful Response"
+          },
+          "405": {
+            "$ref": "#/components/responses/DataPipeDisabled"
           },
           "422": {
             "description": "Validation Error",
@@ -6035,6 +6073,9 @@
               }
             }
           },
+          "405": {
+            "$ref": "#/components/responses/DataPipeDisabled"
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -6089,6 +6130,9 @@
         "responses": {
           "204": {
             "description": "Successful Response"
+          },
+          "405": {
+            "$ref": "#/components/responses/DataPipeDisabled"
           },
           "422": {
             "description": "Validation Error",
@@ -7240,6 +7284,7 @@
           "Dashboards"
         ],
         "summary": "Read the dashboard DataPipe series",
+        "description": "Requires DataPipe to be enabled for the instance.",
         "operationId": "getDashboardData",
         "parameters": [
           {
@@ -7287,6 +7332,9 @@
               }
             }
           },
+          "405": {
+            "$ref": "#/components/responses/DataPipeDisabled"
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -7310,6 +7358,7 @@
           "Dashboards"
         ],
         "summary": "Read DataPipe series for unsaved dashboard tiles",
+        "description": "Requires DataPipe to be enabled for the instance.",
         "operationId": "previewDashboardData",
         "parameters": [
           {
@@ -7356,6 +7405,9 @@
                 }
               }
             }
+          },
+          "405": {
+            "$ref": "#/components/responses/DataPipeDisabled"
           },
           "422": {
             "description": "Validation Error",
@@ -7631,11 +7683,6 @@
             "type": "string",
             "title": "Swagger"
           },
-          "grafana": {
-            "type": "string",
-            "deprecated": true,
-            "title": "Grafana"
-          },
           "telegram_bot": {
             "type": "string",
             "title": "Telegram Bot"
@@ -7690,7 +7737,6 @@
           "description",
           "license",
           "swagger",
-          "grafana",
           "telegram_bot",
           "feature_flags",
           "settings",
@@ -8189,18 +8235,9 @@
             "type": "boolean",
             "title": "Pu Ff Federation Enable"
           },
-          "pu_ff_grafana_integration_enable": {
-            "type": "boolean",
-            "deprecated": true,
-            "title": "Pu Ff Grafana Integration Enable"
-          },
           "pu_ff_notification_enable": {
             "type": "boolean",
             "title": "Pu Ff Notification Enable"
-          },
-          "pu_ff_prometheus_enable": {
-            "type": "boolean",
-            "title": "Pu Ff Prometheus Enable"
           },
           "pu_ff_telegram_bot_enable": {
             "type": "boolean",
@@ -8211,9 +8248,7 @@
         "required": [
           "pu_ff_datapipe_enable",
           "pu_ff_federation_enable",
-          "pu_ff_grafana_integration_enable",
           "pu_ff_notification_enable",
-          "pu_ff_prometheus_enable",
           "pu_ff_telegram_bot_enable"
         ],
         "title": "FeatureFlags"
@@ -8727,10 +8762,6 @@
             "type": "boolean",
             "title": "Pu Ff Notification Enable"
           },
-          "pu_ff_prometheus_enable": {
-            "type": "boolean",
-            "title": "Pu Ff Prometheus Enable"
-          },
           "pu_ff_telegram_bot_enable": {
             "type": "boolean",
             "title": "Pu Ff Telegram Bot Enable"
@@ -9058,7 +9089,6 @@
           "pu_ff_datapipe_enable",
           "pu_ff_federation_enable",
           "pu_ff_notification_enable",
-          "pu_ff_prometheus_enable",
           "pu_ff_telegram_bot_enable",
           "pu_instance_pg_size_limit",
           "pu_instance_cc_size_limit",
@@ -9221,17 +9251,6 @@
               }
             ],
             "title": "Pu Ff Notification Enable"
-          },
-          "pu_ff_prometheus_enable": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Pu Ff Prometheus Enable"
           },
           "pu_ff_telegram_bot_enable": {
             "anyOf": [
@@ -12537,6 +12556,29 @@
       }
     },
     "responses": {
+      "DataPipeDisabled": {
+        "description": "DataPipe is disabled for this instance (FEATURE_DISABLED).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "detail",
+                "error_code"
+              ],
+              "properties": {
+                "detail": {
+                  "type": "string"
+                },
+                "error_code": {
+                  "type": "integer",
+                  "const": 342100
+                }
+              }
+            }
+          }
+        }
+      },
       "RateLimitExceeded": {
         "description": "Request rate exceeded",
         "content": {

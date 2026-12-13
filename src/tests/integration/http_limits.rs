@@ -76,7 +76,7 @@ impl TestServer {
             )
             .layer(axum::extract::DefaultBodyLimit::disable());
         let app = rate_limit::layer(app, "/api", proxy.into_iter().collect(), settings, Tokens);
-        let app = metrics::instrument(app, Arc::new(MqttMetrics::new("example.com")));
+        let app = metrics::instrument(app, Arc::new(MqttMetrics::new("example.com")), None);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let task = tokio::spawn(async move {

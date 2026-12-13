@@ -8,6 +8,80 @@ use serde_json::json;
 use super::{Cleanup, Run, client::Api, devices::Device, mqtt::UnitConnection};
 
 impl Run {
+    pub(super) async fn check_data_pipe_disabled(&self, enabled: bool) -> Result<()> {
+        let token = Some(self.owner.as_str());
+        let dashboard = self
+            .create("/dashboards", &self.owner, &json!({"name": self.name('g')}))
+            .await?;
+        let data = format!("/dashboards/{}/data", Api::field(&dashboard, "uuid")?);
+        let preview = json!({"time_range_seconds": 3600, "tiles": []});
+        let pipe = format!("/data-pipes/{}", uuid::Uuid::new_v4());
+        let options = format!("{pipe}/options");
+        let config = format!("{pipe}/config");
+        let samples = format!("{pipe}/samples");
+        let archive = format!("{samples}/csv");
+        let patch = |enabled| {
+            Api::expect(
+                self.api
+                    .request(Method::PATCH, "/instance/settings", token)
+                    .json(&json!({"pu_ff_datapipe_enable": enabled})),
+                StatusCode::OK,
+            )
+        };
+        let disabled = async {
+            patch(false).await?;
+            for request in [
+                self.api.request(Method::GET, &data, token),
+                self.api.request(Method::POST, &data, token).json(&preview),
+                self.api.request(Method::GET, &options, token),
+                self.api.request(Method::GET, &config, token),
+                self.api
+                    .request(Method::GET, &samples, token)
+                    .query(&[("type", "LastValue")]),
+                self.api.request(Method::DELETE, &samples, token),
+                self.api.request(Method::GET, &archive, token),
+            ] {
+                Api::expect_error(request, StatusCode::METHOD_NOT_ALLOWED, "FEATURE_DISABLED")
+                    .await?;
+            }
+            let yaml = include_bytes!("data/datapipe/data_pipe_n_records.yaml");
+            for (method, path, filename, payload) in [
+                (Method::PUT, config.as_str(), "pipe.yml", yaml.as_slice()),
+                (
+                    Method::POST,
+                    "/data-pipes/validate",
+                    "pipe.yml",
+                    yaml.as_slice(),
+                ),
+                (
+                    Method::POST,
+                    archive.as_str(),
+                    "samples.csv",
+                    b"state,create_datetime\n".as_slice(),
+                ),
+            ] {
+                let request = self
+                    .api
+                    .upload(method, path, token, "data", filename, payload.to_vec())
+                    .await?;
+                Api::expect_error(request, StatusCode::METHOD_NOT_ALLOWED, "FEATURE_DISABLED")
+                    .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        patch(enabled).await?;
+        disabled?;
+        if enabled {
+            let restored = self.api.get(&data, token).await?;
+            ensure!(
+                restored["tiles"] == json!([]),
+                "The empty dashboard did not remain available after restoring DataPipe"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) async fn check_dashboards(&self) -> Result<()> {
         let account = self.account('g').await?;
         let repo = self.universal(&account.token).await?;

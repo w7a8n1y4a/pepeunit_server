@@ -1,4 +1,4 @@
-use std::{env, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, env, sync::Arc, time::Duration};
 
 use crate::entities::{
     devices::{
@@ -59,6 +59,7 @@ use crate::use_cases::{
         PublicationStore,
         manage::{ChangeInstanceSettings, InstanceSettingsChanges},
         monitoring::collection::ResourceQuotasStore,
+        public_dashboard::DashboardVersionHistory,
     },
     notifications::{
         NotificationCursor, NotificationStream,
@@ -79,7 +80,7 @@ use crate::use_cases::{
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{DateTime, TimeDelta, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, TimeZone, Utc};
 use openssl::{
     pkey::{KeyType, PKey, Private},
     rand::rand_bytes,
@@ -1108,6 +1109,96 @@ async fn startup_keeps_an_existing_peer_and_its_collection() -> Result<()> {
     assert_eq!(peer.trust_status, PeerTrust::Blocking);
     assert_eq!(peer.consecutive_success_count, 1);
     assert_eq!(peer.state, collected.state);
+    Ok(())
+}
+
+async fn counts_successfully_collected_peer_versions_without_the_local_address() -> Result<()> {
+    const LOCAL: &str = "https://local.test/api/v1/instance";
+    let database = TestDatabase::new().await?;
+    for (host, trust, status, version) in [
+        ("local", "Trust", "Success", "1.6.0"),
+        ("first", "Trust", "Success", "1.6.0"),
+        ("second", "Trust", "Success", "1.6.0"),
+        ("third", "Trust", "Success", "1.7.0"),
+        ("down", "Trust", "Timeout", "1.7.0"),
+        ("blocked", "Blocking", "Success", "1.7.0"),
+        ("pending", "Pending", "Success", "1.7.0"),
+        ("no-version", "Trust", "Success", ""),
+    ] {
+        sqlx::query(
+            "INSERT INTO peers (uuid, url, trust_status, last_collection_status, state,
+             consecutive_success_count, create_datetime)
+             VALUES ($1, $2, $3, $4, $5, 0, $6)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(format!("https://{host}.test/api/v1/instance"))
+        .bind(trust)
+        .bind(status)
+        .bind(sqlx::types::Json(serde_json::json!({"version": version})))
+        .bind(Utc::now().naive_utc())
+        .execute(&database.sql)
+        .await?;
+    }
+    assert_eq!(
+        database.store.active_peer_version_counts(LOCAL).await?,
+        [("1.6.0".to_owned(), 2), ("1.7.0".to_owned(), 1)].into()
+    );
+    Ok(())
+}
+
+async fn stores_only_the_latest_observation_for_each_retained_utc_day() -> Result<()> {
+    let database = TestDatabase::new().await?;
+    let today: NaiveDate =
+        sqlx::query_scalar("SELECT (clock_timestamp() AT TIME ZONE 'UTC')::date")
+            .fetch_one(&database.sql)
+            .await?;
+    let yesterday = today - TimeDelta::days(1);
+    let first = today - TimeDelta::days(89);
+    let expired = first - TimeDelta::days(1);
+    let observation = |day: NaiveDate, hour| day.and_hms_opt(hour, 0, 0).unwrap().and_utc();
+    let previous = BTreeMap::from([("1.5.0".to_owned(), 2)]);
+    for day in [yesterday, expired, first] {
+        sqlx::query(
+            "INSERT INTO federation_version_days (day, observed_at, counts) VALUES ($1, $2, $3)",
+        )
+        .bind(day)
+        .bind(observation(day, 12))
+        .bind(sqlx::types::Json(&previous))
+        .execute(&database.sql)
+        .await?;
+    }
+    let old = BTreeMap::from([("1.5.0".to_owned(), 1), ("1.6.0".to_owned(), 1)]);
+    let latest = BTreeMap::from([("1.6.0".to_owned(), 3)]);
+    for (day, hour, counts) in [
+        (yesterday, 18, &latest),
+        (today, 8, &old),
+        (today, 18, &latest),
+        (today, 12, &old),
+    ] {
+        database
+            .store
+            .record_version_day(observation(day, hour), counts, first)
+            .await?;
+    }
+    let rows = database.store.version_days(expired, today).await?;
+    assert_eq!(
+        rows.into_iter()
+            .map(|row| (row.date, row.counts))
+            .collect::<Vec<_>>(),
+        [
+            (first, previous.clone()),
+            (yesterday, previous),
+            (today, latest)
+        ]
+    );
+    assert_eq!(
+        database
+            .store
+            .version_days(yesterday, yesterday)
+            .await?
+            .len(),
+        1
+    );
     Ok(())
 }
 
@@ -2192,6 +2283,8 @@ cases! {
     async unit_visibility_and_explicit_grants_filter_the_count_before_pagination,
     async scheduled_reports_are_delivered_once_per_recipient_and_slot,
     async startup_keeps_an_existing_peer_and_its_collection,
+    async counts_successfully_collected_peer_versions_without_the_local_address,
+    async stores_only_the_latest_observation_for_each_retained_utc_day,
     async postgres_migrations_initialize_roll_back_and_recreate_the_schema,
     async stores_network_interfaces_for_the_next_resource_collection,
     async log_datapipe_migration_enables_missing_configs_and_preserves_custom_pipes,

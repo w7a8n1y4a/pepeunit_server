@@ -208,14 +208,13 @@ impl Application {
                     timeouts: postgres.http_timeouts().await?,
                 }
                 .execute()
-                .await?;
-                Ok::<_, anyhow::Error>(publication.flags.pu_ff_prometheus_enable)
+                .await
             };
-            let metrics_enabled = tokio::select! {
+            tokio::select! {
                 result = &mut signal => return result,
                 result = prepare_broker => result?,
             };
-            let mqtt_metrics = metrics_enabled.then(|| Arc::new(MqttMetrics::new(&network.domain)));
+            let mqtt_metrics = Arc::new(MqttMetrics::new(&network.domain));
             let shutdown = CancellationToken::new();
             let started = Arc::new(Notify::new());
             let restart = lifecycle::RestartRequest::default();

@@ -125,7 +125,7 @@ impl MqttSubscriber {
     pub async fn run(
         mut self,
         workers: Vec<mpsc::Sender<IncomingMessage>>,
-        metrics: Option<Arc<MqttMetrics>>,
+        metrics: Arc<MqttMetrics>,
         shutdown: CancellationToken,
     ) -> Result<()> {
         ensure!(
@@ -173,9 +173,7 @@ impl MqttSubscriber {
                     }
                 }
                 Ok(Event::Incoming(Incoming::Publish(packet))) => {
-                    if let Some(metrics) = &metrics {
-                        metrics.received();
-                    }
+                    metrics.received();
                     if let Some(message) = self.decode(packet) {
                         let key = message.unit_io_uuid.as_u128();
                         let index = ((key ^ (key >> u64::BITS)) % workers.len() as u128) as usize;

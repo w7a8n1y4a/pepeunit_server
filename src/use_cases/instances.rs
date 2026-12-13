@@ -1,6 +1,7 @@
 pub mod monitoring;
 pub mod public_dashboard;
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use uuid::Uuid;
 use crate::entities::instances::{
     CurrentInstance, FeatureFlags, InstanceState, IntegrationTestsStatus, OperationStatus,
     OperationType, PublicContacts, PublicMetrics, PublicRepository, PublicSettings,
-    PublishedFeatureFlags, PublishedOperation, RuntimePublicSettings, SchemaVersion,
+    PublishedOperation, RuntimePublicSettings, SchemaVersion,
 };
 use crate::entities::operations::integration_tests::IntegrationTestsStats;
 
@@ -51,6 +52,10 @@ pub trait PublicationStore: Send + Sync {
     fn instance_settings(&self) -> impl Future<Output = Result<PublicationSettings>> + Send;
     fn public_repositories(&self) -> impl Future<Output = Result<Vec<PublicRepository>>> + Send;
     fn public_metrics(&self) -> impl Future<Output = Result<PublicMetrics>> + Send;
+    fn active_peer_version_counts(
+        &self,
+        local_address: &str,
+    ) -> impl Future<Output = Result<BTreeMap<String, i64>>> + Send;
     fn latest_operation(
         &self,
         kind: OperationType,
@@ -60,21 +65,24 @@ pub trait PublicationStore: Send + Sync {
 pub struct PublishedSnapshot {
     pub instance: CurrentInstance,
     pub repositories: Vec<PublicRepository>,
+    pub network_version_counts: BTreeMap<String, i64>,
 }
 
 pub struct PublishInstance<R> {
     repository: R,
     descriptor: InstanceDescriptor,
+    local_address: String,
     metrics: Option<(Instant, PublicMetrics)>,
 }
 
 impl<R: PublicationStore> PublishInstance<R> {
     const METRICS_CACHE_TTL: Duration = Duration::from_secs(600);
 
-    pub fn new(repository: R, descriptor: InstanceDescriptor) -> Self {
+    pub fn new(repository: R, descriptor: InstanceDescriptor, local_address: String) -> Self {
         Self {
             repository,
             descriptor,
+            local_address,
             metrics: None,
         }
     }
@@ -92,12 +100,8 @@ impl<R: PublicationStore> PublishInstance<R> {
             description: descriptor.description.to_owned(),
             license: descriptor.license.to_owned(),
             swagger: descriptor.swagger.clone(),
-            grafana: String::new(),
             telegram_bot: data.telegram_bot,
-            feature_flags: PublishedFeatureFlags {
-                flags: data.flags,
-                pu_ff_grafana_integration_enable: false,
-            },
+            feature_flags: data.flags,
             settings: PublicSettings {
                 instance: data.settings,
                 pu_mqtt_host: descriptor.mqtt_host.clone(),
@@ -116,9 +120,20 @@ impl<R: PublicationStore> PublishInstance<R> {
             latitude: data.latitude,
             longitude: data.longitude,
         };
+        let mut network_version_counts = if instance.feature_flags.pu_ff_federation_enable {
+            self.repository
+                .active_peer_version_counts(&self.local_address)
+                .await?
+        } else {
+            BTreeMap::new()
+        };
+        *network_version_counts
+            .entry(instance.version.clone())
+            .or_default() += 1;
         Ok(PublishedSnapshot {
             instance,
             repositories,
+            network_version_counts,
         })
     }
 

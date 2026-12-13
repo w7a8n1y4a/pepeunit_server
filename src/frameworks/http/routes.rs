@@ -114,7 +114,7 @@ use crate::use_cases::{
             ReadInstanceResources, ReadInstanceSettings, ReadInstanceStorage, ReadInstanceTraffic,
             dashboard::{ReadDashboardLogs, ReadDashboardMonitoring},
         },
-        public_dashboard::ReadPublicDashboard,
+        public_dashboard::{ReadDashboardVersions, ReadPublicDashboard},
     },
     notifications::{
         ChangeNotificationSettings, ListNotifications, MarkAllNotificationsRead,
@@ -183,11 +183,8 @@ pub(super) struct DeviceRoutes<'a> {
 impl HttpRoutes<'_> {
     pub(super) fn public_dashboard(&self, local_address: String) -> Router {
         PublicDashboardApi {
-            dashboard: ReadPublicDashboard::new(
-                self.resources.clone(),
-                self.postgres.clone(),
-                local_address,
-            ),
+            dashboard: ReadPublicDashboard::new(self.postgres.clone(), local_address),
+            versions: ReadDashboardVersions::new(self.postgres.clone()),
             published: self.published.clone(),
         }
         .router(API_V1_PATH)

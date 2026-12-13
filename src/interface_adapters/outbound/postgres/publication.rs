@@ -1,17 +1,21 @@
-use anyhow::{Context, Result};
-use chrono::NaiveDateTime;
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::Deserialize;
 use serde::de::value::{Error as DecodeError, StrDeserializer};
 use sqlx::types::Json;
 use uuid::Uuid;
 
 use super::PostgresStore;
+use crate::entities::federation::{CollectionStatus, PeerTrust};
 use crate::entities::instances::{
     FeatureFlags, OperationStatus, OperationType, PublicContacts, PublicMetrics, PublicRepository,
     PublishedOperation, RuntimePublicSettings,
 };
 use crate::entities::repositories::GitPlatform;
 use crate::use_cases::instances::monitoring::InstanceMetricCounts;
+use crate::use_cases::instances::public_dashboard::{DashboardVersionHistory, VersionDay};
 use crate::use_cases::instances::{PublicationSettings, PublicationStore};
 
 #[derive(sqlx::FromRow)]
@@ -86,6 +90,57 @@ impl PostgresStore {
     }
 }
 
+impl DashboardVersionHistory for PostgresStore {
+    async fn version_days(&self, first: NaiveDate, last: NaiveDate) -> Result<Vec<VersionDay>> {
+        let rows: Vec<(NaiveDate, Json<BTreeMap<String, i64>>)> = sqlx::query_as(
+            "SELECT day, counts FROM federation_version_days
+             WHERE day BETWEEN $1 AND $2 ORDER BY day",
+        )
+        .bind(first)
+        .bind(last)
+        .fetch_all(&self.pool)
+        .await
+        .context("Read federation version history")?;
+        Ok(rows
+            .into_iter()
+            .map(|(date, Json(counts))| VersionDay { date, counts })
+            .collect())
+    }
+
+    async fn record_version_day(
+        &self,
+        at: DateTime<Utc>,
+        counts: &BTreeMap<String, i64>,
+        first: NaiveDate,
+    ) -> Result<()> {
+        let day = at.date_naive();
+        ensure!(first <= day, "Version history starts after the observation");
+        sqlx::query(
+            "WITH saved AS (
+                INSERT INTO federation_version_days AS history (day, observed_at, counts)
+                SELECT $1::date, $2::timestamptz, $3::jsonb
+                WHERE $1 = (clock_timestamp() AT TIME ZONE 'UTC')::date
+                ON CONFLICT (day) DO UPDATE SET
+                    observed_at = EXCLUDED.observed_at,
+                    counts = EXCLUDED.counts
+                WHERE history.observed_at < EXCLUDED.observed_at
+                    AND history.day = (clock_timestamp() AT TIME ZONE 'UTC')::date
+                RETURNING day
+             )
+             DELETE FROM federation_version_days
+             WHERE day < $4 AND EXISTS (SELECT 1 FROM saved)",
+        )
+        .bind(day)
+        .bind(at)
+        .bind(Json(counts))
+        .bind(first)
+        .execute(&self.pool)
+        .await
+        .context("Record federation version history")?;
+        Ok(())
+    }
+}
+
 impl PublicationStore for PostgresStore {
     async fn instance_settings(&self) -> Result<PublicationSettings> {
         let row: PublicationRow = sqlx::query_as(
@@ -93,7 +148,7 @@ impl PublicationStore for PostgresStore {
                     pu_instance_owner_tg AS telegram, icon_uuid, pu_instance_lat AS latitude, pu_instance_lon AS longitude,
                     (SELECT to_jsonb(flags) FROM (SELECT
                         pu_ff_datapipe_enable, pu_ff_federation_enable,
-                        pu_ff_notification_enable, pu_ff_prometheus_enable, pu_ff_telegram_bot_enable
+                        pu_ff_notification_enable, pu_ff_telegram_bot_enable
                     ) AS flags) AS feature_flags,
                     (SELECT to_jsonb(settings) FROM (SELECT
                         pu_datapipe_default_last_value_enable, pu_datapipe_limit_unit_io_per_one_panel,
@@ -161,6 +216,26 @@ impl PublicationStore for PostgresStore {
         .await
         .context("Read public instance metrics")?;
         Ok(row.into())
+    }
+
+    async fn active_peer_version_counts(
+        &self,
+        local_address: &str,
+    ) -> Result<BTreeMap<String, i64>> {
+        let counts: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT state->>'version' AS version, count(*)
+             FROM peers
+             WHERE trust_status = $1 AND last_collection_status = $2 AND url <> $3
+                 AND jsonb_typeof(state->'version') = 'string' AND state->>'version' <> ''
+             GROUP BY version",
+        )
+        .bind(PeerTrust::Trust.as_wire())
+        .bind(CollectionStatus::Success.as_wire())
+        .bind(local_address)
+        .fetch_all(&self.pool)
+        .await
+        .context("Read active federation versions")?;
+        Ok(counts.into_iter().collect())
     }
 
     async fn latest_operation(&self, kind: OperationType) -> Result<Option<PublishedOperation>> {

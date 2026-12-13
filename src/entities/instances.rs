@@ -21,7 +21,6 @@ pub struct FeatureFlags {
     pub pu_ff_datapipe_enable: bool,
     pub pu_ff_federation_enable: bool,
     pub pu_ff_notification_enable: bool,
-    pub pu_ff_prometheus_enable: bool,
     pub pu_ff_telegram_bot_enable: bool,
 }
 
@@ -155,14 +154,6 @@ pub struct PublishedOperation {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub struct PublishedFeatureFlags {
-    #[serde(flatten)]
-    pub flags: FeatureFlags,
-    #[serde(default)]
-    pub pu_ff_grafana_integration_enable: bool,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
 pub struct CurrentInstance {
     #[serde(default)]
     pub schema_version: SchemaVersion,
@@ -171,10 +162,8 @@ pub struct CurrentInstance {
     pub description: String,
     pub license: String,
     pub swagger: String,
-    #[serde(default)]
-    pub grafana: String,
     pub telegram_bot: String,
-    pub feature_flags: PublishedFeatureFlags,
+    pub feature_flags: FeatureFlags,
     pub settings: PublicSettings,
     pub state: InstanceState,
     pub metrics: PublicMetrics,

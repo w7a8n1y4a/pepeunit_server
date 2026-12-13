@@ -212,7 +212,7 @@ impl<R: SampleUnits, D: DataPipeDocuments> DownloadDataPipeConfig<R, D> {
     }
 }
 
-pub(super) async fn require_data_pipe(store: &impl SampleUnits) -> Result<(), ApplicationError> {
+pub(crate) async fn require_data_pipe(store: &impl SampleUnits) -> Result<(), ApplicationError> {
     if !store.data_pipe_enabled().await? {
         return Err(Fault::feature_disabled().into());
     }

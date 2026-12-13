@@ -12,12 +12,30 @@ use crate::interface_adapters::inbound::http::{API_V1_PATH, documentation::ApiDo
 
 impl Run {
     pub(super) async fn check_instance(&self, isolated: bool) -> Result<()> {
+        const FEATURE_FLAGS: [&str; 4] = [
+            "pu_ff_datapipe_enable",
+            "pu_ff_federation_enable",
+            "pu_ff_notification_enable",
+            "pu_ff_telegram_bot_enable",
+        ];
         ensure!(
             self.instance["schema_version"] == "v1",
             "Unexpected instance schema version"
         );
         Api::field(&self.instance, "name")?;
         Api::field(&self.instance, "version")?;
+        ensure!(
+            self.instance.get("grafana").is_none()
+                && self.instance["feature_flags"]
+                    .as_object()
+                    .is_some_and(|flags| {
+                        flags.len() == FEATURE_FLAGS.len()
+                            && FEATURE_FLAGS
+                                .iter()
+                                .all(|flag| flags.get(*flag).is_some_and(Value::is_boolean))
+                    }),
+            "Unexpected public instance feature fields"
+        );
         DateTime::parse_from_rfc3339(Api::field(&self.instance["state"], "instance_datetime")?)?;
         let metrics = self.instance["metrics"]
             .as_object()
@@ -27,6 +45,7 @@ impl Run {
             "Invalid metric count"
         );
         let dashboard_path = "/instance/dashboard/public";
+        let versions_path = "/instance/dashboard/public/versions";
         let dashboard = self.api.get(dashboard_path, None).await?;
         if isolated {
             let authenticated = self.api.get(dashboard_path, Some(&self.owner)).await?;
@@ -35,42 +54,98 @@ impl Run {
                 "Public dashboard cache varies with the session"
             );
         }
+        ensure!(
+            dashboard
+                .as_object()
+                .is_some_and(|object| object.len() == 2),
+            "Public dashboard returned fields beyond the table and timestamp"
+        );
         DateTime::parse_from_rfc3339(Api::field(&dashboard, "generated_at")?)?;
-        for count in ["user_count", "repo_count", "unit_count"] {
+        let instances = dashboard["instances"]
+            .as_array()
+            .context("Missing public dashboard table")?;
+        let local = instances.first().context("Missing local dashboard row")?;
+        let fields = [
+            "url",
+            "is_up",
+            "version",
+            "last_scraped_at",
+            "first_seen_at",
+            "user_count",
+            "unit_count",
+            "repo_count",
+            "flags",
+        ];
+        for row in instances {
+            let row = row.as_object().context("Invalid public dashboard row")?;
             ensure!(
-                dashboard["totals"][count].as_u64().is_some(),
-                "Invalid public dashboard total {count}"
+                row.len() == fields.len() && fields.iter().all(|field| row.contains_key(*field)),
+                "Unexpected public dashboard row fields"
+            );
+            ensure!(
+                row["flags"].as_object().is_some_and(|flags| {
+                    flags.iter().all(|(flag, value)| {
+                        FEATURE_FLAGS.contains(&flag.as_str()) && value.is_boolean()
+                    })
+                }),
+                "Unexpected public dashboard row flags"
             );
         }
         ensure!(
-            dashboard["instances"][0]["version"] == self.instance["version"],
-            "Public dashboard does not show the current instance"
+            local["version"] == self.instance["version"]
+                && local["is_up"] == true
+                && local["flags"] == self.instance["feature_flags"]
+                && ["user_count", "repo_count", "unit_count"]
+                    .iter()
+                    .all(|count| local[*count].as_u64().is_some()),
+            "Public dashboard local row is incomplete"
         );
-        for (series, fields) in [
-            (
-                "instance_load",
-                &[
-                    "timestamp",
-                    "cpu_percent",
-                    "ram_percent",
-                    "network_width_percent",
-                ][..],
-            ),
-            ("device_activity", &["timestamp", "requests", "bytes"][..]),
-        ] {
-            let points = dashboard[series].as_array().context("Dashboard series")?;
+        DateTime::parse_from_rfc3339(Api::field(local, "first_seen_at")?)?;
+        let versions = self.api.get(versions_path, None).await?;
+        if isolated {
+            let authenticated = self.api.get(versions_path, Some(&self.owner)).await?;
             ensure!(
-                points.len() <= 168,
-                "Public dashboard history exceeds seven days"
+                versions == authenticated,
+                "Public version history cache varies with the session"
             );
-            for point in points {
-                let point = point.as_object().context("Dashboard point")?;
+        }
+        ensure!(
+            versions.as_object().is_some_and(|object| object.len() == 1),
+            "Public version history response contains unrelated fields"
+        );
+        let history = versions
+            .get("version_history")
+            .context("Missing federation version history")?;
+        if isolated {
+            let version = Api::field(local, "version")?;
+            ensure!(
+                history
+                    .as_array()
+                    .and_then(|days| days.last())
+                    .and_then(|day| day["counts"][version].as_u64())
+                    .is_some_and(|count| count > 0),
+                "Starting the server did not record its version in PostgreSQL"
+            );
+        }
+        if let Some(days) = history.as_array() {
+            ensure!(
+                days.len() <= 90,
+                "Federation version history exceeds 90 days"
+            );
+            for day in days {
+                chrono::NaiveDate::parse_from_str(Api::field(day, "date")?, "%Y-%m-%d")?;
                 ensure!(
-                    point.len() == fields.len()
-                        && fields.iter().all(|field| point.contains_key(*field)),
-                    "Unexpected fields in public dashboard series {series}"
+                    day["counts"].as_object().is_some_and(|counts| {
+                        !counts.is_empty()
+                            && counts
+                                .values()
+                                .all(|count| count.as_u64().is_some_and(|n| n > 0))
+                    }),
+                    "Invalid federation version counts"
                 );
             }
+        } else {
+            ensure!(history.is_null(), "Invalid federation version history");
         }
         let catalog = self.api.get("/error-codes", None).await?;
         for (name, number) in Api::error_codes()
@@ -125,6 +200,7 @@ impl Run {
             ("get", ""),
             ("get", Api::INSTANCE),
             ("get", dashboard_path),
+            ("get", versions_path),
             ("get", "/metrics"),
             ("post", "/instance/restart"),
             ("post", "/peers/scan"),
@@ -159,6 +235,11 @@ impl Run {
         )
         .await?;
         let current = self.api.get(settings, Some(&self.owner)).await?;
+        ensure!(
+            current.get("pu_ff_prometheus_enable").is_none()
+                && current.get("pu_ff_grafana_integration_enable").is_none(),
+            "Removed monitoring flags are present in instance settings"
+        );
         ensure!(
             current["pu_instance_max_pagination_size"]
                 .as_u64()
@@ -211,6 +292,12 @@ impl Run {
             .await;
             patch(original).await?;
             changed?;
+            self.check_data_pipe_disabled(
+                current["pu_ff_datapipe_enable"]
+                    .as_bool()
+                    .context("Missing DataPipe flag")?,
+            )
+            .await?;
         }
         let now = Utc::now();
         let history = Api::json(

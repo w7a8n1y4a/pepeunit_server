@@ -47,7 +47,7 @@ pub struct DataPipe {
     pub postgres: PostgresStore,
     pub tokens: JwtTokens,
     pub routing_meter: RoutingMeter,
-    pub mqtt_metrics: Option<Arc<MqttMetrics>>,
+    pub mqtt_metrics: Arc<MqttMetrics>,
 }
 
 struct LiveConfiguration {
@@ -62,7 +62,7 @@ struct ProcessorIo {
     effects: mpsc::Sender<TelemetryWrite>,
     resources: ResourceMeter,
     routing_meter: RoutingMeter,
-    mqtt_metrics: Option<Arc<MqttMetrics>>,
+    mqtt_metrics: Arc<MqttMetrics>,
 }
 
 struct Storage {
@@ -526,9 +526,7 @@ impl MessagePorts for ProcessorIo {
     async fn publish(&self, message: OutgoingMessage) -> Result<()> {
         let timing = message.routing_timestamp;
         self.publisher.publish(message).await?;
-        if let Some(metrics) = &self.mqtt_metrics {
-            metrics.forwarded();
-        }
+        self.mqtt_metrics.forwarded();
         if let Some(timing) = timing {
             self.routing_meter
                 .record(timing.run, timing.received.elapsed());
@@ -537,9 +535,7 @@ impl MessagePorts for ProcessorIo {
     }
 
     fn record_forwarding(&self, elapsed: Duration, succeeded: bool) {
-        if let Some(metrics) = &self.mqtt_metrics {
-            metrics.record_forwarding(elapsed, succeeded);
-        }
+        self.mqtt_metrics.record_forwarding(elapsed, succeeded);
     }
 
     async fn reject(&self, unit_io_uuid: Uuid, reason: &Rejection) -> Result<()> {

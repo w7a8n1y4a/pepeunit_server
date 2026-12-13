@@ -18,10 +18,14 @@ use axum::{
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
 
+use super::PublishedView;
 use super::rate_limit::LimitEvent;
-use crate::interface_adapters::inbound::{
-    metrics::{Histogram, quoted_label},
-    mqtt::metrics::MqttMetrics,
+use crate::interface_adapters::{
+    FEDERATION_SOURCE_LABEL, FEDERATION_VERSIONS_METRIC,
+    inbound::{
+        metrics::{Histogram, quoted_label},
+        mqtt::metrics::MqttMetrics,
+    },
 };
 
 const HIGH_RES_BOUNDS: [f64; 21] = [
@@ -35,6 +39,7 @@ const ROUTE_BOUNDS: [f64; 13] = [
 struct HttpMetrics {
     counts: Mutex<Counters>,
     mqtt: Arc<MqttMetrics>,
+    federation: Option<(String, Arc<PublishedView>)>,
 }
 
 #[derive(Clone, Default)]
@@ -75,10 +80,15 @@ struct ObservedBody {
 
 pub const PATH: &str = "/api/v1/metrics";
 
-pub fn instrument(router: Router, mqtt: Arc<MqttMetrics>) -> Router {
+pub fn instrument(
+    router: Router,
+    mqtt: Arc<MqttMetrics>,
+    federation: Option<(String, Arc<PublishedView>)>,
+) -> Router {
     let metrics = Arc::new(HttpMetrics {
         counts: Mutex::default(),
         mqtt,
+        federation,
     });
     router
         .merge(
@@ -103,6 +113,13 @@ impl HttpMetrics {
             .clone();
         let mut report = snapshot.render();
         metrics.mqtt.render(&mut report);
+        if let Some((address, published)) = &metrics.federation {
+            render_federation_versions(
+                &mut report,
+                address,
+                &published.snapshot.load().network_version_counts,
+            );
+        }
         ([(header::CONTENT_TYPE, Self::CONTENT_TYPE)], report).into_response()
     }
 
@@ -169,6 +186,23 @@ impl HttpMetrics {
             .ok()?
             .parse()
             .ok()
+    }
+}
+
+fn render_federation_versions(report: &mut String, address: &str, counts: &BTreeMap<String, i64>) {
+    writeln!(
+        report,
+        "# HELP {FEDERATION_VERSIONS_METRIC} Active federation instances by version including this instance.\n# TYPE {FEDERATION_VERSIONS_METRIC} gauge"
+    )
+    .expect("Write to string");
+    let address = quoted_label(address);
+    for (version, count) in counts {
+        let version = quoted_label(version);
+        writeln!(
+            report,
+            "{FEDERATION_VERSIONS_METRIC}{{{FEDERATION_SOURCE_LABEL}={address},version={version}}} {count}"
+        )
+        .expect("Write to string");
     }
 }
 
@@ -329,5 +363,29 @@ impl Counters {
             }
         }
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn federation_gauge_escapes_versions_and_omits_removed_series() {
+        let local = "https://local.example/api/v1/instance";
+        let retired = "development\"\\build\n";
+        let mut counts = BTreeMap::from([("1.6.0".to_owned(), 2), (retired.to_owned(), 1)]);
+        let mut report = String::new();
+        render_federation_versions(&mut report, local, &counts);
+        assert!(report.lines().any(|line| {
+            line == r#"pepeunit_federation_instances_by_version{pepeunit_instance="https://local.example/api/v1/instance",version="development\"\\build\n"} 1"#
+        }));
+        counts.remove(retired);
+        report.clear();
+        render_federation_versions(&mut report, local, &counts);
+        assert!(!report.contains("development"));
+        assert!(report.lines().any(|line| {
+            line == r#"pepeunit_federation_instances_by_version{pepeunit_instance="https://local.example/api/v1/instance",version="1.6.0"} 2"#
+        }));
     }
 }

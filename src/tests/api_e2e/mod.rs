@@ -731,9 +731,6 @@ impl Case {
                 return Ok(Outcome::Skipped("requires DataPipe and notifications"));
             }
             Self::DataPipeAlert => run.check_data_pipe_alert().await?,
-            Self::Prometheus if !run.feature("pu_ff_prometheus_enable") => {
-                return Ok(Outcome::Skipped("Prometheus is disabled"));
-            }
             Self::Prometheus => run.check_prometheus().await?,
             Self::FirmwareFleet if !options.isolated => {
                 return Ok(Outcome::Skipped("requires a disposable instance"));

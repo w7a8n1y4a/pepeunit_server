@@ -311,6 +311,17 @@ impl ValidationIssue {
         })
     }
 
+    pub(super) fn redact_credentials(&mut self) {
+        if self.loc.first().and_then(Value::as_str) != Some("body") {
+            return;
+        }
+        if self.loc.iter().filter_map(Value::as_str).any(is_credential) {
+            *self.input = Value::Null;
+        } else {
+            redact_credentials(&mut self.input);
+        }
+    }
+
     fn boolean_parsing(location: [&'static str; 2], input: Value) -> Self {
         Self::new(
             "bool_parsing",
@@ -678,5 +689,57 @@ fn read_bool(input: &str) -> Option<bool> {
         "1" | "true" | "on" | "yes" | "t" | "y" => Some(true),
         "0" | "false" | "off" | "no" | "f" | "n" => Some(false),
         _ => None,
+    }
+}
+
+fn is_credential(name: &str) -> bool {
+    matches!(
+        name,
+        "credentials"
+            | "pat_token"
+            | "token"
+            | "challenge"
+            | "signature"
+            | "env_json_string"
+            | "pu_instance_github_token_pat"
+            | "pu_telegram_proxy_url"
+            | "pu_telegram_token"
+    )
+}
+
+fn redact_credentials(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                if is_credential(name) {
+                    *field = Value::Null;
+                } else {
+                    redact_credentials(field);
+                }
+            }
+        }
+        Value::Array(fields) => fields.iter_mut().for_each(redact_credentials),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_credentials_from_validation_input() {
+        let mut missing = ValidationIssue::missing(
+            ["body", "platform"],
+            json!({"credentials": {"pat_token": "sample"}, "is_public_repository": false}),
+        );
+        let mut invalid = ValidationIssue::string_type("pat_token", json!(["sample"]));
+        missing.redact_credentials();
+        invalid.redact_credentials();
+        assert_eq!(
+            *missing.input,
+            json!({"credentials": null, "is_public_repository": false})
+        );
+        assert_eq!(*invalid.input, Value::Null);
     }
 }

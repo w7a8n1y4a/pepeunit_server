@@ -6,7 +6,7 @@ use crate::entities::{
         topics::{Direction, TopicLink, Visibility},
         unit::UnitId,
     },
-    federation::PeerTrust,
+    federation::{PeerAddress, PeerTrust},
     identity::permissions::PermissionEntity,
     identity::{
         Agent, MAX_USER_SESSION_SECONDS, UserAgent, UserRole, UserStatus,
@@ -18,10 +18,16 @@ use crate::entities::{
     shared::error_code::ErrorCode,
 };
 use crate::interface_adapters::{
-    inbound::presentation::notifications::RenderNotification,
+    inbound::{
+        http::{API_V1_PATH, documentation::ApiDocumentation},
+        presentation::notifications::RenderNotification,
+    },
     instance_settings::SettingsDocuments,
     outbound::{
         documents::{images::PngIcons, unit_manifest::UnitManifestRepository},
+        federation::PeerHttp,
+        http_budget::HttpBudget,
+        outbound_network::OutboundNetwork,
         postgres::PostgresStore,
         processor_configuration::PostgresDefinitions,
         redis::{RedisChallenges, RedisTelegramLinks, notifications::RedisNotifications},
@@ -46,7 +52,7 @@ use crate::use_cases::{
     },
     errors::{ApplicationError, Fault},
     federation::{
-        collection::PeerCollections,
+        collection::{FederationRuntime, PeerCollections, PeerCollector},
         management::{EnsureLocalPeer, PeerManagement},
     },
     identity::{
@@ -84,6 +90,7 @@ use crate::use_cases::{
     repositories::{ListFirmwareAssets, ReadRepository, RepositoryTags},
 };
 use anyhow::{Context, Result, ensure};
+use axum::{Json, Router, routing::get};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, NaiveDate, TimeDelta, TimeZone, Utc};
 use openssl::{
@@ -976,6 +983,50 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
             );
         }
     }
+    let visible_output = database
+        .local_io(
+            visible,
+            "visible-output",
+            Direction::Output,
+            Visibility::Public,
+            1,
+        )
+        .await?;
+    database
+        .local_io(
+            visible,
+            "private-output",
+            Direction::Output,
+            Visibility::Private,
+            2,
+        )
+        .await?;
+    for offset in 0..=1 {
+        let mut with_outputs = filter();
+        with_outputs.included_io = IncludedIo::Matching {
+            uuids: Vec::new(),
+            directions: vec![Direction::Output.as_wire().to_owned()],
+        };
+        let result = list
+            .execute(
+                &Agent::Bot,
+                with_outputs,
+                PageRequest {
+                    offset: Some(offset.into()),
+                    limit: Some(1.into()),
+                },
+                100,
+            )
+            .await?;
+        assert_eq!(result.total_count, 1);
+        assert_eq!(
+            result.items.first().map(|row| (
+                row.unit.uuid,
+                row.unit_ios.iter().map(|io| io.uuid).collect::<Vec<_>>()
+            )),
+            (offset == 0).then(|| (visible, vec![visible_output]))
+        );
+    }
     revoke.execute(&owner, viewer, granted).await?;
     let page = list
         .execute(
@@ -1114,6 +1165,69 @@ async fn startup_keeps_an_existing_peer_and_its_collection() -> Result<()> {
     assert_eq!(peer.trust_status, PeerTrust::Blocking);
     assert_eq!(peer.consecutive_success_count, 1);
     assert_eq!(peer.state, collected.state);
+    Ok(())
+}
+
+async fn collects_the_instance_origin_and_its_federation_pages_over_http() -> Result<()> {
+    const DISCOVERED: &str = "https://instance.test/api/v1/instance";
+    const REPOSITORY: &str = "https://git.test/team/project.git";
+    let database = TestDatabase::new().await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin = Url::parse(&format!("http://{}", listener.local_addr()?))?;
+    let address = origin.join(PeerAddress::CURRENT_PATH)?;
+    let swagger = origin.join(ApiDocumentation::SWAGGER_PATH)?.to_string();
+    let snapshot = PublishInstance::new(
+        database.store.clone(),
+        InstanceDescriptor {
+            name: "Test instance",
+            version: "1.6.0",
+            description: "",
+            license: "",
+            swagger: swagger.clone(),
+            mqtt_host: "localhost".into(),
+            mqtt_port: 1883,
+            mqtt_secure: false,
+        },
+        address.to_string(),
+    )
+    .execute()
+    .await?;
+    let state = serde_json::to_value(snapshot.instance)?;
+    let router = Router::new()
+        .route(
+            PeerAddress::CURRENT_PATH,
+            get(move || async move { Json(state) }),
+        )
+        .route(
+            &format!("{API_V1_PATH}/peers/addresses"),
+            get(|| async { Json(serde_json::json!({"total_count": 1, "urls": [DISCOVERED]})) }),
+        )
+        .route(
+            &format!("{API_V1_PATH}/peers/repositories"),
+            get(|| async {
+                Json(serde_json::json!({
+                    "total_count": 1,
+                    "repos": [{"url": REPOSITORY, "platform": GitPlatform::Gitlab}],
+                }))
+            }),
+        );
+    let settings = database.store.federation_settings().await?;
+    let client = PeerHttp::new(
+        database.store,
+        HttpBudget::new(),
+        OutboundNetwork::new(Some(origin.origin())),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let collection = client.collect(address.as_str(), &settings).await;
+    server.abort();
+    let collection = collection.map_err(|failure| anyhow::anyhow!(failure.message))?;
+    assert_eq!(collection.state["swagger"], swagger);
+    assert_eq!(collection.urls, [DISCOVERED]);
+    let [repository] = collection.repositories.as_slice() else {
+        anyhow::bail!("Expected one discovered repository");
+    };
+    assert_eq!(repository.url, REPOSITORY);
+    assert!(matches!(repository.platform, GitPlatform::Gitlab));
     Ok(())
 }
 
@@ -2553,6 +2667,7 @@ cases! {
     async unit_visibility_and_explicit_grants_filter_the_count_before_pagination,
     async scheduled_reports_are_delivered_once_per_recipient_and_slot,
     async startup_keeps_an_existing_peer_and_its_collection,
+    async collects_the_instance_origin_and_its_federation_pages_over_http,
     async counts_successfully_collected_peer_versions_without_the_local_address,
     async stores_only_the_latest_observation_for_each_retained_utc_day,
     async stores_hourly_device_counts_from_recently_successful_trusted_peers,

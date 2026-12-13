@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::Serialize;
 use serde_json::{Number, Value};
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use super::{
@@ -14,6 +16,7 @@ use super::{
 };
 use crate::entities::{
     dashboards::{Dashboard, DashboardSource, DashboardStatistic, DashboardTile, PanelType},
+    devices::topics::UnitIo,
     identity::Agent,
     telemetry::{
         data_pipe::{Policy, ValueType},
@@ -21,7 +24,6 @@ use crate::entities::{
     },
 };
 use crate::use_cases::{
-    devices::unit::UnitCatalog,
     errors::{ApplicationError, Fault},
     pagination::{Page, SortOrder},
     telemetry::{
@@ -127,6 +129,13 @@ struct ReadSeries {
     points: Vec<DashboardPoint>,
     sample_count: Option<i64>,
     truncated: bool,
+}
+
+struct SeriesSource {
+    io: UnitIo,
+    name: String,
+    policy: Policy,
+    kind: ValueType,
 }
 
 impl ReadSeries {
@@ -277,7 +286,7 @@ pub struct ReadDashboardData<R, H, D> {
     pub maximum_days: u32,
 }
 
-impl<R: DashboardStore + SampleUnits + UnitCatalog, H: SampleHistory, D: DataPipeDocuments>
+impl<R: DashboardStore + SampleUnits, H: SampleHistory, D: DataPipeDocuments>
     ReadDashboardData<R, H, D>
 {
     const CONCURRENT_SERIES: usize = 4;
@@ -329,22 +338,42 @@ impl<R: DashboardStore + SampleUnits + UnitCatalog, H: SampleHistory, D: DataPip
     ) -> Result<DashboardData, ApplicationError> {
         let window = DashboardWindow::from_query(from, to, time_range_seconds, &draft_tiles)?;
         let window = &window;
-        let sources: HashSet<_> = draft_tiles
-            .iter()
-            .flat_map(|tile| {
-                tile.sources
-                    .iter()
-                    .map(move |source| (source.unit_io_uuid, SeriesMode::for_source(tile, source)))
-            })
-            .collect();
+        let mut sources = HashMap::<_, HashSet<_>>::new();
+        for tile in &draft_tiles {
+            for source in &tile.sources {
+                sources
+                    .entry(source.unit_io_uuid)
+                    .or_default()
+                    .insert(SeriesMode::for_source(tile, source));
+            }
+        }
         let series_cache: HashMap<_, _> = stream::iter(sources)
-            .map(|(io, mode)| async move {
-                let result = match self.read_series(agent, io, mode, window).await {
+            .flat_map(|(uuid, modes)| {
+                let metadata = Arc::new(OnceCell::new());
+                stream::iter(modes).map(move |mode| (uuid, mode, Arc::clone(&metadata)))
+            })
+            .map(|(uuid, mode, metadata)| async move {
+                let source = metadata
+                    .get_or_try_init(|| async {
+                        match self.read_source(agent, uuid).await {
+                            Ok(source) => Ok(Ok(source)),
+                            Err(ApplicationError::Fault(fault)) => {
+                                Ok(Err(fault.message.into_owned()))
+                            }
+                            Err(error) => Err(error),
+                        }
+                    })
+                    .await?;
+                let source = match source {
+                    Ok(source) => source,
+                    Err(message) => return Ok(((uuid, mode), Err(message.clone()))),
+                };
+                let result = match self.read_series(source, mode, window).await {
                     Ok(series) => Ok(series),
                     Err(ApplicationError::Fault(fault)) => Err(fault.message.into_owned()),
                     Err(error) => return Err(error),
                 };
-                Ok(((io, mode), result))
+                Ok(((uuid, mode), result))
             })
             .buffer_unordered(Self::CONCURRENT_SERIES)
             .try_collect()
@@ -377,13 +406,11 @@ impl<R: DashboardStore + SampleUnits + UnitCatalog, H: SampleHistory, D: DataPip
         Ok(DashboardData { tiles })
     }
 
-    async fn read_series(
+    async fn read_source(
         &self,
         agent: &Agent,
         uuid: Uuid,
-        mode: SeriesMode,
-        window: &DashboardWindow,
-    ) -> Result<ReadSeries, ApplicationError> {
+    ) -> Result<SeriesSource, ApplicationError> {
         let io = dashboard_source(&self.store, agent, uuid).await?;
         require_active(&io)?;
         let config = self.documents.load(require_config(&io)?)?;
@@ -393,11 +420,28 @@ impl<R: DashboardStore + SampleUnits + UnitCatalog, H: SampleHistory, D: DataPip
         } else {
             config.input_type()
         };
-        let name = self.store.unit(io.unit_uuid).await?.map_or_else(
+        let name = self.store.unit_name(io.unit_uuid).await?.map_or_else(
             || io.topic_name.clone(),
-            |unit| format!("{} · {}", unit.name, io.topic_name),
+            |unit_name| format!("{} · {}", unit_name, io.topic_name),
         );
-        let mut filter = window.filter(uuid, policy);
+        Ok(SeriesSource {
+            io,
+            name,
+            policy,
+            kind,
+        })
+    }
+
+    async fn read_series(
+        &self,
+        source: &SeriesSource,
+        mode: SeriesMode,
+        window: &DashboardWindow,
+    ) -> Result<ReadSeries, ApplicationError> {
+        let SeriesSource { io, name, .. } = source;
+        let policy = source.policy;
+        let kind = source.kind;
+        let mut filter = window.filter(io.uuid, policy);
         if mode == SeriesMode::Last {
             filter.created_from = None;
             filter.start_aggregation = None;
@@ -420,7 +464,7 @@ impl<R: DashboardStore + SampleUnits + UnitCatalog, H: SampleHistory, D: DataPip
                 .await?
                 .total_count;
             return Ok(ReadSeries {
-                name,
+                name: name.clone(),
                 kind,
                 points: Vec::new(),
                 sample_count: Some(count),
@@ -433,10 +477,10 @@ impl<R: DashboardStore + SampleUnits + UnitCatalog, H: SampleHistory, D: DataPip
             } else {
                 window.limit
             };
-            read_chart_sample_rows(&self.history, &io, filter, self.maximum_days, limit).await?
+            read_chart_sample_rows(&self.history, io, filter, self.maximum_days, limit).await?
         } else {
             (
-                read_sample_rows(&self.history, &io, filter, page, self.maximum_days).await?,
+                read_sample_rows(&self.history, io, filter, page, self.maximum_days).await?,
                 false,
             )
         };
@@ -458,7 +502,7 @@ impl<R: DashboardStore + SampleUnits + UnitCatalog, H: SampleHistory, D: DataPip
         }
         points.sort_by_key(|point| point.time);
         Ok(ReadSeries {
-            name,
+            name: name.clone(),
             kind,
             points,
             sample_count: count,

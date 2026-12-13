@@ -468,8 +468,11 @@ impl IntoResponse for ApiError {
                 };
                 FaultResponse::respond(status, kind, fault.code, fault.message)
             }
-            Self::Request(body) => {
+            Self::Request(mut body) => {
                 let failure = body.detail.iter().find_map(ValidationIssue::log_failure);
+                for issue in &mut body.detail {
+                    issue.redact_credentials();
+                }
                 let mut response = (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response();
                 if let Some(failure) = failure {
                     response.extensions_mut().insert(failure);

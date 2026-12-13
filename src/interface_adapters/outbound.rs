@@ -7,6 +7,7 @@ pub(crate) mod http_budget;
 pub mod measurement;
 pub(crate) mod migrations;
 pub mod monitoring;
+pub(crate) mod outbound_network;
 pub mod postgres;
 pub mod processor_configuration;
 pub mod redis;

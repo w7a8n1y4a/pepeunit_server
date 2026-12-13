@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -13,7 +14,10 @@ use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::entities::repositories::{FirmwareAsset, GitCredentials, GitPlatform, Repository};
 use crate::entities::shared::error_code::ErrorCode;
-use crate::interface_adapters::outbound::http_budget::{HttpBudget, LimitedResponse};
+use crate::interface_adapters::outbound::{
+    http_budget::{HttpBudget, LimitedResponse},
+    outbound_network::OutboundNetwork,
+};
 use crate::use_cases::devices::manifest::ManifestFile;
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::repositories::mutation::{
@@ -23,8 +27,9 @@ use crate::use_cases::repositories::mutation::{
 #[derive(Clone)]
 pub struct HostingApi<R> {
     runtime: R,
-    clients: Cache<(Duration, Duration), Client>,
+    clients: Cache<(Duration, Duration, bool), Client>,
     budget: HttpBudget,
+    network: OutboundNetwork,
 }
 
 struct Project<'a> {
@@ -37,6 +42,7 @@ struct Project<'a> {
     public_github: GitCredentials,
     budget: HttpBudget,
     deadline: tokio::time::Instant,
+    retained_bytes: AtomicUsize,
 }
 
 struct Ref {
@@ -119,11 +125,12 @@ impl<R: GitHostingRuntime> HostingApi<R> {
     const COMMIT_REQUESTS: usize = 6;
     const GITHUB_API: &str = "https://api.github.com/repos/";
 
-    pub(crate) fn new(runtime: R, budget: HttpBudget) -> Self {
+    pub(crate) fn new(runtime: R, budget: HttpBudget, network: OutboundNetwork) -> Self {
         Self {
             runtime,
             clients: Cache::new(4),
             budget,
+            network,
         }
     }
 
@@ -133,19 +140,6 @@ impl<R: GitHostingRuntime> HostingApi<R> {
         source: &str,
         credentials: Option<&'a GitCredentials>,
     ) -> Result<Project<'a>, ApplicationError> {
-        let settings = self.runtime.git_hosting_settings().await?;
-        let client = self
-            .clients
-            .try_get_with((settings.connect_timeout, settings.timeout), || {
-                Client::builder()
-                    .connect_timeout(settings.connect_timeout)
-                    .read_timeout(settings.timeout)
-                    .user_agent("pepeunit")
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .map_err(reqwest::Error::without_url)
-            })
-            .map_err(|error| anyhow::anyhow!("Initialize Git hosting HTTP client: {error}"))?;
         let source = Url::parse(source).map_err(|_| request_failed())?;
         let path = source.path().trim_matches('/');
         let path = path.strip_suffix(".git").unwrap_or(path);
@@ -157,16 +151,38 @@ impl<R: GitHostingRuntime> HostingApi<R> {
                 path.replace('/', "%2F")
             ),
         };
+        let url = Url::parse(&url).map_err(|_| request_failed())?;
+        let private = self
+            .network
+            .permits_private(&url)
+            .map_err(|_| request_failed())?;
+        let settings = self.runtime.git_hosting_settings().await?;
+        let client = self
+            .clients
+            .try_get_with(
+                (settings.connect_timeout, settings.timeout, private),
+                || {
+                    OutboundNetwork::client(private)
+                        .connect_timeout(settings.connect_timeout)
+                        .read_timeout(settings.timeout)
+                        .user_agent("pepeunit")
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                        .map_err(reqwest::Error::without_url)
+                },
+            )
+            .map_err(|error| anyhow::anyhow!("Initialize Git hosting HTTP client: {error}"))?;
         Ok(Project {
             client,
             timeout: settings.timeout,
             platform,
-            url: Url::parse(&url).map_err(|_| request_failed())?,
+            url,
             repository_path: format!("/{path}"),
             credentials,
             public_github: settings.github,
             budget: self.budget.clone(),
             deadline: tokio::time::Instant::now() + self.budget.deadline,
+            retained_bytes: AtomicUsize::new(Project::MAX_SNAPSHOT_BYTES),
         })
     }
 }
@@ -236,6 +252,22 @@ impl<R: GitHostingRuntime> GitHosting for HostingApi<R> {
 }
 
 impl Project<'_> {
+    const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
+    fn reserve_snapshot(&self, bytes: usize) -> Result<(), Fault> {
+        self.retained_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                remaining.checked_sub(bytes)
+            })
+            .map(|_| ())
+            .map_err(|_| {
+                Fault::invalid(
+                    ErrorCode::HttpResultTooLarge,
+                    "Git repository snapshot exceeds the instance size limit",
+                )
+            })
+    }
+
     async fn tag_group(
         &self,
         branches: &[Ref],
@@ -247,6 +279,7 @@ impl Project<'_> {
                 let mut matching = Vec::new();
                 for branch in branches {
                     if self.contains(&branch.commit, &commit).await? {
+                        self.reserve_snapshot(branch.name.len())?;
                         matching.push(branch.name.clone());
                     }
                 }
@@ -401,7 +434,9 @@ impl Project<'_> {
         let mut content = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(http_error)? {
             let remaining = ManifestFile::MAX_BYTES + 1 - content.len();
-            content.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            let prefix = &chunk[..chunk.len().min(remaining)];
+            self.reserve_snapshot(prefix.len())?;
+            content.extend_from_slice(prefix);
             if content.len() > ManifestFile::MAX_BYTES {
                 break;
             }
@@ -422,7 +457,9 @@ impl Project<'_> {
             if response.status() == StatusCode::CONFLICT && matches!(path, "/branches" | "/tags") {
                 return Ok(items);
             }
-            let mut next: Vec<T> = Self::decode(response).await?;
+            let bytes = Self::json_bytes(response).await?;
+            self.reserve_snapshot(bytes.len())?;
+            let mut next: Vec<T> = Self::parse_json(&bytes)?;
             let more = next.len() == PAGE_SIZE;
             items.append(&mut next);
             if !more {
@@ -503,7 +540,14 @@ impl Project<'_> {
             .get(header::LOCATION)
             .and_then(|location| location.to_str().ok())
             .ok_or_else(request_failed)?;
-        response.url().join(location).map_err(|_| request_failed())
+        let url = response
+            .url()
+            .join(location)
+            .map_err(|_| request_failed())?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(request_failed());
+        }
+        Ok(url)
     }
 
     fn hosts_asset(&self, url: &Url, project_id: Option<u64>) -> bool {
@@ -563,6 +607,14 @@ impl Project<'_> {
     }
 
     async fn decode<T: DeserializeOwned>(response: LimitedResponse) -> Result<T, ApplicationError> {
+        Self::parse_json(&Self::json_bytes(response).await?)
+    }
+
+    fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApplicationError> {
+        Ok(serde_json::from_slice(bytes).context("Decode Git hosting response")?)
+    }
+
+    async fn json_bytes(response: LimitedResponse) -> Result<Vec<u8>, ApplicationError> {
         const MAXIMUM_JSON_BYTES: usize = 8 * 1024 * 1024;
         let mut response = Self::check(response)?;
         let mut bytes = Vec::new();
@@ -576,7 +628,7 @@ impl Project<'_> {
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok(serde_json::from_slice(&bytes).context("Decode Git hosting response")?)
+        Ok(bytes)
     }
 }
 

@@ -82,7 +82,7 @@ enum Case {
     Links,
     LinkChain,
     Federation,
-    FederationExchange,
+    FederationPrivatePeer,
     Notifications,
     Telegram,
     Dashboards,
@@ -639,7 +639,7 @@ impl Case {
         Self::Links,
         Self::LinkChain,
         Self::Federation,
-        Self::FederationExchange,
+        Self::FederationPrivatePeer,
         Self::Notifications,
         Self::Telegram,
         Self::Dashboards,
@@ -668,7 +668,7 @@ impl Case {
             Self::Links => "typed_links_and_mqtt_routing",
             Self::LinkChain => "mqtt_link_chain_stops_after_unlink",
             Self::Federation => "federation_pages_and_peer_scan",
-            Self::FederationExchange => "federation_exchanges_state_with_a_second_instance",
+            Self::FederationPrivatePeer => "federation_rejects_private_peer",
             Self::Notifications => "repository_notifications_stream_and_read_status",
             Self::Telegram => "telegram_webhook_authentication",
             Self::Dashboards => "native_dashboard_configuration_and_data",
@@ -703,7 +703,7 @@ impl Case {
             Self::Links => run.check_links().await?,
             Self::LinkChain => run.check_link_chain().await?,
             Self::Federation => run.check_federation(options.isolated).await?,
-            Self::FederationExchange
+            Self::FederationPrivatePeer
                 if !options.isolated
                     || run.api.base()?.host_str() != Some(ApiE2eEnvironment::ISOLATED_DOMAIN) =>
             {
@@ -711,7 +711,7 @@ impl Case {
                     "requires the second disposable Compose instance",
                 ));
             }
-            Self::FederationExchange => run.check_federation_exchange().await?,
+            Self::FederationPrivatePeer => run.check_federation_private_peer().await?,
             Self::Notifications if !run.feature("pu_ff_notification_enable") => {
                 return Ok(Outcome::Skipped("notifications are disabled"));
             }

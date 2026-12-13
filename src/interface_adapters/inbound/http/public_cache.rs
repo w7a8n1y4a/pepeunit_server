@@ -74,6 +74,8 @@ impl PublicReads {
                         | "/unit-io/{uuid}/state"
                         | "/data-pipes/{uuid}/config"
                         | "/instance/settings"
+                        | "/maintenance/test-users/{uuid}"
+                        | "/maintenance/test-data"
                 )
             );
             let response = next.run(request).await;
@@ -96,7 +98,6 @@ impl PublicReads {
                     | "/repos/{uuid}"
                     | "/units"
                     | "/units/{uuid}"
-                    | "/units/{uuid}/firmware/update"
                     | "/unit-io"
                     | "/unit-io/{uuid}"
                     | "/unit-io/{uuid}/schema"

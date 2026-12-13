@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
+use sqlx::FromRow;
 use uuid::Uuid;
 
-use super::PostgresStore;
+use super::{PostgresStore, listing::counted_page};
 use crate::entities::devices::input_signal::InputSignal;
 use crate::use_cases::devices::input_signals::{InputSignalStore, SignalOwner, SignalWrite};
 use crate::use_cases::pagination::{Page, Paged};
@@ -25,34 +26,23 @@ impl From<SignalRow> for InputSignal {
 
 impl InputSignalStore for PostgresStore {
     async fn input_signals(&self, owner: SignalOwner, page: Page) -> Result<Paged<InputSignal>> {
-        let mut transaction = self.pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .execute(&mut *transaction)
-            .await?;
-        let total_count = sqlx::query_scalar(
-            "SELECT count(*) FROM unit_input_signals WHERE input_uuid = $1 AND user_uuid = $2",
-        )
-        .bind(owner.input)
-        .bind(owner.user)
-        .fetch_one(&mut *transaction)
-        .await
-        .context("Count saved input signals")?;
-        let rows = sqlx::query_as::<_, SignalRow>(
-            "SELECT uuid, name, payload FROM unit_input_signals
-             WHERE input_uuid = $1 AND user_uuid = $2 ORDER BY uuid OFFSET $3 LIMIT $4",
+        let rows = sqlx::query(
+            "WITH matching AS NOT MATERIALIZED (
+                SELECT uuid, name, payload FROM unit_input_signals WHERE input_uuid = $1 AND user_uuid = $2
+             )
+             SELECT totals.total_count, page.*
+             FROM (SELECT count(*) AS total_count FROM matching) AS totals
+             LEFT JOIN (SELECT * FROM matching ORDER BY uuid OFFSET $3 LIMIT $4) AS page ON TRUE
+             ORDER BY page.uuid",
         )
         .bind(owner.input)
         .bind(owner.user)
         .bind(page.offset)
         .bind(page.limit)
-        .fetch_all(&mut *transaction)
+        .fetch_all(&self.pool)
         .await
         .context("List saved input signals")?;
-        transaction.commit().await?;
-        Ok(Paged {
-            total_count,
-            items: rows.into_iter().map(InputSignal::from).collect(),
-        })
+        counted_page(rows, |row| Ok(SignalRow::from_row(row)?.into()))
     }
 
     async fn input_signal(&self, owner: SignalOwner, uuid: Uuid) -> Result<Option<InputSignal>> {

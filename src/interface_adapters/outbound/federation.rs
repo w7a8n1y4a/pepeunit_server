@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 
-use super::http_budget::HttpBudget;
+use super::{http_budget::HttpBudget, outbound_network::OutboundNetwork};
 use crate::entities::{
     federation::{CollectionStatus, PeerAddress},
     instances::CurrentInstance,
@@ -21,8 +21,9 @@ use crate::use_cases::{
 
 pub struct PeerHttp<R> {
     runtime: R,
-    client: Mutex<Option<(HttpTimeouts, Client)>>,
+    clients: Mutex<[Option<(HttpTimeouts, Client)>; 2]>,
     budget: HttpBudget,
+    network: OutboundNetwork,
 }
 
 #[derive(Clone, Copy)]
@@ -41,23 +42,25 @@ impl PeerPage {
 }
 
 impl<R: InstanceHttpRuntime> PeerHttp<R> {
-    pub(crate) fn new(runtime: R, budget: HttpBudget) -> Self {
+    pub(crate) fn new(runtime: R, budget: HttpBudget, network: OutboundNetwork) -> Self {
         Self {
             runtime,
-            client: Mutex::new(None),
+            clients: Mutex::new([None, None]),
             budget,
+            network,
         }
     }
 
-    async fn client(&self) -> Result<Client> {
+    async fn client(&self, private: bool) -> Result<Client> {
         let timeouts = self.runtime.http_timeouts().await?;
-        let mut cached = self.client.lock().await;
+        let mut clients = self.clients.lock().await;
+        let cached = &mut clients[usize::from(private)];
         if let Some((previous, client)) = &*cached
             && *previous == timeouts
         {
             return Ok(client.clone());
         }
-        let client = Client::builder()
+        let client = OutboundNetwork::client(private)
             .redirect(Policy::none())
             .connect_timeout(timeouts.connect)
             .read_timeout(timeouts.request)
@@ -214,8 +217,16 @@ impl<R: InstanceHttpRuntime> PeerCollector for PeerHttp<R> {
         settings: &FederationSettings,
     ) -> Result<PeerCollection, CollectionFailure> {
         let start = Instant::now();
-        let client = self.client().await.map_err(CollectionFailure::invalid)?;
         let base = PeerAddress::base(url).map_err(CollectionFailure::invalid)?;
+        let destination = Url::parse(url).map_err(CollectionFailure::invalid)?;
+        let private = self
+            .network
+            .permits_private(&destination)
+            .map_err(CollectionFailure::invalid)?;
+        let client = self
+            .client(private)
+            .await
+            .map_err(CollectionFailure::invalid)?;
         let (state, urls, repositories) = tokio::time::timeout(self.budget.deadline, async {
             tokio::try_join!(
                 self.current(&client, url, settings.maximum_bytes),

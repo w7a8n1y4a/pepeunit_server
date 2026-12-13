@@ -83,7 +83,8 @@ case "$suite" in
             install "$CARGO_LLVM_COV_TARGET_DIR/debug/pepeunit" /app/bin/pepeunit'
         start_api
         run_api_e2e --require-case mqtt_to_data_pipe_storage \
-            --require-case federation_exchanges_state_with_a_second_instance
+            --require-case federation_pages_and_peer_scan \
+            --require-case federation_rejects_private_peer
         "${compose[@]}" stop backend peer
         "${compose[@]}" exec -T rust-coverage sh -ec '
             for server in backend peer; do

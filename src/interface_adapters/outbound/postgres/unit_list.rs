@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use sqlx::{Postgres, QueryBuilder, Transaction};
+use sqlx::{Executor, FromRow, Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
 
 use super::{
@@ -9,7 +9,7 @@ use super::{
     device_visibility::{
         DeviceTable, input_allows_link, linked_to_owned_output, user_has_io_grant,
     },
-    listing::{append_page, search_patterns, sort_direction},
+    listing::{append_page, counted_page, search_patterns, sort_direction},
     topics::UnitIoDetailsRow,
     units::UnitRow,
 };
@@ -36,32 +36,22 @@ impl UnitListStore for PostgresStore {
         page: Page,
     ) -> Result<Paged<UnitWithIo>> {
         let listings = Listings::new(filter, viewer, reserved_inputs);
-        let mut transaction = self.read_snapshot().await?;
-        let mut count = QueryBuilder::new("SELECT count(*) FROM units AS unit");
-        listings.match_units(&mut count);
-        let total_count = count
-            .build_query_scalar()
-            .fetch_one(&mut *transaction)
-            .await
-            .context("Count matching Units")?;
-
-        let mut units = QueryBuilder::new(UnitRow::DETAIL_SELECT);
-        listings.match_units(&mut units);
-        listings.order_units(&mut units);
-        append_page(&mut units, page);
-        let rows = units
-            .build_query_as::<UnitRow>()
-            .fetch_all(&mut *transaction)
-            .await
-            .context("List matching Units")?;
-        let mut ios = if matches!(filter.included_io, IncludedIo::Omit) || rows.is_empty() {
-            HashMap::new()
+        let (units, mut ios) = if matches!(filter.included_io, IncludedIo::Omit) {
+            (listings.load_units(&self.pool, page).await?, HashMap::new())
         } else {
-            let uuids = rows.iter().map(UnitRow::uuid).collect::<Vec<_>>();
-            listings.load_ios(&mut transaction, &uuids).await?
+            let mut transaction = self.read_snapshot().await?;
+            let units = listings.load_units(&mut *transaction, page).await?;
+            let ios = if units.items.is_empty() {
+                HashMap::new()
+            } else {
+                let uuids = units.items.iter().map(UnitRow::uuid).collect::<Vec<_>>();
+                listings.load_ios(&mut transaction, &uuids).await?
+            };
+            transaction.commit().await?;
+            (units, ios)
         };
-        transaction.commit().await?;
-        let items = rows
+        let items = units
+            .items
             .into_iter()
             .map(|row| {
                 let unit = Unit::try_from(row)?;
@@ -69,7 +59,10 @@ impl UnitListStore for PostgresStore {
                 Ok(UnitWithIo { unit, unit_ios })
             })
             .collect::<Result<_>>()?;
-        Ok(Paged { total_count, items })
+        Ok(Paged {
+            total_count: units.total_count,
+            items,
+        })
     }
 }
 
@@ -88,6 +81,36 @@ impl<'a> Listings<'a> {
             linked_viewer,
             reserved_inputs,
         }
+    }
+
+    async fn load_units<'e>(
+        &self,
+        executor: impl Executor<'e, Database = Postgres>,
+        page: Page,
+    ) -> Result<Paged<UnitRow>> {
+        let mut query = QueryBuilder::new(
+            "WITH matching AS NOT MATERIALIZED (
+                SELECT unit.uuid, unit.create_datetime, unit.last_update_datetime, unit.name
+                FROM units AS unit",
+        );
+        self.match_units(&mut query);
+        query
+            .push(
+                ") SELECT totals.total_count, page.*
+                FROM (SELECT count(*) AS total_count FROM matching) AS totals LEFT JOIN (",
+            )
+            .push(UnitRow::DETAIL_SELECT)
+            .push(" JOIN (SELECT uuid FROM matching");
+        self.order_units(&mut query);
+        append_page(&mut query, page);
+        query.push(") AS selected ON unit.uuid = selected.uuid) AS page ON TRUE");
+        self.order_units(&mut query);
+        let rows = query
+            .build()
+            .fetch_all(executor)
+            .await
+            .context("List matching Units")?;
+        counted_page(rows, |row| Ok(UnitRow::from_row(row)?))
     }
 
     fn match_units(&self, query: &mut QueryBuilder<Postgres>) {
@@ -215,11 +238,12 @@ impl<'a> Listings<'a> {
 
     fn order_units(&self, query: &mut QueryBuilder<Postgres>) {
         query
-            .push(" ORDER BY unit.create_datetime ")
+            .push(" ORDER BY create_datetime ")
             .push(sort_direction(self.filter.create_order))
-            .push(", unit.last_update_datetime ")
+            .push(", last_update_datetime ")
             .push(sort_direction(self.filter.update_order))
-            .push(", unit.name ")
-            .push(sort_direction(self.filter.name_order));
+            .push(", name ")
+            .push(sort_direction(self.filter.name_order))
+            .push(", uuid");
     }
 }

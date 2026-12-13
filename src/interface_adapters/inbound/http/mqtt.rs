@@ -100,14 +100,14 @@ impl<A: MqttTopics + AgentAccounts + 'static, T: AgentTokens + 'static> MqttApi<
             token: Sha256::digest(token.as_bytes()).into(),
             scope,
         };
-        if api.allowed.get(&key).is_some() {
+        let connection = key.scope == Scope::Connect;
+        if !connection && api.allowed.get(&key).is_some() {
             return Ok(Json(Authorization {
                 result: MqttAuthorization::Allow,
                 expire_at: None,
             }));
         }
         let now = Utc::now();
-        let connection = key.scope == Scope::Connect;
         let decision = match &key.scope {
             Scope::Connect => api.authorize.connect(&token, now).await,
             Scope::Topic { name, action } => {
@@ -116,7 +116,7 @@ impl<A: MqttTopics + AgentAccounts + 'static, T: AgentTokens + 'static> MqttApi<
         };
         let (result, expire_at) = match decision {
             Ok(permit) => {
-                if permit.expires_at.is_none() {
+                if !connection && permit.expires_at.is_none() {
                     api.allowed.insert(key, ());
                 }
                 (

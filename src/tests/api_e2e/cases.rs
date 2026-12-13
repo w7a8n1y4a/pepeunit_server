@@ -1247,7 +1247,7 @@ impl Run {
         Ok(())
     }
 
-    pub(super) async fn check_federation_exchange(&self) -> Result<()> {
+    pub(super) async fn check_federation_private_peer(&self) -> Result<()> {
         const PEER: &str = "http://peer:5000";
         let remote_api = Api::new(format!("{PEER}{API_V1_PATH}"))?;
         let remote = Api::wait(
@@ -1280,11 +1280,11 @@ impl Run {
             StatusCode::NO_CONTENT,
         )
         .await?;
-        let collected = Api::wait(
+        let rejected = Api::wait(
             Api::EVENT_TIMEOUT,
-            "Federation did not collect state from the second instance",
+            "Federation did not report the private peer scan",
             || async {
-                let peers = self.api.get("/peers", None).await?;
+                let peers = self.api.get("/peers", Some(&admin.token)).await?;
                 Ok(peers["peers"]
                     .as_array()
                     .context("Peer list is missing")?
@@ -1293,14 +1293,17 @@ impl Run {
                     .cloned()
                     .unwrap_or_default())
             },
-            |peer| peer["last_collection_status"] == "Success",
+            |peer| !peer["last_collection_status"].is_null(),
         )
         .await?;
         ensure!(
-            collected["state"]["schema_version"] == remote["schema_version"]
-                && collected["state"]["swagger"] == remote["swagger"]
-                && collected["last_collection_error"].is_null(),
-            "Collected state does not belong to the second instance"
+            rejected["last_collection_status"] == "Error"
+                && rejected["state"].is_null()
+                && rejected["last_success_datetime"].is_null()
+                && rejected["last_collection_error"]
+                    .as_str()
+                    .is_some_and(|message| !message.is_empty()),
+            "Expected the private peer scan to fail without saving state"
         );
         Ok(())
     }

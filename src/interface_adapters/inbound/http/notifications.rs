@@ -1,5 +1,6 @@
 use std::{
     convert::Infallible,
+    future,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
@@ -15,6 +16,7 @@ use axum::{
     },
     routing::{get, patch},
 };
+use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, stream};
 use serde::Serialize;
 use serde_json::Value;
@@ -208,6 +210,12 @@ where
     ) -> Result<Response, ApiError> {
         const SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(60);
         let identity = session(&api.identity, &headers).await?;
+        let expires_at = identity.expires_at.map(|timestamp| {
+            let remaining = DateTime::from_timestamp(timestamp, 0)
+                .and_then(|expires| (expires - Utc::now()).to_std().ok())
+                .unwrap_or_default();
+            tokio::time::Instant::now() + remaining
+        });
         let feed = api.subscribe.execute(&identity.agent).await?;
         let events = stream::unfold(
             (feed, api, headers, Instant::now() + SESSION_CHECK_INTERVAL),
@@ -242,7 +250,14 @@ where
         );
         let connected =
             stream::once(async { Ok::<_, Infallible>(Event::default().comment("connected")) });
-        let mut response = Sse::new(connected.chain(events)).into_response();
+        let until_expired = async move {
+            match expires_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => future::pending().await,
+            }
+        };
+        let mut response =
+            Sse::new(connected.chain(events).take_until(until_expired)).into_response();
         response
             .headers_mut()
             .insert("x-accel-buffering", HeaderValue::from_static("no"));

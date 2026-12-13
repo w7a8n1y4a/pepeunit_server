@@ -201,12 +201,10 @@ impl PostgresStore {
     }
 
     async fn read_snapshot(&self) -> Result<Transaction<'static, Postgres>> {
-        let mut transaction = self.pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .execute(&mut *transaction)
+        self.pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await
-            .context("Start read-only PostgreSQL snapshot")?;
-        Ok(transaction)
+            .context("Start read-only PostgreSQL snapshot")
     }
 
     pub async fn data_pipe_settings(&self) -> Result<DataPipeSettingsRow> {
@@ -354,10 +352,7 @@ impl PostgresStore {
 
 impl ConfigurationRepository for PostgresStore {
     async fn rows(&self) -> Result<ConfigurationRows> {
-        let mut transaction = self.pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .execute(&mut *transaction)
-            .await?;
+        let mut transaction = self.read_snapshot().await?;
         let units: Vec<UnitTagRow> = sqlx::query_as(concat!(
             "SELECT unit.uuid AS unit_uuid, unit.repo_uuid, tag.uuid AS tag_uuid, tag.xmin::text AS revision
              FROM units AS unit

@@ -101,7 +101,10 @@ async fn reads_gitlab_branch_tags_manifests_and_uploaded_release_assets() -> Res
     };
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let budget = crate::interface_adapters::outbound::http_budget::HttpBudget::new();
-    let outcome = HostingApi::new(Settings, budget)
+    let network = crate::interface_adapters::outbound::outbound_network::OutboundNetwork::new(
+        Some(url::Url::parse(&repo.repository_url)?.origin()),
+    );
+    let outcome = HostingApi::new(Settings, budget, network)
         .snapshot(&repo, None)
         .await;
     server.abort();

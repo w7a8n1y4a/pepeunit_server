@@ -1,6 +1,8 @@
-use sqlx::{Postgres, QueryBuilder};
+use anyhow::{Context, Result};
+use sqlx::{Postgres, QueryBuilder, Row, postgres::PgRow};
+use uuid::Uuid;
 
-use crate::use_cases::pagination::{Page, SortOrder};
+use crate::use_cases::pagination::{Page, Paged, SortOrder};
 
 pub(super) fn search_patterns(search: &str) -> Vec<String> {
     search
@@ -22,4 +24,21 @@ pub(super) fn append_page(query: &mut QueryBuilder<Postgres>, page: Page) {
         .push_bind(page.offset)
         .push(" LIMIT ")
         .push_bind(page.limit);
+}
+
+pub(super) fn counted_page<T>(
+    rows: Vec<PgRow>,
+    decode: impl Fn(&PgRow) -> Result<T>,
+) -> Result<Paged<T>> {
+    let total_count = rows
+        .first()
+        .context("Missing page count")?
+        .try_get("total_count")?;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.try_get::<Option<Uuid>, _>("uuid")?.is_some() {
+            items.push(decode(&row)?);
+        }
+    }
+    Ok(Paged { total_count, items })
 }

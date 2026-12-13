@@ -1,13 +1,13 @@
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
-use sqlx::{Executor, FromRow, Postgres, QueryBuilder, Row, Transaction};
+use sqlx::{Executor, FromRow, Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
 
 use super::PostgresStore;
 use super::device_visibility::{
     DeviceTable, input_allows_link, linked_to_owned_output, user_has_io_grant,
 };
-use super::listing::{append_page, search_patterns, sort_direction};
+use super::listing::{append_page, counted_page, search_patterns, sort_direction};
 use super::units::UnitRow;
 use crate::entities::devices::topics::{Direction, UnitIo, Visibility};
 use crate::entities::identity::Agent;
@@ -264,17 +264,7 @@ impl UnitIoStore for PostgresStore {
             .fetch_all(&self.pool)
             .await
             .context("List matching UnitIOs")?;
-        let total_count = rows
-            .first()
-            .context("Missing UnitIO count")?
-            .try_get("total_count")?;
-        let mut items = Vec::with_capacity(rows.len());
-        for row in rows {
-            if row.try_get::<Option<Uuid>, _>("uuid")?.is_some() {
-                items.push(UnitIo::try_from(UnitIoDetailsRow::from_row(&row)?)?);
-            }
-        }
-        Ok(Paged { total_count, items })
+        counted_page(rows, |row| UnitIoDetailsRow::from_row(row)?.try_into())
     }
 }
 

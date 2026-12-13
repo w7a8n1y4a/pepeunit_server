@@ -28,7 +28,7 @@ use crate::frameworks::{
     monitoring_jobs::MonitoringJobs,
     notification_jobs::NotificationJobs,
     repository_jobs::RepositoryJobs,
-    settings::{ApiE2eEnvironment, HttpEnvironment},
+    settings::{ApiE2eEnvironment, HttpEnvironment, http_origin},
     telegram_jobs::TelegramBotJob,
 };
 use crate::interface_adapters::inbound::{
@@ -58,6 +58,7 @@ use crate::interface_adapters::outbound::{
     federation::PeerHttp,
     git::hosting::HostingApi,
     http_budget::HttpBudget,
+    outbound_network::OutboundNetwork,
     postgres::PostgresStore,
     processor_configuration::PostgresDefinitions,
     redis::{
@@ -196,7 +197,12 @@ impl HttpServer {
         let credentials = EncryptedRepositoryVault::new(encryption.clone());
         let definitions = PostgresDefinitions::new(self.postgres.clone())?;
         let outbound_http = HttpBudget::new();
-        let platforms = HostingApi::new(self.postgres.clone(), outbound_http.clone());
+        let platforms = HostingApi::new(
+            self.postgres.clone(),
+            outbound_http.clone(),
+            OutboundNetwork::new(None),
+        );
+        let federation_network = OutboundNetwork::new(Some(http_origin(&frontend)?.origin()));
         let notifier = ProcessorReload::new(&self.redis_dsn)?;
         let refresh_repository = Arc::new(RefreshRepository {
             store: self.postgres.clone(),
@@ -218,7 +224,7 @@ impl HttpServer {
             CollectPeer {
                 parallel_scans: HttpLimits::UPSTREAM_MAX_IN_FLIGHT / 3,
                 store: self.postgres.clone(),
-                client: PeerHttp::new(self.postgres.clone(), outbound_http),
+                client: PeerHttp::new(self.postgres.clone(), outbound_http, federation_network),
                 discovery: ImportPublicRepository {
                     creation: CreateGitRepository {
                         store: self.postgres.clone(),

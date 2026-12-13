@@ -114,7 +114,7 @@ use crate::use_cases::{
             ReadInstanceResources, ReadInstanceSettings, ReadInstanceStorage, ReadInstanceTraffic,
             dashboard::{ReadDashboardLogs, ReadDashboardMonitoring},
         },
-        public_dashboard::{ReadDashboardVersions, ReadPublicDashboard},
+        public_dashboard::{ReadDashboardDevices, ReadDashboardVersions, ReadPublicDashboard},
     },
     notifications::{
         ChangeNotificationSettings, ListNotifications, MarkAllNotificationsRead,
@@ -185,6 +185,7 @@ impl HttpRoutes<'_> {
         PublicDashboardApi {
             dashboard: ReadPublicDashboard::new(self.postgres.clone(), local_address),
             versions: ReadDashboardVersions::new(self.postgres.clone()),
+            devices: ReadDashboardDevices::new(self.postgres.clone()),
             published: self.published.clone(),
         }
         .router(API_V1_PATH)

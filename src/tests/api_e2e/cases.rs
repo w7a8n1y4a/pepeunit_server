@@ -1,7 +1,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use reqwest::{Method, StatusCode, header::HeaderValue};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -46,6 +46,7 @@ impl Run {
         );
         let dashboard_path = "/instance/dashboard/public";
         let versions_path = "/instance/dashboard/public/versions";
+        let devices_path = "/instance/dashboard/public/devices";
         let dashboard = self.api.get(dashboard_path, None).await?;
         if isolated {
             let authenticated = self.api.get(dashboard_path, Some(&self.owner)).await?;
@@ -57,10 +58,23 @@ impl Run {
         ensure!(
             dashboard
                 .as_object()
-                .is_some_and(|object| object.len() == 2),
-            "Public dashboard returned fields beyond the table and timestamp"
+                .is_some_and(|object| object.len() == 3),
+            "Unexpected public dashboard response fields"
         );
         DateTime::parse_from_rfc3339(Api::field(&dashboard, "generated_at")?)?;
+        let statistics = dashboard["statistics"]
+            .as_object()
+            .context("Missing public dashboard statistics")?;
+        ensure!(
+            statistics.len() == 5
+                && ["active_instances", "repositories", "devices", "users"]
+                    .iter()
+                    .all(|key| statistics.get(*key).and_then(Value::as_u64).is_some())
+                && statistics.get("connections_percent").is_some_and(|value| {
+                    value.is_null() || value.as_f64().is_some_and(|percent| percent >= 0.0)
+                }),
+            "Invalid public dashboard statistics"
+        );
         let instances = dashboard["instances"]
             .as_array()
             .context("Missing public dashboard table")?;
@@ -99,6 +113,10 @@ impl Run {
                     .iter()
                     .all(|count| local[*count].as_u64().is_some()),
             "Public dashboard local row is incomplete"
+        );
+        ensure!(
+            dashboard["statistics"]["repositories"] == local["repo_count"],
+            "The dashboard summary does not show the local public repository count"
         );
         DateTime::parse_from_rfc3339(Api::field(local, "first_seen_at")?)?;
         let versions = self.api.get(versions_path, None).await?;
@@ -146,6 +164,43 @@ impl Run {
             }
         } else {
             ensure!(history.is_null(), "Invalid federation version history");
+        }
+        let devices = self.api.get(devices_path, None).await?;
+        ensure!(
+            devices.as_object().is_some_and(|object| object.len() == 1),
+            "Public device history response contains unrelated fields"
+        );
+        let history = devices
+            .get("device_history")
+            .context("Missing federation device history")?;
+        if isolated {
+            ensure!(
+                history.as_array().is_some_and(|points| !points.is_empty()),
+                "Starting the server did not record its hourly device count in PostgreSQL"
+            );
+        }
+        if let Some(points) = history.as_array() {
+            ensure!(
+                points.len() <= 2160,
+                "Federation device history exceeds 90 days"
+            );
+            let mut previous = None;
+            for point in points {
+                let timestamp = DateTime::parse_from_rfc3339(Api::field(point, "timestamp")?)?;
+                ensure!(
+                    point.as_object().is_some_and(|object| object.len() == 2)
+                        && point["count"].as_u64().is_some()
+                        && timestamp.offset().local_minus_utc() == 0
+                        && timestamp.minute() == 0
+                        && timestamp.second() == 0
+                        && timestamp.nanosecond() == 0
+                        && previous.is_none_or(|earlier| earlier < timestamp),
+                    "Invalid federation device history point"
+                );
+                previous = Some(timestamp);
+            }
+        } else {
+            ensure!(history.is_null(), "Invalid federation device history");
         }
         let catalog = self.api.get("/error-codes", None).await?;
         for (name, number) in Api::error_codes()
@@ -201,6 +256,7 @@ impl Run {
             ("get", Api::INSTANCE),
             ("get", dashboard_path),
             ("get", versions_path),
+            ("get", devices_path),
             ("get", "/metrics"),
             ("post", "/instance/restart"),
             ("post", "/peers/scan"),

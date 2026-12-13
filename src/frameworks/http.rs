@@ -90,7 +90,9 @@ use crate::use_cases::{
     },
     identity::telegram::{ReadTelegramUpdateSettings, TelegramRuntime},
     instances::{
-        PublishInstance, monitoring::ReadInstanceMetrics, public_dashboard::RecordDashboardVersions,
+        PublishInstance,
+        monitoring::ReadInstanceMetrics,
+        public_dashboard::{RecordDashboardDevices, RecordDashboardVersions},
     },
     operations::{
         api_e2e_cleanup::{ApiE2eNames, TestAccountCleanup},
@@ -121,7 +123,7 @@ pub struct HttpServer {
 impl HttpServer {
     const PUBLICATION_INTERVAL: Duration = Duration::from_secs(60);
     const SETTINGS_INTERVAL: Duration = Duration::from_secs(5);
-    const VERSION_HISTORY_MINUTE: u32 = 0;
+    const DASHBOARD_HISTORY_MINUTE: u32 = 0;
 
     pub async fn serve(self, shutdown: CancellationToken) -> Result<()> {
         let address = self
@@ -434,27 +436,35 @@ impl HttpServer {
         RecordInstanceStarted(self.postgres.clone())
             .execute()
             .await?;
-        let record_versions = {
-            let recorder = RecordDashboardVersions(self.postgres.clone());
+        let record_history = {
+            let versions = RecordDashboardVersions(self.postgres.clone());
+            let devices = RecordDashboardDevices(self.postgres.clone());
             let published = published.clone();
             move || {
                 let snapshot = published.snapshot.load_full();
-                let recorder = recorder.clone();
+                let versions = versions.clone();
+                let devices = devices.clone();
                 async move {
-                    if let Err(error) = recorder.execute(&snapshot, Utc::now()).await {
+                    let now = Utc::now();
+                    let (versions, devices) =
+                        tokio::join!(versions.execute(&snapshot, now), devices.execute(now),);
+                    if let Err(error) = versions {
                         tracing::warn!(%error, "Cannot record federation version history");
+                    }
+                    if let Err(error) = devices {
+                        tracing::warn!(%error, "Cannot record federation device history");
                     }
                 }
             }
         };
         tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
-            () = record_versions() => {}
+            () = record_history() => {}
         }
-        let version_history = tokio::spawn(lifecycle::hourly(
-            Self::VERSION_HISTORY_MINUTE,
+        let dashboard_history = tokio::spawn(lifecycle::hourly(
+            Self::DASHBOARD_HISTORY_MINUTE,
             shutdown.clone(),
-            record_versions,
+            record_history,
         ));
         publication_requested.notify_one();
         self.started.notify_one();
@@ -506,9 +516,9 @@ impl HttpServer {
         );
         mqtt_loop.await.context("Join HTTP MQTT publisher")??;
         refresh.await.context("Join the publication refresh task")?;
-        version_history
+        dashboard_history
             .await
-            .context("Join the version history task")?;
+            .context("Join the public dashboard history task")?;
         if let Some(task) = bot_task {
             task.await.context("Join the Telegram bot task")?;
         }

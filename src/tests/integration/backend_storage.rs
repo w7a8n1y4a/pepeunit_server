@@ -59,7 +59,7 @@ use crate::use_cases::{
         PublicationStore,
         manage::{ChangeInstanceSettings, InstanceSettingsChanges},
         monitoring::collection::ResourceQuotasStore,
-        public_dashboard::DashboardVersionHistory,
+        public_dashboard::{DashboardFederationStore, DashboardVersionHistory},
     },
     notifications::{
         NotificationCursor, NotificationStream,
@@ -1202,6 +1202,128 @@ async fn stores_only_the_latest_observation_for_each_retained_utc_day() -> Resul
     Ok(())
 }
 
+async fn stores_hourly_device_counts_from_recently_successful_trusted_peers() -> Result<()> {
+    let database = TestDatabase::new().await?;
+    let through = Utc.with_ymd_and_hms(2026, 12, 13, 9, 0, 0).unwrap();
+    let since = through - TimeDelta::hours(24);
+    let first_metrics = serde_json::json!({
+        "metrics": {"unit_count": 2, "user_count": 5, "unit_io_count": 7, "link_count": 13}
+    });
+    let second_metrics = serde_json::json!({
+        "metrics": {"unit_count": 3, "user_count": 4, "unit_io_count": 11, "link_count": 17}
+    });
+    let malformed = serde_json::json!({
+        "metrics": {
+            "unit_count": 1.25,
+            "user_count": "90",
+            "unit_io_count": -2,
+            "link_count": u64::MAX,
+        }
+    });
+    for (host, trust, status, success_at, state) in [
+        (
+            "first",
+            "Trust",
+            "Success",
+            Some(since),
+            Some(&first_metrics),
+        ),
+        (
+            "last",
+            "Trust",
+            "Timeout",
+            Some(through),
+            Some(&second_metrics),
+        ),
+        (
+            "invalid",
+            "Trust",
+            "Success",
+            Some(through),
+            Some(&malformed),
+        ),
+        ("absent", "Trust", "Success", Some(through), None),
+        (
+            "pending",
+            "Pending",
+            "Success",
+            Some(through),
+            Some(&first_metrics),
+        ),
+        (
+            "blocked",
+            "Blocking",
+            "Success",
+            Some(through),
+            Some(&first_metrics),
+        ),
+        (
+            "expired",
+            "Trust",
+            "Success",
+            Some(since - TimeDelta::microseconds(1)),
+            Some(&first_metrics),
+        ),
+        (
+            "future",
+            "Trust",
+            "Success",
+            Some(through + TimeDelta::microseconds(1)),
+            Some(&first_metrics),
+        ),
+        ("never", "Trust", "Error", None, Some(&first_metrics)),
+    ] {
+        sqlx::query(
+            "INSERT INTO peers (uuid, url, trust_status, last_collection_status,
+             last_success_datetime, state, consecutive_success_count, create_datetime)
+             VALUES ($1, $2, $3, $4, $5, $6, 0, $7)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(format!("https://{host}.test/api/v1/instance"))
+        .bind(trust)
+        .bind(status)
+        .bind(success_at.map(|at| at.naive_utc()))
+        .bind(state.map(sqlx::types::Json))
+        .bind(since.naive_utc())
+        .execute(&database.sql)
+        .await?;
+    }
+    let metrics = database.store.active_peer_metrics(since, through).await?;
+    assert_eq!(
+        (
+            metrics.instances,
+            metrics.devices,
+            metrics.users,
+            metrics.unit_ios,
+            metrics.links
+        ),
+        (4, 5, 9, 18, 30)
+    );
+
+    let first = through - TimeDelta::hours(167);
+    let expired = first - TimeDelta::hours(1);
+    for (hour, count, cutoff) in [
+        (expired, 3, expired),
+        (through, metrics.devices, first),
+        (first, 4, first),
+        (through, 99, first),
+    ] {
+        database
+            .store
+            .record_device_hour(hour, count, cutoff)
+            .await?;
+    }
+    let history = database.store.device_history(expired, through).await?;
+    assert_eq!(
+        history
+            .into_iter()
+            .map(|point| (point.timestamp, point.count))
+            .collect::<Vec<_>>(),
+        [(first, 4), (through, 5)]
+    );
+    Ok(())
+}
+
 async fn postgres_migrations_initialize_roll_back_and_recreate_the_schema() -> Result<()> {
     let database = TestDatabase::empty().await?;
     let output = database.migrate("migration-upgrade").await?;
@@ -2285,6 +2407,7 @@ cases! {
     async startup_keeps_an_existing_peer_and_its_collection,
     async counts_successfully_collected_peer_versions_without_the_local_address,
     async stores_only_the_latest_observation_for_each_retained_utc_day,
+    async stores_hourly_device_counts_from_recently_successful_trusted_peers,
     async postgres_migrations_initialize_roll_back_and_recreate_the_schema,
     async stores_network_interfaces_for_the_next_resource_collection,
     async log_datapipe_migration_enables_missing_configs_and_preserves_custom_pipes,

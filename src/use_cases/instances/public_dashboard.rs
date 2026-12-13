@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::Result;
-use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use chrono::{DateTime, DurationRound, NaiveDate, TimeDelta, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::OnceCell;
@@ -18,7 +18,38 @@ use crate::use_cases::federation::collection::PeerCollections;
 #[derive(Serialize)]
 pub struct PublicDashboard {
     pub generated_at: DateTime<Utc>,
+    pub statistics: DashboardStatistics,
     pub instances: Vec<DashboardInstance>,
+}
+
+#[derive(Serialize)]
+pub struct DashboardStatistics {
+    pub active_instances: i64,
+    pub repositories: i64,
+    pub devices: i64,
+    pub connections_percent: Option<f64>,
+    pub users: i64,
+}
+
+pub struct ActivePeerMetrics {
+    pub instances: i64,
+    pub devices: i64,
+    pub users: i64,
+    pub unit_ios: i64,
+    pub links: i64,
+}
+
+impl DashboardStatistics {
+    fn from_metrics(metrics: ActivePeerMetrics, repositories: i64) -> Self {
+        Self {
+            active_instances: metrics.instances,
+            repositories,
+            devices: metrics.devices,
+            connections_percent: (metrics.unit_ios > 0)
+                .then(|| (2.0 * metrics.links as f64 / metrics.unit_ios as f64) * 100.0),
+            users: metrics.users,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -97,6 +128,38 @@ pub struct VersionDay {
     pub counts: BTreeMap<String, i64>,
 }
 
+#[derive(Serialize)]
+pub struct DashboardDevices {
+    pub device_history: Option<Vec<DeviceHour>>,
+}
+
+#[derive(Serialize)]
+pub struct DeviceHour {
+    pub timestamp: DateTime<Utc>,
+    pub count: i64,
+}
+
+pub trait DashboardFederationStore: Send + Sync {
+    fn active_peer_metrics(
+        &self,
+        since: DateTime<Utc>,
+        through: DateTime<Utc>,
+    ) -> impl Future<Output = Result<ActivePeerMetrics>> + Send;
+
+    fn device_history(
+        &self,
+        first: DateTime<Utc>,
+        last: DateTime<Utc>,
+    ) -> impl Future<Output = Result<Vec<DeviceHour>>> + Send;
+
+    fn record_device_hour(
+        &self,
+        hour: DateTime<Utc>,
+        count: i64,
+        first: DateTime<Utc>,
+    ) -> impl Future<Output = Result<()>> + Send;
+}
+
 pub trait DashboardVersionHistory: Send + Sync {
     fn version_days(
         &self,
@@ -113,9 +176,17 @@ pub trait DashboardVersionHistory: Send + Sync {
 }
 
 const VERSION_HISTORY_DAYS: i64 = 90;
+const DEVICE_HISTORY_HOURS: i64 = 90 * 24;
+const ACTIVE_PEER_WINDOW: TimeDelta = TimeDelta::hours(24);
+const HISTORY_CACHE_TTL: Duration = Duration::from_secs(60);
 
 fn first_version_day(today: NaiveDate) -> NaiveDate {
     today - TimeDelta::days(VERSION_HISTORY_DAYS - 1)
+}
+
+fn device_history_window(at: DateTime<Utc>) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+    let hour = at.duration_trunc(TimeDelta::hours(1))?;
+    Ok((hour - TimeDelta::hours(DEVICE_HISTORY_HOURS - 1), hour))
 }
 
 struct CacheEntry<T> {
@@ -153,7 +224,7 @@ pub struct ReadPublicDashboard<P> {
     cache: DashboardCache<PublicDashboard>,
 }
 
-impl<P: PeerCollections> ReadPublicDashboard<P> {
+impl<P: PeerCollections + DashboardFederationStore> ReadPublicDashboard<P> {
     const CACHE_TTL: Duration = Duration::from_secs(300);
 
     pub fn new(peers: P, local_address: String) -> Self {
@@ -178,7 +249,11 @@ impl<P: PeerCollections> ReadPublicDashboard<P> {
         now: DateTime<Utc>,
     ) -> Result<PublicDashboard> {
         let instance = &snapshot.instance;
-        let peers = self.peers.trusted_peers().await?;
+        let (peers, metrics) = tokio::try_join!(
+            self.peers.trusted_peers(),
+            self.peers
+                .active_peer_metrics(now - ACTIVE_PEER_WINDOW, now),
+        )?;
         let local_peer = peers.iter().find(|peer| peer.url == self.local_address);
         let flags = serde_json::to_value(&instance.feature_flags)?;
         let local = DashboardInstance {
@@ -205,6 +280,7 @@ impl<P: PeerCollections> ReadPublicDashboard<P> {
             .collect();
         Ok(PublicDashboard {
             generated_at: now,
+            statistics: DashboardStatistics::from_metrics(metrics, instance.metrics.repo_count),
             instances,
         })
     }
@@ -216,8 +292,6 @@ pub struct ReadDashboardVersions<V> {
 }
 
 impl<V: DashboardVersionHistory> ReadDashboardVersions<V> {
-    const CACHE_TTL: Duration = Duration::from_secs(60);
-
     pub fn new(version_history: V) -> Self {
         Self {
             version_history,
@@ -226,7 +300,7 @@ impl<V: DashboardVersionHistory> ReadDashboardVersions<V> {
     }
 
     pub async fn execute(&self) -> Arc<DashboardVersions> {
-        let cached = self.cache.entry(Self::CACHE_TTL);
+        let cached = self.cache.entry(HISTORY_CACHE_TTL);
         cached
             .get_or_init(|| async {
                 Arc::new(DashboardVersions {
@@ -249,6 +323,58 @@ impl<V: DashboardVersionHistory> ReadDashboardVersions<V> {
                 None
             }
         }
+    }
+}
+
+pub struct ReadDashboardDevices<P> {
+    store: P,
+    cache: DashboardCache<DashboardDevices>,
+}
+
+impl<P: DashboardFederationStore> ReadDashboardDevices<P> {
+    pub fn new(store: P) -> Self {
+        Self {
+            store,
+            cache: DashboardCache::new(),
+        }
+    }
+
+    pub async fn execute(&self) -> Arc<DashboardDevices> {
+        let cached = self.cache.entry(HISTORY_CACHE_TTL);
+        cached
+            .get_or_init(|| async {
+                let result = async {
+                    let (first, hour) = device_history_window(Utc::now())?;
+                    self.store.device_history(first, hour).await
+                }
+                .await;
+                let device_history = match result {
+                    Ok(hours) => Some(hours),
+                    Err(error) => {
+                        tracing::warn!(%error, "Cannot read federation device history");
+                        None
+                    }
+                };
+                Arc::new(DashboardDevices { device_history })
+            })
+            .await
+            .clone()
+    }
+}
+
+#[derive(Clone)]
+pub struct RecordDashboardDevices<P>(pub P);
+
+impl<P: DashboardFederationStore> RecordDashboardDevices<P> {
+    pub async fn execute(&self, at: DateTime<Utc>) -> Result<()> {
+        let (first, hour) = device_history_window(at)?;
+        let metrics = self
+            .0
+            .active_peer_metrics(at - ACTIVE_PEER_WINDOW, at)
+            .await?;
+        self.0
+            .record_device_hour(hour, metrics.devices, first)
+            .await
     }
 }
 

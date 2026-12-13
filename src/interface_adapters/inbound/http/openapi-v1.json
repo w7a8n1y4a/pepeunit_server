@@ -161,7 +161,7 @@
           "Instance"
         ],
         "summary": "Read the public instance dashboard",
-        "description": "Cached table of the local instance and its trusted peers. The local instance is listed first.",
+        "description": "Cached federation statistics and a table of the local instance and its trusted peers. The local instance is listed first.",
         "operationId": "getPublicInstanceDashboard",
         "security": [],
         "responses": {
@@ -171,10 +171,22 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["generated_at", "instances"],
+                  "required": ["generated_at", "statistics", "instances"],
                   "additionalProperties": false,
                   "properties": {
                     "generated_at": {"type": "string", "format": "date-time"},
+                    "statistics": {
+                      "type": "object",
+                      "required": ["active_instances", "repositories", "devices", "connections_percent", "users"],
+                      "additionalProperties": false,
+                      "properties": {
+                        "active_instances": {"type": "integer", "minimum": 0, "description": "Trusted peers with a successful collection during the last 24 hours."},
+                        "repositories": {"type": "integer", "minimum": 0, "description": "Public repositories on this instance."},
+                        "devices": {"type": "integer", "minimum": 0, "description": "Public devices reported by the active instances."},
+                        "connections_percent": {"type": ["number", "null"], "minimum": 0, "description": "Twice the public link count divided by the number of public inputs and outputs across active instances, expressed as a percentage. Null when there are no public inputs or outputs in that set."},
+                        "users": {"type": "integer", "minimum": 0, "description": "Registered user accounts reported by the active instances."}
+                      }
+                    },
                     "instances": {
                       "type": "array",
                       "minItems": 1,
@@ -252,6 +264,53 @@
                             "minProperties": 1,
                             "additionalProperties": {"type": "integer", "minimum": 1}
                           }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        }
+      }
+    },
+    "/api/v1/instance/dashboard/public/devices": {
+      "get": {
+        "tags": [
+          "Instance"
+        ],
+        "summary": "Read public federation device history",
+        "description": "Hourly totals of public devices reported by trusted peers with a successful collection during the previous 24 hours.",
+        "operationId": "getPublicInstanceDeviceHistory",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Public federation device history",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["device_history"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "device_history": {
+                      "type": ["array", "null"],
+                      "maxItems": 2160,
+                      "description": "Stored counts from the latest 2160 hourly UTC buckets, in ascending order. Missing hours are omitted. Null when history is unavailable.",
+                      "items": {
+                        "type": "object",
+                        "required": ["timestamp", "count"],
+                        "additionalProperties": false,
+                        "properties": {
+                          "timestamp": {"type": "string", "format": "date-time", "description": "Start of the hour in UTC."},
+                          "count": {"type": "integer", "minimum": 0}
                         }
                       }
                     }

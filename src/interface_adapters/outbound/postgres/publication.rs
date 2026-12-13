@@ -15,7 +15,9 @@ use crate::entities::instances::{
 };
 use crate::entities::repositories::GitPlatform;
 use crate::use_cases::instances::monitoring::InstanceMetricCounts;
-use crate::use_cases::instances::public_dashboard::{DashboardVersionHistory, VersionDay};
+use crate::use_cases::instances::public_dashboard::{
+    ActivePeerMetrics, DashboardFederationStore, DashboardVersionHistory, DeviceHour, VersionDay,
+};
 use crate::use_cases::instances::{PublicationSettings, PublicationStore};
 
 #[derive(sqlx::FromRow)]
@@ -137,6 +139,99 @@ impl DashboardVersionHistory for PostgresStore {
         .execute(&self.pool)
         .await
         .context("Record federation version history")?;
+        Ok(())
+    }
+}
+
+impl DashboardFederationStore for PostgresStore {
+    async fn active_peer_metrics(
+        &self,
+        since: DateTime<Utc>,
+        through: DateTime<Utc>,
+    ) -> Result<ActivePeerMetrics> {
+        let (instances, devices, users, unit_ios, links) = sqlx::query_as(
+            "WITH active AS (
+                SELECT state->'metrics' AS metrics FROM peers
+                WHERE trust_status = $1 AND last_success_datetime BETWEEN $2 AND $3
+             ), peer_counts AS (
+                SELECT field, CASE WHEN jsonb_typeof(raw_count) = 'number'
+                                   THEN raw_count::numeric END AS value
+                FROM active
+                CROSS JOIN LATERAL (VALUES
+                    ('unit_count', metrics->'unit_count'),
+                    ('user_count', metrics->'user_count'),
+                    ('unit_io_count', metrics->'unit_io_count'),
+                    ('link_count', metrics->'link_count')
+                ) AS counts(field, raw_count)
+             ), totals AS (
+                SELECT field, LEAST(SUM(value), $4::bigint)::bigint AS total
+                FROM peer_counts
+                WHERE value BETWEEN 0 AND $4 AND value = trunc(value)
+                GROUP BY field
+             )
+             SELECT (SELECT count(*) FROM active),
+                    COALESCE(max(total) FILTER (WHERE field = 'unit_count'), 0),
+                    COALESCE(max(total) FILTER (WHERE field = 'user_count'), 0),
+                    COALESCE(max(total) FILTER (WHERE field = 'unit_io_count'), 0),
+                    COALESCE(max(total) FILTER (WHERE field = 'link_count'), 0)
+             FROM totals",
+        )
+        .bind(PeerTrust::Trust.as_wire())
+        .bind(since.naive_utc())
+        .bind(through.naive_utc())
+        .bind(i64::MAX)
+        .fetch_one(&self.pool)
+        .await
+        .context("Read active federation metrics")?;
+        Ok(ActivePeerMetrics {
+            instances,
+            devices,
+            users,
+            unit_ios,
+            links,
+        })
+    }
+
+    async fn device_history(
+        &self,
+        first: DateTime<Utc>,
+        last: DateTime<Utc>,
+    ) -> Result<Vec<DeviceHour>> {
+        let rows: Vec<(DateTime<Utc>, i64)> = sqlx::query_as(
+            "SELECT sample_at, device_count FROM federation_device_hours
+             WHERE sample_at BETWEEN $1 AND $2 ORDER BY sample_at",
+        )
+        .bind(first)
+        .bind(last)
+        .fetch_all(&self.pool)
+        .await
+        .context("Read federation device history")?;
+        Ok(rows
+            .into_iter()
+            .map(|(timestamp, count)| DeviceHour { timestamp, count })
+            .collect())
+    }
+
+    async fn record_device_hour(
+        &self,
+        hour: DateTime<Utc>,
+        count: i64,
+        first: DateTime<Utc>,
+    ) -> Result<()> {
+        ensure!(first <= hour, "Device history starts after the observation");
+        sqlx::query(
+            "WITH saved AS (
+                INSERT INTO federation_device_hours (sample_at, device_count)
+                VALUES ($1, $2) ON CONFLICT (sample_at) DO NOTHING
+             )
+             DELETE FROM federation_device_hours WHERE sample_at < $3",
+        )
+        .bind(hour)
+        .bind(count)
+        .bind(first)
+        .execute(&self.pool)
+        .await
+        .context("Record federation device history")?;
         Ok(())
     }
 }

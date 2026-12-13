@@ -5,17 +5,20 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
+    response::Response,
     routing::{post, put},
 };
 use url::form_urlencoded;
 
-use super::{ApiError, SessionHeaders, ValidationIssue, session, users::UserResponse};
-use crate::entities::identity::{UserRole, UserStatus};
+use super::{
+    ApiError, SessionHeaders, ValidationIssue, private_json, session, users::UserResponse,
+};
+use crate::entities::identity::accounts::AccessChange;
 use crate::use_cases::identity::{
     AgentAccounts, AgentTokens, ResolveAgent,
     icons::IconImages,
     registration::{
-        AccessChange, AccountAccess, AccountRegistration, ChangeAccountAccess, IdentityEnrollment,
+        AccountAccess, AccountRegistration, ChangeAccountAccess, IdentityEnrollment,
         RefreshAccountMenu, RegisterUser,
     },
     telegram::{
@@ -77,7 +80,7 @@ where
         Path(uuid): Path<String>,
     ) -> Result<Json<UserResponse>, ApiError> {
         Ok(Json(
-            api.update(&headers, &uuid, AccessChange::Role(UserRole::Admin))
+            api.update(&headers, &uuid, AccessChange::GrantAdmin)
                 .await?,
         ))
     }
@@ -88,7 +91,7 @@ where
         Path(uuid): Path<String>,
     ) -> Result<Json<UserResponse>, ApiError> {
         Ok(Json(
-            api.update(&headers, &uuid, AccessChange::Role(UserRole::User))
+            api.update(&headers, &uuid, AccessChange::RevokeAdmin)
                 .await?,
         ))
     }
@@ -98,8 +101,7 @@ where
         headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<StatusCode, ApiError> {
-        api.update(&headers, &uuid, AccessChange::Status(UserStatus::Blocked))
-            .await?;
+        api.update(&headers, &uuid, AccessChange::Block).await?;
         Ok(StatusCode::NO_CONTENT)
     }
 
@@ -108,8 +110,7 @@ where
         headers: SessionHeaders,
         Path(uuid): Path<String>,
     ) -> Result<StatusCode, ApiError> {
-        api.update(&headers, &uuid, AccessChange::Status(UserStatus::Active))
-            .await?;
+        api.update(&headers, &uuid, AccessChange::Unblock).await?;
         Ok(StatusCode::NO_CONTENT)
     }
 
@@ -131,12 +132,12 @@ where
     async fn verification(
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
-    ) -> Result<Json<String>, ApiError> {
+    ) -> Result<Response, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let verification = api.verification.execute(&identity.agent).await?;
         let query = form_urlencoded::Serializer::new(String::new())
             .append_pair(START_COMMAND, &verification.code)
             .finish();
-        Ok(Json(format!("{}?{query}", verification.link)))
+        Ok(private_json(format!("{}?{query}", verification.link)))
     }
 }

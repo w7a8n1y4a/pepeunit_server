@@ -199,11 +199,13 @@ impl Application {
             let prepare_broker = async {
                 let publication = postgres.instance_settings().await?;
                 let backend_token = tokens.issue_backend(&network.domain)?;
+                let broker_secret = tokens.mqtt_broker_secret();
                 EmqxProvisioning {
                     environment: &http.emqx,
                     domain: &network.domain,
                     redis: &network.redis_dsn,
                     backend_token: &backend_token,
+                    broker_secret: &broker_secret,
                     settings: &publication.settings,
                     timeouts: postgres.http_timeouts().await?,
                 }

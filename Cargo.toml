@@ -59,6 +59,9 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 [build-dependencies]
 chrono = { version = "0.4", default-features = false }
 
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
 [lints.rust]
 unsafe_code = "deny"
 

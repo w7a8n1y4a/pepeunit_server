@@ -178,16 +178,10 @@ impl<T: AgentTokens + 'static> Limiter<T> {
         let group = Group::for_route(path, request.method());
         let upload = matches!(
             path,
-            "/icons"
-                | "/manifests/validate"
-                | "/manifests/readme"
-                | "/data-pipes/validate"
-                | "/units/{uuid}/env"
+            "/icons" | "/manifests/validate" | "/manifests/readme" | "/units/{uuid}/env"
         ) || match path {
             "/data-pipes/{uuid}/samples/csv" => *request.method() == Method::POST,
-            "/data-pipes/{uuid}/config" | "/units/{uuid}/storage" => {
-                *request.method() == Method::PUT
-            }
+            "/units/{uuid}/storage" => *request.method() == Method::PUT,
             _ => false,
         };
         let maximum = if upload {

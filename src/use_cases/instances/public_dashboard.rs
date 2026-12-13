@@ -189,7 +189,7 @@ pub struct ReadPublicDashboard<P> {
 }
 
 impl<P: PeerCollections + DashboardFederationStore> ReadPublicDashboard<P> {
-    const CACHE_TTL: Duration = Duration::from_secs(300);
+    const CACHE_TTL: Duration = Duration::from_secs(5);
 
     pub fn new(peers: P, local_address: String) -> Self {
         Self {

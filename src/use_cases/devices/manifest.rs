@@ -17,7 +17,7 @@ use crate::use_cases::{
     identity::authorization::Authorization,
 };
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ManifestIssue {
     pub path: Vec<ManifestPath>,
     pub message: String,

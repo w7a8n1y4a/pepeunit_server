@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::authorization::Authorization;
-use crate::entities::identity::{Agent, AgentType};
+use crate::entities::identity::{Agent, AgentType, MAX_USER_SESSION_SECONDS};
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
 
@@ -27,7 +27,7 @@ pub trait LoginAccounts: Send + Sync {
         digest: &str,
     ) -> impl Future<Output = Result<Option<LoginAccount>>> + Send;
     fn find_by_id(&self, uuid: Uuid) -> impl Future<Output = Result<Option<LoginAccount>>> + Send;
-    fn token_lifetime(&self) -> impl Future<Output = Result<i32>> + Send;
+    fn token_lifetime(&self, uuid: Uuid) -> impl Future<Output = Result<Option<i32>>> + Send;
 }
 
 pub trait LoginTokens: Send + Sync {
@@ -164,7 +164,17 @@ impl<A: LoginAccounts, T: LoginTokens, P: PendingChallenges, V: VerifyIdentitySi
             )
             .into());
         }
-        let lifetime = self.accounts.token_lifetime().await?;
+        let lifetime = self
+            .accounts
+            .token_lifetime(user.uuid)
+            .await?
+            .ok_or_else(|| {
+                Fault::forbidden(
+                    ErrorCode::AccessAgentBlockedOrNotFound,
+                    "Agent is blocked or not found",
+                )
+            })?
+            .min(MAX_USER_SESSION_SECONDS);
         Ok(self
             .tokens
             .issue_session(user.uuid, Utc::now().timestamp() + i64::from(lifetime))?)

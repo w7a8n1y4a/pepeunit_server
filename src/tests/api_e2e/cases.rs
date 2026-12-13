@@ -268,6 +268,10 @@ impl Run {
             ("put", "/units/{uuid}/storage"),
             ("get", "/data-pipes/{uuid}/samples"),
             ("delete", "/data-pipes/{uuid}/samples"),
+            ("get", "/maintenance/mqtt-routing/{run}"),
+            ("put", "/maintenance/mqtt-routing/{run}"),
+            ("delete", "/maintenance/mqtt-routing/{run}"),
+            ("post", "/bot"),
         ] {
             let path = format!("{prefix}{route}");
             ensure!(
@@ -1161,17 +1165,12 @@ impl Run {
             )
             .await?;
         }
-        let id = self
-            .create_peer(
-                &format!(
-                    "http://api-e2e-{}.test:1{}",
-                    self.id,
-                    PeerAddress::CURRENT_PATH
-                ),
-                &admin.token,
-            )
-            .await?
-            .to_string();
+        let peer_url = format!(
+            "http://api-e2e-{}.test:1{}",
+            self.id,
+            PeerAddress::CURRENT_PATH
+        );
+        let id = self.create_peer(&peer_url, &admin.token).await?.to_string();
         Api::expect(
             self.api.request(
                 Method::POST,
@@ -1184,7 +1183,7 @@ impl Run {
         let page = Api::wait(
             Duration::from_secs(95),
             "Peer scan did not publish its result",
-            || self.api.get("/peers", None),
+            || self.api.get("/peers", Some(&admin.token)),
             |page| {
                 page["peers"].as_array().is_some_and(|peers| {
                     peers.iter().any(|peer| {
@@ -1203,7 +1202,47 @@ impl Run {
         .await?;
         ensure!(
             page["total_count"].as_u64().is_some_and(|count| count > 0),
-            "Peer scan did not reach the public list"
+            "Peer scan did not reach the administrator list"
+        );
+        Api::expect(
+            self.api
+                .request(Method::PATCH, &format!("/peers/{id}"), Some(&admin.token))
+                .json(&json!({"trust_status":"Blocking"})),
+            StatusCode::OK,
+        )
+        .await?;
+        for token in [None, Some(user.token.as_str())] {
+            let page = Api::json(
+                self.api
+                    .request(Method::GET, "/peers", token)
+                    .query(&[("trust_status", "Blocking")]),
+                StatusCode::OK,
+            )
+            .await?;
+            ensure!(
+                page["total_count"] == 0 && page["peers"] == json!([]),
+                "Blocked peers must be hidden"
+            );
+        }
+        let visible_to_admin = Api::json(
+            self.api
+                .request(Method::GET, "/peers", Some(&admin.token))
+                .query(&[("trust_status", "Blocking")]),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            visible_to_admin["peers"]
+                .as_array()
+                .is_some_and(|peers| peers.iter().any(|peer| peer["uuid"] == id)),
+            "Administrators must retain the blocked peer for moderation"
+        );
+        let addresses = self.api.get("/peers/addresses", None).await?;
+        ensure!(
+            addresses["urls"]
+                .as_array()
+                .is_some_and(|urls| !urls.iter().any(|url| url == &peer_url)),
+            "Blocked peers must be excluded from federation discovery"
         );
         Ok(())
     }

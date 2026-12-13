@@ -6,14 +6,18 @@ use uuid::Uuid;
 use super::PostgresStore;
 use super::listing::{append_page, search_patterns, sort_direction};
 use super::{icons::stage_icon, notifications::stage_notification_settings};
-use crate::entities::identity::{UserRole, UserStatus, accounts::UserProfile, icons::IconContent};
+use crate::entities::identity::{
+    UserRole, UserStatus,
+    accounts::{AccessChange, UserProfile},
+    icons::IconContent,
+};
 use crate::entities::notifications::NotificationSettings;
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::OwnerAccount;
 use crate::use_cases::identity::accounts::{InstanceOwnerStore, UserFilter, UserProfiles};
 use crate::use_cases::identity::registration::{
-    AccessChange, AccountAccess, AccountRegistration, PublicIdentity, UserQuota,
+    AccountAccess, AccountRegistration, PublicIdentity, UserQuota,
 };
 use crate::use_cases::identity::telegram::{TelegramAccounts, TelegramRuntime, TelegramSettings};
 use crate::use_cases::pagination::{Page, Paged};
@@ -45,9 +49,10 @@ impl InstanceOwnerStore for PostgresStore {
             .execute(&mut *transaction)
             .await
             .context("Demote the previous instance Owner")?;
-        let promoted = sqlx::query("UPDATE users SET role = $1 WHERE uuid = $2")
+        let promoted = sqlx::query("UPDATE users SET role = $1 WHERE uuid = $2 AND status = $3")
             .bind(UserRole::Owner.as_wire())
             .bind(uuid)
+            .bind(UserStatus::Active.as_wire())
             .execute(&mut *transaction)
             .await
             .context("Promote the selected instance Owner")?;
@@ -264,8 +269,10 @@ impl AccountRegistration for PostgresStore {
 impl AccountAccess for PostgresStore {
     async fn set_access(&self, user: Uuid, change: AccessChange) -> Result<Option<UserProfile>> {
         let (role, status) = match change {
-            AccessChange::Role(role) => (Some(role.as_wire()), None),
-            AccessChange::Status(status) => (None, Some(status.as_wire())),
+            AccessChange::GrantAdmin => (Some(UserRole::Admin.as_wire()), None),
+            AccessChange::RevokeAdmin => (Some(UserRole::User.as_wire()), None),
+            AccessChange::Block => (None, Some(UserStatus::Blocked.as_wire())),
+            AccessChange::Unblock => (None, Some(UserStatus::Active.as_wire())),
         };
         let mut query = QueryBuilder::new("UPDATE users SET role = COALESCE(");
         query
@@ -273,9 +280,13 @@ impl AccountAccess for PostgresStore {
             .push(", role), status = COALESCE(")
             .push_bind(status)
             .push(", status) WHERE uuid = ")
-            .push_bind(user)
-            .push(" RETURNING ")
-            .push(UserRow::COLUMNS);
+            .push_bind(user);
+        if change.restricts_owner() {
+            query
+                .push(" AND role <> ")
+                .push_bind(UserRole::Owner.as_wire());
+        }
+        query.push(" RETURNING ").push(UserRow::COLUMNS);
         let row = query
             .build_query_as::<UserRow>()
             .fetch_optional(&self.pool)

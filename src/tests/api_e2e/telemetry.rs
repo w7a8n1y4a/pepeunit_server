@@ -448,15 +448,23 @@ impl Run {
             StatusCode::FORBIDDEN,
         )
         .await?;
-        let after = scrape().await?;
-
-        for status in ["2xx", "4xx"] {
-            let selector = format!("http_requests_total{{{labels},status=\"{status}\"}}");
-            ensure!(
-                metric(&after, &selector)? >= metric(&before, &selector)? + 1.0,
-                "Prometheus did not count the {status} request on the matched route"
-            );
-        }
+        let counters = ["2xx", "4xx"]
+            .map(|status| format!("http_requests_total{{{labels},status=\"{status}\"}}"));
+        let counts = [
+            metric(&before, &counters[0])?,
+            metric(&before, &counters[1])?,
+        ];
+        let after = Api::wait(
+            Duration::from_secs(15),
+            "Prometheus did not refresh the request counters on the matched route",
+            scrape,
+            |report| {
+                counters.iter().zip(counts).all(|(selector, count)| {
+                    metric(report, selector).is_ok_and(|value| value >= count + 1.0)
+                })
+            },
+        )
+        .await?;
         let count = metric(
             &after,
             &format!("http_request_duration_seconds_count{{{labels}}}"),

@@ -437,6 +437,18 @@ impl Run {
             "Expected the full control value type with its nested constraint"
         );
         let mut connection = UnitConnection::connect(&device.environment).await?;
+        let missing_broker_proof = Api::json(
+            self.api
+                .request(Method::POST, "/mqtt/auth", None)
+                .query(&[("action", "connect")])
+                .json(&json!({"token": device.token()?})),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            missing_broker_proof == json!({"result": "deny"}),
+            "The MQTT connection callback must verify the broker"
+        );
         let binary = device.topic("input", "binary_input")?;
         connection.subscribe(&binary).await?;
         let sample = Bytes::from_static(b"\x00\xff\x80\r\n");

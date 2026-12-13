@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::entities::{
     federation::{CollectionStatus, Peer, PeerAddress, PeerAddressError, PeerTrust},
+    identity::{Agent, UserAgent, UserRole},
     instances::PublicRepository,
     repositories::GitPlatform,
 };
@@ -17,7 +18,7 @@ use crate::use_cases::{
             CollectPeer, CollectionFailure, DiscoveredRepositories, FederationRuntime,
             FederationSettings, PeerCollection, PeerCollections, PeerCollector,
         },
-        management::PeerManagement,
+        management::{PeerManagement, ReadPeer},
     },
 };
 
@@ -272,9 +273,54 @@ fn accepts_only_the_fixed_peer_discovery_path() -> Result<()> {
     Ok(())
 }
 
+async fn restricts_blocked_peers_and_diagnostics_to_moderators() -> Result<()> {
+    let account = |role| {
+        Agent::User(UserAgent {
+            uuid: Uuid::new_v4(),
+            role,
+        })
+    };
+    let peer = |trust| {
+        let mut peer = Peer::new(REMOTE.into(), trust, Utc::now());
+        peer.last_collection_error = Some("Monitoring detail".into());
+        let uuid = peer.uuid;
+        (
+            ReadPeer(PeerStore {
+                peer: Mutex::default(),
+                replacement: Mutex::new(Some(peer)),
+                saved: Mutex::default(),
+                inserted: Mutex::default(),
+            }),
+            uuid,
+        )
+    };
+    let user = account(UserRole::User);
+    let admin = account(UserRole::Admin);
+    let (reader, uuid) = peer(PeerTrust::Blocking);
+    assert!(reader.execute(&user, uuid).await.is_err());
+    let (reader, uuid) = peer(PeerTrust::Trust);
+    assert!(
+        reader
+            .execute(&user, uuid)
+            .await?
+            .last_collection_error
+            .is_none()
+    );
+    let (reader, uuid) = peer(PeerTrust::Blocking);
+    assert!(
+        reader
+            .execute(&admin, uuid)
+            .await?
+            .last_collection_error
+            .is_some()
+    );
+    Ok(())
+}
+
 unit_cases! {
     sync accepts_only_the_fixed_peer_discovery_path,
     async federation_discovers_unique_pending_peers_after_a_successful_collection,
     async federation_keeps_the_last_successful_state_after_a_collection_timeout,
     async federation_discards_discoveries_when_peer_trust_changes_during_collection,
+    async restricts_blocked_peers_and_diagnostics_to_moderators,
 }

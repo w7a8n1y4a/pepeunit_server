@@ -46,12 +46,15 @@ impl LoginAccounts for PostgresStore {
         Ok(row.map(Into::into))
     }
 
-    async fn token_lifetime(&self) -> Result<i32> {
+    async fn token_lifetime(&self, uuid: Uuid) -> Result<Option<i32>> {
         sqlx::query_scalar(
-            "SELECT pu_instance_user_auth_token_expiration FROM instance_settings WHERE uuid = $1",
+            "SELECT pu_instance_user_auth_token_expiration FROM instance_settings
+             WHERE uuid = $1 AND EXISTS (SELECT 1 FROM users WHERE uuid = $2 AND status = $3)",
         )
         .bind(Self::SETTINGS_UUID)
-        .fetch_one(&self.pool)
+        .bind(uuid)
+        .bind(UserStatus::Active.as_wire())
+        .fetch_optional(&self.pool)
         .await
         .context("Read user token expiration")
     }

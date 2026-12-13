@@ -91,7 +91,14 @@ impl<R: PeerManagement> RegisterPeer<R> {
 impl<R: PeerManagement> ReadPeer<R> {
     pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<Peer, ApplicationError> {
         Authorization(agent).user(UserRole::User)?;
-        Ok(require_peer(self.0.find_peer(uuid).await?)?)
+        let mut peer = require_peer(self.0.find_peer(uuid).await?)?;
+        if !super::can_moderate(agent) {
+            if peer.trust_status == PeerTrust::Blocking {
+                return Err(missing_peer().into());
+            }
+            peer.last_collection_error = None;
+        }
+        Ok(peer)
     }
 }
 

@@ -113,10 +113,14 @@ impl PeerStore for PostgresStore {
 
     async fn addresses(&self, page: Page) -> Result<Paged<String>> {
         let mut transaction = self.read_snapshot().await?;
-        let total_count = sqlx::query_scalar("SELECT count(*) FROM peers")
+        let total_count = sqlx::query_scalar("SELECT count(*) FROM peers WHERE trust_status <> $1")
+            .bind(PeerTrust::Blocking.as_wire())
             .fetch_one(&mut *transaction)
             .await?;
-        let mut query = QueryBuilder::new("SELECT url FROM peers ORDER BY url COLLATE \"C\" ASC");
+        let mut query = QueryBuilder::new("SELECT url FROM peers WHERE trust_status <> ");
+        query
+            .push_bind(PeerTrust::Blocking.as_wire())
+            .push(" ORDER BY url COLLATE \"C\" ASC");
         append_page(&mut query, page);
         let items = query
             .build_query_scalar()

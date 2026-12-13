@@ -15,8 +15,12 @@ use super::{
     ApiError, Query, SessionHeaders, ValidationIssue, ValidationResponse,
     firmware_downloads::serve_download, get_only, request_session, session, upload,
 };
-use crate::entities::telemetry::data_pipe::{ConfigIssue, DataPipeOptions};
+use crate::entities::{
+    identity::UserRole,
+    telemetry::data_pipe::{ConfigIssue, DataPipeOptions},
+};
 use crate::use_cases::devices::unit_management::ProcessorNotifier;
+use crate::use_cases::identity::authorization::Authorization;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::repositories::{RepositoryTags, mutation::TaggedManifestReader};
 use crate::use_cases::telemetry::pipe_documents::{
@@ -94,6 +98,9 @@ where
         form: Result<Multipart, MultipartRejection>,
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
+        Authorization(&identity.agent)
+            .user(UserRole::User)
+            .map_err(ApiError::Fault)?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
         let yaml = upload::data_file(form).await?;
         api.save.execute(&identity.agent, uuid, yaml).await?;

@@ -52,7 +52,7 @@ impl AgentTokens for Tokens {
             kind: AgentType::User,
             uuid: Some(uuid),
             domain: None,
-            has_expiration: true,
+            expires_at: Some(i64::MAX),
         })
     }
 }
@@ -75,8 +75,15 @@ impl TestServer {
                 }),
             )
             .layer(axum::extract::DefaultBodyLimit::disable());
-        let app = rate_limit::layer(app, "/api", proxy.into_iter().collect(), settings, Tokens);
-        let app = metrics::instrument(app, Arc::new(MqttMetrics::new("example.com")), None);
+        let metrics = metrics::HttpMetrics::new(Arc::new(MqttMetrics::new("example.com")), None);
+        let app = rate_limit::layer(
+            app.merge(metrics.router()),
+            "/api",
+            proxy.into_iter().collect(),
+            settings,
+            Tokens,
+        );
+        let app = metrics.observe_router(app);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let task = tokio::spawn(async move {
@@ -209,12 +216,9 @@ async fn observes_rates_and_limits_chunked_bodies() -> Result<()> {
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let body: serde_json::Value = response.json().await?;
     assert_eq!(body["error_code"], ErrorCode::HttpBodyTooLarge.number());
-    let report = server
-        .request(Method::GET, metrics::PATH)
-        .send()
-        .await?
-        .text()
-        .await?;
+    let report = server.request(Method::GET, metrics::PATH).send().await?;
+    assert_eq!(report.headers()[rate_limit::MODE_HEADER], "observe");
+    let report = report.text().await?;
     assert!(report.contains(
         r#"pepeunit_http_limits_total{group="general",reason="ip",outcome="observed"} 2"#
     ));

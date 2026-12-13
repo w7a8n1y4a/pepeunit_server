@@ -271,6 +271,7 @@ impl HttpRoutes<'_> {
                 domain: self.domain.to_owned(),
             },
             API_V1_PATH,
+            self.tokens.mqtt_broker_secret(),
         ))
         .merge(
             InstanceOwnerApi {

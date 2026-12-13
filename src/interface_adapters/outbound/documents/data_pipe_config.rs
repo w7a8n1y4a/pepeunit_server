@@ -22,6 +22,7 @@ use crate::use_cases::telemetry::pipe_documents::{
 pub struct YamlDataPipe {
     yaml: Arc<YamlDocument>,
     directory: PathBuf,
+    decoded: super::cache::DocumentCache<ConfigDocument>,
 }
 
 impl YamlDataPipe {
@@ -29,6 +30,7 @@ impl YamlDataPipe {
         Ok(Self {
             yaml: Arc::new(YamlDocument::new()?.with_timestamps()),
             directory,
+            decoded: super::cache::DocumentCache::new(),
         })
     }
 
@@ -137,19 +139,25 @@ impl YamlDataPipe {
 impl DataPipeDocuments for YamlDataPipe {
     type Artifact = TempPath;
 
-    async fn decode(&self, bytes: Vec<u8>) -> Result<ConfigDocument, ApplicationError> {
-        let yaml = self.yaml.clone();
-        tokio::task::spawn_blocking(move || {
-            let value = yaml.read(&bytes).map_err(|error| {
-                Fault::data_pipe_invalid(
-                    ErrorCode::DatapipeConfigInvalid,
-                    format!("Value error, Invalid YAML document ({error})"),
-                )
-            })?;
-            Self::shape(value)
-        })
-        .await
-        .context("Join DataPipe YAML parser")?
+    async fn decode(&self, bytes: Vec<u8>) -> Result<Arc<ConfigDocument>, ApplicationError> {
+        self.decoded
+            .read(bytes, |bytes| {
+                let yaml = self.yaml.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let value = yaml.read(&bytes).map_err(|error| {
+                            Fault::data_pipe_invalid(
+                                ErrorCode::DatapipeConfigInvalid,
+                                format!("Value error, Invalid YAML document ({error})"),
+                            )
+                        })?;
+                        Self::shape(value)
+                    })
+                    .await
+                    .context("Join DataPipe YAML parser")?
+                }
+            })
+            .await
     }
 
     fn load(&self, text: &str) -> Result<DataPipeConfig, ApplicationError> {

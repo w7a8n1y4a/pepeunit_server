@@ -21,20 +21,6 @@ const STRUCTURED_LOG: &str = r#"
 const NORMALIZED_GROUP: &str = r#"
     | label_format pu_level="{{.pu_level | upper}}", pu_logger="{{.pu_logger}}", pu_traceback="{{.pu_traceback}}""#;
 const STACK_SELECTOR: &str = r#"{pepeunit_stack="true", job=~".+"}"#;
-const LEGACY_JOBS: &[&str] = &[
-    "backend",
-    "clickhouse",
-    "emqx",
-    "frontend",
-    "grafana",
-    "logporter",
-    "loki",
-    "nginx",
-    "postgres",
-    "prometheus",
-    "promtail",
-    "redis",
-];
 const DISPLAY_MESSAGE: &str =
     r#" | label_format pu_message="{{if .pu_message}}{{.pu_message}}{{else}}{{__line__}}{{end}}""#;
 const HAS_TRACEBACK: &str = r#" | pu_traceback!="" | drop pu_traceback, pu_message, pu_logger"#;
@@ -78,61 +64,18 @@ struct LogLine {
     traceback: Option<String>,
 }
 
-#[derive(Clone, Copy, Default)]
-enum ContainerScope {
-    #[default]
-    Marked,
-    Legacy,
-}
-
-impl ContainerScope {
-    fn selector(self) -> String {
-        match self {
-            Self::Marked => STACK_SELECTOR.to_owned(),
-            Self::Legacy => format!(r#"{{pepeunit_stack="", job=~"{}"}}"#, LEGACY_JOBS.join("|")),
-        }
-    }
-
-    fn marker(self, name: &str) -> &'static str {
-        match self {
-            Self::Legacy if LEGACY_JOBS.contains(&name) => "",
-            _ => "true",
-        }
-    }
-}
-
-#[derive(Default)]
-struct ContainerInventory {
-    names: Vec<String>,
-    scope: ContainerScope,
-}
-
 impl<R: InstanceHttpRuntime> DashboardLogsSource for Loki<R> {
     async fn logs(&self, filter: DashboardLogFilter, end: DateTime<Utc>) -> Result<DashboardLogs> {
         let client = super::client(&self.runtime).await?;
-        let inventory = self.containers(&client, end);
-        let (logs, inventory) = match filter.source {
-            DashboardLogSource::Backend => tokio::join!(
-                self.read_logs(&client, &filter, end, ContainerScope::Marked),
-                inventory,
-            ),
-            DashboardLogSource::Docker => {
-                let inventory = inventory.await;
-                let scope = inventory
-                    .as_ref()
-                    .map(|inventory| inventory.scope)
-                    .unwrap_or_default();
-                let logs = self.read_logs(&client, &filter, end, scope).await;
-                (logs, inventory)
-            }
-        };
+        let (logs, inventory) = tokio::join!(
+            self.read_logs(&client, &filter, end),
+            self.containers(&client, end)
+        );
         let mut logs = logs?;
-        logs.containers = inventory
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "Cannot list log containers for instance dashboard");
-                ContainerInventory::default()
-            })
-            .names;
+        logs.containers = inventory.unwrap_or_else(|error| {
+            tracing::warn!(%error, "Cannot list log containers for instance dashboard");
+            Vec::new()
+        });
         Ok(logs)
     }
 }
@@ -143,9 +86,8 @@ impl<R> Loki<R> {
         client: &Client,
         filter: &DashboardLogFilter,
         end: DateTime<Utc>,
-        scope: ContainerScope,
     ) -> Result<DashboardLogs> {
-        let selector = LogSelector::new(filter, scope)?;
+        let selector = LogSelector::new(filter)?;
         let grouped = filter.view == Some(DashboardLogView::Grouped);
         let legacy_groups = filter.view.is_none() && filter.source == DashboardLogSource::Backend;
         let query = if grouped {
@@ -222,16 +164,15 @@ struct LogSelector {
 }
 
 impl LogSelector {
-    fn new(filter: &DashboardLogFilter, scope: ContainerScope) -> Result<Self> {
+    fn new(filter: &DashboardLogFilter) -> Result<Self> {
         let mut base = match filter.source {
-            DashboardLogSource::Backend => r#"{app="backend"}"#.to_owned(),
+            DashboardLogSource::Backend => r#"{pepeunit_stack="true", app="backend"}"#.to_owned(),
             DashboardLogSource::Docker => match &filter.container {
                 Some(container) => format!(
-                    r#"{{pepeunit_stack="{}", job={}}}"#,
-                    scope.marker(container),
+                    r#"{{pepeunit_stack="true", job={}}}"#,
                     serde_json::to_string(container)?,
                 ),
-                None => scope.selector(),
+                None => STACK_SELECTOR.to_owned(),
             },
         };
         if let Some(search) = &filter.search {
@@ -288,37 +229,7 @@ impl LogSelector {
 }
 
 impl<R> Loki<R> {
-    async fn containers(&self, client: &Client, end: DateTime<Utc>) -> Result<ContainerInventory> {
-        let names = self
-            .container_jobs(client, end, ContainerScope::Marked)
-            .await?;
-        if !names.is_empty() {
-            return Ok(ContainerInventory {
-                names,
-                scope: ContainerScope::Marked,
-            });
-        }
-        let scope = ContainerScope::Legacy;
-        let mut names = self.container_jobs(client, end, scope).await?;
-        names.retain(|name| LEGACY_JOBS.contains(&name.as_str()));
-        Ok(
-            if ["backend", "emqx", "promtail"]
-                .iter()
-                .all(|job| names.iter().any(|name| name == job))
-            {
-                ContainerInventory { names, scope }
-            } else {
-                ContainerInventory::default()
-            },
-        )
-    }
-
-    async fn container_jobs(
-        &self,
-        client: &Client,
-        end: DateTime<Utc>,
-        scope: ContainerScope,
-    ) -> Result<Vec<String>> {
+    async fn containers(&self, client: &Client, end: DateTime<Utc>) -> Result<Vec<String>> {
         const CONTAINER_LOOKBACK: TimeDelta = TimeDelta::days(7);
         let base = self.base_url.trim_end_matches('/');
         let start = end - CONTAINER_LOOKBACK;
@@ -331,7 +242,7 @@ impl<R> Loki<R> {
         let reply: LabelReply = client
             .get(format!("{base}/loki/api/v1/label/job/values"))
             .query(&[
-                ("query", scope.selector()),
+                ("query", STACK_SELECTOR.to_owned()),
                 ("start", start.to_string()),
                 ("end", end.to_string()),
             ])

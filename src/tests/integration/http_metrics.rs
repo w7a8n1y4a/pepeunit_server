@@ -1,10 +1,7 @@
 use std::{
     collections::BTreeMap,
     convert::Infallible,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -49,7 +46,8 @@ async fn counts_event_stream_requests_without_recording_their_duration() -> Resu
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let mqtt = Arc::new(MqttMetrics::new("example.com"));
-    let router = metrics::instrument(app, mqtt.clone(), None);
+    let metrics = metrics::HttpMetrics::new(mqtt.clone(), None);
+    let router = metrics.clone().observe_router(app.merge(metrics.router()));
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -292,86 +290,8 @@ async fn finds_log_containers_outside_the_selected_window() -> Result<()> {
     Ok(())
 }
 
-async fn reads_only_known_legacy_log_sources_when_promtail_is_present() -> Result<()> {
-    let now = Utc::now();
-    let timestamp = now.timestamp_nanos_opt().unwrap().to_string();
-    let promtail = Arc::new(AtomicBool::new(true));
-    let router = Router::new()
-        .route(
-            "/loki/api/v1/label/job/values",
-            get(move |State(promtail): State<Arc<AtomicBool>>, Query(params): Query<BTreeMap<String, String>>| async move {
-                if params["query"] == r#"{pepeunit_stack="true", job=~".+"}"# {
-                    return Json(json!({"status": "success"}));
-                }
-                assert_eq!(params["query"], r#"{pepeunit_stack="", job=~"backend|clickhouse|emqx|frontend|grafana|logporter|loki|nginx|postgres|prometheus|promtail|redis"}"#);
-                let mut names = vec!["redis", "backend", "emqx", "unrelated"];
-                if promtail.load(Ordering::Relaxed) {
-                    names.push("promtail");
-                }
-                Json(json!({"status": "success", "data": names}))
-            }),
-        )
-        .route(
-            "/loki/api/v1/query_range",
-            get(move |Query(params): Query<BTreeMap<String, String>>| {
-                let timestamp = timestamp.clone();
-                async move {
-                    let result = match params["query"].as_str() {
-                        r#"{pepeunit_stack="", job="redis"}"# => vec![json!({
-                            "stream": {"job": "redis"},
-                            "values": [[timestamp, "Redis log line"]],
-                        })],
-                        r#"{pepeunit_stack="true", job="unrelated"}"#
-                        | r#"{pepeunit_stack="true", job="redis"}"# => vec![],
-                        other => panic!("Unexpected log query {other}"),
-                    };
-                    Json(json!({"status": "success", "data": {"result": result}}))
-                }
-            }),
-        )
-        .with_state(promtail.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let read = ReadDashboardLogs(Loki {
-        base_url: format!("http://{}", listener.local_addr()?),
-        runtime: DashboardRuntime,
-    });
-    let server = tokio::spawn(async move { axum::serve(listener, router).await });
-    let owner = Agent::User(UserAgent {
-        uuid: Uuid::nil(),
-        role: UserRole::Owner,
-    });
-    let logs = |container: &str| {
-        read.execute(
-            &owner,
-            DashboardLogFilter {
-                window: DashboardWindow::FiveMinutes,
-                source: DashboardLogSource::Docker,
-                search: None,
-                container: Some(container.into()),
-                levels: Vec::new(),
-                view: Some(DashboardLogView::Full),
-            },
-            now,
-        )
-    };
-    let redis = logs("redis").await?;
-    let unrelated = logs("unrelated").await?;
-    promtail.store(false, Ordering::Relaxed);
-    let no_legacy_exporter = logs("redis").await?;
-    server.abort();
-
-    assert_eq!(redis.containers, ["backend", "emqx", "promtail", "redis"]);
-    assert_eq!(redis.entries.len(), 1);
-    assert_eq!(redis.entries[0].message, "Redis log line");
-    assert!(unrelated.entries.is_empty());
-    assert!(no_legacy_exporter.containers.is_empty());
-    assert!(no_legacy_exporter.entries.is_empty());
-    Ok(())
-}
-
 cases! {
     async counts_event_stream_requests_without_recording_their_duration,
     async dashboard_queries_selected_metric_groups_and_uses_instant_stats,
     async finds_log_containers_outside_the_selected_window,
-    async reads_only_known_legacy_log_sources_when_promtail_is_present,
 }

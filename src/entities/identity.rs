@@ -5,6 +5,8 @@ pub mod permissions;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub const MAX_USER_SESSION_SECONDS: i32 = 7 * 24 * 60 * 60;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UserId(pub Uuid);
 

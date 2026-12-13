@@ -32,7 +32,7 @@ pub trait DataPipeDocuments: Send + Sync {
     fn decode(
         &self,
         bytes: Vec<u8>,
-    ) -> impl Future<Output = Result<ConfigDocument, ApplicationError>> + Send;
+    ) -> impl Future<Output = Result<Arc<ConfigDocument>, ApplicationError>> + Send;
     fn load(&self, text: &str) -> Result<DataPipeConfig, ApplicationError>;
     fn dump(&self, config: &DataPipeConfig) -> Result<String>;
     fn export(
@@ -148,9 +148,9 @@ where
             Some(uuid) => Some(self.0.read_field(agent, uuid).await?),
             None => None,
         };
-        match self.0.documents.decode(bytes).await? {
-            ConfigDocument::Parsed(config) => self.0.check_config(&config, field.as_deref()).await,
-            ConfigDocument::Invalid(issues) => Ok(issues),
+        match self.0.documents.decode(bytes).await?.as_ref() {
+            ConfigDocument::Parsed(config) => self.0.check_config(config, field.as_deref()).await,
+            ConfigDocument::Invalid(issues) => Ok(issues.clone()),
         }
     }
 }
@@ -174,15 +174,16 @@ where
         let (_, io) = user_owned_io(store, agent, uuid).await?;
         require_active(&io)?;
         let field = self.configs.selected.field_for_io(store, &io).await?;
-        let config = match self.configs.documents.decode(bytes).await? {
-            ConfigDocument::Invalid(issues) => return Err(invalid_config(issues).into()),
+        let document = self.configs.documents.decode(bytes).await?;
+        let config = match document.as_ref() {
+            ConfigDocument::Invalid(issues) => return Err(invalid_config(issues.clone()).into()),
             ConfigDocument::Parsed(config) => config,
         };
-        let issues = self.configs.check_config(&config, Some(&field)).await?;
+        let issues = self.configs.check_config(config, Some(&field)).await?;
         if !issues.is_empty() {
             return Err(invalid_config(issues).into());
         }
-        let encoded = self.configs.documents.dump(&config)?;
+        let encoded = self.configs.documents.dump(config)?;
         if !store.store_pipe_config(uuid, &encoded).await? {
             return Err(unit_io_not_found().into());
         }

@@ -3,7 +3,9 @@ use std::{env, net::IpAddr, path::PathBuf, time::Duration};
 use anyhow::{Context, Result, ensure};
 use ipnet::IpNet;
 
-use crate::interface_adapters::inbound::http::{API_V1_PATH, documentation::ApiDocumentation};
+use crate::interface_adapters::inbound::http::{
+    API_V1_PATH, documentation::ApiDocumentation, mqtt::MQTT_AUTH_PATH,
+};
 use crate::interface_adapters::outbound::emqx::{EmqxEnvironment, EmqxManagement};
 use crate::interface_adapters::outbound::postgres::DataPipeSettingsRow;
 use crate::use_cases::devices::environment::FirmwareEnvironment;
@@ -58,9 +60,14 @@ impl DataPipeEnvironment {
         let mqtt_host = Self::required(Self::MQTT_HOST)?;
         let mqtt_endpoint = Self::mqtt_endpoint(mqtt_port)?;
         let databases = DatabaseEnvironment::load()?;
+        let secret = Self::required(Self::SECRET)?;
+        ensure!(
+            secret.len() >= 32,
+            "PU_SECRET_KEY must be at least 32 bytes"
+        );
         Ok(Self {
             domain: Self::required(Self::DOMAIN)?,
-            secret: Self::required(Self::SECRET)?,
+            secret,
             postgres_dsn: databases.postgres_dsn,
             clickhouse_dsn: databases.clickhouse_dsn,
             redis_dsn: env::var(Self::REDIS).unwrap_or_else(|_| Self::DEFAULT_REDIS.into()),
@@ -427,7 +434,7 @@ impl HttpEnvironment {
             monitoring: MonitoringEnvironment::load()?,
             emqx: EmqxEnvironment {
                 management: mqtt_management,
-                auth_endpoint: format!("{auth_origin}{API_V1_PATH}/mqtt/auth?action=${{action}}"),
+                auth_endpoint: format!("{auth_origin}{API_V1_PATH}{MQTT_AUTH_PATH}"),
                 secure_auth: auth_origin.starts_with("https://"),
                 redis_url: env::var(Self::MQTT_REDIS_AUTH)
                     .ok()

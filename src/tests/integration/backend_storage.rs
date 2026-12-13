@@ -8,7 +8,10 @@ use crate::entities::{
     },
     federation::PeerTrust,
     identity::permissions::PermissionEntity,
-    identity::{Agent, UserAgent, UserRole, accounts::UserProfile},
+    identity::{
+        Agent, MAX_USER_SESSION_SECONDS, UserAgent, UserRole, UserStatus,
+        accounts::{AccessChange, UserProfile},
+    },
     notifications::{ActivityNotice, activity::BackendErrorGroup},
     operations::{OperationKind, OperationStatus},
     repositories::{FirmwareAsset, GitCredentials, GitPlatform, RepoStatus, Repository},
@@ -47,12 +50,12 @@ use crate::use_cases::{
         management::{EnsureLocalPeer, PeerManagement},
     },
     identity::{
-        OwnerAccount,
+        AgentTokens, OwnerAccount,
         accounts::AssignInstanceOwner,
         icons::IconImages,
         login::{AuthenticateUser, IssueLoginChallenge},
         permissions::{GrantRequest, GrantResourcePermission, RevokeResourcePermission},
-        registration::RegisterUser,
+        registration::{AccountAccess, ChangeAccountAccess, RefreshAccountMenu, RegisterUser},
         telegram::{OfferTelegramVerification, TelegramAccounts, VerifyTelegramAccount},
     },
     instances::{
@@ -1589,6 +1592,74 @@ async fn registration_quota_serializes_writes_and_owner_assignment_is_atomic() -
     Ok(())
 }
 
+struct NoAccountMenu;
+
+impl RefreshAccountMenu for NoAccountMenu {
+    fn schedule_refresh(&self, _: &UserProfile) {}
+}
+
+async fn account_access_protects_the_instance_owner() -> Result<()> {
+    let database = TestDatabase::new().await?;
+    let owner = database.register(&TestDatabase::key()?).await?;
+    let admin = database.register(&TestDatabase::key()?).await?;
+    let assign = AssignInstanceOwner(database.store.clone());
+    assign.execute(owner.uuid).await?;
+    let owner_agent = Agent::User(UserAgent {
+        uuid: owner.uuid,
+        role: UserRole::Owner,
+    });
+    let admin_agent = Agent::User(UserAgent {
+        uuid: admin.uuid,
+        role: UserRole::Admin,
+    });
+    let access = ChangeAccountAccess {
+        store: database.store.clone(),
+        menu: NoAccountMenu,
+    };
+    access
+        .execute(&owner_agent, admin.uuid, AccessChange::GrantAdmin)
+        .await?;
+    for (actor, change) in [
+        (&owner_agent, AccessChange::GrantAdmin),
+        (&owner_agent, AccessChange::RevokeAdmin),
+        (&owner_agent, AccessChange::Block),
+        (&admin_agent, AccessChange::Block),
+    ] {
+        let result = access.execute(actor, owner.uuid, change).await;
+        assert!(matches!(result, Err(ApplicationError::Fault(error))
+            if error.code == ErrorCode::AccessRoleNotAllowed));
+        assert!(
+            database
+                .store
+                .set_access(owner.uuid, change)
+                .await?
+                .is_none()
+        );
+    }
+    assert_eq!(database.store.owner_uuid().await?, Some(owner.uuid));
+
+    let blocked = access
+        .execute(&owner_agent, admin.uuid, AccessChange::Block)
+        .await?;
+    assert!(matches!(blocked.status, UserStatus::Blocked));
+    assert!(assign.execute(admin.uuid).await.is_err());
+    assert_eq!(database.store.owner_uuid().await?, Some(owner.uuid));
+    access
+        .execute(&owner_agent, admin.uuid, AccessChange::Unblock)
+        .await?;
+    sqlx::query("UPDATE users SET status = $1 WHERE uuid = $2")
+        .bind(UserStatus::Blocked.as_wire())
+        .bind(owner.uuid)
+        .execute(&database.sql)
+        .await?;
+    let recovered = access
+        .execute(&admin_agent, owner.uuid, AccessChange::Unblock)
+        .await?;
+    assert!(matches!(recovered.status, UserStatus::Active));
+    assert_eq!(recovered.role, UserRole::Owner);
+    Ok(())
+}
+
 async fn auth_challenges_and_telegram_codes_are_consumed_once() -> Result<()> {
     let database = TestDatabase::new().await?;
     let key = TestDatabase::key()?;
@@ -1599,14 +1670,15 @@ async fn auth_challenges_and_telegram_codes_are_consumed_once() -> Result<()> {
     });
     let pending = RedisChallenges::new(&database.redis)?;
     let tokens = JwtTokens::new(TestDatabase::SECRET)?;
-    let challenge = IssueLoginChallenge {
+    let issue_challenge = IssueLoginChallenge {
         accounts: database.store.clone(),
         tokens: tokens.clone(),
         pending: pending.clone(),
         domain: TestDatabase::DOMAIN.into(),
-    }
-    .execute(&Agent::Bot, &profile.hash_public_key)
-    .await?;
+    };
+    let challenge = issue_challenge
+        .execute(&Agent::Bot, &profile.hash_public_key)
+        .await?;
     let signature = STANDARD
         .encode(Signer::new_without_digest(&key)?.sign_oneshot_to_vec(challenge.as_bytes())?);
     let authentication = AuthenticateUser {
@@ -1616,17 +1688,49 @@ async fn auth_challenges_and_telegram_codes_are_consumed_once() -> Result<()> {
         signature: Mldsa87,
         domain: TestDatabase::DOMAIN.into(),
     };
+    let default_lifetime: i32 =
+        sqlx::query_scalar("SELECT pu_instance_user_auth_token_expiration FROM instance_settings")
+            .fetch_one(&database.sql)
+            .await?;
+    assert_eq!(default_lifetime, MAX_USER_SESSION_SECONDS);
+    sqlx::query("UPDATE instance_settings SET pu_instance_user_auth_token_expiration = 2678400")
+        .execute(&database.sql)
+        .await?;
+    let earliest = Utc::now() + TimeDelta::seconds(i64::from(MAX_USER_SESSION_SECONDS) - 1);
     let (first, second) = tokio::join!(
         authentication.execute(&Agent::Bot, &challenge, &signature),
         authentication.execute(&Agent::Bot, &challenge, &signature),
     );
-    let rejected = match (first, second) {
-        (Ok(_), Err(error)) | (Err(error), Ok(_)) => error,
+    let (issued, rejected) = match (first, second) {
+        (Ok(token), Err(error)) | (Err(error), Ok(token)) => (token, error),
         _ => anyhow::bail!("Expected just one valid login"),
     };
     assert!(
         matches!(rejected, ApplicationError::Fault(error) if error.code == ErrorCode::AccessChallengeUsedOrExpired)
     );
+    assert!(tokens.verify(&issued, earliest).is_ok());
+    let latest = Utc::now() + TimeDelta::seconds(i64::from(MAX_USER_SESSION_SECONDS));
+    assert!(matches!(tokens.verify(&issued, latest), Err(error)
+        if error.code == ErrorCode::AccessTokenExpired));
+
+    let challenge = issue_challenge
+        .execute(&Agent::Bot, &profile.hash_public_key)
+        .await?;
+    let signature = STANDARD
+        .encode(Signer::new_without_digest(&key)?.sign_oneshot_to_vec(challenge.as_bytes())?);
+    database
+        .store
+        .set_access(profile.uuid, AccessChange::Block)
+        .await?;
+    let rejected = authentication
+        .execute(&Agent::Bot, &challenge, &signature)
+        .await;
+    assert!(matches!(rejected, Err(ApplicationError::Fault(error))
+        if error.code == ErrorCode::AccessAgentBlockedOrNotFound));
+    database
+        .store
+        .set_access(profile.uuid, AccessChange::Unblock)
+        .await?;
 
     sqlx::query("UPDATE instance_settings SET pu_ff_telegram_bot_enable = true, pu_telegram_bot_link = 'https://t.me/test_bot'")
         .execute(&database.sql).await?;
@@ -2457,6 +2561,7 @@ cases! {
     async log_datapipe_migration_enables_missing_configs_and_preserves_custom_pipes,
     async dashboards_apply_creator_uniqueness_and_ownership,
     async registration_quota_serializes_writes_and_owner_assignment_is_atomic,
+    async account_access_protects_the_instance_owner,
     async auth_challenges_and_telegram_codes_are_consumed_once,
     async repository_snapshot_selects_releases_by_publication_and_confirms_reported_tags,
     async repository_catalog_versions_use_the_same_manifest_for_search_and_the_release_summary,

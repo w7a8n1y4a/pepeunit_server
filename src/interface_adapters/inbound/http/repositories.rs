@@ -4,6 +4,7 @@ use axum::{
     Json, Router,
     extract::{Path, RawQuery, State},
     http::StatusCode,
+    response::Response,
     routing::get,
 };
 use serde::Serialize;
@@ -13,11 +14,11 @@ use uuid::Uuid;
 use super::validation::utc_timestamp;
 use super::{
     ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
-    session,
+    private_json, session,
 };
 use crate::entities::devices::manifest::ManifestSearch;
 use crate::entities::repositories::{
-    GitPlatform, RepoStatus, RepositoryCredential, RepositoryReleaseSummary, TagSummary,
+    GitPlatform, RepoStatus, RepositoryAddress, RepositoryReleaseSummary, TagSummary,
 };
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::pagination::{PageRequest, SortOrder};
@@ -76,7 +77,7 @@ impl From<CatalogRow> for RepositoryResponse {
             uuid: repo.uuid,
             icon_uuid: repo.icon_uuid,
             platform: repo.platform,
-            repository_url: repo.repository_url,
+            repository_url: RepositoryAddress::published(repo.repository_url).unwrap_or_default(),
             is_public_repository: repo.is_public_repository,
             is_have_front_unit_yml: repo.is_have_front_unit_yml,
             front_unit_yml_search: repo.front_unit_yml_search,
@@ -188,10 +189,12 @@ where
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
         Path(uuid): Path<String>,
-    ) -> Result<Json<Option<RepositoryCredential>>, ApiError> {
+    ) -> Result<Response, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        Ok(Json(api.credentials.execute(&identity.agent, uuid).await?))
+        Ok(private_json(
+            api.credentials.execute(&identity.agent, uuid).await?,
+        ))
     }
 
     async fn assets(

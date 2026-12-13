@@ -13,7 +13,7 @@ use crate::entities::instances::{
     FeatureFlags, OperationStatus, OperationType, PublicContacts, PublicMetrics, PublicRepository,
     PublishedOperation, RuntimePublicSettings,
 };
-use crate::entities::repositories::GitPlatform;
+use crate::entities::repositories::{GitPlatform, RepositoryAddress};
 use crate::use_cases::instances::monitoring::InstanceMetricCounts;
 use crate::use_cases::instances::public_dashboard::{
     ActivePeerMetrics, DashboardFederationStore, DashboardVersionHistory, DeviceHour, VersionDay,
@@ -281,7 +281,8 @@ impl PublicationStore for PostgresStore {
             .into_iter()
             .filter_map(|(url, platform)| {
                 match GitPlatform::deserialize(StrDeserializer::<DecodeError>::new(&platform)) {
-                    Ok(platform) => Some(PublicRepository { url, platform }),
+                    Ok(platform) => RepositoryAddress::published(url)
+                        .map(|url| PublicRepository { url, platform }),
                     Err(error) => {
                         tracing::warn!(%error, "Skip repository with an invalid Git platform");
                         None

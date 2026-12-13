@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
 use axum::{
-    Json, Router,
+    Router,
     body::Bytes,
     extract::{DefaultBodyLimit, State},
+    response::Response,
     routing::post,
 };
 use serde::Serialize;
 
-use super::{ApiError, SessionHeaders, ValidationIssue, post_only, session};
+use super::{ApiError, SessionHeaders, ValidationIssue, post_only, private_json, session};
 use crate::use_cases::identity::login::{
     AuthenticateUser, IssueLoginChallenge, LoginAccounts, LoginTokens, PendingChallenges,
     VerifyIdentitySignature,
@@ -39,6 +40,8 @@ where
     V: VerifyIdentitySignature + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
+        const MAX_BODY_BYTES: usize = 16 * 1024;
+
         Router::new()
             .route(
                 &format!("{prefix}/auth/token"),
@@ -48,7 +51,7 @@ where
                 &format!("{prefix}/auth/challenge"),
                 post(Self::issue_challenge).fallback(post_only),
             )
-            .layer(DefaultBodyLimit::disable())
+            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(Arc::new(self))
     }
 
@@ -56,7 +59,7 @@ where
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
         bytes: Bytes,
-    ) -> Result<Json<ChallengeResponse>, ApiError> {
+    ) -> Result<Response, ApiError> {
         let body = ValidationIssue::body(&headers, &bytes)?;
         let identity = session(&api.identity, &headers).await?;
         let [hash_public_key] = ValidationIssue::strings(body, ["hash_public_key"], Vec::new())?;
@@ -64,14 +67,14 @@ where
             .challenge
             .execute(&identity.agent, &hash_public_key)
             .await?;
-        Ok(Json(ChallengeResponse { challenge }))
+        Ok(private_json(ChallengeResponse { challenge }))
     }
 
     async fn authenticate(
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
         bytes: Bytes,
-    ) -> Result<Json<TokenResponse>, ApiError> {
+    ) -> Result<Response, ApiError> {
         let body = ValidationIssue::body(&headers, &bytes)?;
         let identity = session(&api.identity, &headers).await?;
         let [challenge, signature] =
@@ -80,6 +83,6 @@ where
             .authenticate
             .execute(&identity.agent, &challenge, &signature)
             .await?;
-        Ok(Json(TokenResponse { token }))
+        Ok(private_json(TokenResponse { token }))
     }
 }

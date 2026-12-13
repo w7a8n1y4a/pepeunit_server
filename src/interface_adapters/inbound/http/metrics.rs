@@ -4,7 +4,7 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -36,8 +36,9 @@ const ROUTE_BOUNDS: [f64; 13] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 15., 60.,
 ];
 
-struct HttpMetrics {
+pub struct HttpMetrics {
     counts: Mutex<Counters>,
+    report_cache: Mutex<Option<(Instant, Bytes)>>,
     mqtt: Arc<MqttMetrics>,
     federation: Option<(String, Arc<PublishedView>)>,
 }
@@ -80,47 +81,71 @@ struct ObservedBody {
 
 pub const PATH: &str = "/api/v1/metrics";
 
-pub fn instrument(
-    router: Router,
-    mqtt: Arc<MqttMetrics>,
-    federation: Option<(String, Arc<PublishedView>)>,
-) -> Router {
-    let metrics = Arc::new(HttpMetrics {
-        counts: Mutex::default(),
-        mqtt,
-        federation,
-    });
-    router
-        .merge(
-            Router::new()
-                .route(PATH, get(HttpMetrics::report))
-                .with_state(metrics.clone()),
-        )
-        .layer(middleware::from_fn_with_state(
-            metrics,
-            HttpMetrics::observe,
-        ))
-}
-
 impl HttpMetrics {
     const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+    const MAX_REPORT_AGE: Duration = Duration::from_secs(5);
+
+    pub fn new(
+        mqtt: Arc<MqttMetrics>,
+        federation: Option<(String, Arc<PublishedView>)>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            counts: Mutex::default(),
+            report_cache: Mutex::default(),
+            mqtt,
+            federation,
+        })
+    }
+
+    pub fn router(self: &Arc<Self>) -> Router {
+        Router::new()
+            .route(PATH, get(Self::report))
+            .with_state(self.clone())
+    }
+
+    pub fn observe_router(self: Arc<Self>, router: Router) -> Router {
+        router.layer(middleware::from_fn_with_state(self, Self::observe))
+    }
 
     async fn report(State(metrics): State<Arc<Self>>) -> Response {
-        let snapshot = metrics
+        let report = metrics.report_bytes();
+        (
+            [
+                (header::CONTENT_TYPE, Self::CONTENT_TYPE),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            report,
+        )
+            .into_response()
+    }
+
+    fn report_bytes(&self) -> Bytes {
+        let mut cached = self
+            .report_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((at, report)) = cached.as_ref()
+            && at.elapsed() < Self::MAX_REPORT_AGE
+        {
+            return report.clone();
+        }
+        let snapshot = self
             .counts
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         let mut report = snapshot.render();
-        metrics.mqtt.render(&mut report);
-        if let Some((address, published)) = &metrics.federation {
+        self.mqtt.render(&mut report);
+        if let Some((address, published)) = &self.federation {
             render_federation_versions(
                 &mut report,
                 address,
                 &published.snapshot.load().network_version_counts,
             );
         }
-        ([(header::CONTENT_TYPE, Self::CONTENT_TYPE)], report).into_response()
+        let report = Bytes::from(report);
+        *cached = Some((Instant::now(), report.clone()));
+        report
     }
 
     async fn observe(State(metrics): State<Arc<Self>>, request: Request, next: Next) -> Response {
@@ -387,5 +412,17 @@ mod tests {
         assert!(report.lines().any(|line| {
             line == r#"pepeunit_federation_instances_by_version{pepeunit_instance="https://local.example/api/v1/instance",version="1.6.0"} 2"#
         }));
+    }
+
+    #[test]
+    fn refreshes_the_report_after_five_seconds() {
+        let mqtt = Arc::new(MqttMetrics::new("example.com"));
+        let metrics = HttpMetrics::new(mqtt.clone(), None);
+        let first = metrics.report_bytes();
+        mqtt.received();
+        assert_eq!(metrics.report_bytes(), first);
+        metrics.report_cache.lock().unwrap().as_mut().unwrap().0 =
+            Instant::now() - HttpMetrics::MAX_REPORT_AGE;
+        assert_ne!(metrics.report_bytes(), first);
     }
 }

@@ -18,7 +18,7 @@ use crate::entities::identity::{Agent, AgentType, UserRole};
 use crate::entities::instances::PublicRepository;
 use crate::entities::repositories::{
     CredentialStatus, FirmwareAsset, GitCredentials, GitPlatform, RepoStatus, Repository,
-    RepositoryCredential, RepositoryCredentials, RepositoryReleaseSummary,
+    RepositoryAddress, RepositoryCredential, RepositoryCredentials, RepositoryReleaseSummary,
 };
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::devices::manifest::ManifestFile;
@@ -231,11 +231,8 @@ where
         creator: Uuid,
         input: RegisterRepositoryInput,
     ) -> Result<Repository, ApplicationError> {
-        if !input.repository_url.ends_with(".git")
-            || !(input.repository_url.starts_with("https://")
-                || input.repository_url.starts_with("http://"))
-        {
-            return Err(Fault::repo_invalid(ErrorCode::RepoUrlInvalid, "Repo URL is not correct check the .git at the end of the link and the correctness of https / http").into());
+        if !RepositoryAddress::is_valid(&input.repository_url) {
+            return Err(Fault::repo_invalid(ErrorCode::RepoUrlInvalid, "Use an HTTP or HTTPS repository URL ending in .git, without credentials, a query, or a fragment").into());
         }
         if !input.is_public_repository
             && input.credentials.as_ref().is_none_or(|credentials| {

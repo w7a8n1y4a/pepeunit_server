@@ -1,12 +1,13 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, redirect::Policy};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, header, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::redis::broker_acl::BrokerAcl;
 use crate::entities::instances::RuntimePublicSettings;
+use crate::interface_adapters::inbound::http::mqtt::MQTT_CONNECT_ACTION;
 use crate::use_cases::instances::HttpTimeouts;
 
 #[derive(Clone)]
@@ -29,6 +30,7 @@ pub struct EmqxProvisioning<'a> {
     pub domain: &'a str,
     pub redis: &'a str,
     pub backend_token: &'a str,
+    pub broker_secret: &'a str,
     pub settings: &'a RuntimePublicSettings,
     pub timeouts: HttpTimeouts,
 }
@@ -42,6 +44,11 @@ pub(crate) struct Management<'a> {
 #[derive(Deserialize)]
 struct Login {
     token: String,
+}
+
+#[derive(Deserialize)]
+struct Authenticator {
+    id: String,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -80,8 +87,8 @@ impl AuthorizationSource {
 }
 
 impl EmqxProvisioning<'_> {
-    const AUTH_CACHE_CAPACITY: usize = 8192;
-    const AUTH_CACHE_TTL: &str = "10m";
+    const AUTH_CACHE_CAPACITY: usize = 128;
+    const AUTH_CACHE_TTL: &str = "30s";
     const MAX_MAILBOX_SIZE: u32 = 8192;
     const READINESS_ATTEMPTS: usize = 61;
     const READINESS_DELAY: Duration = Duration::from_secs(1);
@@ -101,6 +108,13 @@ impl EmqxProvisioning<'_> {
             origin: &management.origin,
             bearer,
         };
+        api.install_authenticator(self.authenticator()).await?;
+        api.required(
+            Method::PUT,
+            "/authentication/settings",
+            Some(&json!({"ignore_backend_failures": false, "node_cache": {"enable": false}})),
+        )
+        .await?;
         let redis = BrokerAcl::prepare(
             self.redis,
             &self.environment.redis_url,
@@ -111,10 +125,10 @@ impl EmqxProvisioning<'_> {
         .await?;
 
         api.required(Method::PUT, "/authorization/settings", Some(&json!({
-            "no_match": "deny", "deny_action": "ignore",
+            "no_match": "deny", "deny_action": "ignore", "ignore_backend_failures": false,
             "cache": {"enable": true, "max_size": Self::AUTH_CACHE_CAPACITY, "ttl": Self::AUTH_CACHE_TTL, "excludes": []},
         }))).await?;
-        api.optional(
+        api.required(
             Method::PUT,
             "/authorization/node_cache",
             Some(&json!({"enable": false})),
@@ -132,26 +146,29 @@ impl EmqxProvisioning<'_> {
             )
             .await?;
         }
-        api.source(
-            AuthorizationSource::File,
-            json!({"enable": true, "rules": "{deny, all}.\n"}),
-        )
-        .await?;
-        let http = self.http_acl();
-        api.source(AuthorizationSource::Http, http).await?;
         api.source(AuthorizationSource::Redis, serde_json::to_value(redis)?)
             .await?;
-        api.configure("/listeners/tcp:default", self.listener())
+        api.source(AuthorizationSource::Http, self.http_acl())
             .await?;
-        api.configure("/configs/global_zone", self.global_settings())
-            .await?;
+        api.required(
+            Method::PUT,
+            "/listeners/tcp:default",
+            Some(&self.listener()),
+        )
+        .await?;
+        api.required(
+            Method::PUT,
+            "/configs/global_zone",
+            Some(&self.global_settings()),
+        )
+        .await?;
         api.configure("/mqtt/retainer", json!({"enable": false}))
             .await?;
         Ok(())
     }
 
     async fn wait_ready(&self, client: &Client) -> Result<()> {
-        let path = "/api-docs/swagger.json";
+        let path = "/api/v5/status";
         let url = format!("{}{path}", self.environment.management.origin);
         for _ in 0..Self::READINESS_ATTEMPTS {
             if Self::send(&Method::GET, path, client.get(&url))
@@ -191,28 +208,45 @@ impl EmqxProvisioning<'_> {
         result
     }
 
-    fn http_acl(&self) -> Value {
+    fn callback(&self, action: &str, body: Value) -> Value {
+        let mut ssl = json!({"enable": false});
+        if self.environment.secure_auth {
+            ssl = json!({
+                "enable": true,
+                "cacertfile": "/etc/ssl/certs/ca-certificates.crt",
+                "verify": "verify_peer",
+                "versions": ["tlsv1.3", "tlsv1.2"],
+            });
+        }
         json!({
-            "body": {"token": "${username}", "topic": "${topic}"},
-            "connect_timeout": "15s",
+            "body": body,
+            "connect_timeout": "3s",
             "enable": true,
-            "enable_pipelining": 100,
+            "enable_pipelining": 8,
             "headers": {"content-type": "application/json"},
             "method": "post",
             "pool_size": 8,
-            "request_timeout": "30s",
-            "ssl": {
-                "enable": self.environment.secure_auth,
-                "versions": ["tlsv1.3", "tlsv1.2"],
-                "verify": "verify_none",
-                "reuse_sessions": true,
-                "secure_renegotiate": true,
-                "log_level": "notice",
-                "hibernate_after": "5s",
-                "depth": 10
-            },
-            "url": self.environment.auth_endpoint,
+            "request_timeout": "5s",
+            "ssl": ssl,
+            "url": format!("{}?action={action}", self.environment.auth_endpoint),
         })
+    }
+
+    fn authenticator(&self) -> Value {
+        let mut config = self.callback(MQTT_CONNECT_ACTION, json!({"token": "${username}"}));
+        config["backend"] = "http".into();
+        config["mechanism"] = "password_based".into();
+        config["precondition"] = "is_jwt(username)".into();
+        config["headers"][header::AUTHORIZATION.as_str()] =
+            format!("Bearer {}", self.broker_secret).into();
+        config
+    }
+
+    fn http_acl(&self) -> Value {
+        self.callback(
+            "${action}",
+            json!({"token": "${username}", "topic": "${topic}"}),
+        )
     }
 
     fn listener(&self) -> Value {
@@ -223,7 +257,7 @@ impl EmqxProvisioning<'_> {
             "bind": "0.0.0.0:1883",
             "bytes_rate": runtime.pu_mqtt_client_max_bytes_rate,
             "enable": true,
-            "enable_authn": true,
+            "enable_authn": "quick_deny_anonymous",
             "id": "tcp:default",
             "max_conn_rate": runtime.pu_mqtt_max_client_connection_rate,
             "max_connections": runtime.pu_mqtt_max_clients,
@@ -257,7 +291,7 @@ impl EmqxProvisioning<'_> {
                 "enable": true, "max_heap_size": "32MB", "max_mailbox_size": Self::MAX_MAILBOX_SIZE
             },
             "mqtt": {
-                "max_clientid_len": runtime.pu_mqtt_max_client_id_len,
+                "max_clientid_len": runtime.pu_mqtt_max_client_id_len.max(23),
                 "max_topic_alias": runtime.pu_mqtt_max_topic_alias,
                 "max_qos_allowed": runtime.pu_mqtt_max_qos,
                 "max_mqueue_len": runtime.pu_mqtt_max_len_message_queue,
@@ -267,11 +301,11 @@ impl EmqxProvisioning<'_> {
                 "max_subscriptions": "infinity",
                 "exclusive_subscription": false,
                 "use_username_as_clientid": false,
-                "idle_timeout": "15s",
+                "idle_timeout": "10s",
                 "mqueue_store_qos0": false,
                 "upgrade_qos": false,
                 "mqueue_priorities": "disabled",
-                "strict_mode": false,
+                "strict_mode": true,
                 "shared_subscription": true,
                 "server_keepalive": "disabled",
                 "wildcard_subscription": true,
@@ -284,7 +318,7 @@ impl EmqxProvisioning<'_> {
                 "retain_available": false,
                 "message_expiry_interval": "infinity",
                 "ignore_loop_deliver": false,
-                "clientid_override": "disabled",
+                "clientid_override": "hash('sha256', concat([username, ':', clientid]))",
                 "peer_cert_as_clientid": "disabled",
                 "mqueue_default_priority": "lowest",
                 "max_inflight": 32,
@@ -334,6 +368,42 @@ impl EmqxManagement {
 }
 
 impl Management<'_> {
+    async fn install_authenticator(&self, body: Value) -> Result<()> {
+        const PATH: &str = "/api/v5/authentication";
+        const AUTHENTICATOR_ID: &str = "password_based:http";
+        let chain: Vec<Authenticator> = EmqxProvisioning::send(
+            &Method::GET,
+            PATH,
+            self.client
+                .get(format!("{}{PATH}", self.origin))
+                .bearer_auth(&self.bearer),
+        )
+        .await
+        .context("Read EMQX authentication chain")?
+        .error_for_status()
+        .map_err(reqwest::Error::without_url)?
+        .json()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+        ensure!(
+            chain
+                .iter()
+                .all(|authenticator| authenticator.id == AUTHENTICATOR_ID),
+            "EMQX has an unsupported global authenticator"
+        );
+        if chain.is_empty() {
+            self.required(Method::POST, "/authentication", Some(&body))
+                .await
+        } else {
+            self.required(
+                Method::PUT,
+                "/authentication/password_based%3Ahttp",
+                Some(&body),
+            )
+            .await
+        }
+    }
+
     pub(crate) async fn counters(&self) -> Result<BrokerCounters> {
         self.client
             .get(format!("{}/api/v5/metrics?aggregate=true", self.origin))

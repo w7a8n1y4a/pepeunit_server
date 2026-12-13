@@ -83,14 +83,13 @@ impl<R: UserProfiles> ChangeLogin<R> {
     pub async fn execute(
         &self,
         agent: &Agent,
+        uuid: Uuid,
         login: Option<&str>,
     ) -> Result<UserProfile, ApplicationError> {
-        let account = Authorization(agent).user(UserRole::User)?;
-        let profile = self
-            .0
-            .find(account.uuid)
-            .await?
-            .ok_or_else(user_not_found)?;
+        let authorization = Authorization(agent);
+        authorization.user(UserRole::User)?;
+        authorization.check_creator(Some(uuid), "User")?;
+        let profile = self.0.find(uuid).await?.ok_or_else(user_not_found)?;
         let Some(login) = login.filter(|login| !login.is_empty()) else {
             return Ok(profile);
         };
@@ -100,7 +99,7 @@ impl<R: UserProfiles> ChangeLogin<R> {
             );
         }
         self.0
-            .put_login(account.uuid, login)
+            .put_login(uuid, login)
             .await?
             .ok_or_else(|| user_not_found().into())
     }

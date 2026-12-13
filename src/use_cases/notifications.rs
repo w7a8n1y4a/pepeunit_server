@@ -155,6 +155,15 @@ impl<R: NotificationInbox> ChangeNotificationSettings<R> {
 
 impl<R: NotificationRuntime, S: NotificationStream> SubscribeNotifications<R, S> {
     pub async fn execute(&self, agent: &Agent) -> Result<S::Cursor, ApplicationError> {
+        let user = self.subscriber(agent).await?;
+        let timeout = self.runtime.notification_stream_timeout().await?;
+        Ok(self
+            .stream
+            .subscribe(user, timeout.max(Duration::from_secs(20)))
+            .await?)
+    }
+
+    pub async fn subscriber(&self, agent: &Agent) -> Result<Uuid, ApplicationError> {
         enabled(&self.runtime).await?;
         if matches!(agent, Agent::Bot) {
             return Err(Fault::forbidden(
@@ -163,12 +172,7 @@ impl<R: NotificationRuntime, S: NotificationStream> SubscribeNotifications<R, S>
             )
             .into());
         }
-        let user = Authorization(agent).user(UserRole::User)?;
-        let timeout = self.runtime.notification_stream_timeout().await?;
-        Ok(self
-            .stream
-            .subscribe(user.uuid, timeout.max(Duration::from_secs(20)))
-            .await?)
+        Ok(Authorization(agent).user(UserRole::User)?.uuid)
     }
 }
 

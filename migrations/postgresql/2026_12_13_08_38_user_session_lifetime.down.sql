@@ -1,0 +1,1 @@
+ALTER TABLE instance_settings ALTER COLUMN pu_instance_user_auth_token_expiration SET DEFAULT 2678400;

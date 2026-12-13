@@ -1,6 +1,12 @@
 use std::sync::Arc;
 
-use axum::{Router, extract::State, response::Response, routing::get};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::header,
+    response::{IntoResponse, Response},
+    routing::get,
+};
 
 use super::{ApiError, PublishedView, get_only, public_json};
 use crate::use_cases::{
@@ -42,7 +48,11 @@ impl<P: PeerCollections + DashboardFederationStore + 'static, V: DashboardVersio
     async fn dashboard(State(api): State<Arc<Self>>) -> Result<Response, ApiError> {
         let snapshot = api.published.snapshot.load_full();
         let dashboard = api.dashboard.execute(&snapshot).await?;
-        Ok(public_json(dashboard.as_ref()))
+        Ok((
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(dashboard.as_ref()),
+        )
+            .into_response())
     }
 
     async fn versions(State(api): State<Arc<Self>>) -> Response {

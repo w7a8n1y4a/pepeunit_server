@@ -16,7 +16,7 @@ use crate::entities::{
     identity::{Agent, UserRole},
     instances::CurrentInstance,
     notifications::NotificationKind,
-    repositories::CredentialStatus,
+    repositories::{CredentialStatus, RepositoryAddress},
     telemetry::logs::LogLevel,
 };
 use crate::interface_adapters::inbound::presentation::table::MonospaceTable;
@@ -123,7 +123,7 @@ where
                 let has_items = !result.items.is_empty();
                 keyboard.extend(result.items.into_iter().map(|row| {
                     let repository = row.repository;
-                    let name = header(Self::repo_name(&repository.repository_url));
+                    let name = header(&Self::repo_name(&repository.repository_url));
                     item(
                         format!("{} · {name}", repository.platform.as_wire()),
                         repository.uuid,
@@ -323,7 +323,7 @@ where
             View::Peer => {
                 let trust = PeerTrust::ALL.map(|trust| trust.as_wire().to_owned());
                 let result = ReadPeers(self.store.clone())
-                    .execute(&trust, requested, size)
+                    .execute(agent, &trust, requested, size)
                     .await?;
                 let keyboard = result
                     .items
@@ -651,12 +651,13 @@ impl<R, V, H> BotCatalog<R, V, H> {
         tail.split('/').next().unwrap_or_default()
     }
 
-    fn repo_name(url: &str) -> &str {
-        let name = url
+    fn repo_name(url: &str) -> String {
+        let clean = RepositoryAddress::published(url.to_owned()).unwrap_or_default();
+        let name = clean
             .split_once("://")
-            .map_or(url, |(_, name)| name)
+            .map_or(clean.as_str(), |(_, name)| name)
             .trim_end_matches('/');
-        name.strip_suffix(".git").unwrap_or(name)
+        name.strip_suffix(".git").unwrap_or(name).to_owned()
     }
 }
 

@@ -28,10 +28,10 @@ impl ApiDocumentation {
     const OAUTH_REDIRECT: &str = include_str!("docs/oauth2-redirect.html");
     const OPENAPI_PLACEHOLDER: &str = "__PEPEUNIT_OPENAPI__";
 
-    pub fn router(telegram: bool) -> Result<Router> {
+    pub fn router() -> Result<Router> {
         let url = format!("{API_V1_PATH}/openapi.json");
         let docs = Arc::new(Self {
-            schema: Self::schema(telegram)?,
+            schema: Self::schema()?,
             swagger: Self::SWAGGER
                 .replace(Self::OPENAPI_PLACEHOLDER, &url)
                 .into(),
@@ -45,22 +45,20 @@ impl ApiDocumentation {
             .with_state(docs))
     }
 
-    fn schema(telegram: bool) -> Result<Bytes> {
+    fn schema() -> Result<Bytes> {
         let mut schema: Value =
             serde_json::from_str(Self::SCHEMA).context("Read embedded OpenAPI schema")?;
-        if telegram {
-            let mut telegram: Map<String, Value> = serde_json::from_str(Self::BOT_SCHEMA)
-                .context("Read embedded Telegram OpenAPI schema")?;
-            Self::merge_schema(&mut schema["paths"], telegram.remove("paths"))?;
-            Self::merge_schema(
-                &mut schema["components"]["schemas"],
-                telegram.remove("schemas"),
-            )?;
-            schema["tags"]
-                .as_array_mut()
-                .context("OpenAPI has no tags")?
-                .push(serde_json::json!({"name": "Telegram"}));
-        }
+        let mut telegram: Map<String, Value> = serde_json::from_str(Self::BOT_SCHEMA)
+            .context("Read embedded Telegram OpenAPI schema")?;
+        Self::merge_schema(&mut schema["paths"], telegram.remove("paths"))?;
+        Self::merge_schema(
+            &mut schema["components"]["schemas"],
+            telegram.remove("schemas"),
+        )?;
+        schema["tags"]
+            .as_array_mut()
+            .context("OpenAPI has no tags")?
+            .push(serde_json::json!({"name": "Telegram"}));
         schema["info"]["version"] = env!("CARGO_PKG_VERSION").into();
         Ok(serde_json::to_vec(&schema)?.into())
     }
@@ -78,21 +76,33 @@ impl ApiDocumentation {
 
     async fn openapi(State(docs): State<Arc<Self>>) -> Response {
         (
-            [(header::CONTENT_TYPE, "application/json")],
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CACHE_CONTROL, "public, max-age=60"),
+            ],
             docs.schema.clone(),
         )
             .into_response()
     }
 
-    async fn swagger(State(docs): State<Arc<Self>>) -> Html<Bytes> {
-        Html(docs.swagger.clone())
+    async fn swagger(State(docs): State<Arc<Self>>) -> impl IntoResponse {
+        (
+            [(header::CACHE_CONTROL, "public, max-age=60")],
+            Html(docs.swagger.clone()),
+        )
     }
 
-    async fn redoc(State(docs): State<Arc<Self>>) -> Html<Bytes> {
-        Html(docs.redoc.clone())
+    async fn redoc(State(docs): State<Arc<Self>>) -> impl IntoResponse {
+        (
+            [(header::CACHE_CONTROL, "public, max-age=60")],
+            Html(docs.redoc.clone()),
+        )
     }
 
-    async fn oauth_redirect() -> Html<&'static str> {
-        Html(Self::OAUTH_REDIRECT)
+    async fn oauth_redirect() -> impl IntoResponse {
+        (
+            [(header::CACHE_CONTROL, "public, max-age=60")],
+            Html(Self::OAUTH_REDIRECT),
+        )
     }
 }

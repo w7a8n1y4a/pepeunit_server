@@ -34,7 +34,7 @@ impl DataPipeStage {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct ConfigIssue {
     pub stage: DataPipeStage,
     pub message: String,

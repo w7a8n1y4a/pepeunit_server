@@ -3,6 +3,27 @@ use uuid::Uuid;
 
 use super::{UserRole, UserStatus};
 
+#[derive(Clone, Copy)]
+pub enum AccessChange {
+    GrantAdmin,
+    RevokeAdmin,
+    Block,
+    Unblock,
+}
+
+impl AccessChange {
+    pub fn required_role(self) -> UserRole {
+        match self {
+            Self::GrantAdmin | Self::RevokeAdmin => UserRole::Owner,
+            Self::Block | Self::Unblock => UserRole::Admin,
+        }
+    }
+
+    pub fn restricts_owner(self) -> bool {
+        !matches!(self, Self::Unblock)
+    }
+}
+
 pub struct UserProfile {
     pub uuid: Uuid,
     pub icon_uuid: Uuid,

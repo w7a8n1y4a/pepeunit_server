@@ -3,6 +3,7 @@ use num_bigint::BigInt;
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 
+use crate::entities::identity::MAX_USER_SESSION_SECONDS;
 use crate::entities::instances::RuntimePublicSettings;
 use crate::entities::instances::settings::InstanceSettings;
 use crate::entities::shared::error_code::ErrorCode;
@@ -327,7 +328,7 @@ impl SettingField {
         ),
         Self::required(
             "pu_instance_user_auth_token_expiration",
-            SettingKind::Integer(600, 11059200),
+            SettingKind::Integer(600, MAX_USER_SESSION_SECONDS as i64),
         ),
         Self::required(
             "pu_instance_user_max_count",

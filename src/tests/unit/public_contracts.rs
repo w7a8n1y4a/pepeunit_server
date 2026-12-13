@@ -124,7 +124,7 @@ async fn signed_sessions_use_the_current_account_and_expiration() -> Result<()> 
     assert!(
         matches!(session.agent, Agent::User(user) if user.uuid == active_user && user.role == UserRole::Admin)
     );
-    assert!(session.has_expiration);
+    assert!(session.expires_at.is_some());
     let device = tokens.unit_token(unit)?;
     assert!(
         matches!(resolver.execute(Some(&device), now).await?.agent, Agent::Unit(id) if id == unit)
@@ -461,6 +461,20 @@ async fn mqtt_permissions_bind_tokens_to_the_instance_unit_direction_and_action(
     let backend = tokens.issue_backend("instance")?;
     let backend_session = tokens.issue_backend_session("instance", expires)?;
     let wrong_backend = tokens.issue_backend("other")?;
+    let removed_unit = tokens.unit_token(Uuid::nil())?;
+    for (token, expiration) in [
+        (&unit_token, None),
+        (&backend, None),
+        (&backend_session, Some(expires)),
+    ] {
+        assert_eq!(check.connect(token, at).await?.expires_at, expiration);
+    }
+    for token in [&user_token, &wrong_backend, &removed_unit] {
+        assert!(matches!(
+            check.connect(token, at).await,
+            Err(ApplicationError::Fault(_))
+        ));
+    }
     let domain = |id| format!("instance/{id}");
     for (token, topic, action, cacheable) in [
         (&unit_token, domain(input), MqttAction::Subscribe, true),
@@ -475,7 +489,11 @@ async fn mqtt_permissions_bind_tokens_to_the_instance_unit_direction_and_action(
         ),
     ] {
         assert_eq!(
-            check.execute(token, &topic, action, at).await?.cacheable,
+            check
+                .execute(token, &topic, action, at)
+                .await?
+                .expires_at
+                .is_none(),
             cacheable
         );
     }
@@ -712,7 +730,7 @@ fn login_token_binds_the_challenge_to_its_instance_and_expiration() -> Result<()
 
     let session = tokens.issue_session(challenge.uuid, now.timestamp() + 1)?;
     let claims = tokens.verify(&session, now)?;
-    assert!(claims.has_expiration);
+    assert!(claims.expires_at.is_some());
     assert_eq!(claims.uuid, Some(challenge.uuid));
     Ok(())
 }

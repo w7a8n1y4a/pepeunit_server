@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
-    http::{StatusCode, header},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{
     ApiError, FaultResponse, PublishedView, Query, SessionHeaders, ValidationIssue,
-    ValidationResponse, get_only, session, validation::utc_timestamp,
+    ValidationResponse, get_only, private_json, session, validation::utc_timestamp,
 };
 use crate::entities::{
     dashboards::{Dashboard, DashboardTile},
@@ -287,8 +287,4 @@ fn time_range(raw: Option<&str>) -> Result<(Option<i64>, Option<i64>), ApiError>
         return Err(ApiError::Request(ValidationResponse { detail }));
     }
     Ok((from, to))
-}
-
-fn private_json(value: impl Serialize) -> impl IntoResponse {
-    ([(header::CACHE_CONTROL, "private, no-store")], Json(value))
 }

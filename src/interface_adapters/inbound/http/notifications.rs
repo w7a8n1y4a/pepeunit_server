@@ -1,6 +1,7 @@
 use std::{
     convert::Infallible,
     sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -205,13 +206,19 @@ where
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
     ) -> Result<Response, ApiError> {
+        const SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(60);
         let identity = session(&api.identity, &headers).await?;
         let feed = api.subscribe.execute(&identity.agent).await?;
         let events = stream::unfold(
-            (feed, api.shutdown.clone()),
-            |(mut feed, shutdown)| async move {
+            (feed, api, headers, Instant::now() + SESSION_CHECK_INTERVAL),
+            |(mut feed, api, headers, mut check_at)| async move {
+                if Instant::now() >= check_at {
+                    let identity = session(&api.identity, &headers).await.ok()?;
+                    api.subscribe.subscriber(&identity.agent).await.ok()?;
+                    check_at = Instant::now() + SESSION_CHECK_INTERVAL;
+                }
                 let next = tokio::select! {
-                    () = shutdown.cancelled() => return None,
+                    () = api.shutdown.cancelled() => return None,
                     next = feed.next() => next,
                 };
                 let event = match next {
@@ -230,7 +237,7 @@ where
                         return None;
                     }
                 };
-                Some((Ok::<_, Infallible>(event), (feed, shutdown)))
+                Some((Ok::<_, Infallible>(event), (feed, api, headers, check_at)))
             },
         );
         let connected =

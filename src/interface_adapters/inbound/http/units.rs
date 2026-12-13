@@ -5,6 +5,7 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
     http::StatusCode,
+    response::Response,
     routing::get,
 };
 use serde::Serialize;
@@ -14,7 +15,7 @@ use super::unit_io::UnitIoResponse;
 use super::validation::utc_timestamp;
 use super::{
     ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
-    session,
+    private_json, session,
 };
 use crate::entities::devices::{
     firmware::FirmwareTag,
@@ -226,10 +227,12 @@ where
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
         Path(uuid): Path<String>,
-    ) -> Result<Json<String>, ApiError> {
+    ) -> Result<Response, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        Ok(Json(api.read_state.execute(&identity.agent, uuid).await?))
+        Ok(private_json(
+            api.read_state.execute(&identity.agent, uuid).await?,
+        ))
     }
 
     async fn update_state(
@@ -250,7 +253,7 @@ where
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
         RawQuery(query): RawQuery,
-    ) -> Result<Json<UnitLogsResponse>, ApiError> {
+    ) -> Result<Response, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let (filter, page) = UnitLogQuery::parse(query.as_deref())?;
         let maximum = api.instance.page_limit.load(Ordering::Relaxed);
@@ -258,7 +261,7 @@ where
             .logs
             .execute(&identity.agent, filter, page, maximum)
             .await?;
-        Ok(Json(UnitLogsResponse {
+        Ok(private_json(UnitLogsResponse {
             count: logs.total_count,
             unit_logs: logs.items.into_iter().map(UnitLogResponse::from).collect(),
         }))

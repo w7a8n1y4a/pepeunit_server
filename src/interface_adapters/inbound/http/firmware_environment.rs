@@ -11,7 +11,9 @@ use axum::{
 use serde::Serialize;
 use serde_json::Number;
 
-use super::{ApiError, SessionHeaders, ValidationIssue, get_only, session};
+use super::{
+    ApiError, PRIVATE_NO_STORE, SessionHeaders, ValidationIssue, get_only, private_json, session,
+};
 use crate::entities::identity::Agent;
 use crate::use_cases::devices::environment::{
     EnvironmentStore, FirmwareCredentials, MeasureUnitEnvironment, ReadUnitEnvironment,
@@ -76,7 +78,7 @@ where
             let environment = api.read.execute_file(&identity.agent, uuid).await?;
             return Ok((
                 [
-                    (header::CACHE_CONTROL, "private, no-store"),
+                    (header::CACHE_CONTROL, PRIVATE_NO_STORE),
                     (header::CONTENT_DISPOSITION, "attachment; filename=\".env\""),
                 ],
                 environment.to_string(),
@@ -84,7 +86,7 @@ where
                 .into_response());
         }
         let environment = api.read.execute(&identity.agent, uuid).await?;
-        Ok(Json(environment.0).into_response())
+        Ok(private_json(environment.0))
     }
 
     async fn measure(

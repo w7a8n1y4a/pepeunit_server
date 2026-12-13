@@ -15,6 +15,7 @@ pub mod mqtt;
 pub mod notifications;
 pub mod permissions;
 pub mod pipe_configuration;
+pub mod public_cache;
 pub mod public_dashboard;
 pub mod rate_limit;
 pub mod repositories;
@@ -62,6 +63,12 @@ use crate::use_cases::instances::PublishedSnapshot;
 use crate::use_cases::pagination::PageRequest;
 
 pub(crate) const REQUEST_ID_HEADER: &str = "x-request-id";
+const AUTH_TOKEN_HEADER: &str = "x-auth-token";
+const PRIVATE_NO_STORE: &str = "private, no-store";
+
+fn private_json(payload: impl Serialize) -> Response {
+    ([(header::CACHE_CONTROL, PRIVATE_NO_STORE)], Json(payload)).into_response()
+}
 
 fn public_json(payload: &impl Serialize) -> Response {
     (
@@ -203,11 +210,16 @@ impl<R: PeerStore + AgentAccounts + 'static, T: AgentTokens + 'static> PublicApi
         headers: SessionHeaders,
         RawQuery(query): RawQuery,
     ) -> Result<Json<PeersResponse>, ApiError> {
-        session(&api.identity, &headers).await?;
+        let identity = session(&api.identity, &headers).await?;
         let filters = PeerQuery::parse(query.as_deref())?;
         let page = api
             .peers
-            .execute(&filters.trust, filters.page, api.page_limit())
+            .execute(
+                &identity.agent,
+                &filters.trust,
+                filters.page,
+                api.page_limit(),
+            )
             .await?;
         Ok(Json(PeersResponse {
             total_count: page.total_count,
@@ -326,9 +338,12 @@ fn asset_token(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
 }
 
 fn request_token(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
-    const AUTH_TOKEN: &str = "x-auth-token";
-    headers
-        .get(AUTH_TOKEN)
+    let mut values = headers.get_all(AUTH_TOKEN_HEADER).iter();
+    let token = values.next();
+    if values.next().is_some() {
+        return Err(ApiError::InvalidTokenHeader);
+    }
+    token
         .map(|header| header.to_str())
         .transpose()
         .map_err(|_| ApiError::InvalidTokenHeader)

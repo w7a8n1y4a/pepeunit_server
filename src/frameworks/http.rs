@@ -35,7 +35,8 @@ use crate::interface_adapters::inbound::{
     http::{
         API_V1_PATH, PublishedView, access_log,
         documentation::ApiDocumentation,
-        metrics, rate_limit,
+        metrics::HttpMetrics,
+        public_cache, rate_limit,
         telegram_webhook::{TELEGRAM_WEBHOOK_PATH, TelegramWebhook},
     },
     mqtt::{BrokerSettings, metrics::MqttMetrics},
@@ -392,7 +393,7 @@ impl HttpServer {
         let router = routes
             .instances(federation_jobs.clone(), cleanup, &e2e_jobs, self.restart)?
             .merge(routes.public_dashboard(instance_address.clone()))
-            .merge(ApiDocumentation::router(bot_identity.is_some())?)
+            .merge(ApiDocumentation::router()?)
             .merge(routes.instance_dashboard(&self.environment.monitoring))
             .merge(bot_routes)
             .merge(routes.accounts(
@@ -421,18 +422,18 @@ impl HttpServer {
                 traffic: ClickHouseStore::new(&self.clickhouse_dsn)?,
             }))
             .merge(routes.telemetry(pipe_configs, pipe_documents, sample_csv, self.routing_meter));
+        let metrics = HttpMetrics::new(
+            self.mqtt_metrics,
+            Some((instance_address, published.clone())),
+        );
         let router = rate_limit::layer(
-            router,
+            public_cache::layer(router.merge(metrics.router())),
             API_V1_PATH,
             self.environment.trusted_proxies,
             http_limits,
             self.tokens.clone(),
         );
-        let router = metrics::instrument(
-            router,
-            self.mqtt_metrics,
-            Some((instance_address, published.clone())),
-        );
+        let router = metrics.observe_router(router);
         RecordInstanceStarted(self.postgres.clone())
             .execute()
             .await?;

@@ -21,8 +21,17 @@ pub struct JwtTokens {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Header {
     alg: Algorithm,
+    #[serde(rename = "typ")]
+    _typ: Option<HeaderType>,
+}
+
+#[derive(Deserialize)]
+enum HeaderType {
+    #[serde(rename = "JWT")]
+    Jwt,
 }
 
 #[derive(Deserialize)]
@@ -86,6 +95,7 @@ struct SignedClaims {
 
 impl JwtTokens {
     const HEADER: &[u8] = br#"{"alg":"HS256","typ":"JWT"}"#;
+    const MAX_TOKEN_BYTES: usize = 4096;
     const NONCE_BYTES: usize = 32;
 
     pub fn new(secret: &str) -> Result<Self> {
@@ -108,6 +118,12 @@ impl JwtTokens {
         format!("{:x}", mac.finalize().into_bytes())
     }
 
+    pub(crate) fn mqtt_broker_secret(&self) -> String {
+        let mut mac = self.key.clone();
+        mac.update(b"pepeunit:mqtt-broker:v1");
+        format!("{:x}", mac.finalize().into_bytes())
+    }
+
     fn backend_token(&self, domain: &str, exp: Option<i64>) -> Result<String> {
         self.sign(&BackendClaims {
             domain,
@@ -127,12 +143,13 @@ impl JwtTokens {
     }
 
     fn read<C: DeserializeOwned>(&self, token: &str) -> Result<C> {
+        ensure!(token.len() <= Self::MAX_TOKEN_BYTES, "JWT is too large");
         let (input, signature) = token.rsplit_once('.').context("Missing JWT signature")?;
         let mut mac = self.key.clone();
         mac.update(input.as_bytes());
         mac.verify_slice(&URL_SAFE_NO_PAD.decode(signature)?)?;
         let (header, data) = input.split_once('.').context("Missing JWT headers")?;
-        let Header { alg } = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header)?)?;
+        let Header { alg, .. } = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header)?)?;
         ensure!(matches!(alg, Algorithm::Hs256), "Invalid JWT algorithm");
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(data)?).context("Invalid JWT claims")
     }
@@ -163,11 +180,18 @@ impl AgentTokens for JwtTokens {
         }) {
             return Err(Self::invalid());
         }
+        let kind = claims.kind.unwrap_or(AgentType::Unknown);
+        if kind == AgentType::User && claims.exp.is_none()
+            || matches!(kind, AgentType::User | AgentType::Unit) && claims.domain.is_some()
+            || kind == AgentType::Backend && claims.uuid.is_some()
+        {
+            return Err(Self::invalid());
+        }
         Ok(AgentClaims {
-            kind: claims.kind.unwrap_or(AgentType::Unknown),
+            kind,
             uuid: claims.uuid,
             domain: claims.domain,
-            has_expiration: claims.exp.is_some(),
+            expires_at: claims.exp,
         })
     }
 }

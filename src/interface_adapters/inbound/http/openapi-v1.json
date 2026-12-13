@@ -62,6 +62,9 @@
     },
     {
       "name": "Maintenance"
+    },
+    {
+      "name": "Documentation"
     }
   ],
   "paths": {
@@ -97,7 +100,8 @@
           "503": {
             "$ref": "#/components/responses/CapacityReached"
           }
-        }
+        },
+        "security": []
       }
     },
     "/api/v1/metrics": {
@@ -106,7 +110,7 @@
           "Metrics"
         ],
         "summary": "Read Prometheus metrics",
-        "description": "Returns HTTP and MQTT metrics and the pepeunit_federation_instances_by_version gauge in the Prometheus 0.0.4 text exposition format.",
+        "description": "Returns HTTP and MQTT metrics and the pepeunit_federation_instances_by_version gauge in the Prometheus 0.0.4 text exposition format. The origin reuses the generated report for five seconds. The server HTTP limiter applies. The packaged deployment makes scrapes available on the internal monitoring network.",
         "operationId": "getMetrics",
         "security": [],
         "responses": {
@@ -119,6 +123,12 @@
                 }
               }
             }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
           }
         }
       }
@@ -149,6 +159,7 @@
           }
         },
         "security": [
+          {},
           {
             "APIKeyHeader": []
           }
@@ -357,7 +368,8 @@
           {
             "APIKeyHeader": []
           }
-        ]
+        ],
+        "description": "Requires Owner. This response can contain credentials and is marked private, no-store."
       },
       "patch": {
         "tags": [
@@ -410,7 +422,8 @@
           {
             "APIKeyHeader": []
           }
-        ]
+        ],
+        "description": "Requires Owner. This response can contain credentials and is marked private, no-store."
       }
     },
     "/api/v1/instance/dashboard": {
@@ -875,7 +888,8 @@
           "503": {
             "$ref": "#/components/responses/CapacityReached"
           }
-        }
+        },
+        "security": []
       }
     },
     "/api/v1/peers": {
@@ -886,6 +900,7 @@
         "summary": "List peers",
         "operationId": "listPeers",
         "security": [
+          {},
           {
             "APIKeyHeader": []
           }
@@ -969,7 +984,8 @@
           "503": {
             "$ref": "#/components/responses/CapacityReached"
           }
-        }
+        },
+        "description": "Guests and ordinary users see peers with Trust or Pending status. Only Admin and Owner can see blocked peers and the raw collection error."
       },
       "post": {
         "tags": [
@@ -1148,6 +1164,7 @@
         "summary": "List peer discovery addresses",
         "operationId": "listPeerAddresses",
         "security": [
+          {},
           {
             "APIKeyHeader": []
           }
@@ -1231,7 +1248,8 @@
           "503": {
             "$ref": "#/components/responses/CapacityReached"
           }
-        }
+        },
+        "description": "Lists discovery addresses for non-blocked peers, including unauthenticated federation clients."
       }
     },
     "/api/v1/peers/repositories": {
@@ -1242,6 +1260,7 @@
         "summary": "List peer repositories",
         "operationId": "listPeerRepositories",
         "security": [
+          {},
           {
             "APIKeyHeader": []
           }
@@ -1325,7 +1344,8 @@
           "503": {
             "$ref": "#/components/responses/CapacityReached"
           }
-        }
+        },
+        "description": "Lists public repository metadata for federation discovery."
       }
     },
     "/api/v1/peers/scan": {
@@ -1454,11 +1474,8 @@
             "$ref": "#/components/responses/BodyTooLarge"
           }
         },
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ]
+        "security": [],
+        "description": "Use the registered public key to start sign-in without a session token. The challenge is short-lived and single-use."
       }
     },
     "/api/v1/auth/token": {
@@ -1509,11 +1526,8 @@
             "$ref": "#/components/responses/BodyTooLarge"
           }
         },
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ]
+        "security": [],
+        "description": "Send the challenge and its signature to obtain a user token valid for up to seven days. This response is marked private, no-store."
       }
     },
     "/api/v1/auth/telegram-link": {
@@ -1724,11 +1738,7 @@
         ],
         "summary": "Register a user",
         "operationId": "createUser",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
+        "security": [],
         "requestBody": {
           "required": true,
           "content": {
@@ -1769,7 +1779,8 @@
           "413": {
             "$ref": "#/components/responses/BodyTooLarge"
           }
-        }
+        },
+        "description": "Register a public key without a session token."
       }
     },
     "/api/v1/users/{uuid}": {
@@ -1831,6 +1842,7 @@
         ],
         "summary": "Update a user",
         "operationId": "updateUser",
+        "description": "The UUID must identify the signed-in user.",
         "security": [
           {
             "APIKeyHeader": []
@@ -1943,8 +1955,12 @@
           },
           "413": {
             "$ref": "#/components/responses/BodyTooLarge"
+          },
+          "403": {
+            "description": "Caller lacks permission or the target is Owner."
           }
-        }
+        },
+        "description": "Requires Owner. The Owner role is protected from changes through this operation."
       },
       "delete": {
         "tags": [
@@ -1998,8 +2014,12 @@
           },
           "413": {
             "$ref": "#/components/responses/BodyTooLarge"
+          },
+          "403": {
+            "description": "Caller lacks permission or the target is Owner."
           }
-        }
+        },
+        "description": "Requires Owner. The Owner role is protected from changes through this operation."
       }
     },
     "/api/v1/users/{uuid}/block": {
@@ -2048,8 +2068,12 @@
           },
           "413": {
             "$ref": "#/components/responses/BodyTooLarge"
+          },
+          "403": {
+            "description": "Caller lacks permission or the target is Owner."
           }
-        }
+        },
+        "description": "Requires Admin or Owner. The Owner account is protected from blocking."
       },
       "delete": {
         "tags": [
@@ -2162,11 +2186,7 @@
         ],
         "summary": "Download an icon",
         "operationId": "getIcon",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
+        "security": [],
         "parameters": [
           {
             "name": "uuid",
@@ -2218,6 +2238,7 @@
         "summary": "List repositories",
         "operationId": "listRepositories",
         "security": [
+          {},
           {
             "APIKeyHeader": []
           }
@@ -2413,7 +2434,8 @@
           "503": {
             "$ref": "#/components/responses/CapacityReached"
           }
-        }
+        },
+        "description": "Guests see public repositories. Signed-in users can also list metadata of private repositories. The response omits repository credentials."
       },
       "post": {
         "tags": [
@@ -2477,6 +2499,7 @@
         "summary": "Read a repository",
         "operationId": "getRepository",
         "security": [
+          {},
           {
             "APIKeyHeader": []
           }
@@ -2520,7 +2543,8 @@
           "503": {
             "$ref": "#/components/responses/CapacityReached"
           }
-        }
+        },
+        "description": "Guests can read public repositories. Signed-in users can also read private repository metadata. The response omits repository credentials."
       },
       "delete": {
         "tags": [
@@ -2629,7 +2653,8 @@
           "503": {
             "$ref": "#/components/responses/CapacityReached"
           }
-        }
+        },
+        "description": "Returns the current caller’s own credentials for a private repository. The response is marked private, no-store."
       },
       "put": {
         "tags": [
@@ -3010,10 +3035,12 @@
           }
         },
         "security": [
+          {},
           {
             "APIKeyHeader": []
           }
-        ]
+        ],
+        "description": "This validation can be requested without a token."
       }
     },
     "/api/v1/manifests/readme": {
@@ -3079,6 +3106,7 @@
         "summary": "List Units",
         "operationId": "listUnits",
         "security": [
+          {},
           {
             "APIKeyHeader": []
           }
@@ -3381,7 +3409,8 @@
           "503": {
             "$ref": "#/components/responses/CapacityReached"
           }
-        }
+        },
+        "description": "Guests can read Public resources. Additional visibility requires a valid token and resource access."
       },
       "post": {
         "tags": [
@@ -3445,6 +3474,7 @@
         "summary": "Read a Unit",
         "operationId": "getUnit",
         "security": [
+          {},
           {
             "APIKeyHeader": []
           }
@@ -3488,7 +3518,8 @@
           "503": {
             "$ref": "#/components/responses/CapacityReached"
           }
-        }
+        },
+        "description": "Guests can read Public resources. Additional visibility requires a valid token and resource access."
       },
       "patch": {
         "tags": [
@@ -3662,7 +3693,7 @@
             "$ref": "#/components/responses/CapacityReached"
           }
         },
-        "description": "Returns JSON for the Unit creator. Use Accept: text/plain to download the .env file. Unit tokens receive .env text."
+        "description": "Returns JSON for the Unit creator. Use Accept: text/plain to download the .env file. Unit tokens receive .env text. Requires the unit creator or the unit itself. Both response formats are marked private, no-store."
       },
       "patch": {
         "tags": [
@@ -4469,6 +4500,7 @@
         "summary": "List Unit inputs and outputs",
         "operationId": "listUnitIo",
         "security": [
+          {},
           {
             "APIKeyHeader": []
           }
@@ -4673,7 +4705,8 @@
           "503": {
             "$ref": "#/components/responses/CapacityReached"
           }
-        }
+        },
+        "description": "Guests can read Public resources. Additional visibility requires a valid token and resource access."
       }
     },
     "/api/v1/unit-io/{uuid}": {
@@ -4684,6 +4717,7 @@
         "summary": "Read a Unit input or output",
         "operationId": "getUnitIo",
         "security": [
+          {},
           {
             "APIKeyHeader": []
           }
@@ -4727,7 +4761,8 @@
           "503": {
             "$ref": "#/components/responses/CapacityReached"
           }
-        }
+        },
+        "description": "Guests can read Public resources. Additional visibility requires a valid token and resource access."
       },
       "patch": {
         "tags": [
@@ -4801,9 +4836,10 @@
           "Unit I/O"
         ],
         "summary": "Read the manifest declaration and value type of a Unit input or output",
-        "description": "Reads one named topic from the selected repository tag after validating its unit.yml. Built-in topics use their reserved declarations.",
+        "description": "Reads one named topic from the selected repository tag after validating its unit.yml. Built-in topics use their reserved declarations. Guests can read Public resources. Additional visibility requires a valid token and resource access.",
         "operationId": "getUnitIoSchema",
         "security": [
+          {},
           {
             "APIKeyHeader": []
           }
@@ -4877,6 +4913,7 @@
         "summary": "Read Unit I/O traffic windows",
         "operationId": "getUnitIoResources",
         "security": [
+          {},
           {
             "APIKeyHeader": []
           }
@@ -4923,7 +4960,8 @@
           "503": {
             "$ref": "#/components/responses/CapacityReached"
           }
-        }
+        },
+        "description": "Guests can read Public resources. Additional visibility requires a valid token and resource access."
       }
     },
     "/api/v1/unit-io/{uuid}/messages/validate": {
@@ -5618,6 +5656,7 @@
         "summary": "Read DataPipe configuration options",
         "operationId": "getDataPipeOptions",
         "security": [
+          {},
           {
             "APIKeyHeader": []
           }
@@ -5664,7 +5703,8 @@
           "503": {
             "$ref": "#/components/responses/CapacityReached"
           }
-        }
+        },
+        "description": "Guests can read Public resources. Additional visibility requires a valid token and resource access."
       }
     },
     "/api/v1/data-pipes/validate": {
@@ -5675,6 +5715,7 @@
         "summary": "Validate a DataPipe configuration",
         "operationId": "validateDataPipeConfig",
         "security": [
+          {},
           {
             "APIKeyHeader": []
           }
@@ -5744,7 +5785,8 @@
           "413": {
             "$ref": "#/components/responses/BodyTooLarge"
           }
-        }
+        },
+        "description": "Guests can validate a standalone configuration or a configuration for a Public Unit I/O."
       }
     },
     "/api/v1/data-pipes/{uuid}/config": {
@@ -6936,7 +6978,14 @@
           "413": {
             "$ref": "#/components/responses/BodyTooLarge"
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "MQTTBrokerProof": []
+          }
+        ],
+        "description": "Internal broker callback. Send a device or backend token in the JSON body. Publish and subscribe require a topic. Connect requires the broker proof in the Authorization Bearer header and has no topic. Missing or invalid proof returns deny. The request body is limited to 16 KiB."
       }
     },
     "/api/v1/maintenance/test-runs": {
@@ -7570,6 +7619,233 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/maintenance/mqtt-routing/{run}": {
+      "put": {
+        "tags": [
+          "Maintenance"
+        ],
+        "summary": "Start MQTT routing measurements",
+        "description": "Registers an in-memory measurement run. Requires a Backend service token.",
+        "operationId": "startMqttRoutingMeasurements",
+        "parameters": [
+          {
+            "name": "run",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A Backend service token is required."
+          },
+          "422": {
+            "description": "Invalid run UUID."
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ]
+      },
+      "get": {
+        "tags": [
+          "Maintenance"
+        ],
+        "summary": "Read MQTT routing measurements",
+        "description": "Returns the current timing summary or null when the run is absent. Requires a Backend service token.",
+        "operationId": "readMqttRoutingMeasurements",
+        "parameters": [
+          {
+            "name": "run",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/RoutingTiming"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A Backend service token is required."
+          },
+          "422": {
+            "description": "Invalid run UUID."
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Maintenance"
+        ],
+        "summary": "Remove MQTT routing measurements",
+        "description": "Removes an in-memory measurement run. Requires a Backend service token.",
+        "operationId": "removeMqttRoutingMeasurements",
+        "parameters": [
+          {
+            "name": "run",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "A Backend service token is required."
+          },
+          "422": {
+            "description": "Invalid run UUID."
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ]
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "tags": [
+          "Documentation"
+        ],
+        "summary": "Read the OpenAPI document",
+        "operationId": "readOpenApi",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/docs": {
+      "get": {
+        "tags": [
+          "Documentation"
+        ],
+        "summary": "Open Swagger UI",
+        "operationId": "readSwagger",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/redoc": {
+      "get": {
+        "tags": [
+          "Documentation"
+        ],
+        "summary": "Open ReDoc",
+        "operationId": "readRedoc",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": []
+      }
+    },
+    "/docs/oauth2-redirect": {
+      "get": {
+        "tags": [
+          "Documentation"
+        ],
+        "summary": "Open the Swagger OAuth callback",
+        "operationId": "swaggerOauthRedirect",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": []
       }
     }
   },
@@ -9032,8 +9308,9 @@
           },
           "pu_instance_user_auth_token_expiration": {
             "type": "integer",
-            "maximum": 11059200.0,
-            "minimum": 600.0,
+            "maximum": 604800,
+            "minimum": 600,
+            "default": 604800,
             "title": "Pu Instance User Auth Token Expiration"
           },
           "pu_instance_user_max_count": {
@@ -9628,7 +9905,9 @@
           "pu_instance_user_auth_token_expiration": {
             "anyOf": [
               {
-                "type": "integer"
+                "type": "integer",
+                "minimum": 600,
+                "maximum": 604800
               },
               {
                 "type": "null"
@@ -10115,6 +10394,7 @@
       "MqttAction": {
         "type": "string",
         "enum": [
+          "connect",
           "publish",
           "subscribe"
         ],
@@ -10124,7 +10404,12 @@
         "properties": {
           "result": {
             "type": "string",
-            "title": "Result"
+            "title": "Result",
+            "enum": ["allow", "deny"]
+          },
+          "expire_at": {
+            "type": "integer",
+            "description": "Unix seconds when the broker expires an allowed connection with a time-limited token."
           }
         },
         "type": "object",
@@ -10585,7 +10870,8 @@
       "PeerUpdate": {
         "properties": {
           "trust_status": {
-            "$ref": "#/components/schemas/PeerTrustStatus"
+            "type": "string",
+            "enum": ["Trust", "Blocking"]
           }
         },
         "type": "object",
@@ -10780,7 +11066,8 @@
           },
           "repository_url": {
             "type": "string",
-            "title": "Repository Url"
+            "title": "Repository Url",
+            "description": "HTTP or HTTPS URL ending in .git, without user information, a query, or a fragment."
           },
           "is_public_repository": {
             "type": "boolean",
@@ -11480,13 +11767,13 @@
           },
           "topic": {
             "type": "string",
-            "title": "Topic"
+            "title": "Topic",
+            "description": "Required for publish and subscribe. Omit for connect."
           }
         },
         "type": "object",
         "required": [
-          "token",
-          "topic"
+          "token"
         ],
         "title": "UnitMqttTokenAuth"
       },
@@ -12670,6 +12957,26 @@
         "required": [
           "tiles"
         ]
+      },
+      "RoutingTiming": {
+        "type": "object",
+        "required": [
+          "samples",
+          "p95_upper_micros"
+        ],
+        "properties": {
+          "samples": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "p95_upper_micros": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        }
       }
     },
     "securitySchemes": {
@@ -12681,6 +12988,16 @@
       "HTTPBearer": {
         "type": "http",
         "scheme": "bearer"
+      },
+      "MQTTBrokerProof": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Internal, instance-specific broker proof for the connect action."
+      },
+      "TelegramWebhookSecret": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Telegram-Bot-Api-Secret-Token"
       }
     },
     "responses": {

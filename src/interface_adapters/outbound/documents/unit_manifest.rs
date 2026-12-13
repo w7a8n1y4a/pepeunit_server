@@ -24,6 +24,7 @@ use crate::use_cases::repositories::mutation::TaggedManifestReader;
 
 use self::presentation::DocumentationFields;
 use self::structure::StructureErrors;
+use super::cache::DocumentCache;
 use super::yaml::YamlDocument;
 
 pub struct UnitManifestRepository {
@@ -31,6 +32,7 @@ pub struct UnitManifestRepository {
     version_format: Regex,
     v1: ManifestContract,
     v1_declarations: DocumentationFields,
+    preview: DocumentCache<Vec<ManifestIssue>>,
 }
 
 struct ParsedManifest {
@@ -62,6 +64,7 @@ impl UnitManifestRepository {
             version_format: Regex::new(Self::VERSION_PATTERN)?,
             v1: ManifestContract::new(ManifestVersion::V1, dictionary)?,
             v1_declarations: DocumentationFields::from_document(document)?,
+            preview: DocumentCache::new(),
         })
     }
 
@@ -198,15 +201,23 @@ impl UnitManifestRepository {
 
 impl ManifestDocuments for Arc<UnitManifestRepository> {
     async fn validate_manifest(&self, bytes: Vec<u8>) -> Result<Vec<ManifestIssue>> {
-        let repository = self.clone();
-        tokio::task::spawn_blocking(move || {
-            repository
-                .read_validated(&bytes, ManifestOrigin::Upload)
-                .err()
-                .map_or_else(Vec::new, |error| error.issues)
-        })
-        .await
-        .context("Join Unit manifest validation")
+        let result = self
+            .preview
+            .read(bytes, |bytes| {
+                let repository = self.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        repository
+                            .read_validated(&bytes, ManifestOrigin::Upload)
+                            .err()
+                            .map_or_else(Vec::new, |error| error.issues)
+                    })
+                    .await
+                    .context("Join Unit manifest validation")
+                }
+            })
+            .await?;
+        Ok(result.as_ref().clone())
     }
 
     async fn read_documentation(

@@ -12,13 +12,12 @@ use serde::Serialize;
 use serde_json::{Map, Number, Value};
 
 use super::{
-    ApiError, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only, public_json,
-    session,
+    ApiError, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only, private_json,
+    public_json, session,
 };
 use crate::entities::instances::monitoring::{
     InstanceNetworkTraffic, InstanceResourceSample, InstanceStorageUsage,
 };
-use crate::entities::instances::settings::InstanceSettings;
 use crate::interface_adapters::instance_settings::{SettingField, SettingKind, SettingsDocuments};
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::instances::manage::{
@@ -133,16 +132,16 @@ where
     async fn settings(
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
-    ) -> Result<Json<InstanceSettings>, ApiError> {
+    ) -> Result<Response, ApiError> {
         let identity = session(&api.identity, &headers).await?;
-        Ok(Json(api.settings.execute(&identity.agent).await?))
+        Ok(private_json(api.settings.execute(&identity.agent).await?))
     }
 
     async fn change(
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
         body: Bytes,
-    ) -> Result<Json<InstanceSettings>, ApiError> {
+    ) -> Result<Response, ApiError> {
         let body = ValidationIssue::body(&headers, &body)?;
         let identity = session(&api.identity, &headers).await?;
         let mut changes = Map::new();
@@ -194,7 +193,7 @@ where
         if !detail.is_empty() {
             return Err(ApiError::Request(ValidationResponse { detail }));
         }
-        Ok(Json(
+        Ok(private_json(
             api.change
                 .execute(&identity.agent, InstanceSettingsChanges(changes))
                 .await?,

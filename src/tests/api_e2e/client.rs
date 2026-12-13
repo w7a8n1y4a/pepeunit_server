@@ -302,15 +302,15 @@ impl Api {
         Self::json(self.request(Method::GET, path, token), StatusCode::OK).await
     }
 
-    pub async fn wait<F, ResponseFuture>(
+    pub async fn wait<T, F, ResponseFuture>(
         wait: Duration,
         description: &str,
         mut read: F,
-        ready: impl Fn(&Value) -> bool,
-    ) -> Result<Value>
+        ready: impl Fn(&T) -> bool,
+    ) -> Result<T>
     where
         F: FnMut() -> ResponseFuture,
-        ResponseFuture: Future<Output = Result<Value>>,
+        ResponseFuture: Future<Output = Result<T>>,
     {
         let deadline = Instant::now() + wait;
         let mut transport_error = None;

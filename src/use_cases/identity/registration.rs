@@ -10,7 +10,9 @@ use super::{
     icons::IconImages,
 };
 use crate::entities::identity::{
-    Agent, AgentType, UserRole, UserStatus, accounts::UserProfile, icons::IconContent,
+    Agent, AgentType, UserRole,
+    accounts::{AccessChange, UserProfile},
+    icons::IconContent,
 };
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
@@ -68,12 +70,6 @@ impl<R: AccountRegistration, V: IdentityEnrollment, I: IconImages> RegisterUser<
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum AccessChange {
-    Role(UserRole),
-    Status(UserStatus),
-}
-
 pub trait AccountAccess: UserProfiles {
     fn set_access(
         &self,
@@ -98,17 +94,32 @@ impl<R: AccountAccess, B: RefreshAccountMenu> ChangeAccountAccess<R, B> {
         uuid: Uuid,
         change: AccessChange,
     ) -> Result<UserProfile, ApplicationError> {
-        let required_role = match change {
-            AccessChange::Role(_) => UserRole::Owner,
-            AccessChange::Status(_) => UserRole::Admin,
+        Authorization(agent).user(change.required_role())?;
+        if change.restricts_owner()
+            && self
+                .store
+                .find(uuid)
+                .await?
+                .ok_or_else(user_not_found)?
+                .role
+                == UserRole::Owner
+        {
+            return Err(owner_access_protected().into());
+        }
+        let Some(profile) = self.store.set_access(uuid, change).await? else {
+            if change.restricts_owner() && self.store.find(uuid).await?.is_some() {
+                return Err(owner_access_protected().into());
+            }
+            return Err(user_not_found().into());
         };
-        Authorization(agent).user(required_role)?;
-        let profile = self
-            .store
-            .set_access(uuid, change)
-            .await?
-            .ok_or_else(user_not_found)?;
         self.menu.schedule_refresh(&profile);
         Ok(profile)
     }
+}
+
+fn owner_access_protected() -> Fault {
+    Fault::forbidden(
+        ErrorCode::AccessRoleNotAllowed,
+        "Cannot block the instance Owner or change their role",
+    )
 }

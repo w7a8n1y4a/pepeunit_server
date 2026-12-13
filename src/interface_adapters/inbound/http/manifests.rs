@@ -10,6 +10,8 @@ use axum::{
 };
 
 use super::{ApiError, SessionHeaders, session, upload};
+use crate::entities::identity::UserRole;
+use crate::use_cases::identity::authorization::Authorization;
 use crate::use_cases::{
     devices::manifest::{
         ManifestDocumentation, ManifestDocuments, ManifestFile, ManifestIssue, PreviewManifest,
@@ -57,6 +59,9 @@ where
         form: Result<Multipart, MultipartRejection>,
     ) -> Result<Response, ApiError> {
         let identity = session(&api.identity, &headers).await?;
+        Authorization(&identity.agent)
+            .user(UserRole::User)
+            .map_err(ApiError::Fault)?;
         let content = Self::upload(form).await?;
         let documentation = api.readme.execute(&identity.agent, content).await?;
         let markup = ManifestReadme::render(documentation)?;

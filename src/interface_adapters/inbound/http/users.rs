@@ -105,14 +105,16 @@ impl<R: UserProfiles + AgentAccounts + 'static, T: AgentTokens + 'static> UsersA
     async fn update(
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
+        Path(uuid): Path<String>,
         bytes: Bytes,
     ) -> Result<Json<UserResponse>, ApiError> {
         let body = ValidationIssue::body(&headers, &bytes)?;
         let identity = session(&api.identity, &headers).await?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
         let login = ValidationIssue::optional_string(body, "login")?;
         Ok(Json(
             api.change_login
-                .execute(&identity.agent, login.as_deref())
+                .execute(&identity.agent, uuid, login.as_deref())
                 .await?
                 .into(),
         ))

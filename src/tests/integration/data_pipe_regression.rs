@@ -145,7 +145,7 @@ output:
     .await?;
     let decoded = documents.decode(std::fs::read(&downloaded)?).await?;
     assert!(
-        matches!(decoded, crate::use_cases::telemetry::pipe_documents::ConfigDocument::Parsed(config) if config.policy() == Policy::NRecords)
+        matches!(decoded.as_ref(), crate::use_cases::telemetry::pipe_documents::ConfigDocument::Parsed(config) if config.policy() == Policy::NRecords)
     );
 
     let history = ClickHouseStore::new(&env::var("PEPEUNIT_TEST_CLICKHOUSE_URL")?)?;

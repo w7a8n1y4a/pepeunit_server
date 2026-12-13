@@ -3,8 +3,8 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode},
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -43,9 +43,29 @@ impl<R: TelegramRuntime + 'static, D: TelegramDispatcher + 'static> TelegramWebh
 
     async fn update(
         State(server): State<Arc<Self>>,
-        headers: HeaderMap,
-        bytes: Bytes,
+        request: Request,
     ) -> Result<Response, ApiError> {
+        let (parts, body) = request.into_parts();
+        let mut secrets = parts.headers.get_all(Self::SECRET_HEADER).iter();
+        let valid = secrets.next().is_some_and(|value| {
+            let provided = value.as_bytes();
+            let secret = server.secret.as_bytes();
+            secrets.next().is_none()
+                && provided.len() == secret.len()
+                && openssl::memcmp::eq(provided, secret)
+        });
+        if !valid {
+            return Ok((
+                StatusCode::FORBIDDEN,
+                Json(json!({"detail": "Invalid Telegram webhook token"})),
+            )
+                .into_response());
+        }
+        let headers = parts.headers.clone();
+        let bytes = match Bytes::from_request(Request::from_parts(parts, body), &()).await {
+            Ok(bytes) => bytes,
+            Err(rejection) => return Ok(rejection.into_response()),
+        };
         let body = ValidationIssue::body(&headers, &bytes)?;
         let fields = ValidationIssue::object(body).map_err(ValidationIssue::into_request)?;
         let input = ValidationIssue::required_field(&fields, "update_id")
@@ -57,18 +77,6 @@ impl<R: TelegramRuntime + 'static, D: TelegramDispatcher + 'static> TelegramWebh
                 ValidationIssue::new("value_error", ["body"], error.to_string(), Value::Null)
                     .into_request()
             })?;
-        let valid = headers.get(Self::SECRET_HEADER).is_some_and(|value| {
-            let provided = value.as_bytes();
-            let secret = server.secret.as_bytes();
-            provided.len() == secret.len() && openssl::memcmp::eq(provided, secret)
-        });
-        if !valid {
-            return Ok((
-                StatusCode::FORBIDDEN,
-                Json(json!({"detail": "Invalid Telegram webhook token"})),
-            )
-                .into_response());
-        }
         if let Some(settings) = server
             .update_settings
             .execute(TelegramMode::Webhook, &server.settings)

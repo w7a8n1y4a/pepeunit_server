@@ -1,3 +1,4 @@
+mod cache;
 pub mod data_pipe_config;
 mod deflate;
 pub mod images;

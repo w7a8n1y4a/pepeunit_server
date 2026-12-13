@@ -14,7 +14,8 @@ use tempfile::TempPath;
 use tower_http::services::ServeFile;
 
 use super::{
-    ApiError, Query, ValidationIssue, asset_token, get_only, request_session, session_token,
+    ApiError, PRIVATE_NO_STORE, Query, ValidationIssue, asset_token, get_only, request_session,
+    session_token,
 };
 use crate::entities::{instances::http_limits::HttpLimits, shared::error_code::ErrorCode};
 use crate::interface_adapters::outbound::git::hosting::AssetBody;
@@ -81,6 +82,10 @@ where
             header::CONTENT_DISPOSITION,
             HeaderValue::from_str(&attachment).map_err(anyhow::Error::from)?,
         );
+        reply.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(PRIVATE_NO_STORE),
+        );
         Ok(reply)
     }
 }
@@ -133,7 +138,7 @@ where
             .download
             .execute(&identity.agent, uuid, tag_uuid, name)
             .await?;
-        let mut reply = Response::builder().header(header::CACHE_CONTROL, "private, no-store");
+        let mut reply = Response::builder().header(header::CACHE_CONTROL, PRIVATE_NO_STORE);
         let body = match asset {
             AssetBody::Redirect(url) => {
                 reply = reply

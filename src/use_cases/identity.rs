@@ -20,12 +20,12 @@ pub struct AgentClaims {
     pub kind: AgentType,
     pub uuid: Option<Uuid>,
     pub domain: Option<String>,
-    pub has_expiration: bool,
+    pub expires_at: Option<i64>,
 }
 
 pub struct Session {
     pub agent: Agent,
-    pub has_expiration: bool,
+    pub expires_at: Option<i64>,
 }
 
 pub struct AccountStatus {
@@ -64,7 +64,7 @@ impl<T: AgentTokens, A: AgentAccounts> ResolveAgent<T, A> {
         let Some(token) = token.filter(|token| !token.is_empty()) else {
             return Ok(Session {
                 agent: Agent::Bot,
-                has_expiration: false,
+                expires_at: None,
             });
         };
         self.execute_verified(self.tokens.verify(token, at)?).await
@@ -74,12 +74,9 @@ impl<T: AgentTokens, A: AgentAccounts> ResolveAgent<T, A> {
         &self,
         claims: AgentClaims,
     ) -> Result<Session, ApplicationError> {
-        let has_expiration = claims.has_expiration;
+        let expires_at = claims.expires_at;
         let agent = self.resolve(claims).await?;
-        Ok(Session {
-            agent,
-            has_expiration,
-        })
+        Ok(Session { agent, expires_at })
     }
 
     async fn resolve(&self, claims: AgentClaims) -> Result<Agent, ApplicationError> {

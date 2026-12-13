@@ -1,12 +1,15 @@
 pub mod monitoring;
 pub mod public_dashboard;
+pub mod public_resources;
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::Utc;
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::entities::instances::{
@@ -15,6 +18,35 @@ use crate::entities::instances::{
     PublishedOperation, RuntimePublicSettings, SchemaVersion,
 };
 use crate::entities::operations::integration_tests::IntegrationTestsStats;
+
+struct CacheEntry<T> {
+    expires_at: Instant,
+    value: Arc<OnceCell<Arc<T>>>,
+}
+
+struct PublicReadCache<T>(Mutex<Option<CacheEntry<T>>>);
+
+impl<T> PublicReadCache<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn entry(&self, ttl: Duration) -> Arc<OnceCell<Arc<T>>> {
+        let mut cache = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
+        if let Some(entry) = cache.as_ref()
+            && now < entry.expires_at
+        {
+            return entry.value.clone();
+        }
+        let value = Arc::new(OnceCell::new());
+        *cache = Some(CacheEntry {
+            expires_at: now + ttl,
+            value: value.clone(),
+        });
+        value
+    }
+}
 
 pub struct PublicationSettings {
     pub telegram_bot: String,

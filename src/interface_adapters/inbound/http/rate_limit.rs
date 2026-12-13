@@ -23,7 +23,9 @@ use moka::sync::Cache;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
-use super::{ApiError, FaultResponse, asset_token, request_token};
+use super::{
+    ApiError, FaultResponse, asset_token, instances::PUBLIC_RESOURCES_PATH, request_token,
+};
 use crate::entities::{
     identity::AgentType,
     instances::http_limits::{HttpLimitMode, HttpLimits},
@@ -416,6 +418,7 @@ impl Group {
             | "/dashboards/{uuid}/data"
             | "/data-pipes/validate"
             | "/instance/resources"
+            | PUBLIC_RESOURCES_PATH
             | "/instance/storage"
             | "/instance/traffic"
             | "/unit-logs"

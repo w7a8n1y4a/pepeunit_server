@@ -63,6 +63,14 @@ use crate::use_cases::pagination::PageRequest;
 
 pub(crate) const REQUEST_ID_HEADER: &str = "x-request-id";
 
+fn public_json(payload: &impl Serialize) -> Response {
+    (
+        [(header::CACHE_CONTROL, "public, max-age=60")],
+        Json(payload),
+    )
+        .into_response()
+}
+
 pub const API_V1_PATH: &str = "/api/v1";
 
 pub struct PublishedView {

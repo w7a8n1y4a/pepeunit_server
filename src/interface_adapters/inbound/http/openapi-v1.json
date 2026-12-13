@@ -183,7 +183,7 @@
                         "active_instances": {"type": "integer", "minimum": 0, "description": "Trusted peers with a successful collection during the last 24 hours."},
                         "repositories": {"type": "integer", "minimum": 0, "description": "Public repositories on this instance."},
                         "devices": {"type": "integer", "minimum": 0, "description": "Public devices reported by the active instances."},
-                        "connections_percent": {"type": ["number", "null"], "minimum": 0, "description": "Twice the public link count divided by the number of public inputs and outputs across active instances, expressed as a percentage. Null when there are no public inputs or outputs in that set."},
+                        "connections_percent": {"type": ["number", "null"], "minimum": 0, "description": "Total public links divided by total public devices across active instances, multiplied by 100. Null when the device count is zero."},
                         "users": {"type": "integer", "minimum": 0, "description": "Registered user accounts reported by the active instances."}
                       }
                     },
@@ -612,6 +612,75 @@
           },
           "500": {
             "description": "Log history could not be loaded"
+          }
+        }
+      }
+    },
+    "/api/v1/instance/resources/public": {
+      "get": {
+        "tags": [
+          "Instance"
+        ],
+        "summary": "Read the public instance resource overview",
+        "description": "Cached hourly UTC summaries for the latest seven days, including the current partial hour. Missing hours are omitted from each series.",
+        "operationId": "getPublicInstanceResources",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Public instance resource overview",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["range_start", "range_end", "instance_load", "device_activity"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "range_start": {"type": "string", "format": "date-time", "description": "Inclusive start of the UTC hour window."},
+                    "range_end": {"type": "string", "format": "date-time", "description": "Exclusive end of the window at the next UTC hour. Samples are read through the present time."},
+                    "instance_load": {
+                      "type": "array",
+                      "maxItems": 168,
+                      "description": "Hourly arithmetic means from available minute samples. Null percentages indicate missing or invalid measurements.",
+                      "items": {
+                        "type": "object",
+                        "required": ["timestamp", "cpu_percent", "ram_percent", "network_width_percent", "pg_disk_percent", "cc_disk_percent"],
+                        "additionalProperties": false,
+                        "properties": {
+                          "timestamp": {"type": "string", "format": "date-time", "description": "Start of the hour in UTC."},
+                          "cpu_percent": {"type": ["number", "null"], "minimum": 0},
+                          "ram_percent": {"type": ["number", "null"], "minimum": 0},
+                          "network_width_percent": {"type": ["number", "null"], "minimum": 0, "description": "Percent of the configured network throughput limit."},
+                          "pg_disk_percent": {"type": ["number", "null"], "minimum": 0, "description": "Percent of the configured PostgreSQL storage quota."},
+                          "cc_disk_percent": {"type": ["number", "null"], "minimum": 0, "description": "Percent of the configured ClickHouse storage quota."}
+                        }
+                      }
+                    },
+                    "device_activity": {
+                      "type": "array",
+                      "maxItems": 168,
+                      "description": "Hourly totals across all inputs and outputs on this instance. The series contains instance totals only.",
+                      "items": {
+                        "type": "object",
+                        "required": ["timestamp", "requests", "bytes", "data_pipe_bytes"],
+                        "additionalProperties": false,
+                        "properties": {
+                          "timestamp": {"type": "string", "format": "date-time", "description": "Start of the hour in UTC."},
+                          "requests": {"type": "integer", "minimum": 0, "description": "Received MQTT messages processed for the instance's UnitIO topics, including rejected payloads."},
+                          "bytes": {"type": "integer", "minimum": 0, "description": "Received MQTT payload bytes."},
+                          "data_pipe_bytes": {"type": "integer", "minimum": 0, "description": "Estimated bytes of DataPipe Aggregation, NRecords and TimeWindow rows written to ClickHouse during the hour."}
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
           }
         }
       }

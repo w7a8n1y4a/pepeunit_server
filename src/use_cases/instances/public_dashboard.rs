@@ -1,17 +1,11 @@
-use std::{
-    collections::BTreeMap,
-    future::Future,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use chrono::{DateTime, DurationRound, NaiveDate, TimeDelta, Utc};
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::OnceCell;
 
-use super::PublishedSnapshot;
+use super::{PublicReadCache, PublishedSnapshot};
 use crate::entities::federation::{CollectionStatus, Peer};
 use crate::use_cases::federation::collection::PeerCollections;
 
@@ -35,7 +29,6 @@ pub struct ActivePeerMetrics {
     pub instances: i64,
     pub devices: i64,
     pub users: i64,
-    pub unit_ios: i64,
     pub links: i64,
 }
 
@@ -45,8 +38,8 @@ impl DashboardStatistics {
             active_instances: metrics.instances,
             repositories,
             devices: metrics.devices,
-            connections_percent: (metrics.unit_ios > 0)
-                .then(|| (2.0 * metrics.links as f64 / metrics.unit_ios as f64) * 100.0),
+            connections_percent: (metrics.devices > 0)
+                .then(|| metrics.links as f64 / metrics.devices as f64 * 100.0),
             users: metrics.users,
         }
     }
@@ -189,39 +182,10 @@ fn device_history_window(at: DateTime<Utc>) -> Result<(DateTime<Utc>, DateTime<U
     Ok((hour - TimeDelta::hours(DEVICE_HISTORY_HOURS - 1), hour))
 }
 
-struct CacheEntry<T> {
-    expires_at: Instant,
-    value: Arc<OnceCell<Arc<T>>>,
-}
-
-struct DashboardCache<T>(Mutex<Option<CacheEntry<T>>>);
-
-impl<T> DashboardCache<T> {
-    const fn new() -> Self {
-        Self(Mutex::new(None))
-    }
-
-    fn entry(&self, ttl: Duration) -> Arc<OnceCell<Arc<T>>> {
-        let mut cache = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        let now = Instant::now();
-        if let Some(entry) = cache.as_ref()
-            && now < entry.expires_at
-        {
-            return entry.value.clone();
-        }
-        let value = Arc::new(OnceCell::new());
-        *cache = Some(CacheEntry {
-            expires_at: now + ttl,
-            value: value.clone(),
-        });
-        value
-    }
-}
-
 pub struct ReadPublicDashboard<P> {
     peers: P,
     local_address: String,
-    cache: DashboardCache<PublicDashboard>,
+    cache: PublicReadCache<PublicDashboard>,
 }
 
 impl<P: PeerCollections + DashboardFederationStore> ReadPublicDashboard<P> {
@@ -231,7 +195,7 @@ impl<P: PeerCollections + DashboardFederationStore> ReadPublicDashboard<P> {
         Self {
             peers,
             local_address,
-            cache: DashboardCache::new(),
+            cache: PublicReadCache::new(),
         }
     }
 
@@ -288,14 +252,14 @@ impl<P: PeerCollections + DashboardFederationStore> ReadPublicDashboard<P> {
 
 pub struct ReadDashboardVersions<V> {
     version_history: V,
-    cache: DashboardCache<DashboardVersions>,
+    cache: PublicReadCache<DashboardVersions>,
 }
 
 impl<V: DashboardVersionHistory> ReadDashboardVersions<V> {
     pub fn new(version_history: V) -> Self {
         Self {
             version_history,
-            cache: DashboardCache::new(),
+            cache: PublicReadCache::new(),
         }
     }
 
@@ -328,14 +292,14 @@ impl<V: DashboardVersionHistory> ReadDashboardVersions<V> {
 
 pub struct ReadDashboardDevices<P> {
     store: P,
-    cache: DashboardCache<DashboardDevices>,
+    cache: PublicReadCache<DashboardDevices>,
 }
 
 impl<P: DashboardFederationStore> ReadDashboardDevices<P> {
     pub fn new(store: P) -> Self {
         Self {
             store,
-            cache: DashboardCache::new(),
+            cache: PublicReadCache::new(),
         }
     }
 

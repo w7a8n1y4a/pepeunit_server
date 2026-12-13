@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use crate::entities::instances::monitoring::InstanceResourceSample;
 use crate::entities::telemetry::data_pipe::{
@@ -8,8 +8,9 @@ use crate::entities::telemetry::logs::{LogSamples, LogTopic};
 use crate::entities::telemetry::samples::{SampleTime, StoredSample, StoredState};
 use crate::interface_adapters::outbound::clickhouse::ClickHouseStore;
 use crate::use_cases::devices::unit_logs::UnitLogHistory;
-use crate::use_cases::instances::monitoring::{
-    InstanceResourceHistory, collection::WriteResourceHistory,
+use crate::use_cases::instances::{
+    monitoring::{InstanceResourceHistory, collection::WriteResourceHistory},
+    public_resources::ReadPublicInstanceResources,
 };
 use crate::use_cases::notifications::reports::UnitErrorLogs;
 use crate::use_cases::pagination::{Page, SortOrder};
@@ -22,7 +23,7 @@ use crate::use_cases::telemetry::sample_archives::SampleArchiveStore;
 use crate::use_cases::telemetry::samples::{SampleFilter, SampleHistory};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use chrono::{DateTime, TimeDelta, Timelike, Utc};
+use chrono::{DateTime, DurationRound, TimeDelta, Timelike, Utc};
 use klickhouse::{Client, QueryBuilder, Row};
 use tokio::{
     io::copy_bidirectional,
@@ -257,6 +258,105 @@ async fn stores_instance_resources_and_reads_network_traffic() -> Result<()> {
             .await?,
         (1, 30_720.0),
     );
+    Ok(())
+}
+
+async fn public_instance_resources_sum_all_activity_and_preserve_gaps() -> Result<()> {
+    let (_, admin) = connect().await?;
+    let mut url = test_url()?;
+    let schema = format!("pepeunit_public_resources_{}", Uuid::new_v4().simple());
+    url.set_path(&schema);
+    let result = async {
+        let history = ClickHouseStore::new(url.as_str())?;
+        history.upgrade_schema().await?;
+        let hour = Utc::now().duration_trunc(TimeDelta::hours(1))?;
+        let now = hour + TimeDelta::minutes(15);
+        let first = hour - TimeDelta::hours(167);
+        let readings = ReadPublicInstanceResources::new(history.clone());
+        for (timestamp, cpu, ram) in [
+            (first - TimeDelta::minutes(1), 99.0, 99.0),
+            (first, 10.0, f64::NAN),
+            (first + TimeDelta::minutes(1), 30.0, -1.0),
+            (first + TimeDelta::hours(2), 50.0, 60.0),
+            (now + TimeDelta::minutes(1), 99.0, 99.0),
+        ] {
+            history
+                .append_resource_sample(InstanceResourceSample {
+                    create_datetime: timestamp,
+                    cpu_percent: cpu,
+                    ram_percent: ram,
+                    network_width_percent: 120.0,
+                    pu_instance_network_speed_limit: 4096,
+                    pg_disk_percent: 25.0,
+                    cc_disk_percent: 30.0,
+                })
+                .await?;
+        }
+        let empty = readings.execute(now).await?;
+        assert!(empty.device_activity.is_empty());
+        assert_eq!(empty.range_start, first);
+        assert_eq!(empty.range_end, hour + TimeDelta::hours(1));
+        assert_eq!(empty.instance_load.len(), 2);
+        let load = &empty.instance_load[0];
+        assert_eq!(load.timestamp, first);
+        assert_eq!(
+            (
+                load.cpu_percent,
+                load.ram_percent,
+                load.network_width_percent,
+                load.pg_disk_percent,
+                load.cc_disk_percent
+            ),
+            (Some(20.0), None, Some(120.0), Some(25.0), Some(30.0))
+        );
+        assert_eq!(
+            empty.instance_load[1].timestamp,
+            first + TimeDelta::hours(2)
+        );
+
+        let rows: Vec<_> = [
+            (first - TimeDelta::hours(1), 50),
+            (first, 2),
+            (first, 3),
+            (hour, 7),
+            (hour + TimeDelta::hours(1), 50),
+        ]
+        .into_iter()
+        .map(|(start, requests)| ResourceWindow {
+            unit_io_uuid: Uuid::new_v4(),
+            start,
+            requests,
+            bytes: requests * 10,
+            data_pipe_bytes: requests * 20,
+        })
+        .collect();
+        history.insert_resources(Uuid::new_v4(), &rows).await?;
+        assert!(Arc::ptr_eq(&empty, &readings.execute(now).await?));
+
+        let report = ReadPublicInstanceResources::new(history)
+            .execute(now)
+            .await?;
+        let activity: Vec<_> = report
+            .device_activity
+            .iter()
+            .map(|point| {
+                (
+                    point.timestamp,
+                    point.requests,
+                    point.bytes,
+                    point.data_pipe_bytes,
+                )
+            })
+            .collect();
+        assert_eq!(activity, [(first, 5, 50, 100), (hour, 7, 70, 140)]);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let cleanup = admin
+        .execute(format!("DROP DATABASE IF EXISTS {schema} SYNC"))
+        .await;
+    result?;
+    cleanup?;
     Ok(())
 }
 
@@ -609,6 +709,7 @@ cases! {
     async recovers_a_data_pipe_batch_after_storage_failure_and_a_lost_acknowledgement,
     async dense_dashboard_history_retains_early_and_late_time_buckets,
     async stores_instance_resources_and_reads_network_traffic,
+    async public_instance_resources_sum_all_activity_and_preserve_gaps,
     async initializes_rolls_back_and_restores_clickhouse_schema,
     async writes_records_and_windows_in_the_existing_schema,
     async reads_data_pipe_samples_after_the_cached_clickhouse_connection_closes,

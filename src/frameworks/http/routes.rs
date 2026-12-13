@@ -24,7 +24,7 @@ use crate::interface_adapters::inbound::http::{
     icons::IconsApi,
     instance_dashboard::InstanceDashboardApi,
     instance_operations::InstanceOperationsApi,
-    instances::InstanceOwnerApi,
+    instances::{InstanceOwnerApi, PublicInstanceResourcesApi},
     io_writes::UnitIoWritesApi,
     login::LoginApi,
     manifests::ManifestApi,
@@ -115,6 +115,7 @@ use crate::use_cases::{
             dashboard::{ReadDashboardLogs, ReadDashboardMonitoring},
         },
         public_dashboard::{ReadDashboardDevices, ReadDashboardVersions, ReadPublicDashboard},
+        public_resources::ReadPublicInstanceResources,
     },
     notifications::{
         ChangeNotificationSettings, ListNotifications, MarkAllNotificationsRead,
@@ -227,6 +228,10 @@ impl HttpRoutes<'_> {
             published: self.published.clone(),
         }
         .router(API_V1_PATH)
+        .merge(
+            PublicInstanceResourcesApi(ReadPublicInstanceResources::new(self.resources.clone()))
+                .router(API_V1_PATH),
+        )
         .merge(
             FederationApi {
                 identity: self.identity(),

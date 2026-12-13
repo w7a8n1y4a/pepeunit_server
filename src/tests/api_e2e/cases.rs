@@ -47,6 +47,7 @@ impl Run {
         let dashboard_path = "/instance/dashboard/public";
         let versions_path = "/instance/dashboard/public/versions";
         let devices_path = "/instance/dashboard/public/devices";
+        let public_resources_path = "/instance/resources/public";
         let dashboard = self.api.get(dashboard_path, None).await?;
         if isolated {
             let authenticated = self.api.get(dashboard_path, Some(&self.owner)).await?;
@@ -257,6 +258,7 @@ impl Run {
             ("get", dashboard_path),
             ("get", versions_path),
             ("get", devices_path),
+            ("get", public_resources_path),
             ("get", "/metrics"),
             ("post", "/instance/restart"),
             ("post", "/peers/scan"),
@@ -355,6 +357,8 @@ impl Run {
             )
             .await?;
         }
+        self.check_public_instance_resources(public_resources_path)
+            .await?;
         let now = Utc::now();
         let history = Api::json(
             self.api
@@ -402,6 +406,88 @@ impl Run {
                 .is_some_and(|value| value == "image/png"),
             "Default instance icon has the wrong format"
         );
+        Ok(())
+    }
+
+    async fn check_public_instance_resources(&self, path: &str) -> Result<()> {
+        let response =
+            Api::expect(self.api.request(Method::GET, path, None), StatusCode::OK).await?;
+        ensure!(
+            response
+                .headers()
+                .get("cache-control")
+                .is_some_and(|header| header == "public, max-age=60"),
+            "The public resource overview is missing its cache policy"
+        );
+        let overview: Value = response.json().await?;
+        ensure!(
+            overview.as_object().is_some_and(|object| object.len() == 4),
+            "Unexpected fields in the public resource overview"
+        );
+        let start = DateTime::parse_from_rfc3339(Api::field(&overview, "range_start")?)?;
+        let end = DateTime::parse_from_rfc3339(Api::field(&overview, "range_end")?)?;
+        ensure!(
+            end - start == TimeDelta::days(7)
+                && [start, end].into_iter().all(|boundary| {
+                    boundary.offset().local_minus_utc() == 0
+                        && boundary.minute() == 0
+                        && boundary.second() == 0
+                        && boundary.nanosecond() == 0
+                }),
+            "The public resource time range does not contain 168 UTC hours"
+        );
+        for (series, fields) in [
+            (
+                "instance_load",
+                &[
+                    "cpu_percent",
+                    "ram_percent",
+                    "network_width_percent",
+                    "pg_disk_percent",
+                    "cc_disk_percent",
+                ][..],
+            ),
+            (
+                "device_activity",
+                &["requests", "bytes", "data_pipe_bytes"][..],
+            ),
+        ] {
+            let points = overview[series]
+                .as_array()
+                .context("Missing overview series")?;
+            ensure!(points.len() <= 168, "Resource overview exceeds seven days");
+            let mut previous = None;
+            for point in points {
+                let timestamp = DateTime::parse_from_rfc3339(Api::field(point, "timestamp")?)?;
+                ensure!(
+                    timestamp.offset().local_minus_utc() == 0
+                        && timestamp.minute() == 0
+                        && timestamp.second() == 0
+                        && timestamp.nanosecond() == 0
+                        && timestamp >= start
+                        && timestamp < end
+                        && previous.is_none_or(|earlier| earlier < timestamp),
+                    "Invalid hourly resource timestamp"
+                );
+                previous = Some(timestamp);
+                ensure!(
+                    point
+                        .as_object()
+                        .is_some_and(|object| object.len() == fields.len() + 1)
+                        && fields.iter().all(|field| {
+                            point.get(*field).is_some_and(|value| {
+                                if series == "device_activity" {
+                                    value.as_u64().is_some()
+                                } else {
+                                    value.is_null()
+                                        || value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0)
+                                }
+                            })
+                        }),
+                    "Invalid or non-public fields in the resource overview"
+                );
+            }
+        }
         Ok(())
     }
 

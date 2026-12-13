@@ -56,10 +56,12 @@ use crate::use_cases::{
         telegram::{OfferTelegramVerification, TelegramAccounts, VerifyTelegramAccount},
     },
     instances::{
-        PublicationStore,
+        InstanceDescriptor, PublicationStore, PublishInstance,
         manage::{ChangeInstanceSettings, InstanceSettingsChanges},
         monitoring::collection::ResourceQuotasStore,
-        public_dashboard::{DashboardFederationStore, DashboardVersionHistory},
+        public_dashboard::{
+            DashboardFederationStore, DashboardVersionHistory, ReadPublicDashboard,
+        },
     },
     notifications::{
         NotificationCursor, NotificationStream,
@@ -1204,7 +1206,12 @@ async fn stores_only_the_latest_observation_for_each_retained_utc_day() -> Resul
 
 async fn stores_hourly_device_counts_from_recently_successful_trusted_peers() -> Result<()> {
     let database = TestDatabase::new().await?;
-    let through = Utc.with_ymd_and_hms(2026, 12, 13, 9, 0, 0).unwrap();
+    let through = Utc::now()
+        .date_naive()
+        .and_hms_opt(9, 0, 0)
+        .unwrap()
+        .and_utc()
+        - TimeDelta::days(2);
     let since = through - TimeDelta::hours(24);
     let first_metrics = serde_json::json!({
         "metrics": {"unit_count": 2, "user_count": 5, "unit_io_count": 7, "link_count": 13}
@@ -1294,10 +1301,9 @@ async fn stores_hourly_device_counts_from_recently_successful_trusted_peers() ->
             metrics.instances,
             metrics.devices,
             metrics.users,
-            metrics.unit_ios,
             metrics.links
         ),
-        (4, 5, 9, 18, 30)
+        (4, 5, 9, 30)
     );
 
     let first = through - TimeDelta::hours(167);
@@ -1321,6 +1327,44 @@ async fn stores_hourly_device_counts_from_recently_successful_trusted_peers() ->
             .collect::<Vec<_>>(),
         [(first, 4), (through, 5)]
     );
+
+    const LOCAL: &str = "https://local.test/api/v1/instance";
+    let snapshot = PublishInstance::new(
+        database.store.clone(),
+        InstanceDescriptor {
+            name: "Test instance",
+            version: "1.6.0",
+            description: "",
+            license: "",
+            swagger: String::new(),
+            mqtt_host: "local.test".into(),
+            mqtt_port: 1883,
+            mqtt_secure: false,
+        },
+        LOCAL.into(),
+    )
+    .execute()
+    .await?;
+    let dashboard = || ReadPublicDashboard::new(database.store.clone(), LOCAL.into());
+    assert_eq!(
+        dashboard()
+            .execute(&snapshot)
+            .await?
+            .statistics
+            .connections_percent,
+        None
+    );
+
+    sqlx::query(
+        "UPDATE peers SET last_success_datetime = $1
+         WHERE url IN ('https://first.test/api/v1/instance', 'https://last.test/api/v1/instance')",
+    )
+    .bind((Utc::now() - TimeDelta::minutes(1)).naive_utc())
+    .execute(&database.sql)
+    .await?;
+    let report = dashboard().execute(&snapshot).await?;
+    assert_eq!(report.statistics.devices, 5);
+    assert_eq!(report.statistics.connections_percent, Some(600.0));
     Ok(())
 }
 

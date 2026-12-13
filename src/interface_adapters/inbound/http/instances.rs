@@ -4,6 +4,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, RawQuery, State},
+    response::Response,
     routing::get,
 };
 use chrono::{DateTime, Utc};
@@ -11,7 +12,8 @@ use serde::Serialize;
 use serde_json::{Map, Number, Value};
 
 use super::{
-    ApiError, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only, session,
+    ApiError, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only, public_json,
+    session,
 };
 use crate::entities::instances::monitoring::{
     InstanceNetworkTraffic, InstanceResourceSample, InstanceStorageUsage,
@@ -27,6 +29,30 @@ use crate::use_cases::instances::monitoring::{
     ReadInstanceStorage, ReadInstanceTraffic,
     collection::{DatabaseSize, ResourceQuotasStore},
 };
+use crate::use_cases::instances::public_resources::{
+    PublicResourceHistory, ReadPublicInstanceResources,
+};
+
+pub(super) const PUBLIC_RESOURCES_PATH: &str = "/instance/resources/public";
+
+pub struct PublicInstanceResourcesApi<H>(pub ReadPublicInstanceResources<H>);
+
+impl<H: PublicResourceHistory + 'static> PublicInstanceResourcesApi<H> {
+    pub fn router(self, prefix: &str) -> Router {
+        Router::new()
+            .route(
+                &format!("{prefix}{PUBLIC_RESOURCES_PATH}"),
+                get(Self::history).head(get_only),
+            )
+            .method_not_allowed_fallback(get_only)
+            .with_state(Arc::new(self))
+    }
+
+    async fn history(State(api): State<Arc<Self>>) -> Result<Response, ApiError> {
+        let resources = api.0.execute(Utc::now()).await?;
+        Ok(public_json(resources.as_ref()))
+    }
+}
 
 pub struct InstanceOwnerApi<S, T, H, P> {
     pub identity: ResolveAgent<T, S>,

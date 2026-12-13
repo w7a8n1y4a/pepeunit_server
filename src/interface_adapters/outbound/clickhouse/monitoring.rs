@@ -1,11 +1,14 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use klickhouse::Row;
+use klickhouse::{QueryBuilder, Row};
 
 use super::{ChDateTime, ClickHouseStore};
 use crate::entities::instances::monitoring::InstanceResourceSample;
 use crate::use_cases::instances::monitoring::InstanceResourceHistory;
 use crate::use_cases::instances::monitoring::collection::{DatabaseSize, WriteResourceHistory};
+use crate::use_cases::instances::public_resources::{
+    DeviceActivityPoint, InstanceLoadPoint, PublicResourceHistory,
+};
 
 #[derive(Row)]
 struct ResourceRow {
@@ -22,6 +25,24 @@ struct ResourceRow {
 struct TrafficTotal {
     sampled_minutes: u64,
     bytes: f64,
+}
+
+#[derive(Row)]
+struct InstanceLoadRow {
+    timestamp: ChDateTime,
+    cpu_average: f64,
+    ram_average: f64,
+    network_average: f64,
+    pg_average: f64,
+    cc_average: f64,
+}
+
+#[derive(Row)]
+struct DeviceActivityRow {
+    timestamp: ChDateTime,
+    requests: u64,
+    bytes: u64,
+    data_pipe_bytes: u64,
 }
 
 impl TryFrom<ResourceRow> for InstanceResourceSample {
@@ -127,5 +148,89 @@ impl InstanceResourceHistory for ClickHouseStore {
             .await
             .context("Read instance network traffic")?;
         Ok((row.sampled_minutes, row.bytes))
+    }
+}
+
+impl PublicResourceHistory for ClickHouseStore {
+    async fn instance_load(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<InstanceLoadPoint>> {
+        let rows: Vec<InstanceLoadRow> = self
+            .connection
+            .read(Self::RESOURCE_TIMEOUT, |client| async move {
+                client
+                    .query_collect(
+                        QueryBuilder::new(
+                            "SELECT toDateTime(toStartOfHour(create_datetime, 'UTC'), 'UTC') AS timestamp,
+                                    avgIf(cpu_percent, isFinite(cpu_percent) AND cpu_percent >= 0) AS cpu_average,
+                                    avgIf(ram_percent, isFinite(ram_percent) AND ram_percent >= 0) AS ram_average,
+                                    avgIf(network_width_percent, isFinite(network_width_percent) AND network_width_percent >= 0) AS network_average,
+                                    avgIf(pg_disk_percent, isFinite(pg_disk_percent) AND pg_disk_percent >= 0) AS pg_average,
+                                    avgIf(cc_disk_percent, isFinite(cc_disk_percent) AND cc_disk_percent >= 0) AS cc_average
+                             FROM instance_resources_samples FINAL
+                             WHERE create_datetime >= toDateTime($1, 'UTC')
+                               AND create_datetime <= toDateTime($2, 'UTC')
+                             GROUP BY timestamp ORDER BY timestamp",
+                        )
+                        .arg(start.timestamp())
+                        .arg(end.timestamp()),
+                    )
+                    .await
+            })
+            .await
+            .context("Read public instance load")?;
+        let valid = |value: f64| (value.is_finite() && value >= 0.0).then_some(value);
+        rows.into_iter()
+            .map(|row| {
+                Ok(InstanceLoadPoint {
+                    timestamp: row.timestamp.try_into()?,
+                    cpu_percent: valid(row.cpu_average),
+                    ram_percent: valid(row.ram_average),
+                    network_width_percent: valid(row.network_average),
+                    pg_disk_percent: valid(row.pg_average),
+                    cc_disk_percent: valid(row.cc_average),
+                })
+            })
+            .collect()
+    }
+
+    async fn device_activity(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<DeviceActivityPoint>> {
+        let rows: Vec<DeviceActivityRow> = self
+            .connection
+            .read(Self::RESOURCE_TIMEOUT, |client| async move {
+                client
+                    .query_collect(
+                        QueryBuilder::new(
+                            "SELECT start_window_datetime AS timestamp,
+                                    sum(total_requests) AS requests, sum(total_bytes) AS bytes,
+                                    sum(total_datapipe_bytes_increment) AS data_pipe_bytes
+                             FROM unit_io_resources_aggregation
+                             WHERE start_window_datetime >= toDateTime($1, 'UTC')
+                               AND start_window_datetime <= toDateTime($2, 'UTC')
+                             GROUP BY timestamp ORDER BY timestamp",
+                        )
+                        .arg(start.timestamp())
+                        .arg(end.timestamp()),
+                    )
+                    .await
+            })
+            .await
+            .context("Read aggregate instance UnitIO activity")?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(DeviceActivityPoint {
+                    timestamp: row.timestamp.try_into()?,
+                    requests: row.requests,
+                    bytes: row.bytes,
+                    data_pipe_bytes: row.data_pipe_bytes,
+                })
+            })
+            .collect()
     }
 }

@@ -1,15 +1,8 @@
 use std::sync::Arc;
 
-use axum::{
-    Json, Router,
-    extract::State,
-    http::header,
-    response::{IntoResponse, Response},
-    routing::get,
-};
-use serde::Serialize;
+use axum::{Router, extract::State, response::Response, routing::get};
 
-use super::{ApiError, PublishedView, get_only};
+use super::{ApiError, PublishedView, get_only, public_json};
 use crate::use_cases::{
     federation::collection::PeerCollections,
     instances::public_dashboard::{
@@ -61,12 +54,4 @@ impl<P: PeerCollections + DashboardFederationStore + 'static, V: DashboardVersio
         let devices = api.devices.execute().await;
         public_json(devices.as_ref())
     }
-}
-
-fn public_json(payload: &impl Serialize) -> Response {
-    (
-        [(header::CACHE_CONTROL, "public, max-age=60")],
-        Json(payload),
-    )
-        .into_response()
 }

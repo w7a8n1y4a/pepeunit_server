@@ -149,7 +149,7 @@ impl DashboardFederationStore for PostgresStore {
         since: DateTime<Utc>,
         through: DateTime<Utc>,
     ) -> Result<ActivePeerMetrics> {
-        let (instances, devices, users, unit_ios, links) = sqlx::query_as(
+        let (instances, devices, users, links) = sqlx::query_as(
             "WITH active AS (
                 SELECT state->'metrics' AS metrics FROM peers
                 WHERE trust_status = $1 AND last_success_datetime BETWEEN $2 AND $3
@@ -160,7 +160,6 @@ impl DashboardFederationStore for PostgresStore {
                 CROSS JOIN LATERAL (VALUES
                     ('unit_count', metrics->'unit_count'),
                     ('user_count', metrics->'user_count'),
-                    ('unit_io_count', metrics->'unit_io_count'),
                     ('link_count', metrics->'link_count')
                 ) AS counts(field, raw_count)
              ), totals AS (
@@ -172,7 +171,6 @@ impl DashboardFederationStore for PostgresStore {
              SELECT (SELECT count(*) FROM active),
                     COALESCE(max(total) FILTER (WHERE field = 'unit_count'), 0),
                     COALESCE(max(total) FILTER (WHERE field = 'user_count'), 0),
-                    COALESCE(max(total) FILTER (WHERE field = 'unit_io_count'), 0),
                     COALESCE(max(total) FILTER (WHERE field = 'link_count'), 0)
              FROM totals",
         )
@@ -187,7 +185,6 @@ impl DashboardFederationStore for PostgresStore {
             instances,
             devices,
             users,
-            unit_ios,
             links,
         })
     }

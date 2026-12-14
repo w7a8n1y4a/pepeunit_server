@@ -4,8 +4,88 @@ use uuid::Uuid;
 
 use crate::entities::devices::{
     environment::{DeviceEnvironment, EnvironmentSize},
+    manifest::Manifest,
     payload::Field,
 };
+use crate::interface_adapters::outbound::documents::unit_manifest::UnitManifestRepository;
+
+fn environment_manifest() -> Result<Manifest> {
+    UnitManifestRepository::new()?.read(
+        br#"contract_version: v1
+search:
+  type: actor
+  name: relay
+  platforms: [esp8266]
+  description: Wireless relay
+env:
+  PUC_WIFI_SSID: {type: string, max_length: 32}
+  PUC_WIFI_PASS: {type: string, max_length: 64, optional: true, secret: true}
+  PUC_TLS_CA: {type: string, max_length: 4096, optional: true, nullable: true}
+  REQUIRED_COUNT: {type: int, min: 0, max: 10}
+  OPTIONAL_COUNT: {type: int, min: 0, max: 10, optional: true}
+  OPTIONAL_CHOICE: {type: string, max_length: 6, enum: [first, second], optional: true}
+  LIMIT: {type: int, min: 0, max: 10, default: 3}
+  MODE: {type: string, max_length: 32, nullable: true, default: normal}
+"#,
+    )
+}
+
+fn firmware_environment_editor_includes_every_declared_setting() -> Result<()> {
+    let manifest = environment_manifest()?;
+    let mut settings = DeviceEnvironment::defaults(&manifest);
+    settings.0.insert("LIMIT".into(), json!(7));
+    settings.0.insert("PU_TAG_VERSION".into(), json!("v1.6.0"));
+
+    assert_eq!(settings.0["PUC_WIFI_PASS"], "");
+    assert_eq!(settings.0["PUC_TLS_CA"], Value::Null);
+    assert!(!settings.0.contains_key("PUC_WIFI_SSID"));
+    assert!(!settings.0.contains_key("OPTIONAL_COUNT"));
+    assert!(settings.to_string().contains("PUC_TLS_CA=null\n"));
+
+    let draft = settings.for_editor(&manifest).0;
+    assert!(draft.keys().eq(manifest.environment().keys()));
+    assert_eq!(draft["PUC_WIFI_SSID"], "");
+    assert_eq!(draft["PUC_WIFI_PASS"], "");
+    assert_eq!(draft["PUC_TLS_CA"], Value::Null);
+    assert_eq!(draft["REQUIRED_COUNT"], Value::Null);
+    assert_eq!(draft["OPTIONAL_COUNT"], Value::Null);
+    assert_eq!(draft["OPTIONAL_CHOICE"], "");
+    assert_eq!(draft["LIMIT"], 7);
+    assert_eq!(draft["MODE"], "normal");
+    assert_eq!(draft["PU_TAG_VERSION"], "v1.6.0");
+    Ok(())
+}
+
+fn firmware_environment_editor_placeholders_round_trip_without_becoming_settings() -> Result<()> {
+    let manifest = environment_manifest()?;
+    let mut settings = DeviceEnvironment::defaults(&manifest);
+    let draft = json!({
+        "PUC_WIFI_SSID": "",
+        "PUC_WIFI_PASS": "",
+        "PUC_TLS_CA": null,
+        "OPTIONAL_COUNT": null,
+        "OPTIONAL_CHOICE": "",
+        "REQUIRED_COUNT": 0,
+        "LIMIT": 3,
+        "MODE": "normal"
+    });
+    settings.apply_edits(&manifest, draft.as_object().unwrap().clone());
+    assert!(settings.missing(&manifest).contains(&"PUC_WIFI_SSID"));
+    assert!(!settings.0.contains_key("OPTIONAL_COUNT"));
+    assert!(!settings.0.contains_key("OPTIONAL_CHOICE"));
+
+    let edits = json!({"PUC_WIFI_SSID": "Home", "PUC_WIFI_PASS": "password", "LIMIT": 4});
+    settings.apply_edits(&manifest, edits.as_object().unwrap().clone());
+    settings.validate(&manifest)?;
+    assert!(!settings.missing(&manifest).contains(&"PUC_WIFI_SSID"));
+    assert!(settings.to_string().contains("PUC_WIFI_SSID=Home\n"));
+    assert!(settings.to_string().contains("PUC_TLS_CA=null\n"));
+
+    let invalid_edit = json!({"OPTIONAL_COUNT": "five"});
+    settings.apply_edits(&manifest, invalid_edit.as_object().unwrap().clone());
+    assert!(settings.validate(&manifest).is_err());
+    Ok(())
+}
 
 fn firmware_environment_size_accounts_for_nested_escaping_and_optional_values() -> Result<()> {
     let escaped = "\u{1}'";
@@ -114,6 +194,8 @@ fn assert_size(definition: Value, witness: Value) -> Result<()> {
 }
 
 unit_cases! {
+    sync firmware_environment_editor_includes_every_declared_setting,
+    sync firmware_environment_editor_placeholders_round_trip_without_becoming_settings,
     sync firmware_environment_size_accounts_for_nested_escaping_and_optional_values,
     sync firmware_environment_size_counts_float_signs_exponents_and_round_trip_digits,
 }

@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use super::{
     literal::{LiteralError, ManifestLiteral},
     manifest::Manifest,
+    payload::{Field, FieldKind},
 };
 
 pub use size::EnvironmentSize;
@@ -44,6 +45,78 @@ impl RuntimeVariable {
 }
 
 impl DeviceEnvironment {
+    pub fn defaults(manifest: &Manifest) -> Self {
+        Self(
+            manifest
+                .environment()
+                .iter()
+                .filter_map(|(name, field)| {
+                    Self::default_value(field).map(|value| (name.clone(), value))
+                })
+                .collect(),
+        )
+    }
+
+    pub fn for_editor(mut self, manifest: &Manifest) -> Self {
+        Self(
+            manifest
+                .environment()
+                .iter()
+                .map(|(name, field)| {
+                    let value = self
+                        .0
+                        .swap_remove(name)
+                        .unwrap_or_else(|| Self::placeholder(field));
+                    (name.clone(), value)
+                })
+                .collect(),
+        )
+    }
+
+    pub fn apply_edits(&mut self, manifest: &Manifest, edits: Map<String, Value>) {
+        for (name, value) in edits {
+            let Some(field) = manifest.environment().get(&name) else {
+                continue;
+            };
+            if Self::is_unset(field, &value, self.0.get(&name)) {
+                self.0.shift_remove(&name);
+            } else {
+                self.0.insert(name, value);
+            }
+        }
+    }
+
+    fn default_value(field: &Field) -> Option<Value> {
+        field.default.clone().or_else(|| {
+            if field.nullable {
+                Some(Value::Null)
+            } else if field.optional && field.kind == FieldKind::String {
+                let empty = Value::String(String::new());
+                ManifestLiteral::json(field, &empty).ok().map(|()| empty)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn placeholder(field: &Field) -> Value {
+        if field.kind == FieldKind::String && !field.nullable {
+            Value::String(String::new())
+        } else {
+            Value::Null
+        }
+    }
+
+    fn is_unset(field: &Field, value: &Value, current: Option<&Value>) -> bool {
+        if field.default.is_some() || *value != Self::placeholder(field) {
+            return false;
+        }
+        if field.optional {
+            return ManifestLiteral::json(field, value).is_err();
+        }
+        field.kind == FieldKind::String && !field.nullable && current != Some(value)
+    }
+
     pub fn missing<'a>(&self, manifest: &'a Manifest) -> Vec<&'a str> {
         manifest
             .environment()

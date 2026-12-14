@@ -116,20 +116,13 @@ where
         intervals: &FirmwareIntervals,
     ) -> Result<DeviceEnvironment, ApplicationError> {
         let fields = manifest.environment();
-        let mut values: Map<_, _> = fields
-            .iter()
-            .filter_map(|(name, field)| {
-                field
-                    .default
-                    .as_ref()
-                    .map(|value| (name.clone(), value.clone()))
-            })
-            .collect();
+        let mut environment = DeviceEnvironment::defaults(manifest);
         if let Some(ciphertext) = unit.cipher_env_dict.as_deref() {
             let saved = self.cipher.decrypt(ciphertext)?;
-            values.extend(Self::settings_json(&saved, true)?);
+            environment.0.extend(Self::settings_json(&saved, true)?);
         }
-        values.extend(edits);
+        environment.apply_edits(manifest, edits);
+        let mut values = environment.0;
         for key in [Variable::SigningKey, Variable::EncryptionKey] {
             let name = key.name();
             if !values.contains_key(name) {
@@ -279,8 +272,10 @@ where
             .await?;
         if validate {
             UnitEnvironments::<R, W, M, C, T>::validate(&environment, &manifest)?;
+            Ok(environment)
+        } else {
+            Ok(environment.for_editor(&manifest))
         }
-        Ok(environment)
     }
 }
 

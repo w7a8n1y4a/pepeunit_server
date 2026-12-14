@@ -7,10 +7,10 @@ use chrono::{NaiveDateTime, Utc};
 use uuid::Uuid;
 
 use super::firmware::{find_asset, select_tag, selected_tag, validate_tag_branch};
-use super::unit::{UnitCatalog, UnitOwners, owned_unit, unit_not_found};
+use super::unit::{ReadUnit, UnitCatalog, UnitOwners, owned_unit, unit_not_found};
 use crate::entities::devices::{
     firmware::{FirmwareRevision, FirmwareTag},
-    manifest::Manifest,
+    manifest::{Manifest, ManifestDocs},
     payload::Declaration,
     topics::{Direction, UnitIo, Visibility},
     unit::{Unit, UnitId},
@@ -129,6 +129,26 @@ pub struct ListUnitTopics<R, W, M> {
     pub store: R,
     pub selected: ReadSelectedManifest<W, M>,
     pub domain: String,
+}
+
+pub struct ReadUnitDocumentation<R, W, M> {
+    pub unit: ReadUnit<R>,
+    pub selected: ReadSelectedManifest<W, M>,
+}
+
+impl<R: UnitCatalog, W: RepositoryTags, M: TaggedManifestReader> ReadUnitDocumentation<R, W, M> {
+    pub async fn execute(
+        &self,
+        agent: &Agent,
+        uuid: Uuid,
+    ) -> Result<Option<(FirmwareTag, ManifestDocs)>, ApplicationError> {
+        let unit = self.unit.execute(agent, uuid).await?;
+        if unit.selected_repository_tag_uuid.is_none() {
+            return Ok(None);
+        }
+        let (tag, manifest) = self.selected.for_unit(&unit).await?;
+        Ok(Some((tag, manifest.docs().clone())))
+    }
 }
 
 impl<W: RepositoryTags, M: TaggedManifestReader> ReadSelectedManifest<W, M> {

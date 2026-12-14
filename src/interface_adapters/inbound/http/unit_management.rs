@@ -8,14 +8,18 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
+use serde::Serialize;
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::units::UnitResponse;
-use super::{ApiError, SessionHeaders, ValidationIssue, ValidationResponse, get_only, session};
+use super::{
+    ApiError, SessionHeaders, ValidationIssue, ValidationResponse, get_only, private_json, session,
+};
 use crate::entities::{devices::unit::UnitId, repositories::RepositoryId};
 use crate::use_cases::devices::unit_management::{
-    CreateUnit, ListUnitTopics, NewUnitCommand, ProcessorNotifier, RemoveUnit, UnitHistory,
-    UnitManagementStore, UnitRemovalStore, UnitTopic, UnitTopics,
+    CreateUnit, ListUnitTopics, NewUnitCommand, ProcessorNotifier, ReadUnitDocumentation,
+    RemoveUnit, UnitHistory, UnitManagementStore, UnitRemovalStore, UnitTopic, UnitTopics,
 };
 use crate::use_cases::identity::icons::IconImages;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
@@ -27,6 +31,16 @@ pub struct UnitManagementApi<R, T, W, M, I, V, P, H> {
     pub create: CreateUnit<R, W, M, I, V, P>,
     pub remove: RemoveUnit<R, H, P>,
     pub topics: ListUnitTopics<R, W, M>,
+    pub documentation: ReadUnitDocumentation<R, W, M>,
+}
+
+#[derive(Serialize, Default)]
+struct UnitDocumentationResponse {
+    repository_tag_uuid: Option<Uuid>,
+    revision: Option<String>,
+    installation: Option<String>,
+    algorithm: Option<String>,
+    schema_url: Option<String>,
 }
 
 impl<R, T, W, M, I, V, P, H> UnitManagementApi<R, T, W, M, I, V, P, H>
@@ -44,6 +58,10 @@ where
         let base = format!("{prefix}/units");
         Router::new()
             .route(
+                &format!("{base}/{{uuid}}/firmware/documentation"),
+                get(Self::documentation).head(get_only),
+            )
+            .route(
                 &format!("{prefix}/units/{{uuid}}/topics"),
                 get(Self::topics).head(get_only),
             )
@@ -51,6 +69,28 @@ where
             .route(&format!("{base}/{{uuid}}"), delete(Self::remove))
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))
+    }
+
+    async fn documentation(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Path(uuid): Path<String>,
+    ) -> Result<Response, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        let response = api
+            .documentation
+            .execute(&identity.agent, uuid)
+            .await?
+            .map(|(tag, docs)| UnitDocumentationResponse {
+                repository_tag_uuid: Some(tag.uuid),
+                revision: Some(tag.revision),
+                installation: docs.installation,
+                algorithm: docs.algorithm,
+                schema_url: docs.schema.map(|schema| schema.link),
+            })
+            .unwrap_or_default();
+        Ok(private_json(response))
     }
 
     async fn create(

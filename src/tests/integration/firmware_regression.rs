@@ -28,9 +28,10 @@ use crate::use_cases::{
             update::SendFirmwareUpdate,
         },
         messages::SendDeviceMessage,
-        unit::UnitCatalog,
+        unit::{ReadUnit, UnitCatalog},
         unit_management::{
-            CreateUnit, ListUnitTopics, NewUnitCommand, ReadSelectedManifest, UnitManagementStore,
+            CreateUnit, ListUnitTopics, NewUnitCommand, ReadSelectedManifest,
+            ReadUnitDocumentation, UnitManagementStore,
         },
     },
     errors::{ApplicationError, Fault},
@@ -63,6 +64,10 @@ search:
   description: Test firmware revision
   type: sensor
   platforms: [linux]
+docs:
+  installation: Install firmware v1.
+  algorithm: Read firmware v1.
+  schema: {link: https://example.test/wiring.svg}
 env:
   LIMIT: {type: int, min: 0, max: 10, default: 4}
 input:
@@ -92,7 +97,9 @@ output:
         .repository_tag(
             repo,
             &target,
-            &MANIFEST.replace("old_input", "new_input"),
+            &MANIFEST
+                .replace("old_input", "new_input")
+                .replace("firmware v1", "firmware v2"),
             &[FirmwareAsset {
                 name: "linux".into(),
                 url: "https://example.test/linux".into(),
@@ -126,6 +133,17 @@ output:
     assert!(!created.selected_asset_available);
     assert_eq!(created.selected_repository_tag_uuid, Some(initial_tag));
     let unit = created.uuid;
+    let documentation = ReadUnitDocumentation {
+        unit: ReadUnit(database.store.clone()),
+        selected: selected(),
+    };
+    let (tag, docs) = documentation
+        .execute(&Agent::Bot, unit)
+        .await?
+        .context("Public documentation for the selected initial version")?;
+    assert_eq!(tag.uuid, initial_tag);
+    assert_eq!(docs.installation.as_deref(), Some("Install firmware v1."));
+    assert_eq!(docs.algorithm.as_deref(), Some("Read firmware v1."));
     let duplicate = creation.execute(&agent, data()).await;
     assert!(
         matches!(duplicate, Err(ApplicationError::Fault(error)) if error.code == ErrorCode::UnitNameNotUnique)
@@ -235,6 +253,20 @@ output:
     let updated = change.execute(&agent, unit, requested).await?;
     assert_eq!(updated.target_repository_tag_uuid, Some(target_tag));
     assert_eq!(updated.visibility_level.as_wire(), "Private");
+    let denied = documentation.execute(&Agent::Bot, unit).await;
+    assert!(matches!(denied, Err(ApplicationError::Fault(error))
+        if error.code == ErrorCode::AccessVisibilityLevelNotAllowed));
+    let (tag, docs) = documentation
+        .execute(&agent, unit)
+        .await?
+        .context("Creator's documentation for the selected target version")?;
+    assert_eq!(tag.uuid, target_tag);
+    assert_eq!(docs.installation.as_deref(), Some("Install firmware v2."));
+    assert_eq!(docs.algorithm.as_deref(), Some("Read firmware v2."));
+    assert_eq!(
+        docs.schema.as_ref().map(|schema| schema.link.as_str()),
+        Some("https://example.test/wiring.svg"),
+    );
     assert_eq!(
         serde_json::to_value(updated.firmware_update_status)?,
         "RequestSent"

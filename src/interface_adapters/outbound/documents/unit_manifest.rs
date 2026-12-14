@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 use serde_path_to_error::Segment;
 
 use crate::entities::devices::manifest::{
-    Manifest, ManifestContract, ManifestDocs, ManifestKey as Key, ManifestPath, ManifestRuleError,
+    Manifest, ManifestContract, ManifestKey as Key, ManifestPath, ManifestRuleError,
     ManifestVersion, UnitDefinition,
 };
 use crate::entities::devices::topics::Direction;
@@ -38,7 +38,6 @@ pub struct UnitManifestRepository {
 struct ParsedManifest {
     version: ManifestVersion,
     source: Map<String, Value>,
-    docs: ManifestDocs,
     manifest: Manifest,
 }
 
@@ -117,7 +116,7 @@ impl UnitManifestRepository {
             }
         };
         StructureErrors::validate_unit(&document)?;
-        let mut definition: UnitDefinition =
+        let definition: UnitDefinition =
             serde_path_to_error::deserialize(&document).map_err(|error| {
                 let path = error
                     .path()
@@ -132,7 +131,6 @@ impl UnitManifestRepository {
                 let message = error.into_inner().to_string();
                 Self::invalid(path, message.clone(), message)
             })?;
-        let docs = std::mem::take(&mut definition.docs);
         let manifest = contract.resolve(definition).map_err(|error| {
             match error.downcast::<ManifestRuleError>() {
                 Ok(rule) => Self::invalid(rule.path, rule.message.clone(), rule.message),
@@ -145,7 +143,6 @@ impl UnitManifestRepository {
         Ok(ParsedManifest {
             version,
             source,
-            docs,
             manifest,
         })
     }
@@ -243,7 +240,7 @@ impl ManifestDocuments for Arc<UnitManifestRepository> {
             Ok(Ok(ManifestDocumentation {
                 version: parsed.version,
                 search,
-                docs: parsed.docs,
+                docs: parsed.manifest.docs().clone(),
                 env: fields.env,
                 input: fields.input,
                 output: fields.output,

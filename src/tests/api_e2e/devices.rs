@@ -175,6 +175,15 @@ impl Run {
             self.api.get(&path, None).await?["name"] == name,
             "Public unit cannot be read"
         );
+        let documentation = self
+            .api
+            .get(&format!("{path}/firmware/documentation"), None)
+            .await?;
+        ensure!(
+            documentation["repository_tag_uuid"] == repo.tag_uuid
+                && !Api::field(&documentation, "revision")?.is_empty(),
+            "Public documentation did not identify the selected version"
+        );
         for token in [&other.token, &self.owner] {
             Api::expect_error(
                 self.api
@@ -294,7 +303,11 @@ impl Run {
             (output.uuid.as_str(), "UnitIO", "/unit-io"),
         ] {
             let endpoint = format!("{list}/{id}");
-            let schema_path = (resource == "UnitIO").then(|| format!("{endpoint}/schema"));
+            let details_path = if resource == "UnitIO" {
+                format!("{endpoint}/schema")
+            } else {
+                format!("{endpoint}/firmware/documentation")
+            };
             let grant_path = "/permissions";
             let body = json!({"resource_type": resource, "resource_uuid": id, "agent_type": "User", "agent_uuid": other.uuid});
             ensure!(
@@ -308,14 +321,12 @@ impl Run {
                     "ACCESS_PRIVATE_VISIBILITY",
                 )
                 .await?;
-                if let Some(schema_path) = &schema_path {
-                    Api::expect_error(
-                        self.api.request(Method::GET, schema_path, Some(token)),
-                        StatusCode::FORBIDDEN,
-                        "ACCESS_PRIVATE_VISIBILITY",
-                    )
-                    .await?;
-                }
+                Api::expect_error(
+                    self.api.request(Method::GET, &details_path, Some(token)),
+                    StatusCode::FORBIDDEN,
+                    "ACCESS_PRIVATE_VISIBILITY",
+                )
+                .await?;
                 Api::expect_error(
                     self.api
                         .request(Method::POST, grant_path, Some(token))
@@ -379,11 +390,16 @@ impl Run {
                 self.api.get(&endpoint, Some(&other.token)).await?["uuid"] == id,
                 "Grant did not allow reading"
             );
-            if let Some(schema_path) = &schema_path {
-                let schema = self.api.get(schema_path, Some(&other.token)).await?;
+            let details = self.api.get(&details_path, Some(&other.token)).await?;
+            if resource == "UnitIO" {
                 ensure!(
-                    !Api::field(&schema, "yaml")?.is_empty(),
+                    !Api::field(&details, "yaml")?.is_empty(),
                     "Grant did not give access to the topic declaration"
+                );
+            } else {
+                ensure!(
+                    details["repository_tag_uuid"] == repo.tag_uuid,
+                    "Grant did not give access to the selected firmware documentation"
                 );
             }
             Api::field(&permission, "uuid")?;

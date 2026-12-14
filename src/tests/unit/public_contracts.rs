@@ -13,6 +13,7 @@ use crate::entities::{
     identity::{Agent, AgentType, UserAgent, UserRole, UserStatus},
     shared::error_code::ErrorCode,
 };
+use crate::interface_adapters::outbound::documents::unit_manifest::UnitManifestRepository;
 use crate::interface_adapters::outbound::security::{
     jwt::JwtTokens, repository_vault::EncryptedRepositoryVault, text_cipher::AesGcmTextCipher,
 };
@@ -34,6 +35,21 @@ use anyhow::{Context, Result};
 use chrono::{TimeZone, Utc};
 use serde_json::json;
 use uuid::Uuid;
+
+fn tagged_manifest_preserves_markdown_documentation() -> Result<()> {
+    let manifest = UnitManifestRepository::new()?
+        .read_tagged(include_bytes!("../api_e2e/data/unit_manifest/unit.yml"))?;
+    assert_eq!(
+        manifest.docs().installation.as_deref(),
+        Some("Connect the external probe to the GPIO selected by PROBE_PIN."),
+    );
+    assert_eq!(
+        manifest.docs().algorithm.as_deref(),
+        Some("Sample the probe and publish the temperature in degrees Celsius.\n"),
+    );
+    assert!(manifest.docs().schema.is_none());
+    Ok(())
+}
 
 fn aborted_api_e2e_runs_count_only_executed_scenarios_in_pass_rate() -> Result<()> {
     let stats = IntegrationTestsStats::parse(
@@ -748,6 +764,7 @@ fn backend_tokens_preserve_claims_and_reject_another_signing_key() -> Result<()>
 }
 
 unit_cases! {
+    sync tagged_manifest_preserves_markdown_documentation,
     sync aborted_api_e2e_runs_count_only_executed_scenarios_in_pass_rate,
     async signed_sessions_use_the_current_account_and_expiration,
     sync user_role_requirements_distinguish_all_agents_and_roles,

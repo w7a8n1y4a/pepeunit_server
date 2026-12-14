@@ -91,7 +91,7 @@ use crate::use_cases::{
         unit_io::{ChangeUnitIoSettings, ListUnitIos, ReadUnitIo, ReadUnitIoSchema},
         unit_list::ListUnits,
         unit_logs::{ExportUnitLogs, ListUnitLogs},
-        unit_management::{CreateUnit, ListUnitTopics, RemoveUnit},
+        unit_management::{CreateUnit, ListUnitTopics, ReadUnitDocumentation, RemoveUnit},
     },
     federation::{
         ReadPeerAddresses, ReadPeers,
@@ -676,6 +676,10 @@ impl HttpRoutes<'_> {
                     topics: ListUnitTopics {
                         store: self.postgres.clone(),
                         domain: self.domain.to_owned(),
+                        selected: selected.clone(),
+                    },
+                    documentation: ReadUnitDocumentation {
+                        unit: ReadUnit(self.postgres.clone()),
                         selected: selected.clone(),
                     },
                 }

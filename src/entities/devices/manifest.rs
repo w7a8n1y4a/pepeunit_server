@@ -160,6 +160,8 @@ pub struct Manifest {
     #[serde(default)]
     search: Option<ManifestSearch>,
     #[serde(default)]
+    docs: ManifestDocs,
+    #[serde(default)]
     environment: IndexMap<String, Field>,
     input: HashMap<String, Arc<Declaration>>,
     output: HashMap<String, Arc<Declaration>>,
@@ -297,6 +299,10 @@ impl Manifest {
         self.search.as_ref()
     }
 
+    pub fn docs(&self) -> &ManifestDocs {
+        &self.docs
+    }
+
     pub fn environment(&self) -> &IndexMap<String, Field> {
         &self.environment
     }
@@ -421,6 +427,7 @@ impl ManifestContract {
         let environment = self.environment(unit.env)?;
         Ok(Manifest {
             search: Some(search),
+            docs: unit.docs,
             environment,
             input: self.topics(unit.input, Section::Input)?,
             output: self.topics(unit.output, Section::Output)?,

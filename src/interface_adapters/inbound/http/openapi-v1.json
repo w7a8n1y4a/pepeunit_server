@@ -4156,6 +4156,62 @@
         }
       }
     },
+    "/api/v1/units/{uuid}/firmware/documentation": {
+      "get": {
+        "tags": [
+          "Firmware"
+        ],
+        "summary": "Read documentation for the selected Unit firmware",
+        "operationId": "getUnitFirmwareDocumentation",
+        "security": [
+          {},
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Documentation from the unit.yml of the selected tag. Missing documentation fields are null. If no tag is selected, all fields are null.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnitDocumentationRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        },
+        "description": "Guests can read Public resources. Additional visibility requires a valid token and resource access."
+      }
+    },
     "/api/v1/units/{uuid}/firmware/preview": {
       "post": {
         "tags": [
@@ -11389,6 +11445,38 @@
           "target_branch"
         ],
         "title": "UnitCreate"
+      },
+      "UnitDocumentationRead": {
+        "type": "object",
+        "properties": {
+          "repository_tag_uuid": {
+            "type": ["string", "null"],
+            "format": "uuid"
+          },
+          "revision": {
+            "type": ["string", "null"]
+          },
+          "installation": {
+            "type": ["string", "null"],
+            "description": "Installation guide in Markdown."
+          },
+          "algorithm": {
+            "type": ["string", "null"],
+            "description": "Unit operation guide in Markdown."
+          },
+          "schema_url": {
+            "type": ["string", "null"],
+            "description": "Diagram link declared by the manifest."
+          }
+        },
+        "required": [
+          "repository_tag_uuid",
+          "revision",
+          "installation",
+          "algorithm",
+          "schema_url"
+        ],
+        "title": "UnitDocumentationRead"
       },
       "UnitEnvSizeRead": {
         "properties": {

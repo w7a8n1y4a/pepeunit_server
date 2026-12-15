@@ -100,7 +100,7 @@ env:
     type: string
     max_length: 8
     enum: [Debug, Info, Warning, Error, Critical]
-    default: Debug
+    default: Info
     description: Minimum severity of Unit log entries.
   PU_MAX_LOG_LENGTH:
     type: int

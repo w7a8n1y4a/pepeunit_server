@@ -40,6 +40,8 @@ fn firmware_environment_editor_includes_every_declared_setting() -> Result<()> {
     assert_eq!(settings.0["PUC_TLS_CA"], Value::Null);
     assert!(!settings.0.contains_key("PUC_WIFI_SSID"));
     assert!(!settings.0.contains_key("OPTIONAL_COUNT"));
+    assert_eq!(settings.0["PU_MIN_LOG_LEVEL"], "Info");
+    assert!(settings.to_string().contains("PU_MIN_LOG_LEVEL=Info\n"));
     assert!(settings.to_string().contains("PUC_TLS_CA=null\n"));
 
     let draft = settings.for_editor(&manifest).0;

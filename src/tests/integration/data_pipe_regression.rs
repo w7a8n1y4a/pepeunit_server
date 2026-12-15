@@ -1,11 +1,14 @@
-use std::{env, fs::File, sync::Arc};
+use std::{collections::HashMap, env, fs::File, sync::Arc};
 
 use crate::entities::{
     devices::topics::{Direction, Visibility},
     identity::{Agent, UserAgent, UserRole},
     instances::PublicSettings,
     shared::error_code::ErrorCode,
-    telemetry::{data_pipe::Policy, samples::StoredSample},
+    telemetry::{
+        data_pipe::{Alert, AlertTarget, DataPipeConfig, PipeState, Policy},
+        samples::StoredSample,
+    },
 };
 use crate::interface_adapters::outbound::{
     clickhouse::ClickHouseStore,
@@ -13,6 +16,7 @@ use crate::interface_adapters::outbound::{
         data_pipe_config::YamlDataPipe, sample_csv::DataPipeCsv,
         unit_manifest::UnitManifestRepository,
     },
+    postgres::PostgresStore,
 };
 use crate::use_cases::{
     devices::{
@@ -22,18 +26,123 @@ use crate::use_cases::{
     errors::ApplicationError,
     pagination::PageRequest,
     telemetry::{
+        buffers::{
+            AggregationRecord, FlushMode, FlushTelemetry, LastValue, Record, TelemetryStorage,
+            WindowRecord,
+        },
         pipe_documents::{
             DataPipeDocuments, DownloadDataPipeConfig, PipeConfiguration, PreviewDataPipeConfig,
             ReadDataPipeOptions, SaveDataPipeConfig,
         },
+        process_message::TelemetryWrite,
+        resources::{RecordTraffic, ResourceIncrement},
         sample_archives::{ExportDataPipeSamples, ImportDataPipeSamples},
         samples::{ClearDataPipeSamples, ReadDataPipeSamples, SampleFilter},
     },
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 use chrono::{TimeDelta, Timelike, Utc};
+use serde_json::json;
+use uuid::Uuid;
 
 use super::{NoProcessor, TestDatabase};
+
+struct LastValueStorage(PostgresStore);
+
+struct NoTraffic;
+
+impl RecordTraffic for NoTraffic {
+    fn record(&self, _: ResourceIncrement) {}
+}
+
+impl TelemetryStorage for LastValueStorage {
+    async fn last_values(&self, values: &HashMap<Uuid, LastValue>) -> Result<()> {
+        self.0.store_last_values(values).await
+    }
+
+    async fn records(&self, _: Uuid, _: &[Record]) -> Result<()> {
+        bail!("Unexpected NRecords write")
+    }
+
+    async fn window(&self, _: Uuid, _: &[WindowRecord]) -> Result<()> {
+        bail!("Unexpected TimeWindow write")
+    }
+
+    async fn aggregation(&self, _: Uuid, _: &[AggregationRecord]) -> Result<()> {
+        bail!("Unexpected Aggregation write")
+    }
+
+    async fn alerts(&self, _: &[Alert]) -> Result<()> {
+        bail!("Unexpected alert write")
+    }
+}
+
+async fn default_last_value_persists_json_within_its_character_and_rate_limits() -> Result<()> {
+    let database = TestDatabase::new().await?;
+    let creator = database.register(&TestDatabase::key()?).await?.uuid;
+    let repo = database.local_repo(creator).await?;
+    let unit = database
+        .local_unit(creator, repo, "last-value", Visibility::Private)
+        .await?;
+    let io = database
+        .local_io(unit, "reading", Direction::Output, Visibility::Private, 0)
+        .await?;
+    let target = AlertTarget {
+        unit_io_uuid: io,
+        unit_uuid: unit,
+        creator_uuid: creator,
+        unit_name: "last-value".into(),
+        topic_name: "reading".into(),
+    };
+    let config = DataPipeConfig::default_last_value();
+    let mut state = PipeState::default();
+    let at = Utc::now().with_nanosecond(0).context("A whole second")?;
+    let first = json!({"state": "a".repeat(488)}).to_string();
+    let second = json!({"state": "é".repeat(488)}).to_string();
+    let too_long = json!({"state": "é".repeat(489)}).to_string();
+    assert_eq!(first.len(), 500);
+    assert_eq!(second.chars().count(), 500);
+    assert!(second.len() > 500);
+    assert_eq!(too_long.chars().count(), 501);
+
+    let mut flush = FlushTelemetry::new(LastValueStorage(database.store.clone()), NoTraffic);
+    let read = ReadUnitIo(database.store.clone());
+    for (offset, value, accepted) in [
+        (0, first.as_str(), true),
+        (4, second.as_str(), false),
+        (5, too_long.as_str(), false),
+        (5, second.as_str(), true),
+    ] {
+        let at = at + TimeDelta::seconds(offset);
+        let result = config.process(
+            &target,
+            &mut state,
+            &Bytes::copy_from_slice(value.as_bytes()),
+            false,
+            at,
+            false,
+        )?;
+        assert_eq!(result.is_some(), accepted);
+        if let Some(result) = result {
+            flush.pending.add(TelemetryWrite::Sample(io, result.sample));
+            assert!(!flush.pending.prepare(FlushMode::Batch(100)));
+            assert!(flush.pending.prepare(FlushMode::Periodic));
+            flush.execute().await?;
+        }
+
+        let row = read.execute(&Agent::Unit(unit), io).await?;
+        let expected = if accepted { value } else { first.as_str() };
+        assert_eq!(row.state.as_deref(), Some(expected));
+        let expected_at = if accepted {
+            at
+        } else {
+            at - TimeDelta::seconds(offset)
+        };
+        assert_eq!(row.last_update_datetime, expected_at.naive_utc());
+    }
+    Ok(())
+}
 
 async fn invalid_data_pipe_config_and_csv_keep_the_previous_configuration_and_history() -> Result<()>
 {
@@ -252,5 +361,6 @@ output:
 }
 
 cases! {
+    async default_last_value_persists_json_within_its_character_and_rate_limits,
     async invalid_data_pipe_config_and_csv_keep_the_previous_configuration_and_history,
 }

@@ -45,7 +45,6 @@ pub struct AutomaticRevisions {
 }
 
 pub struct RevisionSettings {
-    pub default_last_value: bool,
     pub intervals: FirmwareIntervals,
 }
 
@@ -159,7 +158,7 @@ where
             )?;
             updated.cipher_env_dict = Some(self.environments.encode(environment, manifest)?);
         }
-        let topics = new_topics(manifest, settings.default_last_value);
+        let topics = new_topics(manifest);
         updated.last_update_datetime = Utc::now().naive_utc();
         match self
             .environments

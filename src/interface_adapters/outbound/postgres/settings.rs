@@ -1,10 +1,17 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use sqlx::{Postgres, QueryBuilder, Transaction, types::Json};
+use uuid::Uuid;
 
-use super::PostgresStore;
+use super::{PostgresStore, unit_management::TopicPipeDefaults};
+use crate::entities::devices::{firmware::BackendCommand, payload::FieldKind, topics::Direction};
 use crate::entities::instances::monitoring::TrafficLimits;
 use crate::entities::instances::settings::{InstanceSettings, parse_network_interfaces};
+use crate::entities::telemetry::logs::LogOutput;
 use crate::interface_adapters::instance_settings::SettingField;
+use crate::interface_adapters::outbound::documents::unit_manifest::UnitManifestRepository;
+use crate::use_cases::devices::unit_management::DefaultPipe;
 use crate::use_cases::instances::manage::{InstanceSettingsWrites, LockedInstanceSettings};
 use crate::use_cases::instances::monitoring::InstanceSettingsStore;
 use crate::use_cases::instances::{HttpTimeouts, InstanceHttpRuntime};
@@ -86,7 +93,11 @@ impl LockedInstanceSettings for LockedPostgresSettings {
         &self.settings
     }
 
-    async fn save(mut self, settings: InstanceSettings) -> Result<InstanceSettings> {
+    async fn save(
+        mut self,
+        settings: InstanceSettings,
+        fill_empty_pipes: bool,
+    ) -> Result<InstanceSettings> {
         let columns = SettingField::ALL
             .iter()
             .map(|field| field.name)
@@ -108,12 +119,99 @@ impl LockedInstanceSettings for LockedPostgresSettings {
                 .await
                 .context("Store instance settings")?;
         }
+        if fill_empty_pipes {
+            fill_missing_pipes(&mut self.transaction).await?;
+        }
         self.transaction
             .commit()
             .await
             .context("Commit instance settings")?;
         Ok(settings)
     }
+}
+
+#[derive(sqlx::FromRow)]
+struct MissingPipe {
+    uuid: Uuid,
+    direction: String,
+    topic_name: String,
+    tag_uuid: Option<Uuid>,
+}
+
+async fn fill_missing_pipes(transaction: &mut Transaction<'_, Postgres>) -> Result<()> {
+    let rows: Vec<MissingPipe> = sqlx::query_as(concat!(
+        "SELECT io.uuid, io.type AS direction, io.topic_name, ",
+        selected_unit_tag_uuid!(),
+        " AS tag_uuid
+         FROM units_io AS io JOIN units AS unit ON unit.uuid = io.unit_uuid
+         WHERE io.creator_uuid IS NOT NULL AND io.type IN ('Input', 'Output')
+           AND NULLIF(btrim(io.data_pipe_yml, E' \t\r\n'), '') IS NULL
+         ORDER BY tag_uuid, io.uuid",
+    ))
+    .fetch_all(&mut **transaction)
+    .await
+    .context("Read UnitIOs without configured DataPipes")?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    let manifests = Arc::new(UnitManifestRepository::new()?);
+    let defaults = TopicPipeDefaults::encode()?;
+    let mut uuids = Vec::with_capacity(rows.len());
+    let mut configs = Vec::with_capacity(rows.len());
+    for group in rows.chunk_by(|first, second| first.tag_uuid == second.tag_uuid) {
+        let manifest = match group[0].tag_uuid {
+            Some(uuid) => {
+                let bytes: Option<Vec<u8>> =
+                    sqlx::query_scalar("SELECT unit_yml_file FROM repository_tags WHERE uuid = $1")
+                        .bind(uuid)
+                        .fetch_optional(&mut **transaction)
+                        .await
+                        .context("Read the selected Unit manifest for default DataPipes")?;
+                let reader = manifests.clone();
+                tokio::task::spawn_blocking(move || {
+                    bytes.and_then(|bytes| match reader.read_tagged(&bytes) {
+                        Ok(manifest) => Some(manifest),
+                        Err(error) => {
+                            tracing::warn!(%uuid, %error, "Cannot infer default DataPipe types");
+                            None
+                        }
+                    })
+                })
+                .await
+                .context("Join the Unit manifest reader")?
+            }
+            None => None,
+        };
+        for row in group {
+            let direction =
+                Direction::from_wire(&row.direction).context("Invalid UnitIO direction")?;
+            let reserved = match direction {
+                Direction::Input => BackendCommand::ALL
+                    .into_iter()
+                    .any(|command| command.topic() == row.topic_name),
+                Direction::Output => matches!(row.topic_name.as_str(), "state" | LogOutput::TOPIC),
+            };
+            let kind = manifest
+                .as_ref()
+                .and_then(|manifest| manifest.topics(direction).get(&row.topic_name))
+                .map_or(FieldKind::String, |declaration| declaration.field.kind);
+            uuids.push(row.uuid);
+            configs.push(defaults.get(DefaultPipe::for_topic(direction, reserved, kind)));
+        }
+    }
+    sqlx::query(
+        "UPDATE units_io AS io
+         SET is_data_pipe_active = true, data_pipe_yml = defaults.config
+         FROM unnest($1::uuid[], $2::text[]) AS defaults(uuid, config)
+         WHERE io.uuid = defaults.uuid AND NULLIF(btrim(io.data_pipe_yml, E' \t\r\n'), '') IS NULL",
+    )
+    .bind(uuids)
+    .bind(configs)
+    .execute(&mut **transaction)
+    .await
+    .context("Configure default DataPipes for existing UnitIOs")?;
+    Ok(())
 }
 
 impl SampleUnits for PostgresStore {

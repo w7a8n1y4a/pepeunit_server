@@ -11,7 +11,7 @@ use super::unit::{ReadUnit, UnitCatalog, UnitOwners, owned_unit, unit_not_found}
 use crate::entities::devices::{
     firmware::{FirmwareRevision, FirmwareTag},
     manifest::{Manifest, ManifestDocs},
-    payload::Declaration,
+    payload::{Declaration, FieldKind},
     topics::{Direction, UnitIo, Visibility},
     unit::{Unit, UnitId},
 };
@@ -19,6 +19,7 @@ use crate::entities::identity::icons::IconContent;
 use crate::entities::identity::{Agent, AgentType, UserId, UserRole};
 use crate::entities::repositories::{RepositoryId, RepositoryTag};
 use crate::entities::shared::{error_code::ErrorCode, name::NamePolicy};
+use crate::entities::telemetry::data_pipe::ValueType;
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::{authorization::Authorization, icons::IconImages};
 use crate::use_cases::repositories::mutation::TaggedManifestReader;
@@ -49,13 +50,26 @@ pub struct CreateUnitRecord {
 pub struct NewTopic {
     pub name: String,
     pub direction: Direction,
-    pub default_pipe: Option<DefaultPipe>,
+    pub reserved: bool,
+    pub default_pipe: DefaultPipe,
 }
 
 #[derive(Clone, Copy)]
 pub enum DefaultPipe {
-    LastValue,
-    LogWindow,
+    LastValue(ValueType),
+    TimeWindow,
+}
+
+impl DefaultPipe {
+    pub(crate) fn for_topic(direction: Direction, reserved: bool, kind: FieldKind) -> Self {
+        if reserved && direction == Direction::Output {
+            Self::TimeWindow
+        } else if kind.numeric() {
+            Self::LastValue(ValueType::Number)
+        } else {
+            Self::LastValue(ValueType::Text)
+        }
+    }
 }
 
 pub struct UnitTopic {
@@ -70,7 +84,6 @@ pub struct UnitTopics {
 }
 
 pub trait UnitManagementStore: UnitCatalog + UnitOwners + RepositoryCatalog {
-    fn default_last_value_enabled(&self) -> impl Future<Output = Result<bool>> + Send;
     fn create_unit(
         &self,
         record: CreateUnitRecord,
@@ -247,8 +260,7 @@ where
         let manifest = self.selected.read(&tag).await?;
         let unit = UnitId(Uuid::new_v4());
         let icon = self.images.generate(unit.0.to_string()).await?;
-        let defaults = self.store.default_last_value_enabled().await?;
-        let topics = new_topics(&manifest, defaults);
+        let topics = new_topics(&manifest);
         let unit = self
             .store
             .create_unit(
@@ -343,22 +355,24 @@ pub(super) fn validate_name(name: &str) -> Result<(), Fault> {
     ))
 }
 
-pub(crate) fn new_topics(manifest: &Manifest, defaults: bool) -> Vec<NewTopic> {
-    use crate::entities::telemetry::logs::LogOutput;
-
+pub(crate) fn new_topics(manifest: &Manifest) -> Vec<NewTopic> {
     let mut topics = Vec::new();
     for direction in Direction::ALL {
-        let mut names: Vec<_> = manifest.topics(direction).keys().collect();
+        let declarations = manifest.topics(direction);
+        let mut names: Vec<_> = declarations.keys().collect();
         names.sort_unstable();
-        topics.extend(names.into_iter().map(|name| NewTopic {
-            name: name.clone(),
-            direction,
-            default_pipe: if LogOutput::matches(direction, name) {
-                Some(DefaultPipe::LogWindow)
-            } else {
-                (defaults && !manifest.is_reserved(direction, name))
-                    .then_some(DefaultPipe::LastValue)
-            },
+        topics.extend(names.into_iter().map(|name| {
+            let reserved = manifest.is_reserved(direction, name);
+            NewTopic {
+                name: name.clone(),
+                direction,
+                reserved,
+                default_pipe: DefaultPipe::for_topic(
+                    direction,
+                    reserved,
+                    declarations[name].field.kind,
+                ),
+            }
         }));
     }
     topics

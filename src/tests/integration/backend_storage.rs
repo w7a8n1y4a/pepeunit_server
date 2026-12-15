@@ -1879,6 +1879,7 @@ async fn auth_challenges_and_telegram_codes_are_consumed_once() -> Result<()> {
 
 async fn repository_snapshot_selects_releases_by_publication_and_confirms_reported_tags()
 -> Result<()> {
+    use crate::entities::telemetry::data_pipe::{DataPipeConfig, ValueType};
     use crate::use_cases::devices::unit::UnitCatalog;
     use crate::use_cases::devices::unit_management::{ListUnitTopics, new_topics};
     use crate::use_cases::pagination::Page;
@@ -2107,25 +2108,44 @@ async fn repository_snapshot_selects_releases_by_publication_and_confirms_report
 
     const MOVED_YAML: &str = "contract_version: v1\nsearch: {name: moved, type: sensor, description: New contract, platforms: [linux]}\ninput:\n  new_input: {type: int}\noutput:\n  reading: {type: int}\n";
     let documents = Arc::new(UnitManifestRepository::new()?);
-    let manifest = documents.read(MOVED_YAML.as_bytes())?;
-    let moved = RepositorySyncUpdate {
-        snapshot: RepositorySnapshot {
-            branches: vec!["test".into()],
-            tag_groups: vec![group(
-                "test",
-                MOVED_YAML.as_bytes(),
-                vec![release(
-                    "v2",
-                    -2,
-                    "linux.zip",
-                    "https://example.test/replacement.zip",
+    let moved = |yaml: &str| -> Result<RepositorySyncUpdate> {
+        let manifest = documents.read(yaml.as_bytes())?;
+        Ok(RepositorySyncUpdate {
+            snapshot: RepositorySnapshot {
+                branches: vec!["test".into()],
+                tag_groups: vec![group(
+                    "test",
+                    yaml.as_bytes(),
+                    vec![release(
+                        "v2",
+                        -2,
+                        "linux.zip",
+                        "https://example.test/replacement.zip",
+                    )],
                 )],
-            )],
-        },
-        search: None,
-        latest_release: None,
-        topics_by_tag: [("v2".into(), new_topics(&manifest, true).into())].into(),
+            },
+            search: None,
+            latest_release: None,
+            topics_by_tag: [("v2".into(), new_topics(&manifest).into())].into(),
+        })
     };
+    let set_last_value = async |enabled| {
+        sqlx::query("UPDATE instance_settings SET pu_datapipe_default_last_value_enable = $1")
+            .bind(enabled)
+            .execute(&database.sql)
+            .await
+    };
+    let read_pipe = async |topic: &str| {
+        sqlx::query_as::<_, (bool, Option<serde_json::Value>)>(
+            "SELECT is_data_pipe_active, data_pipe_yml::jsonb FROM units_io
+             WHERE unit_uuid = $1 AND topic_name = $2",
+        )
+        .bind(unit)
+        .bind(topic)
+        .fetch_one(&database.sql)
+        .await
+    };
+    set_last_value(false).await?;
     let retag_at = started + TimeDelta::minutes(1);
     assert!(matches!(
         database
@@ -2136,7 +2156,7 @@ async fn repository_snapshot_selects_releases_by_publication_and_confirms_report
     ));
     database
         .store
-        .finish_repository_sync(repo, retag_at, Some(moved), None)
+        .finish_repository_sync(repo, retag_at, Some(moved(MOVED_YAML)?), None)
         .await?;
     let updated = database
         .store
@@ -2159,7 +2179,7 @@ async fn repository_snapshot_selects_releases_by_publication_and_confirms_report
         store: database.store.clone(),
         selected: ReadSelectedManifest {
             tags: database.store.clone(),
-            documents,
+            documents: documents.clone(),
         },
         domain: TestDatabase::DOMAIN.into(),
     };
@@ -2170,11 +2190,51 @@ async fn repository_snapshot_selects_releases_by_publication_and_confirms_report
     );
     assert!(topics.input.contains_key("new_input"));
     assert!(!topics.input.contains_key("old_input"));
+    assert_eq!(read_pipe("new_input").await?, (false, None));
+    assert_eq!(
+        read_pipe("state").await?,
+        (
+            true,
+            Some(serde_json::to_value(DataPipeConfig::default_log_window())?)
+        )
+    );
+    assert_eq!(
+        read_pipe("update").await?,
+        (
+            true,
+            Some(serde_json::to_value(DataPipeConfig::default_last_value())?)
+        )
+    );
     assert!(
         !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM units_io WHERE uuid = $1)")
             .bind(removed)
             .fetch_one(&database.sql)
             .await?
+    );
+
+    set_last_value(true).await?;
+    let extended_at = retag_at + TimeDelta::seconds(30);
+    assert!(matches!(
+        database
+            .store
+            .claim_repository_sync(repo, extended_at, extended_at)
+            .await?,
+        SyncClaim::Started(_)
+    ));
+    let extended_yaml = format!("{MOVED_YAML}  new_output: {{type: float}}\n");
+    database
+        .store
+        .finish_repository_sync(repo, extended_at, Some(moved(&extended_yaml)?), None)
+        .await?;
+    assert_eq!(read_pipe("new_input").await?, (false, None));
+    assert_eq!(
+        read_pipe("new_output").await?,
+        (
+            true,
+            Some(serde_json::to_value(
+                DataPipeConfig::default_last_value_for(ValueType::Number)
+            )?)
+        )
     );
 
     sqlx::query("UPDATE units SET firmware_update_status = 'RequestSent', last_firmware_update_datetime = $2 WHERE uuid = $1")
@@ -2598,6 +2658,125 @@ async fn pending_notifications_skip_locked_rows_and_keep_terminal_reports() -> R
     Ok(())
 }
 
+async fn enabling_default_last_value_fills_empty_pipes_without_replacing_configs() -> Result<()> {
+    use crate::entities::telemetry::data_pipe::{DataPipeConfig, ValueType};
+
+    let database = TestDatabase::new().await?;
+    let creator = database.register(&TestDatabase::key()?).await?.uuid;
+    let owner = Agent::User(UserAgent {
+        uuid: creator,
+        role: UserRole::Owner,
+    });
+    let change = ChangeInstanceSettings {
+        store: database.store.clone(),
+        documents: SettingsDocuments::new()?,
+        notifier: NoProcessor,
+    };
+    let flag = |enabled: bool| {
+        InstanceSettingsChanges(
+            [(
+                "pu_datapipe_default_last_value_enable".into(),
+                enabled.into(),
+            )]
+            .into_iter()
+            .collect(),
+        )
+    };
+    change.execute(&owner, flag(false)).await?;
+    let repo = database.local_repo(creator).await?;
+    let unit = database
+        .local_unit(creator, repo, "pipe-defaults", Visibility::Private)
+        .await?;
+    database
+        .repository_tag(
+            repo,
+            "fixture",
+            "contract_version: v1
+search: {name: fixture, type: sensor, description: Test Unit, platforms: [linux]}
+input:
+  title: {type: string, max_bytes: 1024}
+output:
+  count: {type: int}
+  kept: {type: int}
+  paused: {type: string, max_bytes: 1024}
+",
+            &[],
+        )
+        .await?;
+
+    let mut ids = Vec::new();
+    for (name, direction) in [
+        ("title", Direction::Input),
+        ("count", Direction::Output),
+        ("kept", Direction::Output),
+        ("paused", Direction::Output),
+        ("state", Direction::Output),
+        ("log", Direction::Output),
+        ("reset", Direction::Input),
+    ] {
+        ids.push(
+            database
+                .local_io(unit, name, direction, Visibility::Private, 1)
+                .await?,
+        );
+    }
+    let [title, count, kept, paused, state, log, reset]: [Uuid; 7] =
+        ids.try_into().expect("Default DataPipe fixtures");
+    let configured = serde_json::to_string(&DataPipeConfig::default_log_window())?;
+    for (io, active) in [(kept, true), (paused, false)] {
+        sqlx::query(
+            "UPDATE units_io SET is_data_pipe_active = $2, data_pipe_yml = $3 WHERE uuid = $1",
+        )
+        .bind(io)
+        .bind(active)
+        .bind(&configured)
+        .execute(&database.sql)
+        .await?;
+    }
+    let sql = &database.sql;
+    let read = move |uuid| async move {
+        sqlx::query_as::<_, (bool, Option<String>)>(
+            "SELECT is_data_pipe_active, data_pipe_yml FROM units_io WHERE uuid = $1",
+        )
+        .bind(uuid)
+        .fetch_one(sql)
+        .await
+    };
+    assert_eq!(read(title).await?, (false, None));
+    assert_eq!(read(count).await?, (false, None));
+    change.execute(&owner, flag(true)).await?;
+
+    for (io, config) in [
+        (
+            title,
+            DataPipeConfig::default_last_value_for(ValueType::Text),
+        ),
+        (
+            count,
+            DataPipeConfig::default_last_value_for(ValueType::Number),
+        ),
+        (state, DataPipeConfig::default_log_window()),
+        (log, DataPipeConfig::default_log_window()),
+        (
+            reset,
+            DataPipeConfig::default_last_value_for(ValueType::Text),
+        ),
+    ] {
+        assert_eq!(
+            read(io).await?,
+            (true, Some(serde_json::to_string(&config)?))
+        );
+    }
+    assert_eq!(read(kept).await?, (true, Some(configured.clone())));
+    assert_eq!(read(paused).await?, (false, Some(configured)));
+    let title_before = read(title).await?;
+    change.execute(&owner, flag(false)).await?;
+    assert_eq!(read(title).await?, title_before);
+    change.execute(&owner, flag(true)).await?;
+    assert_eq!(read(title).await?, title_before);
+    Ok(())
+}
+
 async fn stores_network_interfaces_for_the_next_resource_collection() -> Result<()> {
     const FIELD: &str = "pu_instance_network_interfaces";
     let database = TestDatabase::new().await?;
@@ -2608,6 +2787,7 @@ async fn stores_network_interfaces_for_the_next_resource_collection() -> Result<
     let change = ChangeInstanceSettings {
         store: database.store.clone(),
         documents: SettingsDocuments::new()?,
+        notifier: NoProcessor,
     };
     let interfaces = |value: &str| {
         InstanceSettingsChanges(
@@ -2672,6 +2852,7 @@ cases! {
     async stores_only_the_latest_observation_for_each_retained_utc_day,
     async stores_hourly_device_counts_from_recently_successful_trusted_peers,
     async postgres_migrations_initialize_roll_back_and_recreate_the_schema,
+    async enabling_default_last_value_fills_empty_pipes_without_replacing_configs,
     async stores_network_interfaces_for_the_next_resource_collection,
     async log_datapipe_migration_enables_missing_configs_and_preserves_custom_pipes,
     async dashboards_apply_creator_uniqueness_and_ownership,

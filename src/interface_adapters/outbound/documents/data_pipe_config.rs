@@ -215,6 +215,7 @@ impl ConfigSection<'_> {
                 self.integer("max_rate", true, None, Some((0, Self::MAX_RATE)));
                 self.boolean("last_unique_check", false);
                 self.integer("max_size", true, None, Some((0, i64::MAX)));
+                self.integer("max_chars", false, None, Some((0, i64::MAX)));
             }
             Stage::Transformations => {
                 self.update("multiplication_ratio", false, None, |value| {

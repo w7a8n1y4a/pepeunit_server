@@ -8,6 +8,7 @@ use crate::entities::{
     identity::{Agent, UserAgent, UserRole},
     repositories::{FirmwareAsset, RepositoryId},
     shared::error_code::ErrorCode,
+    telemetry::data_pipe::{DataPipeConfig, ValueType},
 };
 use crate::interface_adapters::outbound::{
     documents::{images::PngIcons, unit_manifest::UnitManifestRepository},
@@ -74,6 +75,7 @@ input:
   old_input: {type: int}
 output:
   reading: {type: int}
+  note: {type: string}
 "#;
     let database = TestDatabase::new().await?;
     let creator = database.register(&TestDatabase::key()?).await?.uuid;
@@ -129,10 +131,92 @@ output:
         is_auto_update_unit: false,
         target_firmware_asset: None,
     };
+    let read_pipe = async |unit, topic: &str| {
+        sqlx::query_as::<_, (bool, Option<Value>)>(
+            "SELECT is_data_pipe_active, data_pipe_yml::jsonb FROM units_io
+             WHERE unit_uuid = $1 AND topic_name = $2",
+        )
+        .bind(unit)
+        .bind(topic)
+        .fetch_one(&database.sql)
+        .await
+    };
+    let set_last_value = async |enabled| {
+        sqlx::query("UPDATE instance_settings SET pu_datapipe_default_last_value_enable = $1")
+            .bind(enabled)
+            .execute(&database.sql)
+            .await
+    };
+    set_last_value(true).await?;
     let created = creation.execute(&agent, data()).await?;
     assert!(!created.selected_asset_available);
     assert_eq!(created.selected_repository_tag_uuid, Some(initial_tag));
     let unit = created.uuid;
+    let text_pipe = serde_json::to_value(DataPipeConfig::default_last_value())?;
+    let number_pipe =
+        serde_json::to_value(DataPipeConfig::default_last_value_for(ValueType::Number))?;
+    assert_eq!(number_pipe["active_period"]["type"], "Permanent");
+    assert_eq!(number_pipe["processing_policy"]["policy_type"], "LastValue");
+    assert_eq!(number_pipe["filters"]["type_input_value"], "Number");
+    assert_eq!(text_pipe["filters"]["type_input_value"], "Text");
+    for topic in ["old_input", "reading"] {
+        assert_eq!(
+            read_pipe(unit, topic).await?,
+            (true, Some(number_pipe.clone()))
+        );
+    }
+    assert_eq!(
+        read_pipe(unit, "note").await?,
+        (true, Some(text_pipe.clone()))
+    );
+    let window = serde_json::to_value(DataPipeConfig::default_log_window())?;
+    assert_eq!(window["active_period"]["type"], "Permanent");
+    assert_eq!(window["processing_policy"]["policy_type"], "TimeWindow");
+    assert_eq!(window["processing_policy"]["time_window_size"], 86_400);
+    let assert_service_pipes = async |unit| -> Result<()> {
+        for topic in ["state", "log"] {
+            assert_eq!(read_pipe(unit, topic).await?, (true, Some(window.clone())));
+        }
+        for topic in [
+            "update",
+            "env_update",
+            "io_topics_update",
+            "log_sync",
+            "reset",
+        ] {
+            assert_eq!(
+                read_pipe(unit, topic).await?,
+                (true, Some(text_pipe.clone()))
+            );
+        }
+        Ok(())
+    };
+    assert_service_pipes(unit).await?;
+    let mut custom_pipe = number_pipe.clone();
+    custom_pipe["filters"]["max_rate"] = json!(17);
+    sqlx::query(
+        "UPDATE units_io SET is_data_pipe_active = false, data_pipe_yml = $2
+         WHERE unit_uuid = $1 AND topic_name = 'reading'",
+    )
+    .bind(unit)
+    .bind(custom_pipe.to_string())
+    .execute(&database.sql)
+    .await?;
+    set_last_value(false).await?;
+    let without_defaults = creation
+        .execute(
+            &agent,
+            NewUnitCommand {
+                name: "without-defaults".into(),
+                ..data()
+            },
+        )
+        .await?
+        .uuid;
+    for topic in ["old_input", "reading", "note"] {
+        assert_eq!(read_pipe(without_defaults, topic).await?, (false, None));
+    }
+    assert_service_pipes(without_defaults).await?;
     let documentation = ReadUnitDocumentation {
         unit: ReadUnit(database.store.clone()),
         selected: selected(),
@@ -273,6 +357,11 @@ output:
     );
     let after = database.store.topic_uuids(unit).await?;
     assert_eq!(after[&(Direction::Output, "reading".into())], output);
+    assert_eq!(
+        read_pipe(unit, "reading").await?,
+        (false, Some(custom_pipe.clone()))
+    );
+    assert_eq!(read_pipe(unit, "new_input").await?, (false, None));
     assert!(after.contains_key(&(Direction::Input, "new_input".into())));
     assert!(!after.contains_key(&(Direction::Input, "old_input".into())));
     assert_eq!(
@@ -317,10 +406,19 @@ output:
         target_firmware_asset: Some(None),
         ..Default::default()
     };
+    set_last_value(true).await?;
     let local = change.execute(&agent, unit, no_asset).await?;
     assert_eq!(local.selected_repository_tag_uuid, Some(initial_tag));
     assert_eq!(local.target_firmware_asset, None);
     assert!(local.firmware_update_status.is_none());
+    assert_eq!(
+        read_pipe(unit, "reading").await?,
+        (false, Some(custom_pipe))
+    );
+    assert_eq!(
+        read_pipe(unit, "old_input").await?,
+        (true, Some(number_pipe))
+    );
     assert_eq!(
         revisions.firmware_update.publisher.0.lock().unwrap().len(),
         1

@@ -14,7 +14,7 @@ use crate::entities::devices::{
     unit::{FirmwareUpdateStatus, Unit, UnitId},
 };
 use crate::entities::identity::{UserId, icons::IconContent};
-use crate::entities::telemetry::data_pipe::DataPipeConfig;
+use crate::entities::telemetry::data_pipe::{DataPipeConfig, ValueType};
 use crate::use_cases::devices::environment::FirmwareIntervals;
 use crate::use_cases::devices::firmware::revisions::{
     AutomaticRevisions, FirmwareRevisionStore, RevisionResult, RevisionSettings,
@@ -26,16 +26,6 @@ use crate::use_cases::devices::unit_management::{
 };
 
 impl UnitManagementStore for PostgresStore {
-    async fn default_last_value_enabled(&self) -> Result<bool> {
-        sqlx::query_scalar(
-            "SELECT pu_datapipe_default_last_value_enable FROM instance_settings WHERE uuid = $1",
-        )
-        .bind(Self::SETTINGS_UUID)
-        .fetch_one(&self.pool)
-        .await
-        .context("Read default DataPipe policy setting")
-    }
-
     async fn create_unit(
         &self,
         record: CreateUnitRecord,
@@ -46,6 +36,7 @@ impl UnitManagementStore for PostgresStore {
             .bind(record.data.repository.0)
             .execute(&mut *transaction)
             .await?;
+        let default_last_value = lock_data_pipe_default(&mut transaction).await?;
         let icon = stage_icon(&mut transaction, icon, Utc::now().naive_utc()).await?;
         let updated = Utc::now().naive_utc();
         let data = record.data;
@@ -84,6 +75,7 @@ impl UnitManagementStore for PostgresStore {
             data.visibility_level,
             record.topics,
             updated,
+            default_last_value,
         )
         .await?;
         let unit = UnitRow::for_uuid(&mut *transaction, uuid, false)
@@ -227,8 +219,8 @@ impl FirmwareUpdateStore for PostgresStore {
 
 impl FirmwareRevisionStore for PostgresStore {
     async fn revision_settings(&self) -> Result<RevisionSettings> {
-        let (default_last_value, mqtt_keepalive, state_send_interval) = sqlx::query_as(
-            "SELECT pu_datapipe_default_last_value_enable, pu_mqtt_keepalive,
+        let (mqtt_keepalive, state_send_interval) = sqlx::query_as(
+            "SELECT pu_mqtt_keepalive,
                     pu_instance_unit_state_send_interval FROM instance_settings WHERE uuid = $1",
         )
         .bind(Self::SETTINGS_UUID)
@@ -236,7 +228,6 @@ impl FirmwareRevisionStore for PostgresStore {
         .await
         .context("Read firmware revision settings")?;
         Ok(RevisionSettings {
-            default_last_value,
             intervals: FirmwareIntervals {
                 mqtt_keepalive,
                 state_send_interval,
@@ -260,6 +251,7 @@ impl FirmwareRevisionStore for PostgresStore {
             .bind(previous.repo_uuid)
             .execute(&mut *transaction)
             .await?;
+        let default_last_value = lock_data_pipe_default(&mut transaction).await?;
         let current = UnitRow::for_uuid(&mut *transaction, previous.uuid, true).await?;
         if current
             .as_ref()
@@ -304,7 +296,7 @@ impl FirmwareRevisionStore for PostgresStore {
         }) else {
             return Ok(RevisionResult::ConcurrentChange);
         };
-        sync_topics(&mut transaction, updated, topics).await?;
+        sync_topics(&mut transaction, updated, topics, default_last_value).await?;
         transaction
             .commit()
             .await
@@ -348,6 +340,7 @@ async fn sync_topics(
     transaction: &mut Transaction<'_, Postgres>,
     unit: &Unit,
     topics: Vec<NewTopic>,
+    default_last_value: bool,
 ) -> Result<()> {
     let existing: Vec<(Uuid, String, String)> =
         sqlx::query_as("SELECT uuid, type, topic_name FROM units_io WHERE unit_uuid = $1")
@@ -396,8 +389,19 @@ async fn sync_topics(
         unit.visibility_level,
         added,
         unit.last_update_datetime,
+        default_last_value,
     )
     .await
+}
+
+async fn lock_data_pipe_default(transaction: &mut Transaction<'_, Postgres>) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT pu_datapipe_default_last_value_enable FROM instance_settings WHERE uuid = $1 FOR SHARE",
+    )
+    .bind(PostgresStore::SETTINGS_UUID)
+    .fetch_one(&mut **transaction)
+    .await
+    .context("Read and lock default DataPipe policy setting")
 }
 
 async fn insert_topics(
@@ -407,14 +411,12 @@ async fn insert_topics(
     visibility: Visibility,
     topics: Vec<NewTopic>,
     at: NaiveDateTime,
+    default_last_value: bool,
 ) -> Result<()> {
     if topics.is_empty() {
         return Ok(());
     }
-    let last_value = serde_json::to_string(&DataPipeConfig::default_last_value())
-        .context("Encode default DataPipe configuration")?;
-    let log_window = serde_json::to_string(&DataPipeConfig::default_log_window())
-        .context("Encode default log DataPipe configuration")?;
+    let defaults = TopicPipeDefaults::encode()?;
     let mut uuids = Vec::with_capacity(topics.len());
     let mut directions = Vec::with_capacity(topics.len());
     let mut names = Vec::with_capacity(topics.len());
@@ -423,10 +425,8 @@ async fn insert_topics(
         uuids.push(Uuid::new_v4());
         directions.push(topic.direction.as_wire());
         names.push(topic.name);
-        pipes.push(topic.default_pipe.map(|policy| match policy {
-            DefaultPipe::LastValue => last_value.as_str(),
-            DefaultPipe::LogWindow => log_window.as_str(),
-        }));
+        pipes
+            .push((topic.reserved || default_last_value).then(|| defaults.get(topic.default_pipe)));
     }
     sqlx::query(
         "INSERT INTO units_io (uuid, type, topic_name, is_data_pipe_active, data_pipe_yml,
@@ -440,13 +440,42 @@ async fn insert_topics(
     Ok(())
 }
 
+pub(super) struct TopicPipeDefaults {
+    text: String,
+    number: String,
+    time_window: String,
+}
+
+impl TopicPipeDefaults {
+    pub(super) fn encode() -> Result<Self> {
+        let last_value = |kind| {
+            serde_json::to_string(&DataPipeConfig::default_last_value_for(kind))
+                .context("Encode default LastValue DataPipe configuration")
+        };
+        Ok(Self {
+            text: last_value(ValueType::Text)?,
+            number: last_value(ValueType::Number)?,
+            time_window: serde_json::to_string(&DataPipeConfig::default_log_window())
+                .context("Encode default TimeWindow DataPipe configuration")?,
+        })
+    }
+
+    pub(super) fn get(&self, policy: DefaultPipe) -> &str {
+        match policy {
+            DefaultPipe::LastValue(ValueType::Text) => self.text.as_str(),
+            DefaultPipe::LastValue(ValueType::Number) => self.number.as_str(),
+            DefaultPipe::TimeWindow => self.time_window.as_str(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct TagTopic<'a> {
     tag_uuid: Uuid,
     name: &'a str,
     direction: &'static str,
-    default_last_value: bool,
-    default_log_window: bool,
+    reserved: bool,
+    default_pipe: &'a str,
 }
 
 pub(super) async fn sync_replaced_tag_topics(
@@ -456,6 +485,7 @@ pub(super) async fn sync_replaced_tag_topics(
     topics_by_tag: &HashMap<String, Arc<[NewTopic]>>,
     at: NaiveDateTime,
 ) -> Result<()> {
+    let defaults = TopicPipeDefaults::encode()?;
     let mut tag_uuids = Vec::new();
     let mut declarations = Vec::new();
     for (tag_uuid, tag_name) in replaced_manifests {
@@ -467,13 +497,14 @@ pub(super) async fn sync_replaced_tag_topics(
             tag_uuid: *tag_uuid,
             name: &topic.name,
             direction: topic.direction.as_wire(),
-            default_last_value: matches!(topic.default_pipe, Some(DefaultPipe::LastValue)),
-            default_log_window: matches!(topic.default_pipe, Some(DefaultPipe::LogWindow)),
+            reserved: topic.reserved,
+            default_pipe: defaults.get(topic.default_pipe),
         }));
     }
     if tag_uuids.is_empty() {
         return Ok(());
     }
+    let default_last_value = lock_data_pipe_default(transaction).await?;
 
     const TOPICS: &str = concat!(
         "WITH affected_units AS MATERIALIZED (
@@ -486,7 +517,7 @@ pub(super) async fn sync_replaced_tag_topics(
             ORDER BY unit.uuid FOR UPDATE OF unit
          ), declarations AS (
             SELECT * FROM jsonb_to_recordset($3::jsonb) AS topic(
-                tag_uuid uuid, name text, direction text, default_last_value boolean, default_log_window boolean
+                tag_uuid uuid, name text, direction text, reserved boolean, default_pipe text
             )
          ) "
     );
@@ -507,10 +538,6 @@ pub(super) async fn sync_replaced_tag_topics(
         .await
         .context("Remove obsolete topics from replaced manifests")?;
 
-    let last_value = serde_json::to_string(&DataPipeConfig::default_last_value())
-        .context("Encode default DataPipe configuration")?;
-    let log_window = serde_json::to_string(&DataPipeConfig::default_log_window())
-        .context("Encode default log DataPipe configuration")?;
     let mut insert = QueryBuilder::new(TOPICS);
     insert.push(
         "INSERT INTO units_io (uuid, type, topic_name, is_data_pipe_active, data_pipe_yml,
@@ -518,12 +545,11 @@ pub(super) async fn sync_replaced_tag_topics(
              last_update_datetime, data_pipe_status, creator_uuid, unit_uuid)
          SELECT gen_random_uuid(), topic.direction, topic.name,
              defaults.pipe IS NOT NULL, defaults.pipe,
-             unit.visibility_level, false, $6, $6, 'Inactive', unit.creator_uuid, unit.uuid
+             unit.visibility_level, false, $4, $4, 'Inactive', unit.creator_uuid, unit.uuid
          FROM affected_units AS unit JOIN declarations AS topic ON topic.tag_uuid = unit.tag_uuid
-         JOIN instance_settings AS settings ON settings.uuid = $7
          CROSS JOIN LATERAL (
-             SELECT CASE WHEN topic.default_log_window THEN $4::text
-                         WHEN settings.pu_datapipe_default_last_value_enable AND topic.default_last_value THEN $5::text
+             SELECT CASE WHEN topic.reserved OR $5::boolean
+                         THEN topic.default_pipe
                     END AS pipe
          ) AS defaults
          WHERE NOT EXISTS (SELECT 1 FROM units_io AS io WHERE io.unit_uuid = unit.uuid AND io.topic_name = topic.name)",
@@ -532,10 +558,8 @@ pub(super) async fn sync_replaced_tag_topics(
     .bind(repo_uuid)
     .bind(tag_uuids)
     .bind(Json(declarations))
-    .bind(log_window)
-    .bind(last_value)
     .bind(at)
-    .bind(PostgresStore::SETTINGS_UUID)
+    .bind(default_last_value)
     .execute(&mut **transaction)
     .await
     .context("Insert new topics from replaced manifests")?;

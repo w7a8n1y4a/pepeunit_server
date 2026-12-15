@@ -546,7 +546,7 @@ where
             };
             match parsed {
                 Ok(manifest) => {
-                    let topics: Arc<[NewTopic]> = new_topics(&manifest, true).into();
+                    let topics: Arc<[NewTopic]> = new_topics(&manifest).into();
                     for tag in &group.tags {
                         topics_by_tag.insert(tag.tag_name.clone(), Arc::clone(&topics));
                         let published_at = tag.release_publish_datetime.filter(|date| *date <= now);

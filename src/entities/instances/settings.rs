@@ -56,6 +56,10 @@ impl InstanceSettings {
         &self.http_limits
     }
 
+    pub fn default_last_value_enabled(&self) -> bool {
+        self.public.pu_datapipe_default_last_value_enable
+    }
+
     pub fn normalize(&mut self) -> Result<(), (ErrorCode, String)> {
         const HTTP: &[&str] = &["http", "https"];
         const PROXY: &[&str] = &["http", "https", "socks5", "socks5h"];

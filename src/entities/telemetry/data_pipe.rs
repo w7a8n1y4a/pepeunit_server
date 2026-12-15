@@ -128,6 +128,8 @@ pub struct Filters {
     last_unique_check: bool,
     #[serde(default)]
     max_size: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_chars: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -349,8 +351,12 @@ impl DataPipeConfig {
     }
 
     pub fn default_last_value() -> Self {
+        Self::default_last_value_for(ValueType::Text)
+    }
+
+    pub fn default_last_value_for(kind: ValueType) -> Self {
         const DEFAULT_FILTER_RATE: i64 = 5;
-        const DEFAULT_FILTER_SIZE: i64 = 100;
+        const DEFAULT_TEXT_LENGTH: i64 = 500;
         Self {
             active_period: ActivePeriod {
                 period: Period::Permanent,
@@ -359,10 +365,11 @@ impl DataPipeConfig {
             },
             filters: Filters {
                 rules: FilterRule::default(),
-                type_input_value: ValueType::Text,
+                type_input_value: kind,
                 max_rate: DEFAULT_FILTER_RATE,
                 last_unique_check: false,
-                max_size: DEFAULT_FILTER_SIZE,
+                max_size: 0,
+                max_chars: (kind == ValueType::Text).then_some(DEFAULT_TEXT_LENGTH),
             },
             transformations: None,
             processing_policy: PolicyConfig {
@@ -380,6 +387,7 @@ impl DataPipeConfig {
         config.filters.max_rate = 0;
         config.filters.last_unique_check = false;
         config.filters.max_size = 0;
+        config.filters.max_chars = None;
         config.processing_policy.policy_type = Policy::TimeWindow;
         config.processing_policy.time_window_size = Some(Self::LOG_WINDOW_SECONDS);
         config
@@ -446,6 +454,11 @@ impl Filters {
                 .last_at
                 .is_some_and(|at| self.max_rate > 0 && (now - at).num_seconds() < self.max_rate)
             && (self.max_size <= 0 || value.len() <= self.max_size as usize)
+            && self.max_chars.is_none_or(|limit| {
+                limit <= 0
+                    || std::str::from_utf8(value)
+                        .is_ok_and(|text| text.chars().nth(limit as usize).is_none())
+            })
             && (!self.last_unique_check || value != state.last_value)
     }
 }

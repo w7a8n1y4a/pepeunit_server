@@ -19,6 +19,7 @@ use crate::entities::instances::monitoring::{
     InstanceNetworkTraffic, InstanceResourceSample, InstanceStorageUsage,
 };
 use crate::interface_adapters::instance_settings::{SettingField, SettingKind, SettingsDocuments};
+use crate::use_cases::devices::unit_management::ProcessorNotifier;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::instances::manage::{
     ChangeInstanceSettings, InstanceSettingsChanges, InstanceSettingsPatch, InstanceSettingsWrites,
@@ -53,13 +54,13 @@ impl<H: PublicResourceHistory + 'static> PublicInstanceResourcesApi<H> {
     }
 }
 
-pub struct InstanceOwnerApi<S, T, H, P> {
+pub struct InstanceOwnerApi<S, T, H, P, N> {
     pub identity: ResolveAgent<T, S>,
     pub settings: ReadInstanceSettings<S>,
     pub history: ReadInstanceResources<H>,
     pub storage: ReadInstanceStorage<S, H>,
     pub traffic: ReadInstanceTraffic<S, H>,
-    pub change: ChangeInstanceSettings<S, P>,
+    pub change: ChangeInstanceSettings<S, P, N>,
 }
 
 #[derive(Serialize)]
@@ -94,7 +95,7 @@ impl TryFrom<InstanceNetworkTraffic> for NetworkTrafficResponse {
     }
 }
 
-impl<S, T, H, P> InstanceOwnerApi<S, T, H, P>
+impl<S, T, H, P, N> InstanceOwnerApi<S, T, H, P, N>
 where
     S: InstanceSettingsStore
         + InstanceSettingsWrites
@@ -105,6 +106,7 @@ where
     T: AgentTokens + 'static,
     H: InstanceResourceHistory + DatabaseSize + 'static,
     P: InstanceSettingsPatch + 'static,
+    N: ProcessorNotifier + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
         Router::new()

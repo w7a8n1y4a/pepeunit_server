@@ -280,6 +280,7 @@ impl HttpRoutes<'_> {
                 change: ChangeInstanceSettings {
                     store: self.postgres.clone(),
                     documents: SettingsDocuments::new()?,
+                    notifier: self.notifier.clone(),
                 },
                 history: ReadInstanceResources(self.resources.clone()),
                 storage: ReadInstanceStorage {

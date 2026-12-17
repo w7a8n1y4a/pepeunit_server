@@ -6,18 +6,19 @@ use num_bigint::BigUint;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::firmware::selected_tag;
 use super::unit::{UnitCatalog, UnitOwners, UnitStateCipher, owned_unit, unit_not_found};
 use super::unit_management::ReadSelectedManifest;
 use crate::entities::devices::{
     environment::{DeviceEnvironment, EnvironmentSize, RuntimeVariable as Variable},
     firmware::FirmwareTag,
-    literal::{JsonLiteralError, ManifestLiteral},
+    literal::{JsonLiteralError, LiteralError, LiteralProblem, ManifestLiteral},
     manifest::Manifest,
     unit::Unit,
 };
 use crate::entities::identity::{Agent, AgentType};
 use crate::entities::shared::error_code::ErrorCode;
-use crate::use_cases::errors::{ApplicationError, Fault};
+use crate::use_cases::errors::{ApplicationError, Fault, FaultKind};
 use crate::use_cases::repositories::mutation::TaggedManifestReader;
 use crate::use_cases::repositories::{RepositoryCatalog, RepositoryTags};
 
@@ -73,6 +74,34 @@ pub struct MeasureUnitEnvironment<R, W, M, C, T>(pub Arc<UnitEnvironments<R, W, 
 pub struct SaveUnitEnvironment<R, W, M, C, T>(pub Arc<UnitEnvironments<R, W, M, C, T>>);
 pub struct ResetUnitEnvironment<R>(pub R);
 
+pub trait EnvironmentSchemaDocuments: Send + Sync {
+    fn read_environment_schema(
+        &self,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<String, ApplicationError>> + Send;
+}
+
+pub struct ReadUnitEnvironmentSchema<R, W, M> {
+    pub store: R,
+    pub tags: W,
+    pub documents: M,
+}
+
+impl<R, W, M> ReadUnitEnvironmentSchema<R, W, M>
+where
+    R: UnitCatalog + UnitOwners,
+    W: RepositoryTags,
+    M: EnvironmentSchemaDocuments,
+{
+    pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<String, ApplicationError> {
+        let unit = owned_unit(&self.store, agent, uuid, &[AgentType::User]).await?;
+        let tag = selected_tag(&self.tags, &unit).await?;
+        self.documents
+            .read_environment_schema(tag.unit_yml_file)
+            .await
+    }
+}
+
 impl<R, W, M, C, T> UnitEnvironments<R, W, M, C, T>
 where
     R: EnvironmentStore,
@@ -121,7 +150,9 @@ where
             let saved = self.cipher.decrypt(ciphertext)?;
             environment.0.extend(Self::settings_json(&saved, true)?);
         }
-        environment.apply_edits(manifest, edits);
+        environment
+            .apply_edits(manifest, edits)
+            .map_err(Self::invalid_value)?;
         let mut values = environment.0;
         for key in [Variable::SigningKey, Variable::EncryptionKey] {
             let name = key.name();
@@ -143,9 +174,12 @@ where
     pub fn validate(environment: &DeviceEnvironment, manifest: &Manifest) -> Result<(), Fault> {
         let missing = environment.missing(manifest);
         if !missing.is_empty() {
-            return Err(Fault::unit_invalid(
+            return Err(Fault::environment_invalid(
+                FaultKind::UnitInvalid,
                 ErrorCode::GitRepoEnvUnresolved,
-                format!("Required Unit settings are missing: {}", missing.join(", ")),
+                LiteralError::new(LiteralProblem::MissingFields {
+                    fields: missing.into_iter().map(str::to_owned).collect(),
+                }),
             ));
         }
         Self::validate_values(environment, manifest)
@@ -197,32 +231,40 @@ where
     }
 
     fn validate_values(environment: &DeviceEnvironment, manifest: &Manifest) -> Result<(), Fault> {
-        environment.validate(manifest).map_err(|error| {
-            Fault::unit_invalid(ErrorCode::GitRepoEnvJsonInvalid, error.to_string())
-        })
+        environment.validate(manifest).map_err(Self::invalid_value)
+    }
+
+    fn invalid_value(error: LiteralError) -> Fault {
+        Fault::environment_invalid(
+            FaultKind::UnitInvalid,
+            ErrorCode::GitRepoEnvJsonInvalid,
+            error,
+        )
     }
 
     fn settings_json(text: &str, encrypted: bool) -> Result<Map<String, Value>, Fault> {
         let value = ManifestLiteral::parse_json(text).map_err(|error| match error {
-            JsonLiteralError::Syntax if encrypted => Fault::json_invalid(
+            JsonLiteralError::Syntax { .. } if encrypted => Fault::json_invalid(
                 ErrorCode::CipherEnvJsonInvalid,
                 "Data Cipher env is invalid",
             ),
-            JsonLiteralError::Syntax => Fault::json_invalid(
+            JsonLiteralError::Syntax { line, column } => Fault::environment_invalid(
+                FaultKind::JsonInvalid,
                 ErrorCode::GitRepoEnvJsonInvalid,
-                "Data Unit settings is invalid",
+                LiteralError::new(LiteralProblem::Syntax { line, column }),
             ),
-            JsonLiteralError::InvalidValue => Fault::unit_invalid(
-                ErrorCode::GitRepoEnvJsonInvalid,
-                "Unit settings must contain finite UTF-8 JSON values",
-            ),
+            JsonLiteralError::InvalidValue => {
+                Self::invalid_value(LiteralError::new(LiteralProblem::InvalidValue))
+            }
         })?;
         match value {
             Value::Object(fields) => Ok(fields),
-            _ => Err(Fault::unit_invalid(
-                ErrorCode::GitRepoEnvJsonInvalid,
-                "Unit settings must be a JSON object",
-            )),
+            value => Err(Self::invalid_value(LiteralError::new(
+                LiteralProblem::Type {
+                    actual: ManifestLiteral::kind(&value).map_or("null", |kind| kind.name()),
+                    expected: "object",
+                },
+            ))),
         }
     }
 }

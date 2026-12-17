@@ -2,7 +2,10 @@ use std::borrow::Cow;
 
 use thiserror::Error;
 
-use crate::entities::shared::error_code::ErrorCode;
+use crate::entities::{
+    devices::literal::{LiteralError, LiteralIssue},
+    shared::error_code::ErrorCode,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub enum FaultKind {
@@ -32,6 +35,7 @@ pub struct Fault {
     pub kind: FaultKind,
     pub code: ErrorCode,
     pub message: Cow<'static, str>,
+    pub environment_issue: Option<Box<LiteralIssue>>,
 }
 
 #[derive(Debug, Error)]
@@ -52,11 +56,22 @@ impl ApplicationError {
 }
 
 impl Fault {
+    pub fn environment_invalid(kind: FaultKind, code: ErrorCode, error: LiteralError) -> Self {
+        let issue = error.into_issue();
+        Self {
+            kind,
+            code,
+            message: issue.to_string().into(),
+            environment_issue: Some(Box::new(issue)),
+        }
+    }
+
     pub fn overloaded(message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             kind: FaultKind::Overloaded,
             code: ErrorCode::HttpCapacity,
             message: message.into(),
+            environment_issue: None,
         }
     }
 
@@ -65,6 +80,7 @@ impl Fault {
             kind: FaultKind::MqttInvalid,
             code,
             message: message.into(),
+            environment_issue: None,
         }
     }
 
@@ -73,6 +89,7 @@ impl Fault {
             kind: FaultKind::UnitInvalid,
             code,
             message: message.into(),
+            environment_issue: None,
         }
     }
 
@@ -81,6 +98,7 @@ impl Fault {
             kind: FaultKind::UnitIoInvalid,
             code,
             message: message.into(),
+            environment_issue: None,
         }
     }
 
@@ -89,6 +107,7 @@ impl Fault {
             kind: FaultKind::FeatureDisabled,
             code: ErrorCode::FeatureDisabled,
             message: "This feature has been disabled by the instance Owner".into(),
+            environment_issue: None,
         }
     }
 
@@ -97,6 +116,7 @@ impl Fault {
             kind: FaultKind::DataPipeInvalid,
             code,
             message: message.into(),
+            environment_issue: None,
         }
     }
 
@@ -105,6 +125,7 @@ impl Fault {
             kind: FaultKind::Forbidden,
             code,
             message: message.into(),
+            environment_issue: None,
         }
     }
 
@@ -113,6 +134,7 @@ impl Fault {
             kind: FaultKind::Invalid,
             code,
             message: message.into(),
+            environment_issue: None,
         }
     }
 
@@ -121,6 +143,7 @@ impl Fault {
             kind: FaultKind::UserInvalid,
             code,
             message: message.into(),
+            environment_issue: None,
         }
     }
 
@@ -129,6 +152,7 @@ impl Fault {
             kind: FaultKind::PermissionInvalid,
             code,
             message: message.into(),
+            environment_issue: None,
         }
     }
 
@@ -137,6 +161,7 @@ impl Fault {
             kind: FaultKind::InstanceInvalid,
             code,
             message: message.into(),
+            environment_issue: None,
         }
     }
 
@@ -145,6 +170,7 @@ impl Fault {
             kind: FaultKind::PeerInvalid,
             code,
             message: message.into(),
+            environment_issue: None,
         }
     }
 
@@ -153,6 +179,7 @@ impl Fault {
             kind: FaultKind::OperationTaskInvalid,
             code,
             message: message.into(),
+            environment_issue: None,
         }
     }
 
@@ -161,6 +188,7 @@ impl Fault {
             kind: FaultKind::GitInvalid,
             code,
             message: message.into(),
+            environment_issue: None,
         }
     }
 
@@ -169,6 +197,7 @@ impl Fault {
             kind: FaultKind::GitPlatformInvalid,
             code,
             message: message.into(),
+            environment_issue: None,
         }
     }
 
@@ -177,6 +206,7 @@ impl Fault {
             kind: FaultKind::RepoInvalid,
             code,
             message: message.into(),
+            environment_issue: None,
         }
     }
 
@@ -185,6 +215,7 @@ impl Fault {
             kind: FaultKind::JsonInvalid,
             code,
             message: message.into(),
+            environment_issue: None,
         }
     }
 
@@ -193,6 +224,7 @@ impl Fault {
             kind: FaultKind::CipherInvalid,
             code,
             message: message.into(),
+            environment_issue: None,
         }
     }
 }

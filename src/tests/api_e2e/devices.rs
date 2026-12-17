@@ -262,6 +262,37 @@ impl Run {
             "ACCESS_NOT_CREATOR",
         )
         .await?;
+        let schema_path = format!("{env_path}/schema");
+        let schema = self.api.get(&schema_path, Some(&user.token)).await?;
+        let yaml = YamlLoader::load_from_str(Api::field(&schema, "env_yml")?)?;
+        ensure!(
+            yaml[0]["env"]["TEST_PROFILE"]["type"].as_str() == Some("object"),
+            "Environment schema did not describe the selected tag"
+        );
+        Api::expect_error(
+            self.api
+                .request(Method::GET, &schema_path, Some(&other.token)),
+            StatusCode::FORBIDDEN,
+            "ACCESS_NOT_CREATOR",
+        )
+        .await?;
+        let invalid =
+            json!({"TEST_PROFILE": {"label": "station", "limits": [0, 100], "unknown_one": 42}});
+        let problem: Value = Api::expect(
+            self.api
+                .request(Method::PATCH, &env_path, Some(&user.token))
+                .json(&json!({"env_json_string": invalid.to_string()})),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await?
+        .json()
+        .await?;
+        ensure!(
+            problem["error_code"] == 385_118
+                && problem["environment_issue"]
+                    == json!({"path": ["TEST_PROFILE", "unknown_one"], "reason": "unknown"}),
+            "Environment update did not identify the unknown nested field"
+        );
         let profile = json!({"label": "a\"'\\\nβ", "limits": [2, 5]});
         Api::expect(
             self.api

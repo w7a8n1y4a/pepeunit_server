@@ -199,7 +199,7 @@ where
                 Codec::Utf8 => Payload::Text(state.to_owned()),
                 Codec::Json => Payload::Json(ManifestLiteral::parse_json(state).map_err(
                     |error| match error {
-                        JsonLiteralError::Syntax => Fault::json_invalid(
+                        JsonLiteralError::Syntax { .. } => Fault::json_invalid(
                             ErrorCode::UnitIoStateJsonInvalid,
                             "Data UnitIO state is invalid",
                         ),

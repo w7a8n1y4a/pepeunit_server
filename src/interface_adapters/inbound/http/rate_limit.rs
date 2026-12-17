@@ -420,6 +420,7 @@ impl Group {
             | "/manifests/validate"
             | "/manifests/readme"
             | "/units/{uuid}/env"
+            | "/units/{uuid}/env/schema"
             | "/maintenance/test-data"
             | "/maintenance/test-users/{uuid}" => Self::Heavy,
             _ => Self::General,

@@ -5,7 +5,7 @@ use std::fmt::{self, Write};
 use serde_json::{Map, Value};
 
 use super::{
-    literal::{LiteralError, ManifestLiteral},
+    literal::{LiteralError, LiteralProblem, ManifestLiteral},
     manifest::Manifest,
     payload::{Field, FieldKind},
 };
@@ -73,17 +73,23 @@ impl DeviceEnvironment {
         )
     }
 
-    pub fn apply_edits(&mut self, manifest: &Manifest, edits: Map<String, Value>) {
+    pub fn apply_edits(
+        &mut self,
+        manifest: &Manifest,
+        edits: Map<String, Value>,
+    ) -> Result<(), LiteralError> {
         for (name, value) in edits {
             let Some(field) = manifest.environment().get(&name) else {
-                continue;
+                return Err(LiteralError::new(LiteralProblem::Unknown).at(name.as_str()));
             };
             if Self::is_unset(field, &value, self.0.get(&name)) {
                 self.0.shift_remove(&name);
             } else {
+                ManifestLiteral::json(field, &value).map_err(|error| error.at(name.as_str()))?;
                 self.0.insert(name, value);
             }
         }
+        Ok(())
     }
 
     fn default_value(field: &Field) -> Option<Value> {
@@ -130,7 +136,7 @@ impl DeviceEnvironment {
     pub fn validate(&self, manifest: &Manifest) -> Result<(), LiteralError> {
         for (name, field) in manifest.environment() {
             if let Some(value) = self.0.get(name) {
-                ManifestLiteral::json(field, value)?;
+                ManifestLiteral::json(field, value).map_err(|error| error.at(name.as_str()))?;
             }
         }
         Ok(())

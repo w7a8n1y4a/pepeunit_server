@@ -16,8 +16,8 @@ use super::{
 };
 use crate::entities::identity::Agent;
 use crate::use_cases::devices::environment::{
-    EnvironmentStore, FirmwareCredentials, MeasureUnitEnvironment, ReadUnitEnvironment,
-    ResetUnitEnvironment, SaveUnitEnvironment,
+    EnvironmentSchemaDocuments, EnvironmentStore, FirmwareCredentials, MeasureUnitEnvironment,
+    ReadUnitEnvironment, ReadUnitEnvironmentSchema, ResetUnitEnvironment, SaveUnitEnvironment,
 };
 use crate::use_cases::devices::unit::UnitStateCipher;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
@@ -28,6 +28,7 @@ pub struct FirmwareEnvironmentApi<R, T, W, M, C, K> {
     pub identity: ResolveAgent<T, R>,
     pub read: ReadUnitEnvironment<R, W, M, C, K>,
     pub measure: MeasureUnitEnvironment<R, W, M, C, K>,
+    pub schema: ReadUnitEnvironmentSchema<R, W, M>,
     pub save: SaveUnitEnvironment<R, W, M, C, K>,
     pub reset: ResetUnitEnvironment<R>,
 }
@@ -37,12 +38,17 @@ struct EnvironmentSizeResponse {
     max_chars: Number,
 }
 
+#[derive(Serialize)]
+struct EnvironmentSchemaResponse {
+    env_yml: String,
+}
+
 impl<R, T, W, M, C, K> FirmwareEnvironmentApi<R, T, W, M, C, K>
 where
     R: AgentAccounts + EnvironmentStore + 'static,
     T: AgentTokens + 'static,
     W: RepositoryTags + 'static,
-    M: TaggedManifestReader + 'static,
+    M: EnvironmentSchemaDocuments + TaggedManifestReader + 'static,
     C: UnitStateCipher + 'static,
     K: FirmwareCredentials + 'static,
 {
@@ -58,6 +64,10 @@ where
             .route(
                 &format!("{prefix}/units/{{uuid}}/env/max-size"),
                 get(Self::measure).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/units/{{uuid}}/env/schema"),
+                get(Self::schema).head(get_only),
             )
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))
@@ -104,6 +114,17 @@ where
             .parse::<Number>()
             .map_err(anyhow::Error::from)?;
         Ok(Json(EnvironmentSizeResponse { max_chars }))
+    }
+
+    async fn schema(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Path(uuid): Path<String>,
+    ) -> Result<Response, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        let env_yml = api.schema.execute(&identity.agent, uuid).await?;
+        Ok(private_json(EnvironmentSchemaResponse { env_yml }))
     }
 
     async fn save(

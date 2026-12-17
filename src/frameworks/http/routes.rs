@@ -72,7 +72,8 @@ use crate::use_cases::{
     devices::{
         access::AuthorizeMqttTopic,
         environment::{
-            MeasureUnitEnvironment, ReadUnitEnvironment, ResetUnitEnvironment, SaveUnitEnvironment,
+            MeasureUnitEnvironment, ReadUnitEnvironment, ReadUnitEnvironmentSchema,
+            ResetUnitEnvironment, SaveUnitEnvironment,
         },
         firmware::{
             ReadFirmwareTag,
@@ -622,6 +623,11 @@ impl HttpRoutes<'_> {
                     measure: MeasureUnitEnvironment(environments.clone()),
                     save: SaveUnitEnvironment(environments.clone()),
                     reset: ResetUnitEnvironment(self.postgres.clone()),
+                    schema: ReadUnitEnvironmentSchema {
+                        store: self.postgres.clone(),
+                        tags: selected.tags.clone(),
+                        documents: selected.documents.clone(),
+                    },
                 }
                 .router(API_V1_PATH),
             )

@@ -15,6 +15,7 @@ use crate::entities::devices::manifest::{
 };
 use crate::entities::devices::topics::Direction;
 use crate::entities::shared::error_code::ErrorCode;
+use crate::use_cases::devices::environment::EnvironmentSchemaDocuments;
 use crate::use_cases::devices::manifest::{
     InvalidManifest, ManifestDocumentation, ManifestDocuments, ManifestIssue, TopicSchema,
     TopicSchemaDocuments,
@@ -81,6 +82,64 @@ impl UnitManifestRepository {
         Ok(self
             .read_validated(content, ManifestOrigin::RepositoryTag)?
             .manifest)
+    }
+
+    pub(crate) fn environment_schema(&self, content: &[u8]) -> Result<String, ApplicationError> {
+        let mut parsed = self
+            .read_validated(content, ManifestOrigin::RepositoryTag)
+            .map_err(InvalidManifest::fault)?;
+        let env_key = Key::Env.as_wire();
+        let mut environment = parsed
+            .source
+            .shift_remove(env_key)
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        Self::redact_environment_fields(&mut environment, false);
+        Ok(self.yaml.render(Value::Object(Map::from_iter([(
+            env_key.into(),
+            environment,
+        )])))?)
+    }
+
+    fn redact_environment_fields(fields: &mut Value, secret: bool) -> bool {
+        let Some(fields) = fields.as_object_mut() else {
+            return false;
+        };
+        let mut contains_secret = false;
+        for field in fields.values_mut() {
+            contains_secret |= Self::redact_environment_field(field, secret);
+        }
+        contains_secret
+    }
+
+    fn redact_environment_field(field: &mut Value, secret: bool) -> bool {
+        let Some(field) = field.as_object_mut() else {
+            return false;
+        };
+        let secret =
+            secret || field.get(Key::Secret.as_wire()).and_then(Value::as_bool) == Some(true);
+        let mut contains_secret = secret;
+        if let Some(fields) = field.get_mut(Key::Fields.as_wire()) {
+            contains_secret |= Self::redact_environment_fields(fields, secret);
+        }
+        if let Some(items) = field.get_mut(Key::Items.as_wire()) {
+            contains_secret |= Self::redact_environment_field(items, secret);
+        }
+        if let Some(variants) = field
+            .get_mut(Key::Variants.as_wire())
+            .and_then(Value::as_object_mut)
+        {
+            for fields in variants.values_mut() {
+                contains_secret |= Self::redact_environment_fields(fields, secret);
+            }
+        }
+        if contains_secret {
+            field.shift_remove(Key::Default.as_wire());
+            field.shift_remove(Key::Example.as_wire());
+        }
+        if secret {
+            field.shift_remove(Key::Enum.as_wire());
+        }
+        contains_secret
     }
 
     fn read_validated(
@@ -302,5 +361,14 @@ impl TaggedManifestReader for Arc<UnitManifestRepository> {
             .await
             .context("Join Unit manifest parser")?;
         Ok(manifest.map_err(InvalidManifest::fault)?)
+    }
+}
+
+impl EnvironmentSchemaDocuments for Arc<UnitManifestRepository> {
+    async fn read_environment_schema(&self, bytes: Vec<u8>) -> Result<String, ApplicationError> {
+        let repository = self.clone();
+        tokio::task::spawn_blocking(move || repository.environment_schema(&bytes))
+            .await
+            .context("Join Unit environment schema parser")?
     }
 }

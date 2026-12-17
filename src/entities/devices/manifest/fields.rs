@@ -200,6 +200,7 @@ impl DefinitionField {
             nullable,
             optional,
             extra,
+            secret: self.secret.unwrap_or(false),
             unit: self.unit.take(),
             format,
             min: self.min.take(),

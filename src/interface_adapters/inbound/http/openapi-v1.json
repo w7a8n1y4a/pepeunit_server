@@ -3737,7 +3737,10 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
+                  "oneOf": [
+                    {"$ref": "#/components/schemas/HTTPValidationError"},
+                    {"$ref": "#/components/schemas/UnitEnvironmentValidationError"}
+                  ]
                 }
               }
             }
@@ -3846,6 +3849,62 @@
                 }
               }
             }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        }
+      }
+    },
+    "/api/v1/units/{uuid}/env/schema": {
+      "get": {
+        "tags": [
+          "Units"
+        ],
+        "summary": "Read the selected Unit manifest's environment schema",
+        "operationId": "getUnitEnvSchema",
+        "description": "Returns the env section of unit.yml from the selected firmware tag. Requires the Unit creator. Literals marked as secret are omitted. The response is marked private, no-store.",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "env_yml": {
+                      "type": "string"
+                    }
+                  },
+                  "required": ["env_yml"]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "No Access"
+          },
+          "422": {
+            "description": "Validation Error"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -11477,6 +11536,39 @@
           "schema_url"
         ],
         "title": "UnitDocumentationRead"
+      },
+      "UnitEnvironmentValidationError": {
+        "type": "object",
+        "required": ["detail", "error_code"],
+        "properties": {
+          "detail": {"type": "string"},
+          "error_code": {"type": "integer"},
+          "environment_issue": {
+            "type": "object",
+            "required": ["path", "reason"],
+            "properties": {
+              "path": {
+                "type": "array",
+                "items": {"type": ["string", "integer"]}
+              },
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "type", "number_range", "item_range", "max_length", "max_bytes",
+                  "format", "unknown", "required", "enum", "variant", "missing_fields",
+                  "syntax", "invalid_value"
+                ]
+              },
+              "actual": {"type": ["string", "number", "null"]},
+              "expected": {"type": "string"},
+              "min": {"type": ["number", "null"]},
+              "max": {"type": ["number", "null"]},
+              "fields": {"type": "array", "items": {"type": "string"}},
+              "line": {"type": "integer", "minimum": 1},
+              "column": {"type": "integer", "minimum": 1}
+            }
+          }
+        }
       },
       "UnitEnvSizeRead": {
         "properties": {

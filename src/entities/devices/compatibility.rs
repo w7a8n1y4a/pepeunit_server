@@ -447,6 +447,7 @@ fn unrestricted(kind: FieldKind) -> Field {
         nullable: false,
         optional: false,
         extra: false,
+        secret: false,
         unit: None,
         format: None,
         min: None,

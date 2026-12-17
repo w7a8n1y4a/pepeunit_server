@@ -92,6 +92,8 @@ pub struct Field {
     pub optional: bool,
     #[serde(default)]
     pub extra: bool,
+    #[serde(default)]
+    pub secret: bool,
     pub unit: Option<String>,
     pub format: Option<StringFormat>,
     pub min: Option<Number>,

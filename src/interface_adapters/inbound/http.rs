@@ -114,6 +114,8 @@ struct RepositoriesResponse {
 struct FaultResponse {
     detail: String,
     error_code: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    environment_issue: Option<Box<crate::entities::devices::literal::LiteralIssue>>,
 }
 
 #[derive(Serialize)]
@@ -393,6 +395,16 @@ impl FaultResponse {
         code: ErrorCode,
         message: Cow<'static, str>,
     ) -> Response {
+        Self::respond_with_issue(status, kind, code, message, None)
+    }
+
+    fn respond_with_issue(
+        status: StatusCode,
+        kind: &str,
+        code: ErrorCode,
+        message: Cow<'static, str>,
+        environment_issue: Option<Box<crate::entities::devices::literal::LiteralIssue>>,
+    ) -> Response {
         let error_code = code.number();
         let detail = format!("{}: {error_code}: {kind}: {message}", status.as_u16());
         (
@@ -401,7 +413,11 @@ impl FaultResponse {
                 code: error_code,
                 message,
             }),
-            Json(Self { detail, error_code }),
+            Json(Self {
+                detail,
+                error_code,
+                environment_issue,
+            }),
         )
             .into_response()
     }
@@ -466,7 +482,13 @@ impl IntoResponse for ApiError {
                     }
                     FaultKind::MqttInvalid => (StatusCode::UNPROCESSABLE_ENTITY, "MQTT Error"),
                 };
-                FaultResponse::respond(status, kind, fault.code, fault.message)
+                FaultResponse::respond_with_issue(
+                    status,
+                    kind,
+                    fault.code,
+                    fault.message,
+                    fault.environment_issue,
+                )
             }
             Self::Request(mut body) => {
                 let failure = body.detail.iter().find_map(ValidationIssue::log_failure);

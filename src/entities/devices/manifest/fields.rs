@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use serde_json::{Number, Value};
+use serde_json::{Map, Number, Value};
 
 use super::{
     Declarations, ManifestContract, ManifestDictionary, ManifestKey as Key, ManifestPath,
@@ -80,6 +80,8 @@ pub(super) struct DefinitionField {
     #[serde(deserialize_with = "present")]
     example: Option<Value>,
     #[serde(deserialize_with = "present")]
+    examples: Option<Map<String, Value>>,
+    #[serde(deserialize_with = "present")]
     default: Option<Value>,
     #[serde(deserialize_with = "present")]
     fields: Option<Declarations>,
@@ -94,6 +96,7 @@ pub(super) struct DefinitionField {
 impl DefinitionField {
     const UUID_FORMAT: &str = "uuid";
     const MAX_QOS: u8 = 1;
+    const EXAMPLE_NAME_LIMIT: usize = 120;
 
     pub(super) fn is_empty(&self) -> bool {
         self == &Self::default()
@@ -216,12 +219,17 @@ impl DefinitionField {
             items,
         };
         Self::validate_literals(&field, self.default, self.example)?;
-        Ok(Declaration {
+        let declaration = Declaration {
             field,
             codec,
             routing,
             qos,
-        })
+        };
+        for (name, value) in self.examples.into_iter().flatten() {
+            Self::validate_example(&declaration, &name, value)
+                .map_err(|error| rule(error).at(name.as_str()).at(Key::Examples))?;
+        }
+        Ok(declaration)
     }
 
     fn validate_keys(&self, kind: FieldKind, section: Section) -> Result<()> {
@@ -492,6 +500,18 @@ impl DefinitionField {
                     .map_err(|error| ManifestRuleError::invalid(error).at(key))?;
             }
         }
+        Ok(())
+    }
+
+    fn validate_example(declaration: &Declaration, name: &str, value: Value) -> Result<()> {
+        ensure!(
+            !name.trim().is_empty()
+                && name.chars().count() <= Self::EXAMPLE_NAME_LIMIT
+                && !name.chars().any(char::is_control),
+            "Example names must contain 1–{} characters without control characters",
+            Self::EXAMPLE_NAME_LIMIT
+        );
+        declaration.encode_example(value)?;
         Ok(())
     }
 }

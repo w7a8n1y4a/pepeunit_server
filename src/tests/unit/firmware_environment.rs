@@ -18,20 +18,21 @@ search:
   description: Wireless relay
 env:
   PUC_WIFI_SSID: {type: string, max_length: 32}
-  PUC_WIFI_PASS: {type: string, max_length: 64, optional: true, secret: true, example: hidden_password}
+  PUC_WIFI_PASS: {type: string, max_length: 64, optional: true, secret: true, example: hidden_password, examples: {"Sample password": hidden_example}}
   PUC_TLS_CA: {type: string, max_length: 4096, optional: true, nullable: true}
   REQUIRED_COUNT: {type: int, min: 0, max: 10}
   OPTIONAL_COUNT: {type: int, min: 0, max: 10, optional: true}
   OPTIONAL_CHOICE: {type: string, max_length: 6, enum: [first, second], optional: true}
-  LIMIT: {type: int, min: 0, max: 10, default: 3}
+  LIMIT: {type: int, min: 0, max: 10, default: 3, examples: {"Upper limit": 10}}
   MODE: {type: string, max_length: 32, nullable: true, default: normal}
   PROFILE:
     type: object
     extra: false
     optional: true
     default: {pin: 4000}
+    examples: {"Sample profile": {pin: 9000}}
     fields:
-      pin: {type: int, min: 1000, max: 9999, secret: true, example: 8000}
+      pin: {type: int, min: 1000, max: 9999, secret: true, example: 8000, examples: {"Sample PIN": 7000}}
       limits: {type: array, max_items: 2, optional: true, items: {type: int, min: 1, max: 60}}
 "#;
 
@@ -163,6 +164,7 @@ fn firmware_environment_schema_uses_selected_manifest_without_secret_literals() 
     let documents = yaml_rust2::YamlLoader::load_from_str(&yaml)?;
     let env = &documents[0]["env"];
     assert_eq!(env["LIMIT"]["default"].as_i64(), Some(3));
+    assert_eq!(env["LIMIT"]["examples"]["Upper limit"].as_i64(), Some(10));
     assert_eq!(
         env["PROFILE"]["fields"]["limits"]["items"]["max"].as_i64(),
         Some(60)
@@ -171,7 +173,14 @@ fn firmware_environment_schema_uses_selected_manifest_without_secret_literals() 
         env["PROFILE"]["fields"]["pin"]["secret"].as_bool(),
         Some(true)
     );
-    for literal in ["hidden_password", "4000", "8000"] {
+    for literal in [
+        "hidden_password",
+        "hidden_example",
+        "4000",
+        "7000",
+        "8000",
+        "9000",
+    ] {
         assert!(!yaml.contains(literal));
     }
     Ok(())

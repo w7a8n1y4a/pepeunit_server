@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Number, Value};
@@ -190,6 +191,24 @@ impl Declaration {
             (Codec::Raw, _) => Err(Rejection("raw payload requires bytes".into())),
             (Codec::Json, Payload::Raw(_)) => Err(Rejection("raw payload requires bytes".into())),
         }
+    }
+
+    pub fn encode_example(&self, value: Value) -> Result<String, Rejection> {
+        if self.codec == Codec::Raw {
+            let text = value
+                .as_str()
+                .ok_or_else(|| Rejection("Expected a Base64 string".into()))?;
+            let bytes = STANDARD
+                .decode(text)
+                .map_err(|_| Rejection("Expected valid Base64".into()))?;
+            self.validate(&Payload::Raw(bytes.into()))?;
+            return Ok(text.to_owned());
+        }
+
+        let wire = self.encode(Payload::Json(value))?;
+        std::str::from_utf8(&wire)
+            .map(str::to_owned)
+            .map_err(|_| Rejection("Expected a UTF-8 example payload".into()))
     }
 
     fn validate(&self, value: &Payload) -> Result<(), Rejection> {

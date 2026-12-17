@@ -1,6 +1,7 @@
 use std::future::Future;
 
 use anyhow::Result;
+use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -72,6 +73,7 @@ pub struct TopicSchema {
     pub yaml: String,
     pub value_type_yaml: String,
     pub value_type: Value,
+    pub example_payloads: IndexMap<String, String>,
 }
 
 pub trait TopicSchemaDocuments: Send + Sync {

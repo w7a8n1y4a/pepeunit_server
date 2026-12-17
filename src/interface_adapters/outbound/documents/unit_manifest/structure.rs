@@ -114,6 +114,7 @@ impl Schema {
             Member::optional(Key::Secret, Shape::Boolean),
             Member::optional(Key::Description, Shape::Text),
             Member::optional(Key::Example, Shape::Json),
+            Member::optional(Key::Examples, Shape::Mapping(&Shape::Json)),
             Member::optional(Key::Default, Shape::Json),
             Member::optional(Key::Fields, Shape::Mapping(&Shape::Field)),
             Member::optional(Key::Items, Shape::Field),

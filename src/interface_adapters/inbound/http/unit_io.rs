@@ -8,6 +8,7 @@ use axum::{
     routing::get,
 };
 use chrono::{DateTime, Utc};
+use indexmap::IndexMap;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -88,6 +89,8 @@ struct TopicSchemaResponse {
     yaml: String,
     value_type_yaml: String,
     value_type: serde_json::Value,
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    example_payloads: IndexMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -190,6 +193,7 @@ where
                 yaml: schema.yaml,
                 value_type_yaml: schema.value_type_yaml,
                 value_type: schema.value_type,
+                example_payloads: schema.example_payloads,
             }),
         ))
     }

@@ -120,6 +120,7 @@ async fn renders_the_requested_topic_and_its_nested_type_from_a_valid_manifest()
     assert!(schema.value_type_yaml.contains("optional: false"));
     assert!(schema.value_type_yaml.contains("variants:"));
     assert!(schema.value_type_yaml.contains("duration:"));
+    assert!(schema.example_payloads.is_empty());
     assert!(!schema.value_type_yaml.contains("qos:"));
     let duration = &schema.value_type["variants"]["pulse"]["duration"];
     assert_eq!(
@@ -169,6 +170,118 @@ async fn renders_the_requested_topic_and_its_nested_type_from_a_valid_manifest()
         invalid.err().and_then(|error| error.error_code()),
         Some(ErrorCode::GitRepoUnitManifestInvalid.number()),
     );
+    Ok(())
+}
+
+async fn validates_and_serves_named_manifest_examples() -> Result<()> {
+    let repository = Arc::new(UnitManifestRepository::new()?);
+    let manifest = r#"contract_version: v1
+search: {type: actor, name: relay, platforms: [linux], description: Relay}
+input:
+  relay:
+    type: object
+    variants:
+      reset: {}
+      pulse:
+        duration: {type: int, min: 1, max: 60}
+    examples:
+      "Turn off": {action: reset}
+      "Pulse for 30 seconds": {action: pulse, duration: 30}
+  encoder:
+    type: string
+    codec: utf8
+    examples: {"Turn left": Left}
+  packet:
+    type: bytes
+    max_bytes: 2
+    examples: {"Two bytes": vu8=}
+  counter:
+    type: object
+    fields:
+      value: {type: int}
+    examples: {"Set maximum": {value: 9223372036854775807}}
+output:
+  reading:
+    type: int
+    examples: {"Latest reading": 0}
+"#;
+    let document = manifest.as_bytes().to_vec();
+    assert!(
+        repository
+            .validate_manifest(document.clone())
+            .await?
+            .is_empty()
+    );
+
+    let schema = repository
+        .read_topic_schema(document.clone(), Direction::Input, "relay".into())
+        .await?
+        .context("Read relay schema")?;
+    let examples = schema.value_type["examples"]
+        .as_object()
+        .context("Read examples")?;
+    assert!(examples.keys().eq(["Turn off", "Pulse for 30 seconds"]));
+    assert_eq!(
+        examples["Pulse for 30 seconds"],
+        json!({"action": "pulse", "duration": 30})
+    );
+    assert!(schema.value_type_yaml.contains("Pulse for 30 seconds"));
+    assert!(schema.example_payloads.keys().eq(examples.keys()));
+    assert_eq!(schema.example_payloads["Turn off"], r#"{"action":"reset"}"#);
+
+    for (topic, name, payload) in [
+        ("encoder", "Turn left", "Left"),
+        ("packet", "Two bytes", "vu8="),
+        ("counter", "Set maximum", r#"{"value":9223372036854775807}"#),
+    ] {
+        let schema = repository
+            .read_topic_schema(document.clone(), Direction::Input, topic.into())
+            .await?
+            .context("Read schema with example payload")?;
+        assert_eq!(schema.example_payloads[name], payload);
+    }
+    let reading = repository
+        .read_topic_schema(document.clone(), Direction::Output, "reading".into())
+        .await?
+        .context("Read output schema")?;
+    assert_eq!(reading.value_type["examples"]["Latest reading"], json!(0));
+    assert!(reading.example_payloads.is_empty());
+
+    let documentation = repository.read_documentation(document).await??;
+    assert_eq!(
+        documentation.input["relay"]["examples"],
+        schema.value_type["examples"]
+    );
+
+    for (before, after, topic, name) in [
+        (
+            "duration: 30",
+            "duration: 61",
+            "relay",
+            "Pulse for 30 seconds",
+        ),
+        (
+            "duration: 30",
+            "unused: 30",
+            "relay",
+            "Pulse for 30 seconds",
+        ),
+        ("action: reset", "action: missing", "relay", "Turn off"),
+        ("Left}", "\"L\\0eft\"}", "encoder", "Turn left"),
+        ("vu8=", "not-base64", "packet", "Two bytes"),
+        ("vu8=", "AQID", "packet", "Two bytes"),
+        ("Two bytes", " ", "packet", " "),
+    ] {
+        let issues = repository
+            .validate_manifest(manifest.replace(before, after).into_bytes())
+            .await?;
+        assert_eq!(issues.len(), 1, "{after}");
+        assert_eq!(
+            serde_json::to_value(&issues[0].path)?,
+            json!(["input", topic, "examples", name]),
+            "{after}"
+        );
+    }
     Ok(())
 }
 
@@ -887,6 +1000,7 @@ unit_cases! {
     sync converts_products_quotients_powers_and_groups_with_exact_ucum_coefficients,
     sync reads_versioned_manifest_defaults_and_nested_declarations,
     async renders_the_requested_topic_and_its_nested_type_from_a_valid_manifest,
+    async validates_and_serves_named_manifest_examples,
     async reads_legacy_repository_tags_and_validates_uploaded_manifests_strictly,
     async topic_yaml_preserves_scalar_types_when_reused_as_a_manifest,
     sync refuses_unsupported_contracts_and_invalid_field_declarations,

@@ -4,6 +4,7 @@ mod structure;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use indexmap::IndexMap;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -135,6 +136,7 @@ impl UnitManifestRepository {
         if contains_secret {
             field.shift_remove(Key::Default.as_wire());
             field.shift_remove(Key::Example.as_wire());
+            field.shift_remove(Key::Examples.as_wire());
         }
         if secret {
             field.shift_remove(Key::Enum.as_wire());
@@ -341,12 +343,26 @@ impl TopicSchemaDocuments for Arc<UnitManifestRepository> {
             for key in [Key::Codec, Key::Qos, Key::Routing] {
                 fields.remove(key.as_wire());
             }
+            let example_payloads = if direction == Direction::Input {
+                fields
+                    .get(Key::Examples.as_wire())
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, value)| {
+                        Ok((name.clone(), declaration.encode_example(value.clone())?))
+                    })
+                    .collect::<Result<_>>()?
+            } else {
+                IndexMap::new()
+            };
             Ok(Some(TopicSchema {
                 yaml: repository
                     .yaml
                     .render(Value::Object(Map::from_iter([(name, raw.clone())])))?,
                 value_type_yaml: repository.yaml.render(value_type.clone())?,
                 value_type,
+                example_payloads,
             }))
         })
         .await

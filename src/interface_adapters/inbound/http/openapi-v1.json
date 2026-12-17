@@ -4994,7 +4994,12 @@
                     },
                     "value_type": {
                       "type": "object",
-                      "description": "The resolved Unit YAML payload definition"
+                      "description": "The resolved Unit YAML payload definition, including named examples when declared."
+                    },
+                    "example_payloads": {
+                      "type": "object",
+                      "additionalProperties": {"type": "string"},
+                      "description": "Named input examples as validated message text for the topic codec. Raw messages are Base64."
                     }
                   }
                 }

@@ -108,6 +108,7 @@ pub enum ManifestKey {
     Enum,
     Default,
     Example,
+    Examples,
     Secret,
 }
 
@@ -144,6 +145,7 @@ impl ManifestKey {
             Self::Enum => "enum",
             Self::Default => "default",
             Self::Example => "example",
+            Self::Examples => "examples",
             Self::Secret => "secret",
         }
     }

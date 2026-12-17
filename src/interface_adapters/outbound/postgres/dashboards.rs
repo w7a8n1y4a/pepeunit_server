@@ -12,7 +12,7 @@ use super::{
 use crate::entities::{
     dashboards::{
         Dashboard, DashboardControl, DashboardImageFormat, DashboardLink, DashboardSource,
-        DashboardStatistic, DashboardTile, DashboardTileColors, PanelType,
+        DashboardStatistic, DashboardTile, DashboardTileColors, DashboardValueTransform, PanelType,
         table_column_visible_by_default,
     },
     shared::error_code::ErrorCode,
@@ -111,6 +111,12 @@ struct TileSettings {
     link: Option<DashboardLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image_format: Option<DashboardImageFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    x_transform: Option<DashboardValueTransform>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    y_transform: Option<DashboardValueTransform>,
     sources: IndexMap<Uuid, Option<String>>,
 }
 
@@ -131,6 +137,9 @@ impl TileSettings {
             control: tile.control.clone(),
             link: tile.link.clone(),
             image_format: tile.image_format,
+            note: tile.note.clone(),
+            x_transform: tile.x_transform.clone(),
+            y_transform: tile.y_transform.clone(),
             sources: tile
                 .sources
                 .iter()
@@ -156,6 +165,9 @@ impl TileSettings {
             control: None,
             link: None,
             image_format: None,
+            note: None,
+            x_transform: None,
+            y_transform: None,
             sources: IndexMap::new(),
         }
     }
@@ -479,6 +491,9 @@ fn tile_from_rows(
         control: settings.control,
         link: settings.link,
         image_format: settings.image_format,
+        note: settings.note,
+        x_transform: settings.x_transform,
+        y_transform: settings.y_transform,
         sources,
     }
 }

@@ -379,7 +379,10 @@ impl<R: DashboardStore + SampleUnits, H: SampleHistory, D: DataPipeDocuments>
             .try_collect()
             .await?;
         let mut tiles = Vec::with_capacity(draft_tiles.len());
-        for tile in draft_tiles {
+        for tile in draft_tiles
+            .into_iter()
+            .filter(|tile| tile.kind != PanelType::Note)
+        {
             let mut series = Vec::with_capacity(tile.sources.len());
             for source in &tile.sources {
                 let io = source.unit_io_uuid;

@@ -77,6 +77,7 @@ pub enum PanelType {
     Image,
     Controls,
     Link,
+    Note,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -317,6 +318,37 @@ impl DashboardLink {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum DashboardValueTransform {
+    Formula { formula: String },
+    Unit { unit: String },
+}
+
+impl DashboardValueTransform {
+    const FORMULA_LIMIT: usize = 256;
+
+    fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Formula { formula }
+                if formula.trim().is_empty()
+                    || formula.chars().count() > Self::FORMULA_LIMIT
+                    || formula.chars().any(char::is_control) =>
+            {
+                Err("A dashboard formula must contain 1–256 characters")
+            }
+            Self::Unit { unit }
+                if unit.is_empty()
+                    || unit.chars().count() > DashboardTile::UNIT_LIMIT
+                    || unit.chars().any(|ch| ch.is_control() || ch.is_whitespace()) =>
+            {
+                Err("A target UCUM unit must contain 1–32 characters without spaces")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DashboardTile {
     pub uuid: Uuid,
@@ -344,6 +376,12 @@ pub struct DashboardTile {
     pub link: Option<DashboardLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_format: Option<DashboardImageFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_transform: Option<DashboardValueTransform>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y_transform: Option<DashboardValueTransform>,
     pub sources: Vec<DashboardSource>,
 }
 
@@ -359,6 +397,7 @@ impl DashboardTile {
     const COORDINATE_LIMIT: i32 = 1024;
     const SIZE_LIMIT: u32 = 24;
     const UNIT_LIMIT: usize = 32;
+    const NOTE_LIMIT: usize = 4096;
 
     pub fn validate(&self, source_limit: usize) -> Result<(), &'static str> {
         if self.uuid.is_nil() || !Dashboard::permitted_name(&self.title) {
@@ -395,6 +434,35 @@ impl DashboardTile {
         }
         if self.image_format.is_some() && self.kind != PanelType::Image {
             return Err("An image format requires an image tile");
+        }
+        if self.y_transform.is_some() && self.kind != PanelType::XyChart {
+            return Err("A Y-axis transform requires an XY chart");
+        }
+        if let Some(transform) = &self.x_transform {
+            if matches!(
+                self.kind,
+                PanelType::Controls | PanelType::Link | PanelType::Note | PanelType::Image
+            ) {
+                return Err("An X-axis transform requires a data visualization");
+            }
+            transform.validate()?;
+        }
+        if let Some(transform) = &self.y_transform {
+            transform.validate()?;
+        }
+        match (self.kind, &self.note) {
+            (PanelType::Note, Some(note))
+                if self.sources.is_empty()
+                    && !note.trim().is_empty()
+                    && note.chars().count() <= Self::NOTE_LIMIT
+                    && !note
+                        .chars()
+                        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')) => {}
+            (PanelType::Note, _) => {
+                return Err("A note tile needs 1–4096 characters of text and no data sources");
+            }
+            (_, Some(_)) => return Err("Note text requires a note tile"),
+            _ => {}
         }
         match (self.kind, &self.control, &self.link) {
             (PanelType::Controls, Some(control), None) if self.sources.is_empty() => {

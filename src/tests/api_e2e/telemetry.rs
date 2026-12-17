@@ -132,6 +132,11 @@ impl Run {
         let tile = uuid::Uuid::new_v4();
         let image = uuid::Uuid::new_v4();
         let control = uuid::Uuid::new_v4();
+        let note = uuid::Uuid::new_v4();
+        let xy = uuid::Uuid::new_v4();
+        let note_text = "Readings from the test device\nВторой абзац";
+        let formula = json!({"formula": "(N - 1) / (N + 1)"});
+        let target_unit = json!({"unit": "mm[Hg]"});
         let colors = json!({"start": "#2186F3", "end": "#fF6730"});
         let button_color = "#2186F3";
         let requested = json!({
@@ -139,7 +144,7 @@ impl Run {
             "time_range_seconds": 3600, "refresh_seconds": 30,
             "tiles": [{"uuid": tile, "title": "Sensor", "type": "table",
                 "x": -4, "y": -2, "w": 8, "h": 4, "show_time": false,
-                "colors": colors,
+                "colors": colors, "x_transform": formula,
                 "sources": [{"unit_io_uuid": output.uuid, "last_only": true}]},
                 {"uuid": image, "title": "Image", "type": "image", "image_format": "jpeg",
                 "x": 4, "y": -2, "w": 8, "h": 4,
@@ -148,7 +153,13 @@ impl Run {
                 "x": -4, "y": 2, "w": 8, "h": 4, "sources": [],
                 "control": {"unit_io_uuid": input.uuid, "mode": "buttons", "buttons": [
                     {"label": "Set counter", "payload": "5", "color": button_color}
-                ]}}]
+                ]}},
+                {"uuid": note, "title": "Notes", "type": "note", "note": note_text,
+                "x": 4, "y": 2, "w": 8, "h": 4, "sources": []},
+                {"uuid": xy, "title": "Comparison", "type": "xychart",
+                "x": -4, "y": 6, "w": 8, "h": 4,
+                "x_transform": formula, "y_transform": target_unit,
+                "sources": [{"unit_io_uuid": output.uuid, "last_only": true}]}]
         });
         let path = format!("/dashboards/{id}");
         let data_path = format!("{path}/data");
@@ -164,6 +175,14 @@ impl Run {
             preview["tiles"][0]["series"][0]["points"][0]["value"] == 70.0,
             "An unsaved tile did not return its latest reading"
         );
+        ensure!(
+            preview["tiles"]
+                .as_array()
+                .context("Missing preview tiles")?
+                .iter()
+                .all(|entry| entry["uuid"] != json!(note)),
+            "A note appeared in the data preview"
+        );
         let unchanged = self.api.get(&path, Some(&account.token)).await?;
         ensure!(
             unchanged["tiles"] == json!([]) && unchanged["revision"] == dashboard["revision"],
@@ -177,6 +196,13 @@ impl Run {
         let saved = Api::json(save(), StatusCode::OK).await?;
         ensure!(saved["tiles"][0]["x"] == -4, "Layout was not saved");
         let reloaded = self.api.get(&path, Some(&account.token)).await?;
+        ensure!(
+            reloaded["tiles"][0]["x_transform"] == formula
+                && reloaded["tiles"][3]["note"] == note_text
+                && reloaded["tiles"][4]["x_transform"] == formula
+                && reloaded["tiles"][4]["y_transform"] == target_unit,
+            "Dashboard notes or display transforms did not survive reloading"
+        );
         ensure!(
             reloaded["tiles"][0]["show_time"] == false
                 && reloaded["tiles"][0]["show_source"] == false,
@@ -237,6 +263,14 @@ impl Run {
             "Resetting the control button did not clear its color"
         );
         let samples = self.api.get(&data_path, Some(&account.token)).await?;
+        ensure!(
+            samples["tiles"]
+                .as_array()
+                .context("Missing dashboard data tiles")?
+                .iter()
+                .all(|entry| entry["uuid"] != json!(note)),
+            "A note appeared in the dashboard data"
+        );
         let points = samples["tiles"][0]["series"][0]["points"]
             .as_array()
             .context("Dashboard series is missing points")?;

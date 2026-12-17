@@ -8508,7 +8508,8 @@
           "xychart",
           "image",
           "controls",
-          "link"
+          "link",
+          "note"
         ]
       },
       "DashboardRead": {
@@ -12919,6 +12920,37 @@
           "url"
         ]
       },
+      "DashboardValueTransform": {
+        "description": "Display transform evaluated by the client. Provide a formula or a target UCUM unit.",
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "formula": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "Arithmetic expression using N for the original numeric value."
+              }
+            },
+            "required": ["formula"]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "unit": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32,
+                "description": "Target UCUM code compatible with the source unit."
+              }
+            },
+            "required": ["unit"]
+          }
+        ]
+      },
       "DashboardTile": {
         "type": "object",
         "properties": {
@@ -12981,6 +13013,20 @@
             "type": "string",
             "enum": ["png", "jpeg"],
             "default": "png"
+          },
+          "note": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Plain text required by a note tile. A note has no sources and is omitted from data responses."
+          },
+          "x_transform": {
+            "$ref": "#/components/schemas/DashboardValueTransform",
+            "description": "Transform of the numeric value, or of the X coordinate on an XY chart."
+          },
+          "y_transform": {
+            "$ref": "#/components/schemas/DashboardValueTransform",
+            "description": "Transform of the Y coordinate on an XY chart."
           },
           "sources": {
             "type": "array",

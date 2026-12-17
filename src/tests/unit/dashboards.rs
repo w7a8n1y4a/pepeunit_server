@@ -29,6 +29,9 @@ fn validates_dashboard_tile_layout_and_source_choices() {
         control: None,
         link: None,
         image_format: None,
+        note: None,
+        x_transform: None,
+        y_transform: None,
         sources: vec![source.clone()],
     };
     assert!(tile.validate(3).is_ok());
@@ -240,8 +243,81 @@ fn validates_dashboard_control_link_and_image_tiles() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validates_dashboard_notes_and_axis_transforms() -> anyhow::Result<()> {
+    let mut wire = json!({
+        "uuid": Uuid::new_v4(), "title": "Board", "type": "timeseries",
+        "x": 0, "y": 0, "w": 5, "h": 3,
+        "sources": [{"unit_io_uuid": Uuid::new_v4(), "last_only": false}]
+    });
+    let decode = |value: &serde_json::Value| serde_json::from_value::<DashboardTile>(value.clone());
+    let legacy = serde_json::to_value(decode(&wire)?)?;
+    for field in ["x_transform", "y_transform", "note"] {
+        assert!(legacy.get(field).is_none());
+    }
+
+    wire["x_transform"] = json!({"formula": "(N - 1) / (N + 1)"});
+    let tile = decode(&wire)?;
+    assert!(tile.validate(3).is_ok());
+    assert_eq!(
+        serde_json::to_value(tile)?["x_transform"],
+        wire["x_transform"]
+    );
+
+    wire["y_transform"] = json!({"unit": "mm[Hg]"});
+    assert!(decode(&wire)?.validate(3).is_err());
+    wire["type"] = json!("xychart");
+    let tile = decode(&wire)?;
+    assert!(tile.validate(3).is_ok());
+    assert_eq!(
+        serde_json::to_value(tile)?["y_transform"],
+        wire["y_transform"]
+    );
+
+    for invalid in [
+        json!({}),
+        json!({"unit": "Pa", "formula": "N"}),
+        json!({"unit": "Pa", "formula": null}),
+    ] {
+        wire["x_transform"] = invalid;
+        assert!(decode(&wire).is_err());
+    }
+    for invalid in [
+        json!({"formula": "N".repeat(257)}),
+        json!({"unit": " "}),
+        json!({"unit": "x".repeat(33)}),
+    ] {
+        wire["x_transform"] = invalid;
+        assert!(decode(&wire)?.validate(3).is_err());
+    }
+
+    wire["type"] = json!("note");
+    wire["note"] = json!("First line\nВторая строка");
+    wire["x_transform"] = json!({"unit": "Pa"});
+    wire["y_transform"] = serde_json::Value::Null;
+    assert!(decode(&wire)?.validate(3).is_err());
+    wire["x_transform"] = serde_json::Value::Null;
+    assert!(decode(&wire)?.validate(3).is_err());
+    wire["sources"] = json!([]);
+    let tile = decode(&wire)?;
+    assert!(tile.validate(3).is_ok());
+    assert_eq!(serde_json::to_value(tile)?["note"], wire["note"]);
+    wire["note"] = json!("я".repeat(4096));
+    assert!(decode(&wire)?.validate(3).is_ok());
+    for invalid in [
+        json!(null),
+        json!(" \n"),
+        json!("я".repeat(4097)),
+        json!("control\0character"),
+    ] {
+        wire["note"] = invalid;
+        assert!(decode(&wire)?.validate(3).is_err());
+    }
+    Ok(())
+}
+
 unit_cases!(
     sync validates_dashboard_tile_layout_and_source_choices,
     sync validates_dashboard_tile_colors_and_omits_absent_overrides,
     sync validates_dashboard_control_link_and_image_tiles,
+    sync validates_dashboard_notes_and_axis_transforms,
 );

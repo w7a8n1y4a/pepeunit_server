@@ -355,8 +355,15 @@ impl DataPipeConfig {
     }
 
     pub fn default_last_value_for(kind: ValueType) -> Self {
-        const DEFAULT_FILTER_RATE: i64 = 5;
         const DEFAULT_TEXT_LENGTH: i64 = 500;
+        Self::default_last_value_with_limit(
+            kind,
+            (kind == ValueType::Text).then_some(DEFAULT_TEXT_LENGTH),
+        )
+    }
+
+    pub fn default_last_value_with_limit(kind: ValueType, max_chars: Option<i64>) -> Self {
+        const DEFAULT_FILTER_RATE: i64 = 5;
         Self {
             active_period: ActivePeriod {
                 period: Period::Permanent,
@@ -369,7 +376,7 @@ impl DataPipeConfig {
                 max_rate: DEFAULT_FILTER_RATE,
                 last_unique_check: false,
                 max_size: 0,
-                max_chars: (kind == ValueType::Text).then_some(DEFAULT_TEXT_LENGTH),
+                max_chars,
             },
             transformations: None,
             processing_policy: PolicyConfig {

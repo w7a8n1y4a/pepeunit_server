@@ -11,7 +11,7 @@ use super::unit::{ReadUnit, UnitCatalog, UnitOwners, owned_unit, unit_not_found}
 use crate::entities::devices::{
     firmware::{FirmwareRevision, FirmwareTag},
     manifest::{Manifest, ManifestDocs},
-    payload::{Declaration, FieldKind},
+    payload::{Codec, Declaration},
     topics::{Direction, UnitIo, Visibility},
     unit::{Unit, UnitId},
 };
@@ -56,18 +56,35 @@ pub struct NewTopic {
 
 #[derive(Clone, Copy)]
 pub enum DefaultPipe {
-    LastValue(ValueType),
+    ReservedInput,
+    LastValue(ValueType, Option<i64>),
     TimeWindow,
 }
 
 impl DefaultPipe {
-    pub(crate) fn for_topic(direction: Direction, reserved: bool, kind: FieldKind) -> Self {
-        if reserved && direction == Direction::Output {
-            Self::TimeWindow
-        } else if kind.numeric() {
-            Self::LastValue(ValueType::Number)
+    pub(crate) fn for_topic(
+        direction: Direction,
+        reserved: bool,
+        declaration: Option<&Declaration>,
+    ) -> Self {
+        if reserved {
+            match direction {
+                Direction::Input => Self::ReservedInput,
+                Direction::Output => Self::TimeWindow,
+            }
+        } else if declaration.is_some_and(|topic| topic.field.kind.numeric()) {
+            Self::LastValue(ValueType::Number, None)
         } else {
-            Self::LastValue(ValueType::Text)
+            let max_chars = declaration.and_then(|topic| {
+                let max_bytes = topic.field.max_bytes?;
+                let chars = match topic.codec {
+                    Codec::Json => return None,
+                    Codec::Utf8 => max_bytes,
+                    Codec::Raw => max_bytes.div_ceil(3).checked_mul(4)?,
+                };
+                i64::try_from(chars).ok()
+            });
+            Self::LastValue(ValueType::Text, max_chars)
         }
     }
 }
@@ -370,7 +387,7 @@ pub(crate) fn new_topics(manifest: &Manifest) -> Vec<NewTopic> {
                 default_pipe: DefaultPipe::for_topic(
                     direction,
                     reserved,
-                    declarations[name].field.kind,
+                    Some(&declarations[name]),
                 ),
             }
         }));

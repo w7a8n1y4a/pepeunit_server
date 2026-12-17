@@ -2699,6 +2699,8 @@ output:
   count: {type: int}
   kept: {type: int}
   paused: {type: string, max_bytes: 1024}
+  snapshot: {type: object, extra: true}
+  bytes: {type: bytes, max_bytes: 1024}
 ",
             &[],
         )
@@ -2710,6 +2712,8 @@ output:
         ("count", Direction::Output),
         ("kept", Direction::Output),
         ("paused", Direction::Output),
+        ("snapshot", Direction::Output),
+        ("bytes", Direction::Output),
         ("state", Direction::Output),
         ("log", Direction::Output),
         ("reset", Direction::Input),
@@ -2720,8 +2724,17 @@ output:
                 .await?,
         );
     }
-    let [title, count, kept, paused, state, log, reset]: [Uuid; 7] =
-        ids.try_into().expect("Default DataPipe fixtures");
+    let [
+        title,
+        count,
+        kept,
+        paused,
+        snapshot,
+        bytes,
+        state,
+        log,
+        reset,
+    ]: [Uuid; 9] = ids.try_into().expect("Default DataPipe fixtures");
     let configured = serde_json::to_string(&DataPipeConfig::default_log_window())?;
     for (io, active) in [(kept, true), (paused, false)] {
         sqlx::query(
@@ -2749,7 +2762,15 @@ output:
     for (io, config) in [
         (
             title,
-            DataPipeConfig::default_last_value_for(ValueType::Text),
+            DataPipeConfig::default_last_value_with_limit(ValueType::Text, Some(1024)),
+        ),
+        (
+            snapshot,
+            DataPipeConfig::default_last_value_with_limit(ValueType::Text, None),
+        ),
+        (
+            bytes,
+            DataPipeConfig::default_last_value_with_limit(ValueType::Text, Some(1368)),
         ),
         (
             count,

@@ -5,7 +5,7 @@ use sqlx::{Postgres, QueryBuilder, Transaction, types::Json};
 use uuid::Uuid;
 
 use super::{PostgresStore, unit_management::TopicPipeDefaults};
-use crate::entities::devices::{firmware::BackendCommand, payload::FieldKind, topics::Direction};
+use crate::entities::devices::{firmware::BackendCommand, topics::Direction};
 use crate::entities::instances::monitoring::TrafficLimits;
 use crate::entities::instances::settings::{InstanceSettings, parse_network_interfaces};
 use crate::entities::telemetry::logs::LogOutput;
@@ -192,12 +192,12 @@ async fn fill_missing_pipes(transaction: &mut Transaction<'_, Postgres>) -> Resu
                     .any(|command| command.topic() == row.topic_name),
                 Direction::Output => matches!(row.topic_name.as_str(), "state" | LogOutput::TOPIC),
             };
-            let kind = manifest
+            let declaration = manifest
                 .as_ref()
                 .and_then(|manifest| manifest.topics(direction).get(&row.topic_name))
-                .map_or(FieldKind::String, |declaration| declaration.field.kind);
+                .map(Arc::as_ref);
             uuids.push(row.uuid);
-            configs.push(defaults.get(DefaultPipe::for_topic(direction, reserved, kind)));
+            configs.push(defaults.get(DefaultPipe::for_topic(direction, reserved, declaration))?);
         }
     }
     sqlx::query(

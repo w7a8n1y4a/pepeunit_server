@@ -75,7 +75,7 @@ input:
   old_input: {type: int}
 output:
   reading: {type: int}
-  note: {type: string}
+  note: {type: string, codec: utf8, max_bytes: 1024}
 "#;
     let database = TestDatabase::new().await?;
     let creator = database.register(&TestDatabase::key()?).await?.uuid;
@@ -153,6 +153,10 @@ output:
     assert_eq!(created.selected_repository_tag_uuid, Some(initial_tag));
     let unit = created.uuid;
     let text_pipe = serde_json::to_value(DataPipeConfig::default_last_value())?;
+    let note_pipe = serde_json::to_value(DataPipeConfig::default_last_value_with_limit(
+        ValueType::Text,
+        Some(1024),
+    ))?;
     let number_pipe =
         serde_json::to_value(DataPipeConfig::default_last_value_for(ValueType::Number))?;
     assert_eq!(number_pipe["active_period"]["type"], "Permanent");
@@ -165,10 +169,7 @@ output:
             (true, Some(number_pipe.clone()))
         );
     }
-    assert_eq!(
-        read_pipe(unit, "note").await?,
-        (true, Some(text_pipe.clone()))
-    );
+    assert_eq!(read_pipe(unit, "note").await?, (true, Some(note_pipe)));
     let window = serde_json::to_value(DataPipeConfig::default_log_window())?;
     assert_eq!(window["active_period"]["type"], "Permanent");
     assert_eq!(window["processing_policy"]["policy_type"], "TimeWindow");

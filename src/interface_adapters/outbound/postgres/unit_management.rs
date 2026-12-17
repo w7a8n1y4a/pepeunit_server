@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -425,8 +426,11 @@ async fn insert_topics(
         uuids.push(Uuid::new_v4());
         directions.push(topic.direction.as_wire());
         names.push(topic.name);
-        pipes
-            .push((topic.reserved || default_last_value).then(|| defaults.get(topic.default_pipe)));
+        pipes.push(
+            (topic.reserved || default_last_value)
+                .then(|| defaults.get(topic.default_pipe))
+                .transpose()?,
+        );
     }
     sqlx::query(
         "INSERT INTO units_io (uuid, type, topic_name, is_data_pipe_active, data_pipe_yml,
@@ -441,6 +445,7 @@ async fn insert_topics(
 }
 
 pub(super) struct TopicPipeDefaults {
+    reserved_input: String,
     text: String,
     number: String,
     time_window: String,
@@ -449,10 +454,12 @@ pub(super) struct TopicPipeDefaults {
 impl TopicPipeDefaults {
     pub(super) fn encode() -> Result<Self> {
         let last_value = |kind| {
-            serde_json::to_string(&DataPipeConfig::default_last_value_for(kind))
+            serde_json::to_string(&DataPipeConfig::default_last_value_with_limit(kind, None))
                 .context("Encode default LastValue DataPipe configuration")
         };
         Ok(Self {
+            reserved_input: serde_json::to_string(&DataPipeConfig::default_last_value())
+                .context("Encode default DataPipe configuration for reserved inputs")?,
             text: last_value(ValueType::Text)?,
             number: last_value(ValueType::Number)?,
             time_window: serde_json::to_string(&DataPipeConfig::default_log_window())
@@ -460,12 +467,19 @@ impl TopicPipeDefaults {
         })
     }
 
-    pub(super) fn get(&self, policy: DefaultPipe) -> &str {
-        match policy {
-            DefaultPipe::LastValue(ValueType::Text) => self.text.as_str(),
-            DefaultPipe::LastValue(ValueType::Number) => self.number.as_str(),
-            DefaultPipe::TimeWindow => self.time_window.as_str(),
-        }
+    pub(super) fn get(&self, policy: DefaultPipe) -> Result<Cow<'_, str>> {
+        Ok(match policy {
+            DefaultPipe::ReservedInput => Cow::Borrowed(&self.reserved_input),
+            DefaultPipe::LastValue(ValueType::Text, None) => Cow::Borrowed(&self.text),
+            DefaultPipe::LastValue(ValueType::Number, None) => Cow::Borrowed(&self.number),
+            DefaultPipe::LastValue(kind, max_chars) => Cow::Owned(
+                serde_json::to_string(&DataPipeConfig::default_last_value_with_limit(
+                    kind, max_chars,
+                ))
+                .context("Encode bounded LastValue DataPipe configuration")?,
+            ),
+            DefaultPipe::TimeWindow => Cow::Borrowed(&self.time_window),
+        })
     }
 }
 
@@ -475,7 +489,7 @@ struct TagTopic<'a> {
     name: &'a str,
     direction: &'static str,
     reserved: bool,
-    default_pipe: &'a str,
+    default_pipe: Cow<'a, str>,
 }
 
 pub(super) async fn sync_replaced_tag_topics(
@@ -493,13 +507,15 @@ pub(super) async fn sync_replaced_tag_topics(
             continue;
         };
         tag_uuids.push(*tag_uuid);
-        declarations.extend(topics.iter().map(|topic| TagTopic {
-            tag_uuid: *tag_uuid,
-            name: &topic.name,
-            direction: topic.direction.as_wire(),
-            reserved: topic.reserved,
-            default_pipe: defaults.get(topic.default_pipe),
-        }));
+        for topic in topics.iter() {
+            declarations.push(TagTopic {
+                tag_uuid: *tag_uuid,
+                name: &topic.name,
+                direction: topic.direction.as_wire(),
+                reserved: topic.reserved,
+                default_pipe: defaults.get(topic.default_pipe)?,
+            });
+        }
     }
     if tag_uuids.is_empty() {
         return Ok(());

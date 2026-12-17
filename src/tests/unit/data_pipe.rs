@@ -14,6 +14,7 @@ use crate::interface_adapters::outbound::measurement::UcumRegistry;
 use crate::use_cases::devices::manifest::{
     InvalidManifest, ManifestDocuments, TopicSchemaDocuments,
 };
+use crate::use_cases::devices::unit_management::DefaultPipe;
 use crate::use_cases::repositories::mutation::TaggedManifestReader;
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -518,6 +519,48 @@ fn raw_data_pipe_uses_base64_and_text_transformations_use_byte_indices() -> Resu
     Ok(())
 }
 
+fn default_pipe_keeps_valid_json_wire_and_sizes_raw_for_base64() -> Result<()> {
+    let payload = format!("{}\"\\u0061\"", " ".repeat(600));
+    for (declaration, wire, expected, raw, limit) in [
+        (
+            json!({"type": "string", "codec": "json", "max_bytes": 1}),
+            Bytes::copy_from_slice(payload.as_bytes()),
+            payload.as_str(),
+            false,
+            None,
+        ),
+        (
+            json!({"type": "bytes", "codec": "raw", "max_bytes": 4}),
+            Bytes::from_static(&[0, 1, 2, 3]),
+            "AAECAw==",
+            true,
+            Some(8),
+        ),
+    ] {
+        let declaration: Declaration = serde_json::from_value(declaration)?;
+        declaration.decode(&wire)?;
+        let DefaultPipe::LastValue(ValueType::Text, max_chars) =
+            DefaultPipe::for_topic(Direction::Output, false, Some(&declaration))
+        else {
+            anyhow::bail!("Expected the text LastValue default")
+        };
+        assert_eq!(max_chars, limit);
+        let config = DataPipeConfig::default_last_value_with_limit(ValueType::Text, max_chars);
+        let result = config
+            .process(
+                &alert_target(),
+                &mut PipeState::default(),
+                &wire,
+                raw,
+                Utc::now(),
+                false,
+            )?
+            .context("Valid payload rejected by default DataPipe")?;
+        assert!(matches!(result.sample, Sample::LastValue { value, .. } if value == expected));
+    }
+    Ok(())
+}
+
 fn active_period_is_open_and_rate_limit_accepts_its_boundary() -> Result<()> {
     let start = Utc
         .with_ymd_and_hms(2026, 11, 1, 0, 0, 0)
@@ -854,6 +897,7 @@ unit_cases! {
     sync validates_variant_array_and_utf8_byte_limit,
     sync nested_units_are_converted_before_rounding_at_integer_targets,
     sync raw_data_pipe_uses_base64_and_text_transformations_use_byte_indices,
+    sync default_pipe_keeps_valid_json_wire_and_sizes_raw_for_base64,
     sync active_period_is_open_and_rate_limit_accepts_its_boundary,
     sync alert_streak_resets_and_uses_the_transformed_value_after_filters,
     sync reports_independent_data_pipe_configuration_errors,

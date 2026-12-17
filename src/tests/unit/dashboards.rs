@@ -163,6 +163,28 @@ fn validates_dashboard_control_link_and_image_tiles() -> anyhow::Result<()> {
             .is_ok()
     );
     wire["control"] = json!({
+        "unit_io_uuid": input, "mode": "firmware-update", "buttons": []
+    });
+    let firmware = serde_json::from_value::<DashboardTile>(wire.clone())?;
+    assert!(firmware.validate(3).is_ok());
+    assert_eq!(serde_json::to_value(&firmware)?["control"], wire["control"]);
+    for (field, value) in [
+        ("buttons", json!([{"label": "Run", "payload": "0"}])),
+        ("message_codec", json!("json")),
+        (
+            "number",
+            json!({"minimum": 0, "maximum": 1, "step": 1, "initial": 0}),
+        ),
+    ] {
+        let mut invalid = wire.clone();
+        invalid["control"][field] = value;
+        assert!(
+            serde_json::from_value::<DashboardTile>(invalid)?
+                .validate(3)
+                .is_err()
+        );
+    }
+    wire["control"] = json!({
         "unit_io_uuid": input, "mode": "select", "buttons": [{
             "label": "Run", "payload": "0", "linked_commands": [{
                 "unit_io_uuid": Uuid::new_v4(), "payload": "AAE="

@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use super::{DashboardFilter, DashboardStore, DashboardUpdate};
 use crate::entities::{
-    dashboards::{Dashboard, DashboardTile},
+    dashboards::{Dashboard, DashboardControlMode, DashboardTile},
     devices::{firmware::BackendCommand, topics::UnitIo},
     identity::permissions::{DeviceResource, GrantHolder},
     identity::{Agent, UserRole},
@@ -123,6 +123,16 @@ where
                 continue;
             };
             if previous_controls.get(&tile.uuid).copied() == Some(control) {
+                continue;
+            }
+            if control.mode == DashboardControlMode::FirmwareUpdate {
+                let io = self.inputs.authorize(agent, control.unit_io_uuid).await?;
+                if io.topic_name != BackendCommand::Update.topic() {
+                    return Err(invalid_dashboard(
+                        "A firmware update control needs the Update input",
+                    )
+                    .into());
+                }
                 continue;
             }
             let numeric_payloads = control.number.map(|number| number.validation_payloads());

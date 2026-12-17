@@ -3,7 +3,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use reqwest::{Method, StatusCode};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{Cleanup, Run, client::Api, devices::Device, mqtt::UnitConnection};
 
@@ -89,6 +89,22 @@ impl Run {
         let device = Device::configure(&self.api, &account.token, &unit).await?;
         let output = device.topic("output", "output_counter")?;
         let input = device.topic("input", "bounded_counter")?;
+        let firmware = device.topic("input", "update")?;
+        let firmware_io = Api::json(
+            self.api
+                .request(
+                    Method::PATCH,
+                    &format!("/unit-io/{}", firmware.uuid),
+                    Some(&account.token),
+                )
+                .json(&json!({"is_data_pipe_active": false})),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            firmware_io["is_data_pipe_active"] == false,
+            "The firmware input must have DataPipe inactive for this test"
+        );
         Self::configure_pipe(
             &self.api,
             &account.token,
@@ -96,7 +112,7 @@ impl Run {
             include_bytes!("data/datapipe/data_pipe_n_records.yaml").to_vec(),
         )
         .await?;
-        let connection = UnitConnection::connect(&device.environment).await?;
+        let mut connection = UnitConnection::connect(&device.environment).await?;
         Api::wait(
             Api::EVENT_TIMEOUT,
             "Dashboard fixture sample was not stored",
@@ -110,8 +126,6 @@ impl Run {
             |page| page["pipe_data"][0]["state"] == "70.000",
         )
         .await?;
-        connection.disconnect().await?;
-
         let name = self.name('g');
         let dashboard = Api::json(
             self.api
@@ -134,6 +148,10 @@ impl Run {
         let control = uuid::Uuid::new_v4();
         let note = uuid::Uuid::new_v4();
         let xy = uuid::Uuid::new_v4();
+        let firmware_tile = uuid::Uuid::new_v4();
+        let firmware_control = json!({
+            "unit_io_uuid": firmware.uuid, "mode": "firmware-update", "buttons": []
+        });
         let note_text = "Readings from the test device\nВторой абзац";
         let formula = json!({"formula": "(N - 1) / (N + 1)"});
         let target_unit = json!({"unit": "mm[Hg]"});
@@ -159,7 +177,10 @@ impl Run {
                 {"uuid": xy, "title": "Comparison", "type": "xychart",
                 "x": -4, "y": 6, "w": 8, "h": 4,
                 "x_transform": formula, "y_transform": target_unit,
-                "sources": [{"unit_io_uuid": output.uuid, "last_only": true}]}]
+                "sources": [{"unit_io_uuid": output.uuid, "last_only": true}]},
+                {"uuid": firmware_tile, "title": "Firmware", "type": "controls",
+                "x": 4, "y": 6, "w": 8, "h": 4, "sources": [],
+                "control": firmware_control}]
         });
         let path = format!("/dashboards/{id}");
         let data_path = format!("{path}/data");
@@ -188,6 +209,23 @@ impl Run {
             unchanged["tiles"] == json!([]) && unchanged["revision"] == dashboard["revision"],
             "Reading an unsaved tile changed the dashboard"
         );
+        for invalid_control in [
+            json!({"unit_io_uuid": input.uuid, "mode": "firmware-update", "buttons": []}),
+            json!({"unit_io_uuid": firmware.uuid, "mode": "buttons", "buttons": [
+                {"label": "Update", "payload": "{}"}
+            ]}),
+        ] {
+            let mut invalid = requested.clone();
+            invalid["tiles"][5]["control"] = invalid_control;
+            Api::expect_error(
+                self.api
+                    .request(Method::PUT, &path, Some(&account.token))
+                    .json(&invalid),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "DASHBOARD_SETTINGS_INVALID",
+            )
+            .await?;
+        }
         let save = || {
             self.api
                 .request(Method::PUT, &path, Some(&account.token))
@@ -196,6 +234,25 @@ impl Run {
         let saved = Api::json(save(), StatusCode::OK).await?;
         ensure!(saved["tiles"][0]["x"] == -4, "Layout was not saved");
         let reloaded = self.api.get(&path, Some(&account.token)).await?;
+        ensure!(
+            reloaded["tiles"][5]["control"] == firmware_control,
+            "The firmware control without an active DataPipe did not survive reloading"
+        );
+        connection.subscribe(&firmware).await?;
+        device
+            .request_firmware_update(&self.api, &account.token)
+            .await?;
+        connection
+            .expect_message(&firmware, |data| {
+                serde_json::from_slice::<Value>(data).is_ok_and(|value| {
+                    value["command"] == "Update"
+                        && value["pu_tag_version"] == repo.tag
+                        && value["asset_name"] == repo.asset
+                        && value["asset_url"].is_string()
+                })
+            })
+            .await?;
+        connection.disconnect().await?;
         ensure!(
             reloaded["tiles"][0]["x_transform"] == formula
                 && reloaded["tiles"][3]["note"] == note_text
@@ -358,6 +415,16 @@ impl Run {
         let mut other_update = requested;
         other_update["revision"] = other_board["revision"].clone();
         other_update["name"] = json!(other_name);
+        let mut forbidden = other_update.clone();
+        forbidden["tiles"] = json!([forbidden["tiles"][5]]);
+        Api::expect_error(
+            self.api
+                .request(Method::PUT, &other_path, Some(&other.token))
+                .json(&forbidden),
+            StatusCode::FORBIDDEN,
+            "ACCESS_NOT_CREATOR",
+        )
+        .await?;
         other_update["tiles"]
             .as_array_mut()
             .context("The dashboard tiles are not an array")?

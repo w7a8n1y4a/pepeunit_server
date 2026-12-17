@@ -127,6 +127,8 @@ pub enum DashboardControlMode {
     Select,
     Number,
     Message,
+    #[serde(rename = "firmware-update")]
+    FirmwareUpdate,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
@@ -207,6 +209,16 @@ impl DashboardControl {
     fn validate(&self) -> Result<(), &'static str> {
         if self.unit_io_uuid.is_nil() {
             return Err("A control tile needs an input");
+        }
+        if self.mode == DashboardControlMode::FirmwareUpdate {
+            return if self.buttons.is_empty()
+                && self.number.is_none()
+                && self.message_codec.is_none()
+            {
+                Ok(())
+            } else {
+                Err("A firmware update control uses only an input")
+            };
         }
         if self.mode == DashboardControlMode::Message {
             return if self.buttons.is_empty()

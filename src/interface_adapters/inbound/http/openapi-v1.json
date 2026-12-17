@@ -12870,8 +12870,10 @@
               "toggle",
               "select",
               "number",
-              "message"
-            ]
+              "message",
+              "firmware-update"
+            ],
+            "description": "Firmware update mode uses the Unit's reserved Update input and calls the Unit firmware update operation."
           },
           "buttons": {
             "type": "array",
@@ -12879,7 +12881,7 @@
             "items": {
               "$ref": "#/components/schemas/DashboardControlButton"
             },
-            "description": "A toggle requires two distinct payloads in off, on order. A numeric or message control uses an empty array."
+            "description": "A toggle requires two distinct payloads in off, on order. A numeric, message, or firmware update control uses an empty array."
           },
           "number": {
             "$ref": "#/components/schemas/DashboardControlNumber",

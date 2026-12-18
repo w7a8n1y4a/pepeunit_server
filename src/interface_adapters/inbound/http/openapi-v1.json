@@ -3466,6 +3466,70 @@
         }
       }
     },
+    "/api/v1/units/overview": {
+      "get": {
+        "tags": [
+          "Units"
+        ],
+        "summary": "Read the signed-in user's unit overview",
+        "description": "Reports firmware and memory status for all units owned by the signed-in user. Missing or invalid memory telemetry does not count as low memory. Low memory means either RAM or flash has at most 10% free in the last report.",
+        "operationId": "getUnitOverview",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unit overview",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "total",
+                    "updates_available",
+                    "update_failed",
+                    "low_memory",
+                    "memory_reporting",
+                    "needs_attention",
+                    "attention"
+                  ],
+                  "properties": {
+                    "total": { "type": "integer", "minimum": 0 },
+                    "updates_available": { "type": "integer", "minimum": 0 },
+                    "update_failed": { "type": "integer", "minimum": 0 },
+                    "low_memory": { "type": "integer", "minimum": 0 },
+                    "memory_reporting": { "type": "integer", "minimum": 0 },
+                    "needs_attention": { "type": "integer", "minimum": 0 },
+                    "attention": {
+                      "type": "array",
+                      "maxItems": 3,
+                      "items": {
+                        "type": "object",
+                        "required": ["uuid", "name", "update_failed", "low_memory"],
+                        "properties": {
+                          "uuid": { "type": "string", "format": "uuid" },
+                          "name": { "type": "string" },
+                          "update_failed": { "type": "boolean" },
+                          "low_memory": { "type": "boolean" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        }
+      }
+    },
     "/api/v1/units/{uuid}": {
       "get": {
         "tags": [
@@ -6711,6 +6775,7 @@
                 "InstanceResourceLimit",
                 "UnitDailySummary",
                 "DataPipeAlert",
+                "FirmwareUpdateFailed",
                 "IntegrationTests",
                 "ScanAllPeers",
                 "ScanPeer",
@@ -10884,6 +10949,10 @@
           "type": {
             "$ref": "#/components/schemas/NotificationType"
           },
+          "unit": {
+            "$ref": "#/components/schemas/NotificationUnit",
+            "description": "Device that originated the notification"
+          },
           "small_text": {
             "type": "string",
             "title": "Small Text"
@@ -11034,6 +11103,7 @@
           "InstanceResourceLimit",
           "UnitDailySummary",
           "DataPipeAlert",
+          "FirmwareUpdateFailed",
           "IntegrationTests",
           "ScanAllPeers",
           "ScanPeer",
@@ -11045,6 +11115,19 @@
         ],
         "title": "NotificationType",
         "description": "What a notification shows"
+      },
+      "NotificationUnit": {
+        "type": "object",
+        "properties": {
+          "uuid": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": ["uuid", "name"]
       },
       "NotificationsResult": {
         "properties": {

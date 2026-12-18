@@ -137,6 +137,7 @@ pub trait DashboardFederationStore: Send + Sync {
         &self,
         since: DateTime<Utc>,
         through: DateTime<Utc>,
+        exclude_url: Option<&str>,
     ) -> impl Future<Output = Result<ActivePeerMetrics>> + Send;
 
     fn device_history(
@@ -213,11 +214,25 @@ impl<P: PeerCollections + DashboardFederationStore> ReadPublicDashboard<P> {
         now: DateTime<Utc>,
     ) -> Result<PublicDashboard> {
         let instance = &snapshot.instance;
-        let (peers, metrics) = tokio::try_join!(
-            self.peers.trusted_peers(),
-            self.peers
-                .active_peer_metrics(now - ACTIVE_PEER_WINDOW, now),
-        )?;
+        let federation = instance.feature_flags.pu_ff_federation_enable;
+        let (peers, mut metrics) = tokio::try_join!(self.peers.trusted_peers(), async {
+            if federation {
+                self.peers
+                    .active_peer_metrics(now - ACTIVE_PEER_WINDOW, now, Some(&self.local_address))
+                    .await
+            } else {
+                Ok(ActivePeerMetrics {
+                    instances: 0,
+                    devices: 0,
+                    users: 0,
+                    links: 0,
+                })
+            }
+        })?;
+        metrics.instances = metrics.instances.saturating_add(1);
+        metrics.devices = metrics.devices.saturating_add(instance.metrics.unit_count);
+        metrics.users = metrics.users.saturating_add(instance.metrics.user_count);
+        metrics.links = metrics.links.saturating_add(instance.metrics.link_count);
         let local_peer = peers.iter().find(|peer| peer.url == self.local_address);
         let flags = serde_json::to_value(&instance.feature_flags)?;
         let local = DashboardInstance {
@@ -235,10 +250,7 @@ impl<P: PeerCollections + DashboardFederationStore> ReadPublicDashboard<P> {
             .chain(
                 peers
                     .into_iter()
-                    .filter(|peer| {
-                        instance.feature_flags.pu_ff_federation_enable
-                            && peer.url != self.local_address
-                    })
+                    .filter(|peer| federation && peer.url != self.local_address)
                     .map(DashboardInstance::from),
             )
             .collect();
@@ -334,7 +346,7 @@ impl<P: DashboardFederationStore> RecordDashboardDevices<P> {
         let (first, hour) = device_history_window(at)?;
         let metrics = self
             .0
-            .active_peer_metrics(at - ACTIVE_PEER_WINDOW, at)
+            .active_peer_metrics(at - ACTIVE_PEER_WINDOW, at, None)
             .await?;
         self.0
             .record_device_hour(hour, metrics.devices, first)

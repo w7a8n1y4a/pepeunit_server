@@ -148,11 +148,13 @@ impl DashboardFederationStore for PostgresStore {
         &self,
         since: DateTime<Utc>,
         through: DateTime<Utc>,
+        exclude_url: Option<&str>,
     ) -> Result<ActivePeerMetrics> {
         let (instances, devices, users, links) = sqlx::query_as(
             "WITH active AS (
                 SELECT state->'metrics' AS metrics FROM peers
                 WHERE trust_status = $1 AND last_success_datetime BETWEEN $2 AND $3
+                    AND ($5::text IS NULL OR url <> $5)
              ), peer_counts AS (
                 SELECT field, CASE WHEN jsonb_typeof(raw_count) = 'number'
                                    THEN raw_count::numeric END AS value
@@ -178,6 +180,7 @@ impl DashboardFederationStore for PostgresStore {
         .bind(since.naive_utc())
         .bind(through.naive_utc())
         .bind(i64::MAX)
+        .bind(exclude_url)
         .fetch_one(&self.pool)
         .await
         .context("Read active federation metrics")?;

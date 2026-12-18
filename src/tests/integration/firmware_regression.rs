@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use crate::entities::{
     devices::{
@@ -6,14 +9,20 @@ use crate::entities::{
         unit::UnitRevision,
     },
     identity::{Agent, UserAgent, UserRole},
+    notifications::ActivityNotice,
     repositories::{FirmwareAsset, RepositoryId},
     shared::error_code::ErrorCode,
     telemetry::data_pipe::{DataPipeConfig, ValueType},
 };
-use crate::interface_adapters::outbound::{
-    documents::{images::PngIcons, unit_manifest::UnitManifestRepository},
-    security::{
-        jwt::JwtTokens, repository_vault::EncryptedRepositoryVault, text_cipher::AesGcmTextCipher,
+use crate::interface_adapters::{
+    inbound::presentation::notifications::RenderNotification,
+    outbound::{
+        documents::{images::PngIcons, unit_manifest::UnitManifestRepository},
+        redis::notifications::RedisNotifications,
+        security::{
+            jwt::JwtTokens, repository_vault::EncryptedRepositoryVault,
+            text_cipher::AesGcmTextCipher,
+        },
     },
 };
 use crate::use_cases::{
@@ -26,7 +35,7 @@ use crate::use_cases::{
             revisions::{
                 ChangeFirmware, FirmwareRevisions, PreviewFirmwareChange, UpdateUnitFleet,
             },
-            update::SendFirmwareUpdate,
+            update::{FirmwareUpdateStore, SendFirmwareUpdate},
         },
         messages::SendDeviceMessage,
         unit::{ReadUnit, UnitCatalog},
@@ -36,13 +45,19 @@ use crate::use_cases::{
         },
     },
     errors::{ApplicationError, Fault},
+    notifications::{
+        NotificationCursor, NotificationInbox, NotificationStream,
+        delivery::DeliverPendingNotifications,
+    },
+    telemetry::process_message::UnitState,
 };
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use chrono::{TimeDelta, Utc};
 use serde_json::{Value, json};
 
-use super::{NoProcessor, TestDatabase};
+use super::{NoProcessor, NoTelegram, TestDatabase};
 
 #[derive(Default)]
 struct FirmwareMessages(Mutex<Vec<(String, Bytes, MqttQos)>>);
@@ -447,6 +462,105 @@ output:
     Ok(())
 }
 
+async fn firmware_failures_notify_only_the_unit_owner_once_per_request() -> Result<()> {
+    let database = TestDatabase::new().await?;
+    let owner = database.register(&TestDatabase::key()?).await?.uuid;
+    let repo = database.local_repo(owner).await?;
+    let unit = database
+        .local_unit(owner, repo, "update-sensor", Visibility::Private)
+        .await?;
+    let now = Utc::now();
+    let start_request = async |at| {
+        sqlx::query(
+            "UPDATE units SET firmware_update_status = 'RequestSent',
+                last_firmware_update_datetime = $2 WHERE uuid = $1",
+        )
+        .bind(unit)
+        .bind(at)
+        .execute(&database.sql)
+        .await
+    };
+    let report_current_version = || {
+        database.store.update_unit_state(UnitState {
+            unit_uuid: unit,
+            json: r#"{"pu_tag_version":"v1"}"#,
+            tag_name: "v1",
+            at: now,
+            firmware_wait: TimeDelta::seconds(30),
+        })
+    };
+    let expired = (now - TimeDelta::minutes(1)).naive_utc();
+    start_request(expired).await?;
+    tokio::try_join!(report_current_version(), report_current_version())?;
+    let store = &database.store;
+    store
+        .fail_firmware_request(unit, expired, "Late publish failure")
+        .await?;
+
+    let requested = now.naive_utc();
+    start_request(requested).await?;
+    store
+        .fail_firmware_request(unit, expired, "Stale request")
+        .await?;
+    tokio::try_join!(
+        store.fail_firmware_request(unit, requested, "Cannot publish update"),
+        store.fail_firmware_request(unit, requested, "Cannot publish update"),
+    )?;
+    report_current_version().await?;
+
+    let feed = RedisNotifications::new(&database.redis)?;
+    let mut subscription = feed.subscribe(owner, Duration::from_secs(5)).await?;
+    DeliverPendingNotifications {
+        store: store.clone(),
+        renderer: RenderNotification,
+        publisher: feed,
+        telegram: NoTelegram,
+    }
+    .execute()
+    .await?;
+    let kind = ActivityNotice::FirmwareUpdateFailed.as_wire();
+    let rows: Vec<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(
+        "SELECT uuid, user_uuid FROM notifications WHERE type = $1 ORDER BY create_datetime",
+    )
+    .bind(kind)
+    .fetch_all(&database.sql)
+    .await?;
+    assert_eq!(rows.len(), 2);
+    for (uuid, recipient) in rows {
+        assert_eq!(recipient, owner);
+        let message = store
+            .message(uuid)
+            .await?
+            .context("Processed notification")?;
+        assert_eq!(
+            message.unit.as_ref().map(|reference| reference.uuid),
+            Some(unit)
+        );
+        assert_eq!(
+            message
+                .unit
+                .as_ref()
+                .map(|reference| reference.name.as_str()),
+            Some("update-sensor")
+        );
+        assert_eq!(message.kind.as_wire(), kind);
+        assert!(message.big_text.is_none());
+        let event = subscription.next().await?.context("Notification event")?;
+        assert_eq!(event.uuid, uuid);
+        assert_eq!(event.unit.context("Notification actor")?.uuid, unit);
+    }
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT data->>'error' FROM notifications WHERE type = $1 ORDER BY create_datetime",
+    )
+    .bind(kind)
+    .fetch_all(&database.sql)
+    .await?;
+    assert!(reasons[0].contains("30"));
+    assert_eq!(reasons[1], "Cannot publish update");
+    Ok(())
+}
+
 cases! {
     async firmware_revision_commits_the_environment_and_topics_before_publishing,
+    async firmware_failures_notify_only_the_unit_owner_once_per_request,
 }

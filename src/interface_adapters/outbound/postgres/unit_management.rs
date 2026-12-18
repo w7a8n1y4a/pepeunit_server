@@ -15,6 +15,7 @@ use crate::entities::devices::{
     unit::{FirmwareUpdateStatus, Unit, UnitId},
 };
 use crate::entities::identity::{UserId, icons::IconContent};
+use crate::entities::notifications::ActivityNotice;
 use crate::entities::telemetry::data_pipe::{DataPipeConfig, ValueType};
 use crate::use_cases::devices::environment::FirmwareIntervals;
 use crate::use_cases::devices::firmware::revisions::{
@@ -201,16 +202,23 @@ impl FirmwareUpdateStore for PostgresStore {
         requested_at: NaiveDateTime,
         error: &str,
     ) -> Result<()> {
-        sqlx::query(
-            "UPDATE units SET firmware_update_status = $2, firmware_update_error = $3,
-                 last_firmware_update_datetime = NULL
-             WHERE uuid = $1 AND last_firmware_update_datetime = $4 AND firmware_update_status = $5",
-        )
+        sqlx::query(concat!(
+            "WITH changed AS (
+                UPDATE units SET firmware_update_status = $2, firmware_update_error = $3,
+                    last_firmware_update_datetime = NULL
+                WHERE uuid = $1 AND last_firmware_update_datetime = $4 AND firmware_update_status = $5
+                RETURNING uuid, name, creator_uuid, $6::timestamp AS at, firmware_update_error AS error
+             ) ",
+            queue_firmware_failure!("$7", "$8"),
+        ))
         .bind(unit)
         .bind(FirmwareUpdateStatus::Error.as_wire())
         .bind(error)
         .bind(requested_at)
         .bind(FirmwareUpdateStatus::RequestSent.as_wire())
+        .bind(Utc::now().naive_utc())
+        .bind(ActivityNotice::FirmwareUpdateFailed.as_wire())
+        .bind(Self::SETTINGS_UUID)
         .execute(&self.pool)
         .await
         .context("Record Unit firmware publish failure")?;

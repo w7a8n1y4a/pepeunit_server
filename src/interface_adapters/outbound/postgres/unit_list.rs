@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
+use futures_util::TryStreamExt;
 use sqlx::{Executor, FromRow, Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
 
@@ -14,7 +15,9 @@ use super::{
     units::UnitRow,
 };
 use crate::entities::devices::topics::UnitIo;
-use crate::entities::devices::unit::Unit;
+use crate::entities::devices::unit::{
+    FirmwareUpdateStatus, Unit, UnitHealth, UnitOverview, UnitTelemetry,
+};
 use crate::entities::identity::Agent;
 use crate::use_cases::devices::unit_list::{IncludedIo, UnitListFilter, UnitListStore, UnitWithIo};
 use crate::use_cases::pagination::{Page, Paged};
@@ -64,6 +67,57 @@ impl UnitListStore for PostgresStore {
             items,
         })
     }
+
+    async fn unit_overview(&self, creator: Uuid) -> Result<UnitOverview> {
+        let mut query = QueryBuilder::new(
+            "SELECT uuid, name, current_repository_tag_uuid, selected_repository_tag_uuid,
+             selected_asset_available, firmware_update_status, unit_state_dict FROM (",
+        );
+        query
+            .push(UnitRow::DETAIL_SELECT)
+            .push(" WHERE unit.creator_uuid = ")
+            .push_bind(creator)
+            .push(
+                ") AS owned ORDER BY firmware_update_status = 'Error' DESC NULLS LAST, name, uuid",
+            );
+        let mut rows = query.build_query_as::<OverviewRow>().fetch(&self.pool);
+        let mut overview = UnitOverview::default();
+        while let Some(row) = rows.try_next().await.context("Read owned Unit health")? {
+            let status = match row.firmware_update_status.as_deref() {
+                Some("Error") => Some(FirmwareUpdateStatus::Error),
+                Some("RequestSent") => Some(FirmwareUpdateStatus::RequestSent),
+                Some("Success") => Some(FirmwareUpdateStatus::Success),
+                _ => None,
+            };
+            let telemetry = row
+                .unit_state_dict
+                .as_deref()
+                .and_then(UnitTelemetry::from_stored_report);
+            overview.record(
+                row.uuid,
+                row.name,
+                UnitHealth::from_snapshot(
+                    row.current_repository_tag_uuid,
+                    row.selected_repository_tag_uuid,
+                    row.selected_asset_available,
+                    status,
+                    telemetry.as_ref(),
+                ),
+            );
+        }
+        Ok(overview)
+    }
+}
+
+#[derive(FromRow)]
+struct OverviewRow {
+    uuid: Uuid,
+    name: String,
+    current_repository_tag_uuid: Option<Uuid>,
+    selected_repository_tag_uuid: Option<Uuid>,
+    selected_asset_available: bool,
+    firmware_update_status: Option<String>,
+    unit_state_dict: Option<String>,
 }
 
 impl<'a> Listings<'a> {

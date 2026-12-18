@@ -4,7 +4,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use uuid::Uuid;
 
-use crate::entities::devices::{topics::UnitIo, unit::Unit};
+use crate::entities::devices::{
+    topics::UnitIo,
+    unit::{Unit, UnitOverview},
+};
 use crate::entities::identity::{Agent, AgentType, UserRole};
 use crate::use_cases::errors::ApplicationError;
 use crate::use_cases::identity::authorization::Authorization;
@@ -46,6 +49,17 @@ pub trait UnitListStore: Send + Sync {
         reserved_inputs: &[String],
         page: Page,
     ) -> impl Future<Output = Result<Paged<UnitWithIo>>> + Send;
+
+    fn unit_overview(&self, creator: Uuid) -> impl Future<Output = Result<UnitOverview>> + Send;
+}
+
+pub struct ReadUnitOverview<'a, R>(pub &'a R);
+
+impl<R: UnitListStore> ReadUnitOverview<'_, R> {
+    pub async fn execute(&self, agent: &Agent) -> Result<UnitOverview, ApplicationError> {
+        let creator = Authorization(agent).user(UserRole::User)?.uuid;
+        Ok(self.0.unit_overview(creator).await?)
+    }
 }
 
 pub struct ListUnits<R> {

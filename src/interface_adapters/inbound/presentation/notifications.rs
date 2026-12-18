@@ -8,7 +8,7 @@ use super::table::MonospaceTable;
 use crate::entities::{
     devices::payload::Payload,
     notifications::{
-        ActivityNotice, NotificationKind,
+        ActivityNotice, NotificationKind, NotificationUnit,
         activity::{InstanceDailySummary, ResourceLimitReport, UnitDailySummary},
     },
     operations::{OperationKind, OperationStatus, integration_tests::IntegrationTestsStats},
@@ -42,10 +42,38 @@ impl NotificationRenderer for RenderNotification {
                 let alert = DataPipeAlert::deserialize(payload)?;
                 alert.render(limit)
             }
+            NotificationKind::Activity(ActivityNotice::FirmwareUpdateFailed) => {
+                let failure = FirmwareUpdateFailure::deserialize(payload)?;
+                Ok(failure.render(limit))
+            }
             NotificationKind::Operation(operation) => {
                 let alert = OperationAlert::deserialize(payload)?;
                 Ok(alert.render(operation, limit))
             }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct FirmwareUpdateFailure {
+    unit: NotificationUnit,
+    error: String,
+}
+
+impl FirmwareUpdateFailure {
+    fn render(self, limit: usize) -> NotificationText {
+        let rows = [
+            row("Unit", &self.unit.name),
+            row("Error", one_line(&self.error)),
+        ];
+        NotificationText {
+            small: short_line(&format!("{} firmware update failed", self.unit.name), limit),
+            table: MonospaceTable::render(
+                &rows,
+                "Firmware update failed",
+                RenderNotification::DAILY_WIDTHS,
+            ),
+            body: None,
         }
     }
 }

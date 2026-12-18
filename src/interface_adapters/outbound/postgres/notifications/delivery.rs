@@ -4,7 +4,10 @@ use serde_json::Value;
 use sqlx::{Postgres, Transaction, types::Json};
 use uuid::Uuid;
 
-use crate::entities::{identity::UserStatus, notifications::ActivityNotice};
+use crate::entities::{
+    identity::UserStatus,
+    notifications::{ActivityNotice, NotificationUnit},
+};
 use crate::interface_adapters::outbound::postgres::PostgresStore;
 use crate::use_cases::notifications::delivery::{
     NotificationDeliveries, NotificationDeliveryLimits, NotificationText, PendingBatch,
@@ -19,6 +22,7 @@ struct PendingRow {
     kind: String,
     create_datetime: NaiveDateTime,
     data: Json<Value>,
+    unit: Option<Json<NotificationUnit>>,
     is_read: bool,
     read_datetime: Option<NaiveDateTime>,
     status: String,
@@ -73,6 +77,7 @@ impl TryFrom<PendingRow> for PendingNotification {
             kind: row.kind,
             at: row.create_datetime,
             data: row.data.0,
+            unit: row.unit.map(|unit| unit.0),
             is_read: row.is_read,
             read_at: row.read_datetime,
             status,
@@ -115,7 +120,7 @@ impl NotificationDeliveries for PostgresStore {
     async fn lock_pending(&self, limit: i64) -> Result<LockedNotifications> {
         let mut transaction = self.pool.begin().await?;
         let rows: Vec<PendingRow> = sqlx::query_as(
-            "SELECT n.uuid, n.type AS kind, n.create_datetime, n.data, n.is_read, n.read_datetime,
+            "SELECT n.uuid, n.type AS kind, n.create_datetime, n.data, n.data->'unit' AS unit, n.is_read, n.read_datetime,
                     u.status, u.telegram_chat_id, s.uuid AS notification_settings_uuid, s.user_uuid,
                     s.is_scheduled_alert_enable, s.scheduled_notification_time,
                     s.is_data_pipe_alert_enable, s.is_telegram_alert_enable

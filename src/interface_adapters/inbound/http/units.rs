@@ -28,7 +28,7 @@ use crate::use_cases::devices::unit::{
     ReadUnit, ReadUnitState, SetUnitState, UnitCatalog, UnitStateCipher, UnitStateStore,
 };
 use crate::use_cases::devices::unit_list::{
-    IncludedIo, ListUnits, UnitListFilter, UnitListStore, UnitWithIo,
+    IncludedIo, ListUnits, ReadUnitOverview, UnitListFilter, UnitListStore, UnitWithIo,
 };
 use crate::use_cases::devices::unit_logs::{
     ListUnitLogs, UnitLogFilter, UnitLogHistory, UnitLogTopics,
@@ -176,6 +176,10 @@ where
             )
             .route(&format!("{prefix}/units"), get(Self::list).head(get_only))
             .route(
+                &format!("{prefix}/units/overview"),
+                get(Self::overview).head(get_only),
+            )
+            .route(
                 &format!("{prefix}/units/{{uuid}}"),
                 get(Self::details).head(get_only),
             )
@@ -199,6 +203,18 @@ where
             count: listing.total_count,
             units: listing.items.into_iter().map(UnitResponse::from).collect(),
         }))
+    }
+
+    async fn overview(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+    ) -> Result<Response, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        Ok(private_json(
+            ReadUnitOverview(&api.list.units)
+                .execute(&identity.agent)
+                .await?,
+        ))
     }
 
     async fn details(

@@ -7,7 +7,9 @@ use uuid::Uuid;
 
 use crate::entities::{
     identity::UserStatus,
-    notifications::{NotificationKind, NotificationMessage, NotificationSettings},
+    notifications::{
+        NotificationKind, NotificationMessage, NotificationSettings, NotificationUnit,
+    },
 };
 
 pub struct NotificationText {
@@ -21,6 +23,7 @@ pub struct PendingNotification {
     pub kind: String,
     pub at: NaiveDateTime,
     pub data: Value,
+    pub unit: Option<NotificationUnit>,
     pub is_read: bool,
     pub read_at: Option<NaiveDateTime>,
     pub settings: NotificationSettings,
@@ -166,6 +169,7 @@ impl PendingNotification {
             uuid: self.uuid,
             user_uuid: self.settings.user_uuid,
             kind,
+            unit: self.unit.clone(),
             create_datetime: self.at,
             small_text: text.small.clone(),
             table_text: text.table.clone(),

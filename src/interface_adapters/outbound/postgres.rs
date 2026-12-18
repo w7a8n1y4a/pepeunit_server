@@ -29,6 +29,29 @@ macro_rules! selected_unit_tag_uuid {
     };
 }
 
+macro_rules! queue_firmware_failure {
+    ($kind:literal, $settings_uuid:literal) => {
+        concat!(
+            "INSERT INTO notifications (
+                uuid, create_datetime, type, data, user_uuid, is_read, is_processed
+             )
+             SELECT gen_random_uuid(), at, ",
+            $kind,
+            ",
+                    jsonb_build_object('unit', jsonb_build_object('uuid', uuid, 'name', name),
+                                       'error', error),
+                    creator_uuid, false, false
+             FROM changed
+             WHERE error IS NOT NULL AND creator_uuid IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM instance_settings
+                 WHERE uuid = ",
+            $settings_uuid,
+            " AND pu_ff_notification_enable
+             )"
+        )
+    };
+}
+
 mod agents;
 mod device_visibility;
 mod e2e_cleanup;
@@ -245,28 +268,35 @@ impl PostgresStore {
     pub async fn update_unit_state(&self, state: UnitState<'_>) -> Result<()> {
         let timeout = MessageTimeout::new(state.firmware_wait.num_seconds());
         sqlx::query(concat!(
-            "UPDATE units AS unit SET
-                unit_state_dict = $2,
-                current_repository_tag_uuid = reported.tag_uuid,
-                last_update_datetime = GREATEST(last_update_datetime, $4),
-                (firmware_update_status, firmware_update_error, last_firmware_update_datetime) = (
-                    SELECT COALESCE(status, firmware_update_status),
-                        CASE status WHEN 'Success' THEN NULL WHEN 'Error' THEN $6::text ELSE firmware_update_error END,
-                        CASE WHEN status IS NULL THEN last_firmware_update_datetime END
-                    FROM (SELECT CASE
-                        WHEN firmware_update_status IS DISTINCT FROM 'RequestSent' THEN NULL
-                        WHEN reported.tag_uuid = ", selected_unit_tag_uuid!(), "
-                            AND $4 >= last_firmware_update_datetime THEN 'Success'
-                        WHEN last_firmware_update_datetime < $5 THEN 'Error'
-                    END AS status) AS firmware
-                )
-            FROM (
-                SELECT tag.uuid AS tag_uuid FROM units AS source
-                LEFT JOIN repository_tags AS tag
-                    ON tag.repo_uuid = source.repo_uuid AND tag.tag_name = $3
-                WHERE source.uuid = $1
-            ) AS reported
-            WHERE unit.uuid = $1",
+            "WITH transition AS (
+                SELECT unit.uuid, reported.uuid AS tag_uuid, CASE
+                    WHEN unit.firmware_update_status IS DISTINCT FROM 'RequestSent' THEN NULL
+                    WHEN reported.uuid = ", selected_unit_tag_uuid!(), "
+                        AND $4 >= unit.last_firmware_update_datetime THEN 'Success'
+                    WHEN unit.last_firmware_update_datetime < $5 THEN 'Error'
+                END AS status
+                FROM units AS unit
+                LEFT JOIN repository_tags AS reported
+                    ON reported.repo_uuid = unit.repo_uuid AND reported.tag_name = $3
+                WHERE unit.uuid = $1 FOR UPDATE OF unit
+             ), changed AS (
+                UPDATE units AS unit SET
+                    unit_state_dict = $2,
+                    current_repository_tag_uuid = transition.tag_uuid,
+                    last_update_datetime = GREATEST(unit.last_update_datetime, $4),
+                    firmware_update_status = COALESCE(transition.status, unit.firmware_update_status),
+                    firmware_update_error = CASE transition.status
+                        WHEN 'Success' THEN NULL
+                        WHEN 'Error' THEN $6::text
+                        ELSE unit.firmware_update_error
+                    END,
+                    last_firmware_update_datetime = CASE WHEN transition.status IS NULL
+                        THEN unit.last_firmware_update_datetime END
+                FROM transition WHERE unit.uuid = transition.uuid
+                RETURNING unit.uuid, unit.name, unit.creator_uuid, $4::timestamp AS at,
+                    CASE WHEN transition.status = 'Error' THEN unit.firmware_update_error END AS error
+             ) ",
+            queue_firmware_failure!("$7", "$8"),
         ))
             .bind(state.unit_uuid)
             .bind(state.json)
@@ -274,6 +304,8 @@ impl PostgresStore {
             .bind(state.at.naive_utc())
             .bind((state.at - state.firmware_wait).naive_utc())
             .bind(timeout.reason())
+            .bind(ActivityNotice::FirmwareUpdateFailed.as_wire())
+            .bind(Self::SETTINGS_UUID)
             .execute(&self.pool).await.context("Update reported Unit state")?;
         Ok(())
     }

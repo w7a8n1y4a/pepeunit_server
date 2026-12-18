@@ -171,6 +171,14 @@ impl Run {
             duplicate_name["uuid"] != uuid,
             "Unit names must be unique per creator"
         );
+        let overview = self.api.get("/units/overview", Some(&user.token)).await?;
+        ensure!(
+            overview["total"] == 1
+                && overview["memory_reporting"] == 0
+                && overview["updates_available"] == 0
+                && overview["attention"] == json!([]),
+            "Unit overview did not scope metrics to the signed-in user"
+        );
         ensure!(
             self.api.get(&path, None).await?["name"] == name,
             "Public unit cannot be read"

@@ -20,6 +20,13 @@ pub enum ActivityNotice {
     InstanceResourceLimit,
     UnitDailySummary,
     DataPipeAlert,
+    FirmwareUpdateFailed,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct NotificationUnit {
+    pub uuid: Uuid,
+    pub name: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -29,6 +36,8 @@ pub struct NotificationMessage {
     pub create_datetime: NaiveDateTime,
     #[serde(rename = "type")]
     pub kind: NotificationKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<NotificationUnit>,
     pub small_text: String,
     pub table_text: String,
     pub big_text: Option<String>,
@@ -75,11 +84,12 @@ impl NotificationKind {
 }
 
 impl ActivityNotice {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::InstanceDailyState,
         Self::InstanceResourceLimit,
         Self::UnitDailySummary,
         Self::DataPipeAlert,
+        Self::FirmwareUpdateFailed,
     ];
 
     pub fn as_wire(self) -> &'static str {
@@ -88,6 +98,7 @@ impl ActivityNotice {
             Self::InstanceResourceLimit => "InstanceResourceLimit",
             Self::UnitDailySummary => "UnitDailySummary",
             Self::DataPipeAlert => "DataPipeAlert",
+            Self::FirmwareUpdateFailed => "FirmwareUpdateFailed",
         }
     }
 }

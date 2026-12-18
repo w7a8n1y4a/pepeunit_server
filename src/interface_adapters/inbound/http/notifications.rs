@@ -28,7 +28,9 @@ use super::{
     ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
     session,
 };
-use crate::entities::notifications::{NotificationKind, NotificationMessage, NotificationSettings};
+use crate::entities::notifications::{
+    NotificationKind, NotificationMessage, NotificationSettings, NotificationUnit,
+};
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::notifications::{
@@ -57,6 +59,8 @@ struct NotificationResponse {
     create_datetime: String,
     #[serde(rename = "type")]
     kind: NotificationKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unit: Option<NotificationUnit>,
     small_text: String,
     table_text: String,
     big_text: Option<String>,
@@ -87,6 +91,7 @@ impl From<NotificationMessage> for NotificationResponse {
             uuid: message.uuid,
             create_datetime: utc_timestamp(message.create_datetime),
             kind: message.kind,
+            unit: message.unit,
             small_text: message.small_text,
             table_text: message.table_text,
             big_text: message.big_text,

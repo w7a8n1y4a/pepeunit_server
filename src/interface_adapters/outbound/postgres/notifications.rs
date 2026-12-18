@@ -2,11 +2,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
-use sqlx::{Postgres, QueryBuilder, Transaction};
+use sqlx::{Postgres, QueryBuilder, Transaction, types::Json};
 use uuid::Uuid;
 
 use super::{PostgresStore, listing::append_page};
-use crate::entities::notifications::{NotificationKind, NotificationMessage, NotificationSettings};
+use crate::entities::notifications::{
+    NotificationKind, NotificationMessage, NotificationSettings, NotificationUnit,
+};
 use crate::use_cases::notifications::{
     ChangePreferences, NotificationFilter, NotificationInbox, NotificationRuntime,
 };
@@ -19,6 +21,7 @@ struct MessageRow {
     user_uuid: Uuid,
     create_datetime: NaiveDateTime,
     kind: String,
+    unit: Option<Json<NotificationUnit>>,
     small_text: String,
     table_text: String,
     big_text: Option<String>,
@@ -38,7 +41,7 @@ struct SettingsRow {
 
 impl MessageRow {
     const COLUMNS: &str = "uuid, user_uuid, create_datetime, type AS kind, small_text, table_text,
-        big_text, is_read, read_datetime";
+        big_text, is_read, read_datetime, data->'unit' AS unit";
     const VISIBLE: &str = "is_processed AND table_text IS NOT NULL";
 
     fn filter_list(query: &mut QueryBuilder<Postgres>, user: Uuid, filter: &NotificationFilter) {
@@ -65,6 +68,7 @@ impl TryFrom<MessageRow> for NotificationMessage {
             user_uuid: row.user_uuid,
             create_datetime: row.create_datetime,
             kind: NotificationKind::from_wire(&row.kind).context("Decode notification type")?,
+            unit: row.unit.map(|unit| unit.0),
             small_text: row.small_text,
             table_text: row.table_text,
             big_text: row.big_text,

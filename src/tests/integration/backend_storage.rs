@@ -47,7 +47,7 @@ use crate::use_cases::{
             RemoveLink,
         },
         unit_io::{ChangeUnitIoSettings, ListUnitIos, UnitIoFilter, UnitIoSettings},
-        unit_list::{IncludedIo, ListUnits, UnitListFilter},
+        unit_list::{IncludedIo, ListUnits, ReadUnitOverview, UnitListFilter},
         unit_management::{ProcessorNotifier, ReadSelectedManifest, RemoveUnit, UnitHistory},
     },
     errors::{ApplicationError, Fault},
@@ -935,6 +935,23 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
     );
     permissions.execute(&creator_agent, grant(viewer)).await?;
 
+    sqlx::query(
+        "UPDATE units SET firmware_update_status = 'Error', unit_state_dict = $2 WHERE uuid = $1",
+    )
+    .bind(hidden)
+    .bind(r#"{"pu_tag_version":"v1","memory":{"ram_free":10,"ram_size":100}}"#)
+    .execute(&database.sql)
+    .await?;
+    let overview = ReadUnitOverview(&database.store);
+    let mine = overview.execute(&creator_agent).await?;
+    assert_eq!(mine.total, 4);
+    assert_eq!(mine.update_failed, 1);
+    assert_eq!(mine.low_memory, 1);
+    assert_eq!(mine.memory_reporting, 1);
+    assert_eq!(mine.needs_attention, 1);
+    assert_eq!(mine.attention.first().map(|unit| unit.uuid), Some(hidden));
+    assert_eq!(overview.execute(&owner).await?.total, 0);
+
     let list = ListUnits {
         units: database.store.clone(),
         reserved_inputs: Arc::from([]),
@@ -1412,7 +1429,10 @@ async fn stores_hourly_device_counts_from_recently_successful_trusted_peers() ->
         .execute(&database.sql)
         .await?;
     }
-    let metrics = database.store.active_peer_metrics(since, through).await?;
+    let metrics = database
+        .store
+        .active_peer_metrics(since, through, None)
+        .await?;
     assert_eq!(
         (
             metrics.instances,
@@ -1446,7 +1466,7 @@ async fn stores_hourly_device_counts_from_recently_successful_trusted_peers() ->
     );
 
     const LOCAL: &str = "https://local.test/api/v1/instance";
-    let snapshot = PublishInstance::new(
+    let mut snapshot = PublishInstance::new(
         database.store.clone(),
         InstanceDescriptor {
             name: "Test instance",
@@ -1462,6 +1482,7 @@ async fn stores_hourly_device_counts_from_recently_successful_trusted_peers() ->
     )
     .execute()
     .await?;
+    snapshot.instance.feature_flags.pu_ff_federation_enable = true;
     let dashboard = || ReadPublicDashboard::new(database.store.clone(), LOCAL.into());
     assert_eq!(
         dashboard()
@@ -1482,6 +1503,28 @@ async fn stores_hourly_device_counts_from_recently_successful_trusted_peers() ->
     let report = dashboard().execute(&snapshot).await?;
     assert_eq!(report.statistics.devices, 5);
     assert_eq!(report.statistics.connections_percent, Some(600.0));
+
+    snapshot.instance.metrics.unit_count = 10;
+    sqlx::query(
+        "INSERT INTO peers (uuid, url, trust_status, last_collection_status,
+         last_success_datetime, state, consecutive_success_count, create_datetime)
+         VALUES ($1, $2, 'Trust', 'Success', $3, $4, 1, $3)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(LOCAL)
+    .bind((Utc::now() - TimeDelta::minutes(1)).naive_utc())
+    .bind(sqlx::types::Json(&first_metrics))
+    .execute(&database.sql)
+    .await?;
+    let report = dashboard().execute(&snapshot).await?;
+    assert_eq!(report.statistics.devices, 15);
+    assert_eq!(report.instances[0].unit_count, Some(10));
+
+    snapshot.instance.feature_flags.pu_ff_federation_enable = false;
+    let report = dashboard().execute(&snapshot).await?;
+    assert_eq!(report.statistics.active_instances, 1);
+    assert_eq!(report.statistics.devices, 10);
+    assert_eq!(report.instances.len(), 1);
     Ok(())
 }
 

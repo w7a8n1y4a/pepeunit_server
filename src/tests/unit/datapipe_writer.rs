@@ -7,13 +7,13 @@ use anyhow::{Result, bail};
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
 use tokio::{
-    sync::{Notify, mpsc},
+    sync::{Notify, mpsc, oneshot},
     time::timeout,
 };
 use uuid::Uuid;
 
 use crate::entities::telemetry::data_pipe::{Alert, Sample, StatePoint, ValueType};
-use crate::frameworks::data_pipe::DataPipe;
+use crate::frameworks::data_pipe::{DataPipe, LogResetRequest, WriteRequest};
 use crate::use_cases::telemetry::{
     buffers::{AggregationRecord, LastValue, Record, TelemetryStorage, WindowRecord},
     process_message::TelemetryWrite,
@@ -125,8 +125,63 @@ async fn retries_the_same_batch_with_a_bounded_queue_and_drains_on_close() -> Re
     Ok(())
 }
 
-fn window_write(io: Uuid, at: DateTime<Utc>, value: &'static [u8]) -> TelemetryWrite {
-    TelemetryWrite::Sample(
+async fn clearing_logs_discards_buffered_and_delayed_samples_only_for_that_output() -> Result<()> {
+    let storage = Arc::new(InterruptedWindowStorage::default());
+    storage.resume.notify_one();
+    let (tx, rx) = mpsc::channel(8);
+    let writer = tokio::spawn(DataPipe::write_effects(
+        rx,
+        storage.clone(),
+        StoredBytes::default(),
+        8,
+        Duration::from_secs(60),
+    ));
+    let log = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let before = Utc::now() - TimeDelta::seconds(1);
+    tx.send(window_write(log, before, b"buffered")).await?;
+    tx.send(window_write(other, before, b"other output"))
+        .await?;
+
+    let (completed, result) = oneshot::channel();
+    let clearing_storage = storage.clone();
+    tx.send(WriteRequest::ClearLogs(LogResetRequest {
+        uuid: log,
+        clear: Box::new(move || {
+            Box::pin(async move {
+                assert!(clearing_storage.attempts.lock().unwrap().is_empty());
+                Ok(())
+            })
+        }),
+        completed,
+    }))
+    .await?;
+    timeout(Duration::from_secs(3), result).await???;
+
+    tx.send(window_write(log, before, b"delayed")).await?;
+    tx.send(window_write(
+        log,
+        Utc::now() + TimeDelta::milliseconds(1),
+        b"replay",
+    ))
+    .await?;
+    drop(tx);
+    timeout(Duration::from_secs(5), writer).await???;
+    let attempts = storage.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0], attempts[1]);
+    assert_eq!(
+        attempts[0].values,
+        [
+            Bytes::from_static(b"other output"),
+            Bytes::from_static(b"replay")
+        ],
+    );
+    Ok(())
+}
+
+fn window_write(io: Uuid, at: DateTime<Utc>, value: &'static [u8]) -> WriteRequest {
+    WriteRequest::Persist(TelemetryWrite::Sample(
         io,
         Sample::Window {
             point: StatePoint {
@@ -136,7 +191,7 @@ fn window_write(io: Uuid, at: DateTime<Utc>, value: &'static [u8]) -> TelemetryW
             },
             expires_at: at + TimeDelta::hours(1),
         },
-    )
+    ))
 }
 
 fn resource_batches_count_distinct_unit_io_hours() -> Result<()> {
@@ -168,5 +223,6 @@ fn resource_batches_count_distinct_unit_io_hours() -> Result<()> {
 
 unit_cases! {
     async retries_the_same_batch_with_a_bounded_queue_and_drains_on_close,
+    async clearing_logs_discards_buffered_and_delayed_samples_only_for_that_output,
     sync resource_batches_count_distinct_unit_io_hours,
 }

@@ -9,7 +9,7 @@ use super::{
     ClickHouseStore,
     samples::{RECORDS_TABLE, WINDOW_TABLE},
 };
-use crate::entities::telemetry::logs::{LogLevel, LogSamples, LogTopic, UnitLog};
+use crate::entities::telemetry::logs::{LogLevel, LogOutput, LogSamples, LogTopic, UnitLog};
 use crate::use_cases::devices::unit_logs::UnitLogHistory;
 use crate::use_cases::notifications::reports::UnitErrorLogs;
 use crate::use_cases::pagination::{Page, Paged, SortOrder};
@@ -30,6 +30,8 @@ impl LogTable {
     }
 
     fn entries(self) -> String {
+        const DEVICE_DATE: &str = "^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})?$";
+        let minimum = LogOutput::MIN_DEVICE_TIMESTAMP * 1000;
         let (table, expiration, retained) = match self {
             Self::TimeWindow => (
                 WINDOW_TABLE,
@@ -39,11 +41,14 @@ impl LogTable {
             Self::NRecords => (RECORDS_TABLE, "CAST(NULL AS Nullable(DateTime))", ""),
         };
         format!(
-            "SELECT unit_io_uuid, create_datetime AS received, {expiration} AS expires,
+            "WITH JSONExtractString(entry, 'create_datetime') AS device_time,
+                  if(match(device_time, '{DEVICE_DATE}'),
+                     parseDateTime64BestEffortOrNull(device_time, 3, 'UTC'), NULL) AS device_at
+             SELECT unit_io_uuid, create_datetime AS received, {expiration} AS expires,
                     sipHash128(state) AS batch_key, position,
                     JSONExtractString(entry, 'level') AS level, JSONExtractString(entry, 'text') AS text,
-                    coalesce(parseDateTime64BestEffortOrNull(JSONExtractString(entry, 'create_datetime'), 3, 'UTC'),
-                             create_datetime) AS at
+                    coalesce(if(device_at >= fromUnixTimestamp64Milli({minimum}, 'UTC'), device_at, NULL),
+                             addSeconds(create_datetime, toInt64(position) - 1)) AS at
              FROM {table}
              ARRAY JOIN JSONExtractArrayRaw(state) AS entry, arrayEnumerate(JSONExtractArrayRaw(state)) AS position
              PREWHERE unit_io_uuid IN $1{retained}"

@@ -241,7 +241,7 @@ impl SampleHistory for ClickHouseStore {
     async fn clear_samples(&self, uuid: Uuid) -> Result<()> {
         self.connection
             .request(Self::REQUEST_TIMEOUT, move |client| async move {
-                Self::clear_unit_samples(&client, uuid).await
+                Self::clear_unit_samples(&client, uuid, false).await
             })
             .await
             .context("Clear DataPipe history")
@@ -295,7 +295,7 @@ impl SampleArchiveStore for ClickHouseStore {
                 let deduplication = session
                     .insert_deduplication(InsertDeduplication::Disabled)
                     .await?;
-                Self::clear_unit_samples(&session.client, uuid).await?;
+                Self::clear_unit_samples(&session.client, uuid, false).await?;
                 prepared.insert(&session.client, deduplication).await
             })
             .await
@@ -304,6 +304,15 @@ impl SampleArchiveStore for ClickHouseStore {
 }
 
 impl ClickHouseStore {
+    pub async fn clear_log_samples(&self, uuid: Uuid) -> Result<()> {
+        self.connection
+            .request(Self::REQUEST_TIMEOUT, move |client| async move {
+                Self::clear_unit_samples(&client, uuid, true).await
+            })
+            .await
+            .context("Clear Unit log history before replay")
+    }
+
     async fn stored_samples(
         &self,
         filter: &SampleFilter,
@@ -357,9 +366,14 @@ impl ClickHouseStore {
         }
     }
 
-    async fn clear_unit_samples(client: &Client, uuid: Uuid) -> klickhouse::Result<()> {
+    async fn clear_unit_samples(client: &Client, uuid: Uuid, wait: bool) -> klickhouse::Result<()> {
+        let settings = if wait {
+            " SETTINGS mutations_sync = 1"
+        } else {
+            ""
+        };
         for table in [RECORDS_TABLE, WINDOW_TABLE, AGGREGATION_TABLE] {
-            let query = format!("ALTER TABLE {table} DELETE WHERE unit_io_uuid IN ($1)");
+            let query = format!("ALTER TABLE {table} DELETE WHERE unit_io_uuid IN ($1){settings}");
             client.execute(QueryBuilder::new(&query).arg(uuid)).await?;
         }
         Ok(())

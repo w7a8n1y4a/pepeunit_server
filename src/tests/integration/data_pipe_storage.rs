@@ -589,6 +589,8 @@ async fn unit_logs_project_retained_batches_before_filtering_and_pagination() ->
         {"level": "Error", "text": "first\nline", "create_datetime": device_time.with_timezone(&offset).to_rfc3339()},
         {"level": "Info", "text": "second", "create_datetime": now.naive_utc().to_string()},
         {"level": "Warning", "text": "third"},
+        {"level": "Warning", "text": "fourth", "create_datetime": "1970-01-01T00:00:00.432Z"},
+        {"level": "Warning", "text": "fifth", "create_datetime": "03:04:05"},
     ]).to_string();
     let point = |at| StatePoint {
         value: Bytes::copy_from_slice(state.as_bytes()),
@@ -631,9 +633,19 @@ async fn unit_logs_project_retained_batches_before_filtering_and_pagination() ->
     assert_eq!(page.items[0].text, "first\nline");
     assert_eq!(page.items[0].expires_at, Some(expires_at));
     let export = store.all_logs(topic(LogSamples::TimeWindow), 10).await?;
-    assert_eq!(export.len(), 6);
+    assert_eq!(export.len(), 10);
     assert!(export.iter().all(|log| log.unit_uuid == unit_uuid));
-    assert_eq!(export.iter().filter(|log| log.at == now).count(), 4);
+    assert_eq!(export.iter().filter(|log| log.at == now).count(), 2);
+    for (text, position) in [("third", 2), ("fourth", 3), ("fifth", 4)] {
+        let at = now + TimeDelta::seconds(position);
+        assert_eq!(
+            export
+                .iter()
+                .filter(|log| log.text == text && log.at == at)
+                .count(),
+            2
+        );
+    }
     assert_eq!(
         export
             .iter()
@@ -657,7 +669,13 @@ async fn unit_logs_project_retained_batches_before_filtering_and_pagination() ->
     for (samples, expected_count) in [
         (LogSamples::TimeWindow, 2),
         (LogSamples::NRecords, 1),
-        (LogSamples::LastValue { state, at: now }, 1),
+        (
+            LogSamples::LastValue {
+                state: state.clone(),
+                at: now,
+            },
+            1,
+        ),
     ] {
         let topic = topic(samples);
         let counts = store
@@ -677,6 +695,11 @@ async fn unit_logs_project_retained_batches_before_filtering_and_pagination() ->
             .await?;
         assert_eq!(page.total_count, expected_count);
     }
+    let latest = topic(LogSamples::LastValue { state, at: now }).last_logs();
+    assert_eq!(
+        latest[2..].iter().map(|log| log.at).collect::<Vec<_>>(),
+        [2, 3, 4].map(|position| now + TimeDelta::seconds(position)),
+    );
     Ok(())
 }
 

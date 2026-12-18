@@ -1,32 +1,44 @@
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::entities::devices::{payload::Rejection, topics::Direction};
+use crate::entities::devices::topics::Direction;
 
 pub struct LogOutput;
 
 impl LogOutput {
     pub const TOPIC: &str = "log";
+    pub const MIN_DEVICE_TIMESTAMP: i64 = 1_577_836_800;
     const CREATED: &str = "create_datetime";
 
     pub fn matches(direction: Direction, topic: &str) -> bool {
         direction == Direction::Output && topic == Self::TOPIC
     }
 
-    pub fn validate_times(batch: &[Value]) -> Result<(), Rejection> {
-        for (index, entry) in batch.iter().enumerate() {
-            if let Some(time) = entry.get(Self::CREATED).and_then(Value::as_str)
-                && !time.is_empty()
-                && Self::parse_time(time).is_none()
-            {
-                return Err(Rejection(format!(
-                    "log item {index}: invalid create_datetime"
-                )));
-            }
+    pub fn normalize_times(batch: &mut [Value], received_at: DateTime<Utc>) {
+        for (index, entry) in batch.iter_mut().enumerate() {
+            let Some(entry) = entry.as_object_mut() else {
+                continue;
+            };
+            let at = Self::event_time(entry.get(Self::CREATED), received_at, index);
+            entry.insert(
+                Self::CREATED.into(),
+                Value::String(at.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+            );
         }
-        Ok(())
+    }
+
+    fn event_time(
+        value: Option<&Value>,
+        received_at: DateTime<Utc>,
+        index: usize,
+    ) -> DateTime<Utc> {
+        value
+            .and_then(Value::as_str)
+            .and_then(Self::parse_time)
+            .filter(|time| time.timestamp() >= Self::MIN_DEVICE_TIMESTAMP)
+            .unwrap_or_else(|| received_at + TimeDelta::seconds(index as i64))
     }
 
     fn parse_time(text: &str) -> Option<DateTime<Utc>> {
@@ -46,7 +58,6 @@ impl LogOutput {
 struct LogEntry {
     level: LogLevel,
     text: String,
-    create_datetime: Option<String>,
 }
 
 #[derive(Debug)]
@@ -84,6 +95,7 @@ impl LogTopic {
             .into_iter()
             .enumerate()
             .filter_map(|(index, entry)| {
+                let at = LogOutput::event_time(entry.get(LogOutput::CREATED), received_at, index);
                 let entry = LogEntry::deserialize(entry).ok()?;
                 let key = format!("{}:{index}", received_at.timestamp_millis());
                 Some(UnitLog {
@@ -91,11 +103,7 @@ impl LogTopic {
                     unit_uuid,
                     level: entry.level,
                     text: entry.text,
-                    at: entry
-                        .create_datetime
-                        .as_deref()
-                        .and_then(LogOutput::parse_time)
-                        .unwrap_or(received_at),
+                    at,
                     expires_at: None,
                 })
             })

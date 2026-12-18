@@ -221,12 +221,14 @@ impl Application {
             let started = Arc::new(Notify::new());
             let restart = lifecycle::RestartRequest::default();
             let routing_meter = RoutingMeter::default();
+            let log_writer = crate::frameworks::data_pipe::LogHistoryWriter::default();
             let pipe = DataPipe {
                 environment: network.clone(),
                 postgres: postgres.clone(),
                 tokens: tokens.clone(),
                 routing_meter: routing_meter.clone(),
                 mqtt_metrics: mqtt_metrics.clone(),
+                log_writer: log_writer.clone(),
             };
             let data_pipe = async {
                 tokio::select! {
@@ -244,6 +246,7 @@ impl Application {
                 tokens: tokens.clone(),
                 routing_meter,
                 mqtt_metrics,
+                log_writer,
                 restart: restart.clone(),
                 started: started.clone(),
                 listener,

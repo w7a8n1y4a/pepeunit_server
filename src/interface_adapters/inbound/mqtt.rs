@@ -307,13 +307,18 @@ impl MqttPublisher {
 }
 
 impl SendDeviceMessage for MqttPublisher {
-    async fn send(&self, topic: &str, payload: Bytes, qos: MqttQos) -> Result<(), Fault> {
+    fn check_connected(&self, topic: &str) -> Result<(), Fault> {
         if !*self.online.borrow() {
             return Err(Fault::mqtt_invalid(
                 ErrorCode::MqttPublishDisconnected,
                 format!("Cannot publish to {topic}: MQTT client is disconnected"),
             ));
         }
+        Ok(())
+    }
+
+    async fn send(&self, topic: &str, payload: Bytes, qos: MqttQos) -> Result<(), Fault> {
+        self.check_connected(topic)?;
         let qos = match qos {
             MqttQos::AtMostOnce => PublishOptions::at_most_once(),
             MqttQos::AtLeastOnce => PublishOptions::at_least_once(),

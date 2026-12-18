@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::Result;
 use bytes::Bytes;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -348,8 +348,8 @@ async fn mqtt_processing_persists_transformed_samples_independently_of_alerts() 
     Ok(())
 }
 
-async fn mqtt_state_confirms_only_the_selected_tag_and_bad_logs_leave_no_partial_batch()
--> Result<()> {
+async fn mqtt_state_confirms_the_selected_tag_and_log_batches_normalize_event_times() -> Result<()>
+{
     let fixture = ProcessorFixture::new().await?;
     let ports = RecordedMessages::default();
     let options = options();
@@ -377,9 +377,14 @@ async fn mqtt_state_confirms_only_the_selected_tag_and_bad_logs_leave_no_partial
             },
         }),
     )]);
-    let invalid = fixture.message("log", Bytes::from_static(br#"[
-        {"level":"Info","text":"first"},{"level":"Error","text":"second","create_datetime":"invalid"}
-    ]"#));
+    let invalid = fixture.message(
+        "log",
+        Bytes::from_static(
+            br#"[
+        {"level":"Info","text":"first"},{"level":"Error","text":123}
+    ]"#,
+        ),
+    );
     assert!(
         process
             .execute(&fixture.snapshot, Some(&pipes), invalid)
@@ -395,21 +400,21 @@ async fn mqtt_state_confirms_only_the_selected_tag_and_bad_logs_leave_no_partial
             .all(|effect| matches!(effect, MessageEffect::Resource(_)))
     );
     assert!(ports.touched.lock().unwrap().is_empty());
-    let valid = Bytes::from_static(
-        br#"[
-        {"level":"Info","text":"first","create_datetime":"2026-01-02T03:04:05Z"},
-        {"level":"Warning","text":"second","create_datetime":"2026-01-02 03:04:06"}
-    ]"#,
-    );
-    for _ in 0..2 {
-        process
-            .execute(
-                &fixture.snapshot,
-                Some(&pipes),
-                fixture.message("log", valid.clone()),
-            )
-            .await?;
-    }
+    let valid = json!([
+        {"level": "Info", "text": "missing"},
+        {"level": "Warning", "text": "with offset", "create_datetime": "2026-01-02T06:04:05.123+03:00"},
+        {"level": "Error", "text": "invalid", "create_datetime": "invalid"},
+        {"level": "Info", "text": "old uptime", "create_datetime": "1970-01-01T00:00:01Z"},
+        {"level": "Info", "text": "naive UTC", "create_datetime": "2026-01-02 03:04:06"},
+        {"level": "Info", "text": "empty", "create_datetime": ""},
+        {"level": "Info", "text": "long malformed date", "create_datetime": "x".repeat(65)}
+    ]);
+    let mut message = fixture.message("log", valid.to_string());
+    message.received_at += Duration::milliseconds(456);
+    let received_at = message.received_at;
+    process
+        .execute(&fixture.snapshot, Some(&pipes), message)
+        .await?;
     assert!(ports.forwarding.lock().unwrap().is_empty());
     assert_eq!(
         *ports.states.lock().unwrap(),
@@ -426,20 +431,37 @@ async fn mqtt_state_confirms_only_the_selected_tag_and_bad_logs_leave_no_partial
             ),
         ]
     );
-    assert_eq!(*ports.touched.lock().unwrap(), [fixture.unit_uuid; 2]);
+    assert_eq!(*ports.touched.lock().unwrap(), [fixture.unit_uuid]);
     let effects = ports.effects.lock().unwrap();
-    let samples: Vec<_> = effects
-        .iter()
-        .filter_map(|effect| match effect {
-            MessageEffect::Persist(write) => Some(write),
-            MessageEffect::Resource(_) => None,
-        })
-        .collect();
-    assert_eq!(samples.len(), 2);
-    assert!(samples.iter().all(|write| matches!(write,
-        TelemetryWrite::Sample(io, Sample::Window { point, expires_at })
-        if *io == output && point.value == valid && *expires_at - point.at == Duration::days(1)
-    )));
+    let mut samples = effects.iter().filter_map(|effect| match effect {
+        MessageEffect::Persist(write) => Some(write),
+        MessageEffect::Resource(_) => None,
+    });
+    let Some(TelemetryWrite::Sample(io, Sample::Window { point, expires_at })) = samples.next()
+    else {
+        anyhow::bail!("Expected a stored log batch");
+    };
+    assert_eq!(*io, output);
+    assert_eq!(point.at, received_at);
+    assert_eq!(*expires_at, received_at + Duration::days(1));
+    assert!(samples.next().is_none());
+
+    let fallback = |position| {
+        (received_at + Duration::seconds(position)).to_rfc3339_opts(SecondsFormat::Millis, true)
+    };
+    let stored: Value = serde_json::from_slice(&point.value)?;
+    assert_eq!(
+        stored,
+        json!([
+            {"level": "Info", "text": "missing", "create_datetime": fallback(0)},
+            {"level": "Warning", "text": "with offset", "create_datetime": "2026-01-02T03:04:05.123Z"},
+            {"level": "Error", "text": "invalid", "create_datetime": fallback(2)},
+            {"level": "Info", "text": "old uptime", "create_datetime": fallback(3)},
+            {"level": "Info", "text": "naive UTC", "create_datetime": "2026-01-02T03:04:06Z"},
+            {"level": "Info", "text": "empty", "create_datetime": fallback(5)},
+            {"level": "Info", "text": "long malformed date", "create_datetime": fallback(6)}
+        ])
+    );
     Ok(())
 }
 
@@ -510,6 +532,6 @@ async fn mqtt_state_validates_nested_fields_and_rejects_flat_reports() -> Result
 unit_cases! {
     async mqtt_processing_preserves_payload_qos_and_the_selected_recipient,
     async mqtt_processing_persists_transformed_samples_independently_of_alerts,
-    async mqtt_state_confirms_only_the_selected_tag_and_bad_logs_leave_no_partial_batch,
+    async mqtt_state_confirms_the_selected_tag_and_log_batches_normalize_event_times,
     async mqtt_state_validates_nested_fields_and_rejects_flat_reports,
 }

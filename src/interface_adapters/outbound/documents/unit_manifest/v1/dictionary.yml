@@ -190,7 +190,7 @@ output:
       fields:
         level: {type: string, max_bytes: 16, enum: [Debug, Info, Warning, Error, Critical]}
         text: {type: string, max_bytes: 4096}
-        create_datetime: {type: string, max_bytes: 64, optional: true}
+        create_datetime: {type: string, optional: true}
 
 defaults:
   codec:

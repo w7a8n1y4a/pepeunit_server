@@ -7,7 +7,8 @@ RUN dpkg --add-architecture arm64 \
  && rm -rf /var/lib/apt/lists/* \
  && rustup target add aarch64-unknown-linux-gnu
 
-ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+ENV CARGO_HOME=/tmp/pepeunit-cargo \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
     CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
     AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
     CFLAGS_aarch64_unknown_linux_gnu=-I/usr/include/aarch64-linux-gnu \
@@ -15,10 +16,12 @@ ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
     PKG_CONFIG_LIBDIR_aarch64_unknown_linux_gnu=/usr/lib/aarch64-linux-gnu/pkgconfig
 
 COPY Cargo.toml Cargo.lock ./
+COPY docker/build-dependencies.sh /tmp/build-dependencies.sh
+RUN sh /tmp/build-dependencies.sh --target aarch64-unknown-linux-gnu
+
 COPY src/ ./src/
 COPY migrations/ ./migrations/
-RUN CARGO_HOME=/tmp/pepeunit-cargo \
-    cargo build --locked --release --bin pepeunit --target aarch64-unknown-linux-gnu \
+RUN cargo build --locked --release --bin pepeunit --target aarch64-unknown-linux-gnu \
  && install -D target/aarch64-unknown-linux-gnu/release/pepeunit /out/pepeunit \
  && aarch64-linux-gnu-readelf -h /out/pepeunit | grep -Eq 'Machine:[[:space:]]+AArch64' \
  && rm -rf target /tmp/pepeunit-cargo

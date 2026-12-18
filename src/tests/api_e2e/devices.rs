@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, io::Cursor, time::Duration};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use chrono::{TimeDelta, Timelike, Utc};
+use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -683,6 +683,7 @@ impl Run {
         if !self.feature("pu_ff_datapipe_enable") {
             return Ok(());
         }
+        let device_token = device.token()?;
         let logs = ["Debug", "Info", "Warning", "Error", "Critical"].map(|level| {
             json!({
                 "text": format!("api-e2e {level} {}", self.id), "level": level,
@@ -721,28 +722,131 @@ impl Run {
         )
         .await?;
         let window = self
-            .pipe_page(device.token()?, &output.uuid, "TimeWindow", &[])
+            .pipe_page(device_token, &output.uuid, "TimeWindow", &[])
             .await
             .context("Read the DataPipe TimeWindow for the device log output")?;
         ensure!(
             window["count"] == 2,
             "Both log batches must be present in DataPipe history"
         );
+        let state = device.topic("output", "state")?;
+        let state_history = Api::wait(
+            Api::EVENT_TIMEOUT,
+            "The separate state output has no DataPipe history",
+            || self.pipe_page(device_token, &state.uuid, "TimeWindow", &[]),
+            |page| page["count"].as_u64().is_some_and(|count| count > 0),
+        )
+        .await?;
+        let command = r#"{"command":"LogSync"}"#;
+        let messages = format!("/unit-io/{}/messages", sync.uuid);
+        Api::expect_error(
+            self.api
+                .request(Method::POST, &messages, Some(&other.token))
+                .json(&json!({"state": command})),
+            StatusCode::FORBIDDEN,
+            "ACCESS_NOT_CREATOR",
+        )
+        .await?;
+        Api::expect(
+            self.api
+                .request(
+                    Method::POST,
+                    &format!("{messages}/validate"),
+                    Some(&user.token),
+                )
+                .json(&json!({"state": command})),
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        ensure!(
+            self.pipe_page(device_token, &output.uuid, "TimeWindow", &[])
+                .await?
+                == window,
+            "A denied or validation-only LogSync changed log history"
+        );
         self.receive_after(
             connection,
             &sync,
-            || Device::publish(&self.api, &user.token, &sync, r#"{"command":"LogSync"}"#),
+            || Device::publish(&self.api, &user.token, &sync, command),
             |data| {
                 serde_json::from_slice::<Value>(data)
                     .is_ok_and(|value| value["command"] == "LogSync")
             },
         )
         .await?;
+        ensure!(
+            self.pipe_page(device_token, &output.uuid, "TimeWindow", &[])
+                .await?
+                == json!({"count": 0, "pipe_data": []}),
+            "LogSync must clear log DataPipe history before the MQTT command reaches the device"
+        );
+        ensure!(
+            Api::json(request(&user.token), StatusCode::OK).await?
+                == json!({"count": 0, "unit_logs": []}),
+            "The Unit log API exposed old messages after LogSync"
+        );
+        ensure!(
+            self.pipe_page(device_token, &state.uuid, "TimeWindow", &[])
+                .await?
+                == state_history,
+            "LogSync changed the separate state output history"
+        );
+
+        let device_time = "2024-02-12T19:25:43.123+03:00";
+        let replay = [
+            json!({"level": "Info", "text": "Replay with no device time"}),
+            json!({"level": "Debug", "text": "Replay with device time", "create_datetime": device_time}),
+            json!({"level": "Warning", "text": "Replay with invalid device time", "create_datetime": "invalid"}),
+            json!({"level": "Error", "text": "Replay with unsynced device clock", "create_datetime": "1970-01-01T00:00:01Z"}),
+        ];
+        connection
+            .publish(&output, Bytes::from(serde_json::to_vec(&replay)?))
+            .await?;
+        let stored = Api::wait(
+            Api::EVENT_TIMEOUT,
+            "The replay batch did not reach LogSync DataPipe history",
+            || self.pipe_page(device_token, &output.uuid, "TimeWindow", &[]),
+            |page| page["count"] == 1,
+        )
+        .await?;
+        let batch = &stored["pipe_data"][0];
+        let received = DateTime::parse_from_rfc3339(Api::field(batch, "create_datetime")?)?;
+        let entries: Vec<Value> = serde_json::from_str(Api::field(batch, "state")?)?;
+        let page = Api::json(request(&user.token), StatusCode::OK).await?;
+        let rows = page["unit_logs"]
+            .as_array()
+            .context("Read replay log rows")?;
+        ensure!(
+            entries.len() == replay.len()
+                && rows.len() == replay.len()
+                && page["count"] == replay.len(),
+            "Log history must contain only the replayed messages"
+        );
+        let expected_times = [
+            received,
+            DateTime::parse_from_rfc3339(device_time)?,
+            received + TimeDelta::seconds(2),
+            received + TimeDelta::seconds(3),
+        ];
+        let descending_positions = [2, 3, 1, 0];
+        for (index, expected) in replay.iter().enumerate() {
+            for entry in [&entries[index], &rows[descending_positions[index]]] {
+                let recorded = Api::field(entry, "create_datetime")?;
+                ensure!(
+                    entry["text"] == expected["text"]
+                        && entry["level"] == expected["level"]
+                        && recorded.ends_with('Z')
+                        && DateTime::parse_from_rfc3339(recorded)?.timestamp_millis()
+                            == expected_times[index].timestamp_millis(),
+                    "Unexpected timestamp or order for replay entry {index}: {entry}"
+                );
+            }
+        }
         let export = Api::expect(
             self.api.request(
                 Method::GET,
                 &format!("/unit-logs/{}/export", device.uuid),
-                Some(device.token()?),
+                Some(device_token),
             ),
             StatusCode::OK,
         )
@@ -750,10 +854,13 @@ impl Run {
         .text()
         .await?;
         ensure!(
-            logs.iter().all(|entry| entry["text"]
+            replay.iter().all(|entry| entry["text"]
                 .as_str()
-                .is_some_and(|message| export.contains(message))),
-            "Log export lost device messages"
+                .is_some_and(|message| export.contains(message)))
+                && !logs.iter().any(|entry| entry["text"]
+                    .as_str()
+                    .is_some_and(|message| export.contains(message))),
+            "Log export must contain only the replayed messages"
         );
         Ok(())
     }

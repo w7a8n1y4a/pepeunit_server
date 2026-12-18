@@ -120,7 +120,8 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
 
         let mut routing_error = None;
         if source.unit_io.direction == Direction::Output {
-            self.standard_output(source, &value, &wire).await?;
+            self.standard_output(source, &value, &wire, received_at)
+                .await?;
             match source.declaration.routing {
                 Some(Routing::Broadcast) => {
                     if let Some(inputs) = snapshot.links.get(&unit_io_uuid)
@@ -167,13 +168,22 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
             }
         }
         if let Some(pipe) = pipes.and_then(|pipes| pipes.get(&unit_io_uuid)) {
+            let (wire, at) =
+                if LogOutput::matches(source.unit_io.direction, &source.unit_io.topic_name)
+                    && let Payload::Json(Value::Array(mut entries)) = value
+                {
+                    LogOutput::normalize_times(&mut entries, received_at);
+                    (Bytes::from(serde_json::to_vec(&entries)?), received_at)
+                } else {
+                    (wire, Utc::now())
+                };
             let state = self.states.entry(unit_io_uuid).or_default();
             let result = pipe.config.process(
                 &pipe.target,
                 state,
                 &wire,
                 source.declaration.codec == Codec::Raw,
-                Utc::now(),
+                at,
                 self.options.notifications,
             )?;
             if let Some(result) = result {
@@ -262,7 +272,13 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
         anyhow::Error::new(reason).context(format!("UnitIO {uuid}"))
     }
 
-    async fn standard_output(&self, source: &Node, value: &Payload, wire: &Bytes) -> Result<()> {
+    async fn standard_output(
+        &self,
+        source: &Node,
+        value: &Payload,
+        wire: &Bytes,
+        received_at: DateTime<Utc>,
+    ) -> Result<()> {
         let unit_uuid = source.unit_io.unit_uuid;
         match source.unit_io.topic_name.as_str() {
             "state" => {
@@ -284,14 +300,7 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
                     })
                     .await
             }
-            LogOutput::TOPIC => {
-                if let Payload::Json(Value::Array(entries)) = value
-                    && let Err(reason) = LogOutput::validate_times(entries)
-                {
-                    return Err(self.reject(source, reason).await);
-                }
-                self.ports.touch_unit(unit_uuid, Utc::now()).await
-            }
+            LogOutput::TOPIC => self.ports.touch_unit(unit_uuid, received_at).await,
             _ => Ok(()),
         }
     }

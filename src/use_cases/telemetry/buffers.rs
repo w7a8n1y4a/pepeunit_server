@@ -121,6 +121,14 @@ pub struct PendingTelemetry {
 }
 
 impl PendingTelemetry {
+    pub fn discard_samples(&mut self, uuid: Uuid) {
+        self.values.remove(&uuid);
+        self.records.rows.retain(|row| row.unit_io_uuid != uuid);
+        self.window.rows.retain(|row| row.unit_io_uuid != uuid);
+        self.aggregates.retain(|(_, io), _| *io != uuid);
+        self.aggregation.rows.retain(|row| row.unit_io_uuid != uuid);
+    }
+
     pub fn add(&mut self, effect: TelemetryWrite) {
         match effect {
             TelemetryWrite::Alert(alert) => self.alerts.push(alert),

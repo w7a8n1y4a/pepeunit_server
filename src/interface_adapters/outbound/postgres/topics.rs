@@ -94,6 +94,29 @@ impl UnitLogTopics for PostgresStore {
     }
 }
 
+impl PostgresStore {
+    pub async fn log_output_uuid(&self, unit: Uuid) -> Result<Option<Uuid>> {
+        sqlx::query_scalar(
+            "SELECT uuid FROM units_io WHERE unit_uuid = $1 AND type = $2 AND topic_name = $3",
+        )
+        .bind(unit)
+        .bind(Direction::Output.as_wire())
+        .bind(LogOutput::TOPIC)
+        .fetch_optional(&self.pool)
+        .await
+        .context("Find the Unit log output")
+    }
+
+    pub async fn clear_log_state(&self, uuid: Uuid) -> Result<()> {
+        sqlx::query("UPDATE units_io SET state = NULL WHERE uuid = $1")
+            .bind(uuid)
+            .execute(&self.pool)
+            .await
+            .context("Clear the last value of the Unit log output")?;
+        Ok(())
+    }
+}
+
 impl UnitIoDetailsRow {
     pub const DETAIL_SELECT: &str = "SELECT io.uuid, io.type AS direction, io.visibility_level,
         io.is_rewritable_input, io.topic_name, io.last_update_datetime,

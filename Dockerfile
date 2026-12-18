@@ -3,11 +3,15 @@ FROM rust:1.100.1-alpine${ALPINE_VERSION} AS builder
 WORKDIR /src
 RUN apk add --no-cache gcc musl-dev openssl-dev pkgconf
 
+ENV CARGO_HOME=/tmp/pepeunit-cargo \
+    RUSTFLAGS="-C target-feature=-crt-static"
 COPY Cargo.toml Cargo.lock ./
+COPY docker/build-dependencies.sh /tmp/build-dependencies.sh
+RUN sh /tmp/build-dependencies.sh
+
 COPY src/ ./src/
 COPY migrations/ ./migrations/
-RUN CARGO_HOME=/tmp/pepeunit-cargo RUSTFLAGS="-C target-feature=-crt-static" \
-    cargo build --locked --release --bin pepeunit \
+RUN cargo build --locked --release --bin pepeunit \
  && install -D target/release/pepeunit /out/pepeunit \
  && rm -rf target /tmp/pepeunit-cargo
 

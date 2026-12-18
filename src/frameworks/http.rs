@@ -21,6 +21,7 @@ use crate::entities::federation::PeerAddress;
 use crate::entities::instances::http_limits::HttpLimits;
 use crate::frameworks::{
     api_e2e_jobs::ApiE2eJobs,
+    data_pipe::{DeviceLogHistory, LogHistoryWriter},
     federation_jobs::FederationJobs,
     firmware_jobs::FirmwareJobs,
     job_limits::JobLimits,
@@ -117,6 +118,7 @@ pub struct HttpServer {
     pub tokens: JwtTokens,
     pub routing_meter: RoutingMeter,
     pub mqtt_metrics: Arc<MqttMetrics>,
+    pub(crate) log_writer: LogHistoryWriter,
     pub restart: RestartRequest,
     pub started: Arc<Notify>,
     pub listener: TcpListener,
@@ -281,6 +283,11 @@ impl HttpServer {
                 reserved_inputs: reserved_inputs.clone(),
             },
             publisher: mqtt.clone(),
+            logs: Arc::new(DeviceLogHistory {
+                postgres: self.postgres.clone(),
+                clickhouse: samples.clone(),
+                writer: self.log_writer,
+            }),
             domain: domain.clone(),
         });
         let firmware_update = Arc::new(SendFirmwareUpdate {

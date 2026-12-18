@@ -17,6 +17,12 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod log_reset;
+use self::log_reset::LogCutoffs;
+pub(crate) use self::log_reset::{
+    DeviceLogHistory, LogHistoryWriter, LogResetRequest, WriteRequest,
+};
+
 use crate::entities::devices::payload::Rejection;
 use crate::entities::telemetry::data_pipe::Alert;
 use crate::frameworks::settings::{DataPipeEnvironment, PipeRuntimeSettings};
@@ -37,8 +43,7 @@ use crate::use_cases::telemetry::configuration::{
     PipeConfigurations, RefreshConfiguration, Snapshot,
 };
 use crate::use_cases::telemetry::process_message::{
-    IncomingMessage, MessageEffect, MessagePorts, OutgoingMessage, ProcessMessage, TelemetryWrite,
-    UnitState,
+    IncomingMessage, MessageEffect, MessagePorts, OutgoingMessage, ProcessMessage, UnitState,
 };
 use crate::use_cases::telemetry::resources::RecordTraffic;
 
@@ -48,6 +53,7 @@ pub struct DataPipe {
     pub tokens: JwtTokens,
     pub routing_meter: RoutingMeter,
     pub mqtt_metrics: Arc<MqttMetrics>,
+    pub(crate) log_writer: LogHistoryWriter,
 }
 
 struct LiveConfiguration {
@@ -59,7 +65,7 @@ struct LiveConfiguration {
 struct ProcessorIo {
     postgres: PostgresStore,
     publisher: MqttPublisher,
-    effects: mpsc::Sender<TelemetryWrite>,
+    effects: mpsc::Sender<WriteRequest>,
     resources: ResourceMeter,
     routing_meter: RoutingMeter,
     mqtt_metrics: Arc<MqttMetrics>,
@@ -117,6 +123,7 @@ impl DataPipe {
         let metrics_storage = ClickHouseStore::new(&self.environment.clickhouse_dsn)?;
         let maintenance_storage = ClickHouseStore::new(&self.environment.clickhouse_dsn)?;
         let (effects, effect_inbox) = mpsc::channel(Self::EFFECT_CAPACITY);
+        self.log_writer.set_writer(Some(effects.clone()));
         let io = Arc::new(ProcessorIo {
             postgres: postgres.clone(),
             publisher,
@@ -219,6 +226,7 @@ impl DataPipe {
             }
         };
 
+        self.log_writer.set_writer(None);
         shutdown.cancel();
         if timeout(Self::SHUTDOWN_TIMEOUT, async {
             if !ingress_exited {
@@ -311,7 +319,7 @@ impl DataPipe {
     }
 
     pub(crate) async fn write_effects<S: TelemetryStorage, M: RecordTraffic>(
-        mut inbox: mpsc::Receiver<TelemetryWrite>,
+        mut inbox: mpsc::Receiver<WriteRequest>,
         storage: S,
         traffic: M,
         batch_size: usize,
@@ -319,6 +327,7 @@ impl DataPipe {
     ) -> Result<()> {
         let mut ticker = lifecycle::interval(flush_interval);
         let mut flush = FlushTelemetry::new(storage, traffic);
+        let mut log_cutoffs = LogCutoffs::default();
         let mut received = Vec::with_capacity(Self::RECEIVE_BATCH_SIZE);
         loop {
             let mode = tokio::select! {
@@ -327,8 +336,16 @@ impl DataPipe {
                     if count == 0 {
                         break;
                     }
-                    for write in received.drain(..) {
-                        flush.pending.add(write);
+                    for request in received.drain(..) {
+                        match request {
+                            WriteRequest::Persist(write) if log_cutoffs.accepts(&write) => {
+                                flush.pending.add(write);
+                            }
+                            WriteRequest::Persist(_) => {}
+                            WriteRequest::ClearLogs(reset) => {
+                                log_cutoffs.clear(reset, &mut flush.pending).await;
+                            }
+                        }
                     }
                     FlushMode::Batch(batch_size)
                 }
@@ -517,7 +534,7 @@ impl MessagePorts for ProcessorIo {
             }
             MessageEffect::Persist(write) => self
                 .effects
-                .send(write)
+                .send(WriteRequest::Persist(write))
                 .await
                 .context("DataPipe writer stopped"),
         }

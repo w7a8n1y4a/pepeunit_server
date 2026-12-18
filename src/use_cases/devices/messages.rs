@@ -7,6 +7,7 @@ use base64::{
 };
 use bytes::Bytes;
 use chrono::{NaiveDateTime, Utc};
+use futures_util::future::BoxFuture;
 use uuid::Uuid;
 
 use super::unit::{UnitCatalog, UnitOwners, check_device_ownership};
@@ -42,12 +43,20 @@ pub trait InputStateStore:
 pub(crate) const BYTES_PER_KIB: i64 = 1024;
 
 pub trait SendDeviceMessage: Send + Sync {
+    fn check_connected(&self, _topic: &str) -> Result<(), Fault> {
+        Ok(())
+    }
+
     fn send(
         &self,
         topic: &str,
         payload: Bytes,
         qos: MqttQos,
     ) -> impl Future<Output = Result<(), Fault>> + Send;
+}
+
+pub trait ClearDeviceLogs: Send + Sync {
+    fn clear(&self, unit: Uuid) -> BoxFuture<'_, Result<()>>;
 }
 
 pub struct InputMessage {
@@ -66,6 +75,7 @@ pub struct InspectInputState<R, W, M> {
 pub struct SendInputMessage<R, W, M, P> {
     pub inspect: InspectInputState<R, W, M>,
     pub publisher: P,
+    pub logs: Arc<dyn ClearDeviceLogs>,
     pub domain: String,
 }
 
@@ -239,12 +249,17 @@ where
         uuid: Uuid,
         state: &str,
     ) -> Result<(), ApplicationError> {
-        self.send(self.inspect.execute(agent, uuid, state).await?)
-            .await
+        let io = self.inspect.authorize(agent, uuid).await?;
+        let message = self.inspect.validate(&io, state).await?;
+        self.send(&io, message).await
     }
 
-    async fn send(&self, message: InputMessage) -> Result<(), ApplicationError> {
+    async fn send(&self, io: &UnitIo, message: InputMessage) -> Result<(), ApplicationError> {
         let topic = format!("{}/{}", self.domain, message.io_uuid);
+        if io.topic_name == BackendCommand::LogSync.topic() {
+            self.publisher.check_connected(&topic)?;
+            self.logs.clear(io.unit_uuid).await?;
+        }
         self.publisher
             .send(&topic, message.payload, message.qos)
             .await?;
@@ -273,9 +288,8 @@ where
             )
             .into());
         }
-        self.0
-            .send(self.0.inspect.validate(&io, state).await?)
-            .await?;
+        let message = self.0.inspect.validate(&io, state).await?;
+        self.0.send(&io, message).await?;
         Ok(self
             .0
             .inspect

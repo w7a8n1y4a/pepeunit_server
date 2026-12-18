@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Multipart, State, multipart::MultipartRejection},
@@ -8,8 +7,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use serde_json::{Map, Value};
 
 use super::{ApiError, SessionHeaders, session, upload};
+use crate::entities::devices::manifest::ManifestKey;
 use crate::entities::identity::UserRole;
 use crate::use_cases::identity::authorization::Authorization;
 use crate::use_cases::{
@@ -64,7 +65,7 @@ where
             .map_err(ApiError::Fault)?;
         let content = Self::upload(form).await?;
         let documentation = api.readme.execute(&identity.agent, content).await?;
-        let markup = ManifestReadme::render(documentation)?;
+        let markup = ManifestReadme::render(documentation);
         Ok((
             [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
             markup,
@@ -78,12 +79,14 @@ where
 }
 
 #[derive(Default)]
-struct ManifestReadme {
+pub(crate) struct ManifestReadme {
     lines: Vec<String>,
 }
 
 impl ManifestReadme {
-    fn render(document: ManifestDocumentation) -> Result<String> {
+    const TOPIC_COLUMNS: [&str; 4] = ["Topic", "Type", "QoS", "Description"];
+
+    pub(crate) fn render(document: ManifestDocumentation) -> String {
         let mut readme = Self::default();
         let search = document.search;
         readme.heading(1, &search.name);
@@ -127,22 +130,113 @@ impl ManifestReadme {
                 readme.paragraph(text.trim_end());
             }
         }
-        for (title, fields) in [
-            ("Environment", document.env),
-            ("Input", document.input),
-            ("Output", document.output),
-        ] {
-            if !fields.is_empty() {
-                readme.heading(2, title);
-                readme.lines.push("```json".into());
-                readme.lines.push(
-                    serde_json::to_string_pretty(&fields)
-                        .context("Render manifest declarations as JSON")?,
-                );
-                readme.paragraph("```");
+        readme.declarations(
+            "Environment",
+            ["Name", "Type", "Default", "Description"],
+            ManifestKey::Default,
+            &document.env,
+        );
+        readme.declarations(
+            "Input",
+            Self::TOPIC_COLUMNS,
+            ManifestKey::Qos,
+            &document.input,
+        );
+        readme.commands(&document.input);
+        readme.declarations(
+            "Output",
+            Self::TOPIC_COLUMNS,
+            ManifestKey::Qos,
+            &document.output,
+        );
+        format!("{}\n", readme.lines.join("\n").trim_end())
+    }
+
+    fn declarations(
+        &mut self,
+        title: &str,
+        columns: [&str; 4],
+        value_key: ManifestKey,
+        fields: &Map<String, Value>,
+    ) {
+        if fields.is_empty() {
+            return;
+        }
+        self.heading(2, title);
+        self.lines.push(format!("| {} |", columns.join(" | ")));
+        self.lines.push("| --- | --- | --- | --- |".into());
+        for (name, field) in fields {
+            let kind = field[ManifestKey::Type.as_wire()].as_str().unwrap_or("—");
+            let value = field
+                .get(value_key.as_wire())
+                .map_or_else(|| "—".into(), |value| Self::code(&value.to_string()));
+            let description = field[ManifestKey::Description.as_wire()]
+                .as_str()
+                .unwrap_or_default();
+            self.lines.push(format!(
+                "| {} | {} | {} | {} |",
+                Self::code(name),
+                Self::code(kind),
+                Self::table_cell(&value),
+                Self::table_cell(description),
+            ));
+        }
+        self.lines.push(String::new());
+    }
+
+    fn commands(&mut self, fields: &Map<String, Value>) {
+        let rows: Vec<_> = fields
+            .iter()
+            .filter_map(|(topic, field)| {
+                let examples = field[ManifestKey::Examples.as_wire()].as_object()?;
+                if examples.is_empty() {
+                    return None;
+                }
+                let names: Vec<_> = examples.keys().map(|name| Self::code(name)).collect();
+                Some(format!("- {} · {}", Self::code(topic), names.join(", ")))
+            })
+            .collect();
+        if !rows.is_empty() {
+            self.heading(3, "Commands");
+            self.lines.extend(rows);
+            self.lines.push(String::new());
+        }
+    }
+
+    fn code(value: &str) -> String {
+        let ticks = value
+            .split(|character| character != '`')
+            .map(str::len)
+            .max()
+            .unwrap_or(0);
+        if ticks == 0 {
+            format!("`{value}`")
+        } else {
+            let fence = "`".repeat(ticks + 1);
+            format!("{fence} {value} {fence}")
+        }
+    }
+
+    fn table_cell(value: &str) -> String {
+        let mut cell = String::new();
+        for line in value
+            .split(['\r', '\n'])
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            if !cell.is_empty() {
+                cell.push(' ');
+            }
+            let mut escaped = false;
+            for character in line.chars() {
+                if character == '|' && !escaped {
+                    cell.push('\\');
+                }
+                cell.push(character);
+                escaped = character == '\\' && !escaped;
             }
         }
-        Ok(format!("{}\n", readme.lines.join("\n").trim_end()))
+        cell
     }
 
     fn heading(&mut self, level: usize, title: &str) {

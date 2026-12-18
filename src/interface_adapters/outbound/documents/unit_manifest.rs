@@ -94,17 +94,16 @@ impl UnitManifestRepository {
             .source
             .shift_remove(env_key)
             .unwrap_or_else(|| Value::Object(Map::new()));
-        Self::redact_environment_fields(&mut environment, false);
+        if let Some(fields) = environment.as_object_mut() {
+            Self::redact_environment_fields(fields, false);
+        }
         Ok(self.yaml.render(Value::Object(Map::from_iter([(
             env_key.into(),
             environment,
         )])))?)
     }
 
-    fn redact_environment_fields(fields: &mut Value, secret: bool) -> bool {
-        let Some(fields) = fields.as_object_mut() else {
-            return false;
-        };
+    fn redact_environment_fields(fields: &mut Map<String, Value>, secret: bool) -> bool {
         let mut contains_secret = false;
         for field in fields.values_mut() {
             contains_secret |= Self::redact_environment_field(field, secret);
@@ -119,7 +118,10 @@ impl UnitManifestRepository {
         let secret =
             secret || field.get(Key::Secret.as_wire()).and_then(Value::as_bool) == Some(true);
         let mut contains_secret = secret;
-        if let Some(fields) = field.get_mut(Key::Fields.as_wire()) {
+        if let Some(fields) = field
+            .get_mut(Key::Fields.as_wire())
+            .and_then(Value::as_object_mut)
+        {
             contains_secret |= Self::redact_environment_fields(fields, secret);
         }
         if let Some(items) = field.get_mut(Key::Items.as_wire()) {
@@ -129,7 +131,7 @@ impl UnitManifestRepository {
             .get_mut(Key::Variants.as_wire())
             .and_then(Value::as_object_mut)
         {
-            for fields in variants.values_mut() {
+            for fields in variants.values_mut().filter_map(Value::as_object_mut) {
                 contains_secret |= Self::redact_environment_fields(fields, secret);
             }
         }
@@ -296,8 +298,9 @@ impl ManifestDocuments for Arc<UnitManifestRepository> {
             let reserved = match parsed.version {
                 ManifestVersion::V1 => &repository.v1_declarations,
             };
-            let fields = DocumentationFields::from_document(Value::Object(parsed.source))?
+            let mut fields = DocumentationFields::from_document(Value::Object(parsed.source))?
                 .resolve(reserved, &parsed.manifest)?;
+            UnitManifestRepository::redact_environment_fields(&mut fields.env, false);
             Ok(Ok(ManifestDocumentation {
                 version: parsed.version,
                 search,

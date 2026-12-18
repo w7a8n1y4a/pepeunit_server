@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::entities::devices::{
     compatibility::{CompatibilityIssue, LinkCompatibility},
@@ -13,14 +13,18 @@ use crate::entities::{
     identity::{Agent, AgentType, UserAgent, UserRole, UserStatus},
     shared::error_code::ErrorCode,
 };
-use crate::interface_adapters::outbound::documents::unit_manifest::UnitManifestRepository;
 use crate::interface_adapters::outbound::security::{
     jwt::JwtTokens, repository_vault::EncryptedRepositoryVault, text_cipher::AesGcmTextCipher,
+};
+use crate::interface_adapters::{
+    inbound::http::manifests::ManifestReadme,
+    outbound::documents::unit_manifest::UnitManifestRepository,
 };
 use crate::use_cases::{
     devices::{
         access::{AuthorizeMqttTopic, MqttTopics, TopicOwner},
         environment::FirmwareCredentials,
+        manifest::ManifestDocuments,
         visibility::{DeviceVisibility, VisibilityGrants},
     },
     errors::ApplicationError,
@@ -48,6 +52,75 @@ fn tagged_manifest_preserves_markdown_documentation() -> Result<()> {
         Some("Sample the probe and publish the temperature in degrees Celsius.\n"),
     );
     assert!(manifest.docs().schema.is_none());
+    Ok(())
+}
+
+async fn readme_uses_compact_tables_and_command_names() -> Result<()> {
+    let manifest = br#"
+contract_version: v1
+search: {type: actor, name: test-readme, platforms: [linux], description: Table fixture.}
+docs:
+  schema: {link: https://example.com/wiring.png}
+  algorithm: Run the **algorithm**.
+  installation: Follow the installation guide.
+env:
+  POSITION:
+    type: string
+    max_length: 31
+    default: 'A|`B`'
+    description: |
+      Pick **A | B**.
+      See [notes](https://example.com).
+  OPTIONAL_TEXT: {type: string, max_length: 32, nullable: true, default: null}
+  PASSWORD: {type: string, max_length: 32, secret: true, default: private_default}
+  SETTINGS:
+    type: object
+    extra: false
+    fields:
+      token: {type: string, max_length: 32, secret: true}
+    default: {token: nested_private_default}
+input:
+  motor:
+    type: object
+    qos: 1
+    fields:
+      action: {type: string, enum: [firmware_wire_value]}
+    description: Set the motor.
+    examples: {Stop motor: {action: firmware_wire_value}}
+output:
+  status: {type: bool, description: Return the current status.}
+"#;
+    let documentation = Arc::new(UnitManifestRepository::new()?)
+        .read_documentation(manifest.to_vec())
+        .await??;
+    let readme = ManifestReadme::render(documentation);
+    for part in [
+        "## Schema",
+        "https://example.com/wiring.png",
+        "## Work algorithm\n\nRun the **algorithm**.",
+        "## Installation\n\nFollow the installation guide.",
+        "## Environment\n\n| Name | Type | Default | Description |",
+        r#"| `POSITION` | `string` | `` "A\|`B`" `` | Pick **A \| B**. See [notes](https://example.com). |"#,
+        "| `OPTIONAL_TEXT` | `string` | `null` |  |",
+        "| `PASSWORD` | `string` | — |  |",
+        "| `SETTINGS` | `object` | — |  |",
+        "## Input\n\n| Topic | Type | QoS | Description |",
+        "| `motor` | `object` | `1` | Set the motor. |",
+        "### Commands\n\n- `motor` · `Stop motor`",
+        "## Output\n\n| Topic | Type | QoS | Description |",
+        "| `status` | `bool` | `0` | Return the current status. |",
+        "| `state` | `object` | `0` | Report the program version and system state. |",
+    ] {
+        assert!(readme.contains(part), "Missing {part} in README: {readme}");
+    }
+    for absent in [
+        "```json",
+        "private_default",
+        "nested_private_default",
+        "firmware_wire_value",
+    ] {
+        assert!(!readme.contains(absent), "Unexpected {absent} in README");
+    }
     Ok(())
 }
 
@@ -765,6 +838,7 @@ fn backend_tokens_preserve_claims_and_reject_another_signing_key() -> Result<()>
 
 unit_cases! {
     sync tagged_manifest_preserves_markdown_documentation,
+    async readme_uses_compact_tables_and_command_names,
     sync aborted_api_e2e_runs_count_only_executed_scenarios_in_pass_rate,
     async signed_sessions_use_the_current_account_and_expiration,
     sync user_role_requirements_distinguish_all_agents_and_roles,

@@ -826,9 +826,9 @@ impl Run {
             "Platforms | esp32, esp32c3, linux-arm64, custom-platform-v2",
             "## Installation",
             "## Work algorithm",
-            "## Environment",
-            "## Output",
-            "Cel",
+            "## Environment\n\n| Name | Type | Default | Description |",
+            "## Output\n\n| Topic | Type | QoS | Description |",
+            "| `temperature` | `float` | `0` |",
         ] {
             ensure!(text.contains(part), "Generated README is missing {part}");
         }

@@ -436,5 +436,6 @@ fn tile(title: impl Into<String>, kind: PanelType, [x, y, w, h]: [i32; 4]) -> Da
         x_transform: None,
         y_transform: None,
         sources: Vec::new(),
+        pending_bindings: Vec::new(),
     }
 }

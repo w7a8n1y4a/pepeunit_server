@@ -331,11 +331,12 @@ impl<R: DashboardStore + SampleUnits, H: SampleHistory, D: DataPipeDocuments>
     async fn read_tiles(
         &self,
         agent: &Agent,
-        draft_tiles: Vec<DashboardTile>,
+        mut draft_tiles: Vec<DashboardTile>,
         time_range_seconds: u32,
         from: Option<i64>,
         to: Option<i64>,
     ) -> Result<DashboardData, ApplicationError> {
+        draft_tiles.retain(|tile| tile.pending_bindings.is_empty());
         let window = DashboardWindow::from_query(from, to, time_range_seconds, &draft_tiles)?;
         let window = &window;
         let mut sources = HashMap::<_, HashSet<_>>::new();

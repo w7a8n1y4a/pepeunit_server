@@ -4,7 +4,7 @@ use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::devices::payload::Codec;
+use super::devices::{payload::Codec, topics::Direction};
 
 #[derive(Clone)]
 pub struct Dashboard {
@@ -25,6 +25,7 @@ impl Dashboard {
     pub const MAXIMUM_RANGE: u32 = 90 * 24 * 3600;
     pub const MAX_TILES: usize = 32;
     pub const MAX_DOCUMENT_BYTES: usize = 512 * 1024;
+    pub const MAX_CONFIGURATION_BYTES: usize = 2 * 1024 * 1024;
 
     pub fn new(name: String, creator: Uuid, at: NaiveDateTime) -> Self {
         Self {
@@ -425,6 +426,63 @@ pub struct DashboardTile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y_transform: Option<DashboardValueTransform>,
     pub sources: Vec<DashboardSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_bindings: Vec<DashboardBindingHint>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardBindingHint {
+    pub key: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<Direction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit_name: Option<String>,
+}
+
+impl DashboardBindingHint {
+    const TOPIC_LIMIT: usize = 512;
+    const REPOSITORY_URL_LIMIT: usize = 2048;
+    const NAME_LIMIT: usize = 256;
+
+    fn valid_text(&self) -> bool {
+        [
+            (&self.topic, Self::TOPIC_LIMIT),
+            (&self.repository_url, Self::REPOSITORY_URL_LIMIT),
+            (&self.repository_name, Self::NAME_LIMIT),
+            (&self.unit_name, Self::NAME_LIMIT),
+        ]
+        .into_iter()
+        .all(|(field, maximum)| Self::permitted_text(field.as_deref(), maximum))
+    }
+
+    pub(crate) fn discard_invalid_text(mut self) -> Self {
+        for (field, maximum) in [
+            (&mut self.topic, Self::TOPIC_LIMIT),
+            (&mut self.repository_url, Self::REPOSITORY_URL_LIMIT),
+            (&mut self.repository_name, Self::NAME_LIMIT),
+            (&mut self.unit_name, Self::NAME_LIMIT),
+        ] {
+            if !Self::permitted_text(field.as_deref(), maximum) {
+                *field = None;
+            }
+        }
+        self
+    }
+
+    fn permitted_text(value: Option<&str>, maximum: usize) -> bool {
+        value.is_none_or(|value| {
+            !value.trim().is_empty()
+                && value.chars().count() <= maximum
+                && !value.chars().any(char::is_control)
+        })
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -440,6 +498,12 @@ impl DashboardTile {
     const SIZE_LIMIT: u32 = 24;
     const UNIT_LIMIT: usize = 32;
     const NOTE_LIMIT: usize = 4096;
+
+    pub(crate) fn binding_is_pending(&self, uuid: Uuid) -> bool {
+        self.pending_bindings
+            .iter()
+            .any(|binding| binding.key == uuid)
+    }
 
     pub fn validate(&self, source_limit: usize) -> Result<(), &'static str> {
         if self.uuid.is_nil() || !Dashboard::permitted_name(&self.title) {
@@ -538,6 +602,37 @@ impl DashboardTile {
                 })
         }) {
             return Err("Each tile must have distinct sources and valid field paths");
+        }
+        self.validate_pending_bindings(&sources)
+    }
+
+    fn validate_pending_bindings(&self, sources: &BTreeSet<Uuid>) -> Result<(), &'static str> {
+        if self.pending_bindings.is_empty() {
+            return Ok(());
+        }
+        let controls = self.control.as_ref().map(|control| {
+            std::iter::once(control.unit_io_uuid)
+                .chain(control.buttons.iter().flat_map(|button| {
+                    button
+                        .linked_commands
+                        .iter()
+                        .map(|command| command.unit_io_uuid)
+                }))
+                .collect::<BTreeSet<_>>()
+        });
+        let mut seen = BTreeSet::new();
+        for hint in &self.pending_bindings {
+            let referenced = match &controls {
+                Some(controls) => {
+                    hint.direction != Some(Direction::Output) && controls.contains(&hint.key)
+                }
+                None => sources.contains(&hint.key),
+            };
+            if !referenced || !seen.insert(hint.key) || !hint.valid_text() {
+                return Err(
+                    "Each pending binding needs a distinct tile source or input and valid hints",
+                );
+            }
         }
         Ok(())
     }

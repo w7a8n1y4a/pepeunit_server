@@ -114,6 +114,50 @@ impl Run {
         let output = device.topic("output", "output_counter")?;
         let input = device.topic("input", "bounded_counter")?;
         let firmware = device.topic("input", "update")?;
+        let output_binding = format!("/dashboards/bindings/{}", output.uuid);
+        let input_binding = format!("/dashboards/bindings/{}", input.uuid);
+        let firmware_binding = format!("/dashboards/bindings/{}?control=true", firmware.uuid);
+        let described = self.api.get(&output_binding, Some(&account.token)).await?;
+        ensure!(
+            described["key"] == output.uuid
+                && described["direction"] == "Output"
+                && described["topic"] == "output_counter"
+                && described["unit_name"] == unit["name"]
+                && described["repository_url"].is_string(),
+            "The dashboard binding lacks portable output metadata"
+        );
+        let described_control = self
+            .api
+            .get(&firmware_binding, Some(&account.token))
+            .await?;
+        ensure!(
+            described_control["key"] == firmware.uuid
+                && described_control["direction"] == "Input"
+                && described_control["topic"] == "update",
+            "The dashboard binding lacks portable control metadata"
+        );
+        let check_control = |path, payloads| {
+            self.api
+                .request(Method::POST, path, Some(&account.token))
+                .json(&json!({"mode": "buttons", "payloads": payloads}))
+        };
+        let compatible = Api::json(check_control(&input_binding, ["5"]), StatusCode::OK).await?;
+        ensure!(
+            compatible["key"] == input.uuid && compatible["topic"] == "bounded_counter",
+            "A compatible imported control did not resolve"
+        );
+        for (path, payload, code) in [
+            (&input_binding, "11", "UNIT_IO_STATE_INVALID"),
+            (&output_binding, "5", "UNIT_IO_NOT_INPUT"),
+            (&firmware_binding, "5", "DASHBOARD_SETTINGS_INVALID"),
+        ] {
+            Api::expect_error(
+                check_control(path, [payload]),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+            )
+            .await?;
+        }
         let firmware_io = Api::json(
             self.api
                 .request(
@@ -257,6 +301,8 @@ impl Run {
         };
         let saved = Api::json(save(), StatusCode::OK).await?;
         ensure!(saved["tiles"][0]["x"] == -4, "Layout was not saved");
+        self.check_dashboard_import(&account.token, &output.uuid, &input.uuid, tile)
+            .await?;
         let catalog = self.api.get("/dashboards", Some(&account.token)).await?;
         let summary = catalog["dashboards"]
             .as_array()
@@ -384,6 +430,13 @@ impl Run {
             "Dashboard did not return the latest DataPipe sample"
         );
         let other = self.account('h').await?;
+        for binding in [&output_binding, &firmware_binding] {
+            Api::expect(
+                self.api.request(Method::GET, binding, Some(&other.token)),
+                StatusCode::FORBIDDEN,
+            )
+            .await?;
+        }
         Api::expect(
             self.api
                 .request(Method::POST, &data_path, Some(&other.token))
@@ -415,7 +468,7 @@ impl Run {
             denied["tiles"][0]["series"][0]["error"].is_string(),
             "An unshared source was readable"
         );
-        for (resource_type, resource_uuid) in [("Unit", &device.uuid), ("UnitIO", &output.uuid)] {
+        for (resource_type, resource_uuid) in [("UnitIO", &output.uuid), ("Unit", &device.uuid)] {
             Api::expect(
                 self.api
                     .request(Method::POST, "/permissions", Some(&account.token))
@@ -426,6 +479,13 @@ impl Run {
                 StatusCode::CREATED,
             )
             .await?;
+            let described = self.api.get(&output_binding, Some(&other.token)).await?;
+            ensure!(
+                described["topic"] == "output_counter"
+                    && described["unit_name"].is_string() == (resource_type == "Unit")
+                    && described["repository_url"].is_string() == (resource_type == "Unit"),
+                "Binding metadata must respect access to the topic and its parent Unit"
+            );
         }
         let units = Api::json(
             self.api
@@ -501,6 +561,107 @@ impl Run {
             revoked["tiles"][0]["series"][0]["error"].is_string()
                 && revoked["tiles"][0]["series"][0]["points"] == json!([]),
             "Saved tiles must re-check access after revocation"
+        );
+        Api::expect(
+            self.api
+                .request(Method::GET, &output_binding, Some(&other.token)),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn check_dashboard_import(
+        &self,
+        token: &str,
+        output: &str,
+        input: &str,
+        existing_tile: uuid::Uuid,
+    ) -> Result<()> {
+        let source_slot = uuid::Uuid::new_v4();
+        let control_slot = uuid::Uuid::new_v4();
+        let mut imported = json!({
+            "name": self.name('g'), "time_range_seconds": 3600, "refresh_seconds": 15,
+            "tiles": [{
+                "uuid": existing_tile, "title": "Portable history", "type": "table",
+                "x": -4, "y": -2, "w": 8, "h": 4,
+                "sources": [{"unit_io_uuid": source_slot, "last_only": true,
+                    "field_path": "state.memory.free"}],
+                "pending_bindings": [{"key": source_slot, "direction": "Output",
+                    "topic": "output_counter", "repository_name": "Universal Test Unit"}]
+            }, {
+                "uuid": uuid::Uuid::new_v4(), "title": "Portable control", "type": "controls",
+                "x": 4, "y": -2, "w": 8, "h": 4, "sources": [],
+                "control": {"unit_io_uuid": control_slot, "mode": "buttons", "buttons": [{
+                    "label": "Set counter", "payload": "5",
+                    "linked_commands": [{"unit_io_uuid": input, "payload": "6"}]
+                }]},
+                "pending_bindings": [{"key": control_slot, "direction": "Input",
+                    "topic": "bounded_counter"}]
+            }]
+        });
+        let request = || {
+            self.api
+                .request(Method::POST, "/dashboards/import", Some(token))
+        };
+        Api::expect_error(
+            request().json(&imported),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "DASHBOARD_SETTINGS_INVALID",
+        )
+        .await?;
+        imported["tiles"][0]["uuid"] = json!(uuid::Uuid::new_v4());
+        let padded = |value: &Value| format!("{}{value}", " ".repeat(512 * 1024));
+        let created = Api::json(
+            request()
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(padded(&imported)),
+            StatusCode::CREATED,
+        )
+        .await?;
+        let path = format!("/dashboards/{}", Api::field(&created, "uuid")?);
+        self.track(Cleanup::Resource {
+            path: path.clone(),
+            token: token.to_owned(),
+        });
+        let stored = self.api.get(&path, Some(token)).await?;
+        ensure!(
+            stored == created,
+            "The imported dashboard did not round trip"
+        );
+        ensure!(
+            stored["tiles"][0]["sources"] == imported["tiles"][0]["sources"]
+                && stored["tiles"][0]["pending_bindings"]
+                    == imported["tiles"][0]["pending_bindings"]
+                && stored["tiles"][1]["control"] == imported["tiles"][1]["control"]
+                && stored["tiles"][1]["pending_bindings"]
+                    == imported["tiles"][1]["pending_bindings"],
+            "Import lost pending source or linked control settings"
+        );
+        let data_path = format!("{path}/data");
+        let data = self.api.get(&data_path, Some(token)).await?;
+        ensure!(data["tiles"] == json!([]), "Unresolved tiles returned data");
+
+        imported["revision"] = stored["revision"].clone();
+        imported["tiles"][0]["pending_bindings"] = json!([]);
+        imported["tiles"][0]["sources"][0]["unit_io_uuid"] = json!(output);
+        Api::expect(
+            self.api
+                .request(Method::PUT, &path, Some(token))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(padded(&imported)),
+            StatusCode::OK,
+        )
+        .await?;
+        let resolved = self.api.get(&path, Some(token)).await?;
+        let data = self.api.get(&data_path, Some(token)).await?;
+        ensure!(
+            resolved["tiles"][0].get("pending_bindings").is_none()
+                && resolved["tiles"][0]["sources"] == imported["tiles"][0]["sources"]
+                && resolved["tiles"][1]["pending_bindings"]
+                    == imported["tiles"][1]["pending_bindings"]
+                && data["tiles"][0]["series"][0]["unit_io_uuid"] == output,
+            "Rebinding failed to activate the source without changing other pending tiles"
         );
         Ok(())
     }

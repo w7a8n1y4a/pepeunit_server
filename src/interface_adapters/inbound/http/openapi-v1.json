@@ -7446,6 +7446,56 @@
         ]
       }
     },
+    "/api/v1/dashboards/import": {
+      "post": {
+        "tags": ["Dashboards"],
+        "summary": "Create a dashboard from an imported configuration",
+        "description": "Creates the dashboard and all its tiles atomically. Tile sources and commands listed as pending need a UnitIO to be selected before the tile is usable. The request body is limited to 2 MiB.",
+        "operationId": "importDashboard",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DashboardImport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
+          }
+        },
+        "security": [{"APIKeyHeader": []}]
+      }
+    },
     "/api/v1/dashboards/{uuid}": {
       "get": {
         "tags": [
@@ -7552,6 +7602,7 @@
           "Dashboards"
         ],
         "summary": "Save dashboard and tile layout",
+        "description": "The request body is limited to 2 MiB.",
         "operationId": "updateDashboard",
         "parameters": [
           {
@@ -7609,6 +7660,143 @@
           },
           "503": {
             "$ref": "#/components/responses/CapacityReached"
+          }
+        }
+      }
+    },
+    "/api/v1/dashboards/bindings/{uuid}": {
+      "get": {
+        "tags": [
+          "Dashboards"
+        ],
+        "summary": "Describe a Unit I/O binding for dashboard transfer",
+        "description": "Checks the caller's permission to use the Unit I/O as a dashboard data source or control input and returns its identifying metadata.",
+        "operationId": "getDashboardBinding",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "control",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Check permission to use the topic as a control input."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Dashboard binding metadata",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardBindingHint"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller cannot use this Unit I/O in the requested role"
+          },
+          "422": {
+            "description": "Invalid parameters, missing Unit I/O, or an output requested as a control input"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Dashboards"
+        ],
+        "summary": "Validate a dashboard control binding for transfer",
+        "description": "Checks that the caller can use the input and that its current schema accepts the control payloads and codec. Does not send the payloads.",
+        "operationId": "checkDashboardControlBinding",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "$ref": "#/components/schemas/DashboardControl/properties/mode"
+                  },
+                  "payloads": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                  },
+                  "number": {
+                    "$ref": "#/components/schemas/DashboardControlNumber"
+                  },
+                  "message_codec": {
+                    "$ref": "#/components/schemas/DashboardControl/properties/message_codec"
+                  }
+                },
+                "required": [ "mode", "payloads" ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Compatible dashboard binding",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardBindingHint"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller cannot use this Unit I/O as a control"
+          },
+          "422": {
+            "description": "Invalid parameters or incompatible input or payloads"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
           }
         }
       }
@@ -8528,6 +8716,36 @@
         "required": [
           "name"
         ]
+      },
+      "DashboardImport": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "time_range_seconds": {
+            "type": ["integer", "null"],
+            "minimum": 60,
+            "maximum": 7776000,
+            "default": 21600
+          },
+          "refresh_seconds": {
+            "type": ["integer", "null"],
+            "description": "Use 0 to disable refreshing, or set an interval of 5–3600 seconds.",
+            "default": 30
+          },
+          "tiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DashboardTile"
+            },
+            "maxItems": 32
+          }
+        },
+        "required": ["name"]
       },
       "DashboardPanelTypeEnum": {
         "type": "string",
@@ -12843,6 +13061,46 @@
         ],
         "title": "ManifestValidationUpload"
       },
+      "DashboardBindingHint": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "topic": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "Input",
+              "Output"
+            ]
+          },
+          "repository_url": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "repository_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "unit_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "key"
+        ]
+      },
       "DashboardSource": {
         "type": "object",
         "properties": {
@@ -13117,6 +13375,13 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/DashboardSource"
+            }
+          },
+          "pending_bindings": {
+            "description": "Each key identifies an unresolved source or input used by this tile. A tile with pending bindings is omitted from data responses.",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DashboardBindingHint"
             }
           }
         },

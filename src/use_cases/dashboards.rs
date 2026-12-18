@@ -1,3 +1,4 @@
+pub mod bindings;
 pub mod datasource;
 pub mod management;
 pub mod unit;
@@ -17,6 +18,16 @@ use crate::use_cases::{
 pub struct DashboardFilter {
     pub search: String,
     pub order: SortOrder,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardImport {
+    pub name: String,
+    pub time_range_seconds: Option<u32>,
+    pub refresh_seconds: Option<u32>,
+    #[serde(default)]
+    pub tiles: Vec<DashboardTile>,
 }
 
 #[derive(Deserialize)]

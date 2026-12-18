@@ -6,7 +6,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, RawQuery, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use num_traits::ToPrimitive;
 use serde::{Serialize, de::DeserializeOwned};
@@ -23,10 +23,12 @@ use crate::entities::{
 };
 use crate::use_cases::{
     dashboards::{
-        DashboardFilter, DashboardStore,
+        DashboardFilter, DashboardImport, DashboardStore,
+        bindings::{DashboardControlBindingCheck, ReadDashboardBinding},
         datasource::ReadDashboardData,
         management::{
-            CreateDashboard, ListDashboards, ReadDashboard, RemoveDashboard, UpdateDashboard,
+            CreateDashboard, ImportDashboard, ListDashboards, ReadDashboard, RemoveDashboard,
+            UpdateDashboard,
         },
         unit::CreateUnitDashboard,
     },
@@ -45,8 +47,10 @@ pub struct DashboardsApi<R, T, H, D, W, M> {
     pub identity: ResolveAgent<T, R>,
     pub instance: Arc<PublishedView>,
     pub create: CreateDashboard<R>,
+    pub import: ImportDashboard<R, W, M>,
     pub create_from_unit: CreateUnitDashboard<R, W, M>,
     pub read: ReadDashboard<R>,
+    pub binding: ReadDashboardBinding<R, W, M>,
     pub list: ListDashboards<R>,
     pub delete: RemoveDashboard<R>,
     pub update: UpdateDashboard<R, W, M>,
@@ -125,17 +129,28 @@ where
                 post(Self::create_from_unit),
             )
             .route(
-                &format!("{prefix}/dashboards/{{uuid}}"),
-                get(Self::read)
-                    .put(Self::update)
-                    .delete(Self::delete)
+                &format!("{prefix}/dashboards/bindings/{{uuid}}"),
+                get(Self::binding)
+                    .post(Self::check_control_binding)
                     .head(get_only),
+            )
+            .route(
+                &format!("{prefix}/dashboards/{{uuid}}"),
+                get(Self::read).delete(Self::delete).head(get_only),
             )
             .route(
                 &format!("{prefix}/dashboards/{{uuid}}/data"),
                 get(Self::data).post(Self::preview).head(get_only),
             )
             .layer(DefaultBodyLimit::max(Dashboard::MAX_DOCUMENT_BYTES))
+            .route(
+                &format!("{prefix}/dashboards/import"),
+                post(Self::import).layer(DefaultBodyLimit::max(Dashboard::MAX_CONFIGURATION_BYTES)),
+            )
+            .route(
+                &format!("{prefix}/dashboards/{{uuid}}"),
+                put(Self::update).layer(DefaultBodyLimit::max(Dashboard::MAX_CONFIGURATION_BYTES)),
+            )
             .with_state(Arc::new(self))
     }
 
@@ -149,6 +164,17 @@ where
         let fields = ValidationIssue::object(body).map_err(ValidationIssue::into_request)?;
         let name = ValidationIssue::text(&fields, "name").map_err(ValidationIssue::into_request)?;
         let dashboard = api.create.execute(&identity.agent, name).await?;
+        Ok((StatusCode::CREATED, Json(dashboard.into())))
+    }
+
+    async fn import(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        body: Bytes,
+    ) -> Result<(StatusCode, Json<DashboardResponse>), ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let import: DashboardImport = dashboard_body(&headers, &body)?;
+        let dashboard = api.import.execute(&identity.agent, import).await?;
         Ok((StatusCode::CREATED, Json(dashboard.into())))
     }
 
@@ -173,6 +199,42 @@ where
         Ok(private_json(DashboardResponse::from(
             api.read.execute(&identity.agent, uuid).await?,
         )))
+    }
+
+    async fn binding(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Path(uuid): Path<String>,
+        RawQuery(raw): RawQuery,
+    ) -> Result<impl IntoResponse, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        let mut detail = Vec::new();
+        let control = Query::new(raw.as_deref())
+            .boolean("control", &mut detail)
+            .unwrap_or(false);
+        if !detail.is_empty() {
+            return Err(ApiError::Request(ValidationResponse { detail }));
+        }
+        Ok(private_json(
+            api.binding.execute(&identity.agent, uuid, control).await?,
+        ))
+    }
+
+    async fn check_control_binding(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Path(uuid): Path<String>,
+        body: Bytes,
+    ) -> Result<impl IntoResponse, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        let control: DashboardControlBindingCheck = dashboard_body(&headers, &body)?;
+        Ok(private_json(
+            api.binding
+                .check_control(&identity.agent, uuid, control)
+                .await?,
+        ))
     }
 
     async fn list(

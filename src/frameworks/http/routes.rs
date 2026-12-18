@@ -64,9 +64,11 @@ use crate::interface_adapters::outbound::{
 };
 use crate::use_cases::{
     dashboards::{
+        bindings::ReadDashboardBinding,
         datasource::ReadDashboardData,
         management::{
-            CreateDashboard, ListDashboards, ReadDashboard, RemoveDashboard, UpdateDashboard,
+            CreateDashboard, ImportDashboard, ListDashboards, ReadDashboard, RemoveDashboard,
+            UpdateDashboard,
         },
         unit::CreateUnitDashboard,
     },
@@ -405,11 +407,13 @@ impl HttpRoutes<'_> {
             identity: self.identity(),
             instance: self.published.clone(),
             create: CreateDashboard(self.postgres.clone()),
+            import: ImportDashboard(inputs.clone()),
             create_from_unit: CreateUnitDashboard {
                 store: self.postgres.clone(),
                 selected: inputs.selected.clone(),
             },
             read: ReadDashboard(self.postgres.clone()),
+            binding: ReadDashboardBinding(inputs.clone()),
             list: ListDashboards(self.postgres.clone()),
             delete: RemoveDashboard(self.postgres.clone()),
             update: UpdateDashboard {

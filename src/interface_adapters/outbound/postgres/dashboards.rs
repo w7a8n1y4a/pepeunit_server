@@ -11,9 +11,10 @@ use super::{
 };
 use crate::entities::{
     dashboards::{
-        Dashboard, DashboardControl, DashboardImageFormat, DashboardLink, DashboardPreviewTile,
-        DashboardSource, DashboardStatFormat, DashboardStatistic, DashboardSummary, DashboardTile,
-        DashboardTileColors, DashboardValueTransform, PanelType, table_column_visible_by_default,
+        Dashboard, DashboardBindingHint, DashboardControl, DashboardImageFormat, DashboardLink,
+        DashboardPreviewTile, DashboardSource, DashboardStatFormat, DashboardStatistic,
+        DashboardSummary, DashboardTile, DashboardTileColors, DashboardValueTransform, PanelType,
+        table_column_visible_by_default,
     },
     shared::error_code::ErrorCode,
 };
@@ -133,6 +134,10 @@ struct TileSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     y_transform: Option<DashboardValueTransform>,
     sources: IndexMap<Uuid, Option<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_bindings: Vec<DashboardBindingHint>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pending_source_last_only: IndexMap<Uuid, bool>,
 }
 
 impl TileSettings {
@@ -161,6 +166,13 @@ impl TileSettings {
                 .iter()
                 .map(|source| (source.unit_io_uuid, source.field_path.clone()))
                 .collect(),
+            pending_bindings: tile.pending_bindings.clone(),
+            pending_source_last_only: tile
+                .sources
+                .iter()
+                .filter(|source| tile.binding_is_pending(source.unit_io_uuid))
+                .map(|source| (source.unit_io_uuid, source.last_only))
+                .collect(),
         }
     }
 
@@ -186,6 +198,8 @@ impl TileSettings {
             x_transform: None,
             y_transform: None,
             sources: IndexMap::new(),
+            pending_bindings: Vec::new(),
+            pending_source_last_only: IndexMap::new(),
         }
     }
 }
@@ -494,7 +508,12 @@ async fn insert_tiles(
     }
     let sources = tiles
         .iter()
-        .flat_map(|tile| tile.sources.iter().map(move |source| (tile.uuid, source)))
+        .flat_map(|tile| {
+            tile.sources
+                .iter()
+                .filter(|source| !tile.binding_is_pending(source.unit_io_uuid))
+                .map(|source| (tile.uuid, source))
+        })
         .collect::<Vec<_>>();
     if !sources.is_empty() {
         let mut query = QueryBuilder::new(
@@ -559,10 +578,19 @@ fn tile_from_rows(
         .collect();
     let mut sources = Vec::with_capacity(bindings.len());
     for (unit_io_uuid, field_path) in settings.sources {
-        if let Some(binding) = bindings.shift_remove(&unit_io_uuid) {
+        let last_only = bindings
+            .shift_remove(&unit_io_uuid)
+            .map(|binding| binding.last_only)
+            .or_else(|| {
+                settings
+                    .pending_source_last_only
+                    .get(&unit_io_uuid)
+                    .copied()
+            });
+        if let Some(last_only) = last_only {
             sources.push(DashboardSource {
                 unit_io_uuid,
-                last_only: binding.last_only,
+                last_only,
                 field_path,
             });
         }
@@ -595,5 +623,6 @@ fn tile_from_rows(
         x_transform: settings.x_transform,
         y_transform: settings.y_transform,
         sources,
+        pending_bindings: settings.pending_bindings,
     }
 }

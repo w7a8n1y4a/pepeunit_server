@@ -3,10 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::Utc;
 use uuid::Uuid;
 
-use super::{DashboardFilter, DashboardStore, DashboardUpdate};
+use super::{
+    DashboardFilter, DashboardImport, DashboardStore, DashboardUpdate,
+    bindings::validate_control_binding,
+};
 use crate::entities::{
     dashboards::{Dashboard, DashboardControlMode, DashboardSummary, DashboardTile},
-    devices::{firmware::BackendCommand, topics::UnitIo},
+    devices::topics::UnitIo,
     identity::permissions::{DeviceResource, GrantHolder},
     identity::{Agent, UserRole},
     shared::error_code::ErrorCode,
@@ -23,6 +26,7 @@ use crate::use_cases::{
 };
 
 pub struct CreateDashboard<R>(pub R);
+pub struct ImportDashboard<R, W, M>(pub InspectInputState<R, W, M>);
 pub struct ReadDashboard<R>(pub R);
 pub struct ListDashboards<R>(pub R);
 pub struct RemoveDashboard<R>(pub R);
@@ -38,13 +42,42 @@ impl<R: DashboardStore> CreateDashboard<R> {
         name: String,
     ) -> Result<Dashboard, ApplicationError> {
         let creator = Authorization(agent).user(UserRole::User)?.uuid;
-        let name = name.trim().to_owned();
-        if !Dashboard::permitted_name(&name) {
-            return Err(invalid_dashboard("Dashboard name must contain 1–120 characters").into());
-        }
         self.0
-            .insert_dashboard(Dashboard::new(name, creator, Utc::now().naive_utc()))
+            .insert_dashboard(Dashboard::new(
+                dashboard_name(&name)?,
+                creator,
+                Utc::now().naive_utc(),
+            ))
             .await
+    }
+}
+
+impl<R, W, M> ImportDashboard<R, W, M>
+where
+    R: DashboardStore + InputStateStore,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
+{
+    pub async fn execute(
+        &self,
+        agent: &Agent,
+        mut import: DashboardImport,
+    ) -> Result<Dashboard, ApplicationError> {
+        let creator = Authorization(agent).user(UserRole::User)?.uuid;
+        let mut dashboard = Dashboard::new(
+            dashboard_name(&import.name)?,
+            creator,
+            Utc::now().naive_utc(),
+        );
+        dashboard.time_range_seconds = import
+            .time_range_seconds
+            .unwrap_or(Dashboard::DEFAULT_RANGE);
+        dashboard.refresh_seconds = import.refresh_seconds.unwrap_or(Dashboard::DEFAULT_REFRESH);
+        validate_timing(dashboard.time_range_seconds, dashboard.refresh_seconds)?;
+        validate_tiles(&self.0.store, &mut import.tiles).await?;
+        validate_bindings(&self.0, agent, &import.tiles, &[]).await?;
+        dashboard.tiles = import.tiles;
+        self.0.store.insert_dashboard(dashboard).await
     }
 }
 
@@ -92,81 +125,121 @@ where
         if dashboard.revision != update.revision {
             return Err(revision_conflict().into());
         }
-        update.name = update.name.trim().to_owned();
-        if !Dashboard::permitted_name(&update.name) {
-            return Err(invalid_dashboard("Dashboard name must contain 1–120 characters").into());
-        }
-        if !valid_time_range(update.time_range_seconds)
-            || (update.refresh_seconds != 0 && !(5..=3600).contains(&update.refresh_seconds))
-        {
-            return Err(
-                invalid_dashboard("Invalid dashboard time range or refresh interval").into(),
-            );
-        }
+        update.name = dashboard_name(&update.name)?;
+        validate_timing(update.time_range_seconds, update.refresh_seconds)?;
         validate_tiles(&self.store, &mut update.tiles).await?;
-        let sources = update
-            .tiles
-            .iter()
-            .flat_map(|tile| &tile.sources)
-            .map(|source| source.unit_io_uuid)
-            .collect::<BTreeSet<_>>();
-        for source in sources {
-            dashboard_source(&self.store, agent, source).await?;
-        }
-        let previous_controls = dashboard
-            .tiles
-            .iter()
-            .filter_map(|tile| tile.control.as_ref().map(|control| (tile.uuid, control)))
-            .collect::<BTreeMap<_, _>>();
-        for tile in &update.tiles {
-            let Some(control) = tile.control.as_ref() else {
-                continue;
-            };
-            if previous_controls.get(&tile.uuid).copied() == Some(control) {
-                continue;
-            }
-            if control.mode == DashboardControlMode::FirmwareUpdate {
-                let io = self.inputs.authorize(agent, control.unit_io_uuid).await?;
-                if io.topic_name != BackendCommand::Update.topic() {
-                    return Err(invalid_dashboard(
-                        "A firmware update control needs the Update input",
-                    )
-                    .into());
-                }
-                continue;
-            }
-            let numeric_payloads = control.number.map(|number| number.validation_payloads());
-            let mut messages = BTreeMap::<Uuid, Vec<&str>>::new();
-            let primary = messages.entry(control.unit_io_uuid).or_default();
-            primary.extend(control.buttons.iter().map(|button| button.payload.as_str()));
-            if let Some(payloads) = &numeric_payloads {
-                primary.extend(payloads.iter().map(String::as_str));
-            }
-            for command in control
-                .buttons
-                .iter()
-                .flat_map(|button| &button.linked_commands)
-            {
-                messages
-                    .entry(command.unit_io_uuid)
-                    .or_default()
-                    .push(&command.payload);
-            }
-            for (input, payloads) in messages {
-                let io = self.inputs.authorize(agent, input).await?;
-                if io.topic_name == BackendCommand::Update.topic() {
-                    return Err(invalid_dashboard(
-                        "Use the firmware update operation for this input",
-                    )
-                    .into());
-                }
-                self.inputs
-                    .validate_many(&io, payloads.into_iter(), control.message_codec)
-                    .await?;
-            }
-        }
+        validate_bindings(&self.inputs, agent, &update.tiles, &dashboard.tiles).await?;
         self.store.update_dashboard(uuid, creator, update).await
     }
+}
+
+fn dashboard_name(name: &str) -> Result<String, Fault> {
+    let name = name.trim();
+    if !Dashboard::permitted_name(name) {
+        return Err(invalid_dashboard(
+            "Dashboard name must contain 1–120 characters",
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+fn validate_timing(time_range_seconds: u32, refresh_seconds: u32) -> Result<(), Fault> {
+    if !valid_time_range(time_range_seconds)
+        || (refresh_seconds != 0 && !(5..=3600).contains(&refresh_seconds))
+    {
+        return Err(invalid_dashboard(
+            "Invalid dashboard time range or refresh interval",
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_bindings<R, W, M>(
+    inputs: &InspectInputState<R, W, M>,
+    agent: &Agent,
+    tiles: &[DashboardTile],
+    previous: &[DashboardTile],
+) -> Result<(), ApplicationError>
+where
+    R: InputStateStore,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
+{
+    let sources = tiles
+        .iter()
+        .flat_map(|tile| {
+            tile.sources
+                .iter()
+                .map(|source| source.unit_io_uuid)
+                .filter(|uuid| !tile.binding_is_pending(*uuid))
+        })
+        .collect::<BTreeSet<_>>();
+    for source in sources {
+        dashboard_source(&inputs.store, agent, source).await?;
+    }
+    let previous_controls = previous
+        .iter()
+        .filter(|tile| tile.control.is_some())
+        .map(|tile| (tile.uuid, tile))
+        .collect::<BTreeMap<_, _>>();
+    for tile in tiles {
+        let Some(control) = tile.control.as_ref() else {
+            continue;
+        };
+        if previous_controls.get(&tile.uuid).is_some_and(|previous| {
+            previous.control.as_ref() == Some(control)
+                && previous.pending_bindings == tile.pending_bindings
+        }) {
+            continue;
+        }
+        if control.mode == DashboardControlMode::FirmwareUpdate {
+            if tile.binding_is_pending(control.unit_io_uuid) {
+                continue;
+            }
+            validate_control_binding(
+                inputs,
+                agent,
+                control.unit_io_uuid,
+                control.mode,
+                std::iter::empty(),
+                None,
+            )
+            .await?;
+            continue;
+        }
+        let numeric_payloads = control.number.map(|number| number.validation_payloads());
+        let mut messages = BTreeMap::<Uuid, Vec<&str>>::new();
+        let primary = messages.entry(control.unit_io_uuid).or_default();
+        primary.extend(control.buttons.iter().map(|button| button.payload.as_str()));
+        if let Some(payloads) = &numeric_payloads {
+            primary.extend(payloads.iter().map(String::as_str));
+        }
+        for command in control
+            .buttons
+            .iter()
+            .flat_map(|button| &button.linked_commands)
+        {
+            messages
+                .entry(command.unit_io_uuid)
+                .or_default()
+                .push(&command.payload);
+        }
+        for (input, payloads) in messages {
+            if tile.binding_is_pending(input) {
+                continue;
+            }
+            validate_control_binding(
+                inputs,
+                agent,
+                input,
+                control.mode,
+                payloads.into_iter(),
+                control.message_codec,
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn valid_time_range(seconds: u32) -> bool {

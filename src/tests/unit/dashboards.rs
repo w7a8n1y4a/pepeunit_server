@@ -39,6 +39,7 @@ fn validates_dashboard_tile_layout_and_source_choices() {
         x_transform: None,
         y_transform: None,
         sources: vec![source.clone()],
+        pending_bindings: Vec::new(),
     };
     assert!(tile.validate(3).is_ok());
     assert!(!Dashboard::permitted_name("name\nline"));
@@ -59,6 +60,39 @@ fn validates_dashboard_tile_layout_and_source_choices() {
     assert!(tile.validate(3).is_err());
     tile.kind = PanelType::Stat;
     assert!(tile.validate(3).is_ok());
+}
+
+fn validates_dashboard_pending_binding_keys_and_hints() -> anyhow::Result<()> {
+    let key = Uuid::new_v4();
+    let wire = json!({
+        "uuid": Uuid::new_v4(), "title": "Temperature", "type": "stat",
+        "x": 0, "y": 0, "w": 5, "h": 3,
+        "sources": [{"unit_io_uuid": key, "last_only": false}],
+        "pending_bindings": [{"key": key, "topic": "temperature", "direction": "Output"}]
+    });
+    let tile = serde_json::from_value::<DashboardTile>(wire.clone())?;
+    assert!(tile.validate(3).is_ok());
+    assert_eq!(
+        serde_json::to_value(&tile)?["pending_bindings"],
+        wire["pending_bindings"]
+    );
+
+    for bindings in [
+        json!([{"key": Uuid::nil()}]),
+        json!([{"key": Uuid::new_v4()}]),
+        json!([{"key": key}, {"key": key}]),
+        json!([{"key": key, "repository_name": "Invalid\nname"}]),
+        json!([{"key": key, "topic": "x".repeat(513)}]),
+    ] {
+        let mut invalid = wire.clone();
+        invalid["pending_bindings"] = bindings;
+        assert!(
+            serde_json::from_value::<DashboardTile>(invalid)?
+                .validate(3)
+                .is_err()
+        );
+    }
+    Ok(())
 }
 
 fn validates_dashboard_tile_colors_and_omits_absent_overrides() -> anyhow::Result<()> {
@@ -589,6 +623,7 @@ fn preserves_unit_dashboard_sections_at_the_tile_limit() -> anyhow::Result<()> {
 
 unit_cases!(
     sync validates_dashboard_tile_layout_and_source_choices,
+    sync validates_dashboard_pending_binding_keys_and_hints,
     sync validates_dashboard_tile_colors_and_omits_absent_overrides,
     sync validates_dashboard_control_link_and_image_tiles,
     sync validates_dashboard_notes_and_axis_transforms,

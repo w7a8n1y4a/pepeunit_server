@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use chrono::{NaiveDateTime, Utc};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use sqlx::{AssertSqlSafe, Postgres, QueryBuilder};
+use sqlx::{AssertSqlSafe, PgConnection, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use super::{
@@ -11,9 +11,9 @@ use super::{
 };
 use crate::entities::{
     dashboards::{
-        Dashboard, DashboardControl, DashboardImageFormat, DashboardLink, DashboardSource,
-        DashboardStatistic, DashboardTile, DashboardTileColors, DashboardValueTransform, PanelType,
-        table_column_visible_by_default,
+        Dashboard, DashboardControl, DashboardImageFormat, DashboardLink, DashboardPreviewTile,
+        DashboardSource, DashboardStatFormat, DashboardStatistic, DashboardSummary, DashboardTile,
+        DashboardTileColors, DashboardValueTransform, PanelType, table_column_visible_by_default,
     },
     shared::error_code::ErrorCode,
 };
@@ -79,6 +79,19 @@ struct BoardSettings {
     tiles: IndexMap<Uuid, TileSettings>,
 }
 
+impl BoardSettings {
+    fn from_tiles(time_range_seconds: u32, refresh_seconds: u32, tiles: &[DashboardTile]) -> Self {
+        Self {
+            time_range_seconds,
+            refresh_seconds,
+            tiles: tiles
+                .iter()
+                .map(|tile| (tile.uuid, TileSettings::from_tile(tile)))
+                .collect(),
+        }
+    }
+}
+
 impl Default for BoardSettings {
     fn default() -> Self {
         Self {
@@ -99,6 +112,8 @@ struct TileSettings {
     min: Option<f64>,
     max: Option<f64>,
     statistic: DashboardStatistic,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value_format: Option<DashboardStatFormat>,
     #[serde(default = "table_column_visible_by_default")]
     show_time: bool,
     #[serde(default)]
@@ -131,6 +146,7 @@ impl TileSettings {
             min: tile.min,
             max: tile.max,
             statistic: tile.statistic,
+            value_format: tile.value_format,
             show_time: tile.show_time,
             show_source: tile.show_source,
             colors: tile.colors.clone(),
@@ -159,6 +175,7 @@ impl TileSettings {
             min: None,
             max: None,
             statistic: DashboardStatistic::Last,
+            value_format: None,
             show_time: table_column_visible_by_default(),
             show_source: false,
             colors: None,
@@ -181,6 +198,13 @@ struct PanelRow {
 }
 
 #[derive(sqlx::FromRow)]
+struct PreviewPanelRow {
+    dashboard_uuid: Uuid,
+    uuid: Uuid,
+    kind: String,
+}
+
+#[derive(sqlx::FromRow)]
 struct PanelSourceRow {
     panel_uuid: Uuid,
     unit_io_uuid: Uuid,
@@ -189,6 +213,16 @@ struct PanelSourceRow {
 
 impl DashboardStore for PostgresStore {
     async fn insert_dashboard(&self, dashboard: Dashboard) -> Result<Dashboard, ApplicationError> {
+        let settings = BoardSettings::from_tiles(
+            dashboard.time_range_seconds,
+            dashboard.refresh_seconds,
+            &dashboard.tiles,
+        );
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .context("Start dashboard creation")?;
         let inserted = sqlx::query(
             "INSERT INTO dashboards (uuid, name, create_datetime, creator_uuid,
                 sync_status, inc_last_version, sync_error)
@@ -199,13 +233,27 @@ impl DashboardStore for PostgresStore {
         .bind(&dashboard.name)
         .bind(dashboard.create_datetime)
         .bind(dashboard.creator_uuid)
-        .bind(serde_json::to_string(&BoardSettings::default()).context("Encode dashboard")?)
-        .execute(&self.pool)
+        .bind(serde_json::to_string(&settings).context("Encode dashboard")?)
+        .execute(&mut *transaction)
         .await
         .context("Create dashboard")?;
         if inserted.rows_affected() == 0 {
+            transaction
+                .rollback()
+                .await
+                .context("Roll back dashboard creation")?;
             return Err(name_conflict().into());
         }
+        if !dashboard.tiles.is_empty() {
+            let creator = dashboard
+                .creator_uuid
+                .context("A dashboard with tiles needs a creator")?;
+            insert_tiles(&mut transaction, dashboard.uuid, creator, &dashboard.tiles).await?;
+        }
+        transaction
+            .commit()
+            .await
+            .context("Commit dashboard creation")?;
         Ok(dashboard)
     }
 
@@ -222,7 +270,7 @@ impl DashboardStore for PostgresStore {
         let Some(row) = row else {
             return Ok(None);
         };
-        let (mut dashboard, mut saved) = row.into_dashboard()?;
+        let (mut dashboard, saved) = row.into_dashboard()?;
         let panels = sqlx::query_as::<_, PanelRow>(
             "SELECT uuid, type AS kind, title FROM dashboard_panels
              WHERE dashboard_uuid = $1 ORDER BY create_datetime, uuid",
@@ -249,26 +297,17 @@ impl DashboardStore for PostgresStore {
         for row in rows {
             by_panel.entry(row.panel_uuid).or_default().push(row);
         }
-        let mut panels: IndexMap<_, _> = panels
+        let panels = panels
             .into_iter()
             .filter_map(|panel| {
                 let kind = panel.kind.parse::<PanelType>().ok()?;
                 Some((panel.uuid, (panel, kind)))
             })
             .collect();
-        for (uuid, settings) in saved.drain(..) {
-            if let Some((panel, kind)) = panels.shift_remove(&uuid) {
-                dashboard
-                    .tiles
-                    .push(tile_from_rows(panel, kind, settings, &mut by_panel));
-            }
-        }
-        for (panel, kind) in panels.into_values() {
-            let settings = TileSettings::default_at(dashboard.tiles.len());
-            dashboard
-                .tiles
-                .push(tile_from_rows(panel, kind, settings, &mut by_panel));
-        }
+        dashboard.tiles = order_panel_settings(panels, saved)
+            .into_iter()
+            .map(|((panel, kind), settings)| tile_from_rows(panel, kind, settings, &mut by_panel))
+            .collect();
         Ok(Some(dashboard))
     }
 
@@ -277,7 +316,7 @@ impl DashboardStore for PostgresStore {
         creator: Uuid,
         filter: DashboardFilter,
         page: Page,
-    ) -> Result<Paged<Dashboard>> {
+    ) -> Result<Paged<DashboardSummary>> {
         let patterns = search_patterns(&filter.search);
         let mut transaction = self.read_snapshot().await?;
         let mut count = QueryBuilder::new("SELECT count(*) FROM dashboards");
@@ -300,12 +339,47 @@ impl DashboardStore for PostgresStore {
             .fetch_all(&mut *transaction)
             .await
             .context("List dashboards")?;
+        let mut panels = IndexMap::<Uuid, IndexMap<Uuid, PanelType>>::new();
+        if !items.is_empty() {
+            let uuids: Vec<_> = items.iter().map(|row| row.uuid).collect();
+            let rows = sqlx::query_as::<_, PreviewPanelRow>(
+                "SELECT dashboard_uuid, uuid, type AS kind FROM dashboard_panels
+                 WHERE dashboard_uuid = ANY($1) ORDER BY dashboard_uuid, create_datetime, uuid",
+            )
+            .bind(uuids)
+            .fetch_all(&mut *transaction)
+            .await
+            .context("Read dashboard previews")?;
+            for row in rows {
+                if let Ok(kind) = row.kind.parse() {
+                    panels
+                        .entry(row.dashboard_uuid)
+                        .or_default()
+                        .insert(row.uuid, kind);
+                }
+            }
+        }
         transaction.commit().await?;
         Ok(Paged {
             total_count,
             items: items
                 .into_iter()
-                .map(|row| row.into_dashboard().map(|(board, _)| board))
+                .map(|row| {
+                    let (dashboard, saved) = row.into_dashboard()?;
+                    let kinds = panels.swap_remove(&dashboard.uuid).unwrap_or_default();
+                    let preview = order_panel_settings(kinds, saved)
+                        .into_iter()
+                        .map(|(kind, settings)| DashboardPreviewTile {
+                            kind,
+                            x: settings.x,
+                            y: settings.y,
+                            w: settings.w,
+                            h: settings.h,
+                            colors: settings.colors,
+                        })
+                        .collect();
+                    Ok(DashboardSummary { dashboard, preview })
+                })
                 .collect::<Result<_>>()?,
         })
     }
@@ -329,15 +403,11 @@ impl DashboardStore for PostgresStore {
             .revision
             .checked_add(1)
             .ok_or_else(revision_conflict)?;
-        let settings = BoardSettings {
-            time_range_seconds: update.time_range_seconds,
-            refresh_seconds: update.refresh_seconds,
-            tiles: update
-                .tiles
-                .iter()
-                .map(|tile| (tile.uuid, TileSettings::from_tile(tile)))
-                .collect(),
-        };
+        let settings = BoardSettings::from_tiles(
+            update.time_range_seconds,
+            update.refresh_seconds,
+            &update.tiles,
+        );
         let settings = serde_json::to_string(&settings).context("Encode dashboard settings")?;
         let mut transaction = self.pool.begin().await.context("Start dashboard update")?;
         let created: Option<NaiveDateTime> = sqlx::query_scalar(
@@ -369,52 +439,7 @@ impl DashboardStore for PostgresStore {
             .execute(&mut *transaction)
             .await
             .context("Replace dashboard tiles")?;
-        let now = Utc::now().naive_utc();
-        if !update.tiles.is_empty() {
-            let mut query = QueryBuilder::new(
-                "INSERT INTO dashboard_panels (uuid, type, title, create_datetime, dashboard_uuid) ",
-            );
-            query.push_values(&update.tiles, |mut row, tile| {
-                row.push_bind(tile.uuid)
-                    .push_bind(tile.kind.as_ref())
-                    .push_bind(&tile.title)
-                    .push_bind(now)
-                    .push_bind(uuid);
-            });
-            let inserted = query
-                .push(" ON CONFLICT (uuid) DO NOTHING")
-                .build()
-                .execute(&mut *transaction)
-                .await
-                .context("Store dashboard tiles")?;
-            if inserted.rows_affected() != update.tiles.len() as u64 {
-                return Err(invalid_dashboard("A tile identifier is already in use").into());
-            }
-        }
-        let sources = update
-            .tiles
-            .iter()
-            .flat_map(|tile| tile.sources.iter().map(move |source| (tile.uuid, source)))
-            .collect::<Vec<_>>();
-        if !sources.is_empty() {
-            let mut query = QueryBuilder::new(
-                "INSERT INTO mtm_panels_unit_ios (uuid, dashboard_panels_uuid, unit_io_uuid,
-                    creator_uuid, create_datetime, is_last_data) ",
-            );
-            query.push_values(sources, |mut row, (tile, source)| {
-                row.push_bind(Uuid::new_v4())
-                    .push_bind(tile)
-                    .push_bind(source.unit_io_uuid)
-                    .push_bind(creator)
-                    .push_bind(now)
-                    .push_bind(source.last_only);
-            });
-            query
-                .build()
-                .execute(&mut *transaction)
-                .await
-                .context("Store dashboard sources")?;
-        }
+        insert_tiles(&mut transaction, uuid, creator, &update.tiles).await?;
         transaction.commit().await.context("Commit dashboard")?;
         Ok(Dashboard {
             uuid,
@@ -439,11 +464,85 @@ impl DashboardStore for PostgresStore {
     }
 }
 
+async fn insert_tiles(
+    connection: &mut PgConnection,
+    uuid: Uuid,
+    creator: Uuid,
+    tiles: &[DashboardTile],
+) -> Result<(), ApplicationError> {
+    let now = Utc::now().naive_utc();
+    if !tiles.is_empty() {
+        let mut query = QueryBuilder::new(
+            "INSERT INTO dashboard_panels (uuid, type, title, create_datetime, dashboard_uuid) ",
+        );
+        query.push_values(tiles, |mut row, tile| {
+            row.push_bind(tile.uuid)
+                .push_bind(tile.kind.as_ref())
+                .push_bind(&tile.title)
+                .push_bind(now)
+                .push_bind(uuid);
+        });
+        let inserted = query
+            .push(" ON CONFLICT (uuid) DO NOTHING")
+            .build()
+            .execute(&mut *connection)
+            .await
+            .context("Store dashboard tiles")?;
+        if inserted.rows_affected() != tiles.len() as u64 {
+            return Err(invalid_dashboard("A tile identifier is already in use").into());
+        }
+    }
+    let sources = tiles
+        .iter()
+        .flat_map(|tile| tile.sources.iter().map(move |source| (tile.uuid, source)))
+        .collect::<Vec<_>>();
+    if !sources.is_empty() {
+        let mut query = QueryBuilder::new(
+            "INSERT INTO mtm_panels_unit_ios (uuid, dashboard_panels_uuid, unit_io_uuid,
+                creator_uuid, create_datetime, is_last_data) ",
+        );
+        query.push_values(sources, |mut row, (tile, source)| {
+            row.push_bind(Uuid::new_v4())
+                .push_bind(tile)
+                .push_bind(source.unit_io_uuid)
+                .push_bind(creator)
+                .push_bind(now)
+                .push_bind(source.last_only);
+        });
+        query
+            .build()
+            .execute(&mut *connection)
+            .await
+            .context("Store dashboard sources")?;
+    }
+    Ok(())
+}
+
 fn name_conflict() -> Fault {
     Fault::invalid(
         ErrorCode::DashboardNameNotUnique,
         "Dashboard name is already in use",
     )
+}
+
+fn order_panel_settings<T>(
+    mut panels: IndexMap<Uuid, T>,
+    saved: IndexMap<Uuid, TileSettings>,
+) -> Vec<(T, TileSettings)> {
+    let mut ordered = Vec::with_capacity(panels.len());
+    ordered.extend(
+        saved.into_iter().filter_map(|(uuid, settings)| {
+            panels.shift_remove(&uuid).map(|panel| (panel, settings))
+        }),
+    );
+    let offset = ordered.len();
+    ordered.extend(
+        panels
+            .into_values()
+            .enumerate()
+            .map(|(index, panel)| (panel, TileSettings::default_at(offset + index))),
+    );
+    ordered
 }
 
 fn tile_from_rows(
@@ -485,6 +584,7 @@ fn tile_from_rows(
         min: settings.min,
         max: settings.max,
         statistic: settings.statistic,
+        value_format: settings.value_format,
         show_time: settings.show_time,
         show_source: settings.show_source,
         colors: settings.colors,

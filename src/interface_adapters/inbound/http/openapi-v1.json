@@ -7252,6 +7252,44 @@
         }
       }
     },
+    "/api/v1/units/{uuid}/dashboard": {
+      "post": {
+        "tags": ["Dashboards"],
+        "summary": "Create a dashboard for a Unit",
+        "description": "Creates an editable dashboard for the Unit's creator from its selected manifest. Requires DataPipe.",
+        "operationId": "createUnitDashboard",
+        "security": [{"APIKeyHeader": []}],
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {"type": "string", "format": "uuid"}
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Dashboard created",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/DashboardRead"}
+              }
+            }
+          },
+          "405": {"$ref": "#/components/responses/DataPipeDisabled"},
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/HTTPValidationError"}
+              }
+            }
+          },
+          "429": {"$ref": "#/components/responses/RateLimitExceeded"},
+          "503": {"$ref": "#/components/responses/CapacityReached"}
+        }
+      }
+    },
     "/api/v1/dashboards": {
       "get": {
         "tags": [
@@ -8559,6 +8597,41 @@
           "tiles"
         ]
       },
+      "DashboardThumbnailTile": {
+        "type": "object",
+        "properties": {
+          "type": {"$ref": "#/components/schemas/DashboardPanelTypeEnum"},
+          "x": {"type": "integer"},
+          "y": {"type": "integer"},
+          "w": {"type": "integer", "minimum": 1},
+          "h": {"type": "integer", "minimum": 1},
+          "colors": {
+            "type": "object",
+            "properties": {
+              "start": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+              "end": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"}
+            },
+            "required": ["start"]
+          }
+        },
+        "required": ["type", "x", "y", "w", "h"]
+      },
+      "DashboardListItem": {
+        "allOf": [
+          {"$ref": "#/components/schemas/DashboardRead"},
+          {
+            "type": "object",
+            "properties": {
+              "preview": {
+                "type": "array",
+                "description": "Panel layout and appearance for rendering a thumbnail.",
+                "items": {"$ref": "#/components/schemas/DashboardThumbnailTile"}
+              }
+            },
+            "required": ["preview"]
+          }
+        ]
+      },
       "DashboardsResult": {
         "properties": {
           "count": {
@@ -8567,7 +8640,7 @@
           },
           "dashboards": {
             "items": {
-              "$ref": "#/components/schemas/DashboardRead"
+              "$ref": "#/components/schemas/DashboardListItem"
             },
             "type": "array",
             "title": "Dashboards"
@@ -13008,6 +13081,11 @@
               "count"
             ],
             "default": "last"
+          },
+          "value_format": {
+            "description": "Presentation of a last-value stat whose sample is in milliseconds",
+            "type": "string",
+            "enum": ["datetime-ms", "duration-ms"]
           },
           "control": {
             "$ref": "#/components/schemas/DashboardControl"

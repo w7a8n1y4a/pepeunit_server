@@ -119,6 +119,8 @@ pub struct Declaration {
     pub codec: Codec,
     pub routing: Option<Routing>,
     pub qos: Option<u8>,
+    #[serde(skip)]
+    pub example_payloads: indexmap::IndexMap<String, String>,
 }
 
 #[derive(Debug)]

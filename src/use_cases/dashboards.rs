@@ -1,5 +1,6 @@
 pub mod datasource;
 pub mod management;
+pub mod unit;
 
 use std::future::Future;
 
@@ -7,7 +8,7 @@ use anyhow::Result;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::entities::dashboards::{Dashboard, DashboardTile};
+use crate::entities::dashboards::{Dashboard, DashboardSummary, DashboardTile};
 use crate::use_cases::{
     errors::ApplicationError,
     pagination::{Page, Paged, SortOrder},
@@ -46,7 +47,7 @@ pub trait DashboardStore: Send + Sync {
         creator: Uuid,
         filter: DashboardFilter,
         page: Page,
-    ) -> impl Future<Output = Result<Paged<Dashboard>>> + Send;
+    ) -> impl Future<Output = Result<Paged<DashboardSummary>>> + Send;
     fn delete_dashboard(&self, uuid: Uuid) -> impl Future<Output = Result<()>> + Send;
     fn update_dashboard(
         &self,

@@ -200,7 +200,7 @@ impl<W: RepositoryTags, M: TaggedManifestReader> ReadSelectedManifest<W, M> {
         Ok(Arc::clone(manifest_field(io, &version, &manifest)?))
     }
 
-    pub(super) async fn for_unit(
+    pub(crate) async fn for_unit(
         &self,
         unit: &Unit,
     ) -> Result<(FirmwareTag, Manifest), ApplicationError> {

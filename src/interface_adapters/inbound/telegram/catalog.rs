@@ -306,7 +306,8 @@ where
                     .await?;
                 let mut keyboard = vec![filters.search_buttons(view, None)];
                 let has_items = !result.items.is_empty();
-                keyboard.extend(result.items.into_iter().map(|dashboard| {
+                keyboard.extend(result.items.into_iter().map(|entry| {
+                    let dashboard = entry.dashboard;
                     vec![Button::link(
                         header(&dashboard.name),
                         self.presentation.entity_url("dashboard", dashboard.uuid),

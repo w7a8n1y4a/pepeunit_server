@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use super::{DashboardFilter, DashboardStore, DashboardUpdate};
 use crate::entities::{
-    dashboards::{Dashboard, DashboardControlMode, DashboardTile},
+    dashboards::{Dashboard, DashboardControlMode, DashboardSummary, DashboardTile},
     devices::{firmware::BackendCommand, topics::UnitIo},
     identity::permissions::{DeviceResource, GrantHolder},
     identity::{Agent, UserRole},
@@ -61,7 +61,7 @@ impl<R: DashboardStore> ListDashboards<R> {
         filter: DashboardFilter,
         requested: PageRequest,
         maximum: i32,
-    ) -> Result<Paged<Dashboard>, ApplicationError> {
+    ) -> Result<Paged<DashboardSummary>, ApplicationError> {
         let page = requested.validate(maximum)?;
         let creator = Authorization(agent).user(UserRole::User)?.uuid;
         Ok(self.0.list_dashboards(creator, filter, page).await?)
@@ -177,8 +177,7 @@ pub(super) async fn validate_tiles(
     store: &impl DashboardStore,
     tiles: &mut [DashboardTile],
 ) -> Result<(), ApplicationError> {
-    const TILE_LIMIT: usize = 32;
-    if tiles.len() > TILE_LIMIT {
+    if tiles.len() > Dashboard::MAX_TILES {
         return Err(invalid_dashboard("The dashboard can hold up to 32 tiles").into());
     }
     let source_limit = store.maximum_unit_ios_per_panel().await?.max(0) as usize;

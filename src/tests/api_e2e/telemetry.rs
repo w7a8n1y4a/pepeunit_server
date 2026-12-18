@@ -20,6 +20,7 @@ impl Run {
         let config = format!("{pipe}/config");
         let samples = format!("{pipe}/samples");
         let archive = format!("{samples}/csv");
+        let generate = format!("/units/{}/dashboard", uuid::Uuid::new_v4());
         let patch = |enabled| {
             Api::expect(
                 self.api
@@ -33,6 +34,7 @@ impl Run {
             for request in [
                 self.api.request(Method::GET, &data, token),
                 self.api.request(Method::POST, &data, token).json(&preview),
+                self.api.request(Method::POST, &generate, token),
                 self.api.request(Method::GET, &options, token),
                 self.api.request(Method::GET, &config, token),
                 self.api
@@ -86,6 +88,28 @@ impl Run {
         let account = self.account('g').await?;
         let repo = self.universal(&account.token).await?;
         let unit = self.unit(&account, &repo, "Private").await?;
+        let from_unit = format!("/units/{}/dashboard", Api::field(&unit, "uuid")?);
+        let generated = Api::json(
+            self.api
+                .request(Method::POST, &from_unit, Some(&account.token)),
+            StatusCode::CREATED,
+        )
+        .await?;
+        let generated_path = format!("/dashboards/{}", Api::field(&generated, "uuid")?);
+        self.track(Cleanup::Resource {
+            path: generated_path.clone(),
+            token: account.token.clone(),
+        });
+        let stored = self.api.get(&generated_path, Some(&account.token)).await?;
+        ensure!(
+            generated["time_range_seconds"] == 6 * 60 * 60
+                && generated["refresh_seconds"] == 30
+                && stored["tiles"] == generated["tiles"]
+                && generated["tiles"].as_array().is_some_and(|tiles| tiles
+                    .iter()
+                    .any(|tile| tile["type"] == "bargauge" && tile["unit"] == "%")),
+            "Generated dashboard did not store its initial panels and defaults"
+        );
         let device = Device::configure(&self.api, &account.token, &unit).await?;
         let output = device.topic("output", "output_counter")?;
         let input = device.topic("input", "bounded_counter")?;
@@ -139,8 +163,9 @@ impl Run {
             "A new dashboard did not default to the last six hours"
         );
         let id = Api::field(&dashboard, "uuid")?;
+        let path = format!("/dashboards/{id}");
         self.track(Cleanup::Resource {
-            path: format!("/dashboards/{id}"),
+            path: path.clone(),
             token: account.token.clone(),
         });
         let tile = uuid::Uuid::new_v4();
@@ -182,7 +207,6 @@ impl Run {
                 "x": 4, "y": 6, "w": 8, "h": 4, "sources": [],
                 "control": firmware_control}]
         });
-        let path = format!("/dashboards/{id}");
         let data_path = format!("{path}/data");
         let draft = json!({"time_range_seconds": 3600, "tiles": requested["tiles"]});
         let preview = Api::json(
@@ -233,6 +257,30 @@ impl Run {
         };
         let saved = Api::json(save(), StatusCode::OK).await?;
         ensure!(saved["tiles"][0]["x"] == -4, "Layout was not saved");
+        let catalog = self.api.get("/dashboards", Some(&account.token)).await?;
+        let summary = catalog["dashboards"]
+            .as_array()
+            .and_then(|dashboards| dashboards.iter().find(|board| board["uuid"] == id))
+            .context("The saved dashboard is missing from the catalog")?;
+        let expected = saved["tiles"]
+            .as_array()
+            .context("The saved dashboard is missing its tiles")?
+            .iter()
+            .map(|tile| {
+                let mut preview = json!({
+                    "type": tile["type"], "x": tile["x"], "y": tile["y"],
+                    "w": tile["w"], "h": tile["h"],
+                });
+                if let Some(colors) = tile.get("colors") {
+                    preview["colors"] = colors.clone();
+                }
+                preview
+            })
+            .collect::<Vec<_>>();
+        ensure!(
+            summary["preview"] == json!(expected) && summary["tiles"] == json!([]),
+            "Catalog preview did not match the saved layout and colors"
+        );
         let reloaded = self.api.get(&path, Some(&account.token)).await?;
         ensure!(
             reloaded["tiles"][5]["control"] == firmware_control,

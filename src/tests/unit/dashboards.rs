@@ -1,9 +1,14 @@
+use std::collections::HashMap;
+
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::entities::dashboards::{
     Dashboard, DashboardSource, DashboardStatistic, DashboardTile, DashboardTileColors, PanelType,
 };
+use crate::entities::devices::topics::Direction;
+use crate::interface_adapters::outbound::documents::unit_manifest::UnitManifestRepository;
+use crate::use_cases::dashboards::unit::unit_dashboard_tiles;
 
 fn validates_dashboard_tile_layout_and_source_choices() {
     let source = DashboardSource {
@@ -23,6 +28,7 @@ fn validates_dashboard_tile_layout_and_source_choices() {
         min: Some(-40.0),
         max: Some(60.0),
         statistic: DashboardStatistic::Last,
+        value_format: None,
         show_time: true,
         show_source: true,
         colors: None,
@@ -337,9 +343,92 @@ fn validates_dashboard_notes_and_axis_transforms() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn generates_unit_dashboard_from_topic_declarations_and_live_io_ids() -> anyhow::Result<()> {
+    let manifest = UnitManifestRepository::new()?.read(
+        br#"
+contract_version: v1
+search: {type: sensor, name: dashboard-test, platforms: [linux-amd64], description: Test sensor}
+input:
+  pairing:
+    type: object
+    qos: 0
+    examples:
+      Open pairing: {seconds: 60}
+    fields:
+      seconds: {type: int, min: 0, max: 254}
+output:
+  room_temperature: {type: float, unit: Cel}
+  readings:
+    type: object
+    fields:
+      value: {type: float}
+  missing_io: {type: int}
+"#,
+    )?;
+    let topics: HashMap<_, _> = [Direction::Input, Direction::Output]
+        .into_iter()
+        .flat_map(|direction| {
+            manifest
+                .topics(direction)
+                .keys()
+                .filter(|name| name.as_str() != "missing_io")
+                .map(move |name| ((direction, name.clone()), Uuid::new_v4()))
+        })
+        .collect();
+    let tiles = unit_dashboard_tiles(&manifest, &topics, |_, _, _| true);
+    assert!(tiles.iter().all(|tile| tile.validate(1).is_ok()));
+    assert!(!tiles.iter().any(|tile| tile.title == "Missing io"));
+    let tiles = serde_json::to_value(tiles)?;
+    let panel = |title: &str| {
+        tiles
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["title"] == title)
+            .unwrap()
+    };
+    let state = topics[&(Direction::Output, "state".into())];
+    assert_eq!(
+        panel("Version")["sources"][0],
+        json!({
+            "unit_io_uuid": state, "field_path": "pu_tag_version", "last_only": true,
+        })
+    );
+    assert_eq!(panel("Device time")["value_format"], "datetime-ms");
+    assert_eq!(panel("Uptime")["value_format"], "duration-ms");
+    assert_eq!(
+        panel("IP address")["sources"][0]["field_path"],
+        "network.ip"
+    );
+    assert_eq!(panel("RAM used")["type"], "bargauge");
+    assert_eq!(panel("RAM used")["unit"], "%");
+    assert!(panel("RAM used")["sources"][0]["field_path"].is_null());
+    assert_eq!(panel("Free RAM")["sources"][0]["last_only"], false);
+    assert_eq!(panel("Logs")["sources"][0]["last_only"], false);
+    assert_eq!(panel("Room temperature")["unit"], "Cel");
+    assert_eq!(panel("Readings")["type"], "text");
+    assert_eq!(panel("Readings")["sources"][0]["last_only"], true);
+    assert_eq!(
+        panel("Update firmware")["control"]["mode"],
+        "firmware-update"
+    );
+    assert_eq!(
+        panel("Reset")["control"]["buttons"][0]["payload"],
+        r#"{"command":"Reset"}"#
+    );
+    assert_eq!(
+        panel("Pairing")["control"]["buttons"],
+        json!([
+            {"label": "Open pairing", "payload": "{\"seconds\":60}"},
+        ])
+    );
+    Ok(())
+}
+
 unit_cases!(
     sync validates_dashboard_tile_layout_and_source_choices,
     sync validates_dashboard_tile_colors_and_omits_absent_overrides,
     sync validates_dashboard_control_link_and_image_tiles,
     sync validates_dashboard_notes_and_axis_transforms,
+    sync generates_unit_dashboard_from_topic_declarations_and_live_io_ids,
 );

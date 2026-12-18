@@ -219,15 +219,17 @@ impl DefinitionField {
             items,
         };
         Self::validate_literals(&field, self.default, self.example)?;
-        let declaration = Declaration {
+        let mut declaration = Declaration {
             field,
             codec,
             routing,
             qos,
+            example_payloads: Default::default(),
         };
         for (name, value) in self.examples.into_iter().flatten() {
-            Self::validate_example(&declaration, &name, value)
+            let payload = Self::encode_named_example(&declaration, &name, value)
                 .map_err(|error| rule(error).at(name.as_str()).at(Key::Examples))?;
+            declaration.example_payloads.insert(name, payload);
         }
         Ok(declaration)
     }
@@ -503,7 +505,7 @@ impl DefinitionField {
         Ok(())
     }
 
-    fn validate_example(declaration: &Declaration, name: &str, value: Value) -> Result<()> {
+    fn encode_named_example(declaration: &Declaration, name: &str, value: Value) -> Result<String> {
         ensure!(
             !name.trim().is_empty()
                 && name.chars().count() <= Self::EXAMPLE_NAME_LIMIT
@@ -511,7 +513,6 @@ impl DefinitionField {
             "Example names must contain 1–{} characters without control characters",
             Self::EXAMPLE_NAME_LIMIT
         );
-        declaration.encode_example(value)?;
-        Ok(())
+        Ok(declaration.encode_example(value)?)
     }
 }

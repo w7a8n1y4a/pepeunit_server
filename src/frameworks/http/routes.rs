@@ -68,6 +68,7 @@ use crate::use_cases::{
         management::{
             CreateDashboard, ListDashboards, ReadDashboard, RemoveDashboard, UpdateDashboard,
         },
+        unit::CreateUnitDashboard,
     },
     devices::{
         access::AuthorizeMqttTopic,
@@ -404,6 +405,10 @@ impl HttpRoutes<'_> {
             identity: self.identity(),
             instance: self.published.clone(),
             create: CreateDashboard(self.postgres.clone()),
+            create_from_unit: CreateUnitDashboard {
+                store: self.postgres.clone(),
+                selected: inputs.selected.clone(),
+            },
             read: ReadDashboard(self.postgres.clone()),
             list: ListDashboards(self.postgres.clone()),
             delete: RemoveDashboard(self.postgres.clone()),

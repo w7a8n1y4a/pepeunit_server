@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use super::devices::payload::Codec;
 
+#[derive(Clone)]
 pub struct Dashboard {
     pub uuid: Uuid,
     pub name: String,
@@ -22,6 +23,8 @@ impl Dashboard {
     pub const DEFAULT_REFRESH: u32 = 30;
     pub const MINIMUM_RANGE: u32 = 60;
     pub const MAXIMUM_RANGE: u32 = 90 * 24 * 3600;
+    pub const MAX_TILES: usize = 32;
+    pub const MAX_DOCUMENT_BYTES: usize = 512 * 1024;
 
     pub fn new(name: String, creator: Uuid, at: NaiveDateTime) -> Self {
         Self {
@@ -39,6 +42,23 @@ impl Dashboard {
     pub fn permitted_name(name: &str) -> bool {
         !name.is_empty() && name.chars().count() <= 120 && !name.chars().any(char::is_control)
     }
+}
+
+pub struct DashboardSummary {
+    pub dashboard: Dashboard,
+    pub preview: Vec<DashboardPreviewTile>,
+}
+
+#[derive(Serialize)]
+pub struct DashboardPreviewTile {
+    #[serde(rename = "type")]
+    pub kind: PanelType,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colors: Option<DashboardTileColors>,
 }
 
 #[derive(
@@ -93,6 +113,14 @@ pub enum DashboardStatistic {
 pub enum DashboardImageFormat {
     Png,
     Jpeg,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+pub enum DashboardStatFormat {
+    #[serde(rename = "datetime-ms")]
+    DatetimeMillis,
+    #[serde(rename = "duration-ms")]
+    DurationMillis,
 }
 
 pub(crate) const fn table_column_visible_by_default() -> bool {
@@ -202,8 +230,8 @@ pub struct DashboardControl {
 }
 
 impl DashboardControl {
-    const MAX_BUTTONS: usize = 16;
-    const MAX_PAYLOAD_BYTES: usize = 4096;
+    pub(crate) const MAX_BUTTONS: usize = 16;
+    pub(crate) const MAX_PAYLOAD_BYTES: usize = 4096;
     const MAX_LINKED_COMMANDS: usize = 8;
 
     fn validate(&self) -> Result<(), &'static str> {
@@ -376,6 +404,8 @@ pub struct DashboardTile {
     pub max: Option<f64>,
     #[serde(default)]
     pub statistic: DashboardStatistic,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_format: Option<DashboardStatFormat>,
     #[serde(default = "table_column_visible_by_default")]
     pub show_time: bool,
     #[serde(default)]
@@ -443,6 +473,11 @@ impl DashboardTile {
         }
         if self.statistic == DashboardStatistic::Count && self.kind != PanelType::Stat {
             return Err("The sample count requires a stat tile");
+        }
+        if self.value_format.is_some()
+            && (self.kind != PanelType::Stat || self.statistic != DashboardStatistic::Last)
+        {
+            return Err("A value format requires a last-value stat tile");
         }
         if self.image_format.is_some() && self.kind != PanelType::Image {
             return Err("An image format requires an image tile");

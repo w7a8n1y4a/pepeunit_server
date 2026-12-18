@@ -347,15 +347,7 @@ impl TopicSchemaDocuments for Arc<UnitManifestRepository> {
                 fields.remove(key.as_wire());
             }
             let example_payloads = if direction == Direction::Input {
-                fields
-                    .get(Key::Examples.as_wire())
-                    .and_then(Value::as_object)
-                    .into_iter()
-                    .flatten()
-                    .map(|(name, value)| {
-                        Ok((name.clone(), declaration.encode_example(value.clone())?))
-                    })
-                    .collect::<Result<_>>()?
+                declaration.example_payloads.clone()
             } else {
                 IndexMap::new()
             };

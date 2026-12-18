@@ -6,7 +6,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, RawQuery, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use num_traits::ToPrimitive;
 use serde::{Serialize, de::DeserializeOwned};
@@ -18,7 +18,7 @@ use super::{
     ValidationResponse, get_only, private_json, session, validation::utc_timestamp,
 };
 use crate::entities::{
-    dashboards::{Dashboard, DashboardTile},
+    dashboards::{Dashboard, DashboardPreviewTile, DashboardSummary, DashboardTile},
     shared::error_code::ErrorCode,
 };
 use crate::use_cases::{
@@ -28,8 +28,9 @@ use crate::use_cases::{
         management::{
             CreateDashboard, ListDashboards, ReadDashboard, RemoveDashboard, UpdateDashboard,
         },
+        unit::CreateUnitDashboard,
     },
-    devices::messages::InputStateStore,
+    devices::{messages::InputStateStore, unit_management::UnitManagementStore},
     errors::ApplicationError,
     identity::{AgentAccounts, AgentTokens, ResolveAgent},
     pagination::SortOrder,
@@ -44,6 +45,7 @@ pub struct DashboardsApi<R, T, H, D, W, M> {
     pub identity: ResolveAgent<T, R>,
     pub instance: Arc<PublishedView>,
     pub create: CreateDashboard<R>,
+    pub create_from_unit: CreateUnitDashboard<R, W, M>,
     pub read: ReadDashboard<R>,
     pub list: ListDashboards<R>,
     pub delete: RemoveDashboard<R>,
@@ -77,14 +79,35 @@ impl From<Dashboard> for DashboardResponse {
 }
 
 #[derive(Serialize)]
+struct DashboardListItemResponse {
+    #[serde(flatten)]
+    dashboard: DashboardResponse,
+    preview: Vec<DashboardPreviewTile>,
+}
+
+impl From<DashboardSummary> for DashboardListItemResponse {
+    fn from(entry: DashboardSummary) -> Self {
+        Self {
+            dashboard: entry.dashboard.into(),
+            preview: entry.preview,
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct DashboardListResponse {
     count: i64,
-    dashboards: Vec<DashboardResponse>,
+    dashboards: Vec<DashboardListItemResponse>,
 }
 
 impl<R, T, H, D, W, M> DashboardsApi<R, T, H, D, W, M>
 where
-    R: DashboardStore + SampleUnits + InputStateStore + AgentAccounts + 'static,
+    R: DashboardStore
+        + SampleUnits
+        + InputStateStore
+        + UnitManagementStore
+        + AgentAccounts
+        + 'static,
     T: AgentTokens + 'static,
     H: SampleHistory + 'static,
     D: DataPipeDocuments + 'static,
@@ -92,11 +115,14 @@ where
     M: TaggedManifestReader + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
-        const BODY_LIMIT: usize = 512 * 1024;
         Router::new()
             .route(
                 &format!("{prefix}/dashboards"),
                 get(Self::list).post(Self::create).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/units/{{uuid}}/dashboard"),
+                post(Self::create_from_unit),
             )
             .route(
                 &format!("{prefix}/dashboards/{{uuid}}"),
@@ -109,7 +135,7 @@ where
                 &format!("{prefix}/dashboards/{{uuid}}/data"),
                 get(Self::data).post(Self::preview).head(get_only),
             )
-            .layer(DefaultBodyLimit::max(BODY_LIMIT))
+            .layer(DefaultBodyLimit::max(Dashboard::MAX_DOCUMENT_BYTES))
             .with_state(Arc::new(self))
     }
 
@@ -123,6 +149,17 @@ where
         let fields = ValidationIssue::object(body).map_err(ValidationIssue::into_request)?;
         let name = ValidationIssue::text(&fields, "name").map_err(ValidationIssue::into_request)?;
         let dashboard = api.create.execute(&identity.agent, name).await?;
+        Ok((StatusCode::CREATED, Json(dashboard.into())))
+    }
+
+    async fn create_from_unit(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Path(uuid): Path<String>,
+    ) -> Result<(StatusCode, Json<DashboardResponse>), ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        let dashboard = api.create_from_unit.execute(&identity.agent, uuid).await?;
         Ok((StatusCode::CREATED, Json(dashboard.into())))
     }
 
@@ -167,7 +204,7 @@ where
             dashboards: result
                 .items
                 .into_iter()
-                .map(DashboardResponse::from)
+                .map(DashboardListItemResponse::from)
                 .collect(),
         }))
     }

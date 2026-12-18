@@ -410,6 +410,7 @@ impl Group {
             }
             "/data-pipes/{uuid}/samples"
             | "/dashboards/{uuid}/data"
+            | "/units/{uuid}/dashboard"
             | "/data-pipes/validate"
             | "/instance/resources"
             | PUBLIC_RESOURCES_PATH

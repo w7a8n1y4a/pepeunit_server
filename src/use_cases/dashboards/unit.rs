@@ -28,6 +28,14 @@ use crate::use_cases::{
     telemetry::{pipe_documents::require_data_pipe, samples::SampleUnits},
 };
 
+const BOARD_WIDTH: i32 = 24;
+const ABOUT_HEIGHT: i32 = 3;
+const STANDARD_COMMAND_WIDTH: i32 = 5;
+const COMMAND_HEIGHT: i32 = 3;
+const STATE_STATS_HEIGHT: i32 = 3;
+const RAM_HEIGHT: i32 = 4;
+const LOG_HEIGHT: i32 = 8;
+
 pub struct CreateUnitDashboard<R, W, M> {
     pub store: R,
     pub selected: ReadSelectedManifest<W, M>,
@@ -89,11 +97,11 @@ pub(crate) fn unit_dashboard_tiles(
     let uuid = |direction, name: &str| topics.get(&(direction, name.to_owned())).copied();
     let state = uuid(Direction::Output, "state");
     let log = uuid(Direction::Output, "log");
-    let mut tiles = vec![tile("About", PanelType::Note, [0, 0, 20, 3])];
-
-    if let Some(state) = state {
-        tiles.extend(state_tiles(state));
-    }
+    let mut tiles = vec![tile(
+        "About",
+        PanelType::Note,
+        [0, 0, BOARD_WIDTH, ABOUT_HEIGHT],
+    )];
 
     let inputs = manifest.topics(Direction::Input);
     let mut standard = Vec::new();
@@ -121,6 +129,7 @@ pub(crate) fn unit_dashboard_tiles(
         }
         standard.push(control(title, io, buttons, firmware));
     }
+    let content_y = place_overview(&mut tiles, standard, state, log);
 
     let mut outputs: Vec<_> = manifest.topics(Direction::Output).iter().collect();
     outputs.sort_unstable_by_key(|(name, _)| *name);
@@ -136,7 +145,8 @@ pub(crate) fn unit_dashboard_tiles(
                 }
                 _ => PanelType::Stat,
             };
-            let mut panel = tile(topic_title(name), kind, [0, 0, 7, 5]);
+            let height = if kind == PanelType::Stat { 3 } else { 6 };
+            let mut panel = tile(topic_title(name), kind, [0, 0, 8, height]);
             panel.unit = field.unit.as_ref().map(|unit| {
                 unit.chars()
                     .filter(|value| !value.is_control())
@@ -185,8 +195,7 @@ pub(crate) fn unit_dashboard_tiles(
         }
     }
 
-    let available =
-        Dashboard::MAX_TILES - tiles.len() - standard.len() - usize::from(log.is_some());
+    let available = Dashboard::MAX_TILES - tiles.len();
     if commands.len() + outputs.len() > available {
         omitted = true;
         let command_slots = commands
@@ -201,36 +210,108 @@ pub(crate) fn unit_dashboard_tiles(
         "This dashboard was generated from unit.yml."
     }.into());
 
-    let output_y = if state.is_some() { 17 } else { 3 };
-    let command_y = output_y + outputs.len().div_ceil(3) as i32 * 5;
-    for (i, mut panel) in outputs.into_iter().enumerate() {
-        panel.x = (i % 3) as i32 * 7;
-        panel.y = output_y + (i / 3) as i32 * 5;
-        panel.w = if i % 3 == 2 { 6 } else { 7 };
+    let columns = commands.len().div_ceil(3).clamp(2, 4);
+    let output_y = place_rows(&mut tiles, commands, content_y, columns);
+    let (values, mut documents): (Vec<_>, Vec<_>) = outputs
+        .into_iter()
+        .partition(|panel| panel.kind == PanelType::Stat);
+    let document_y = place_rows(&mut tiles, values, output_y, 4);
+    if documents.len() <= 2 {
+        for panel in &mut documents {
+            panel.h = 8;
+        }
+    }
+    let columns = documents.len().div_ceil(2).clamp(2, 4);
+    place_rows(&mut tiles, documents, document_y, columns);
+    tiles
+}
+
+fn place_overview(
+    tiles: &mut Vec<DashboardTile>,
+    standard: Vec<DashboardTile>,
+    state: Option<Uuid>,
+    log: Option<Uuid>,
+) -> i32 {
+    if state.is_none() && log.is_none() {
+        return place_rows(tiles, standard, ABOUT_HEIGHT, 3);
+    }
+    let count = standard.len() as i32;
+    let state_height = state.map_or(0, |_| STATE_STATS_HEIGHT + RAM_HEIGHT);
+    let log_in_overview = log.is_some() && (count == 0 || count >= 3 || state.is_none());
+    let log_height = if log_in_overview { LOG_HEIGHT } else { 0 };
+    let height = (count * COMMAND_HEIGHT).max(state_height + log_height);
+    let state_x = if count == 0 {
+        0
+    } else {
+        STANDARD_COMMAND_WIDTH
+    };
+    let right_width = BOARD_WIDTH - state_x;
+    for (i, mut panel) in standard.into_iter().enumerate() {
+        let top = height * i as i32 / count;
+        let bottom = height * (i as i32 + 1) / count;
+        panel.x = 0;
+        panel.y = ABOUT_HEIGHT + top;
+        panel.w = STANDARD_COMMAND_WIDTH as u32;
+        panel.h = (bottom - top) as u32;
         tiles.push(panel);
     }
-
-    let mut bottom = command_y;
-    for (column, panels) in [standard, commands].into_iter().enumerate() {
-        let mut y = command_y;
-        for mut panel in panels {
-            panel.x = column as i32 * 10;
-            panel.y = y;
-            y += panel.h as i32;
-            tiles.push(panel);
-        }
-        bottom = bottom.max(y);
+    if let Some(state) = state {
+        let height = if log_in_overview {
+            state_height
+        } else {
+            height
+        };
+        tiles.extend(state_tiles(state, state_x, right_width, height));
     }
+    let mut bottom = ABOUT_HEIGHT + height;
     if let Some(log) = log {
-        let mut panel = tile("Logs", PanelType::Logs, [0, bottom, 20, 8]);
+        let (x, y, width, height) = if log_in_overview {
+            (
+                state_x,
+                ABOUT_HEIGHT + state_height,
+                right_width,
+                height - state_height,
+            )
+        } else {
+            let y = bottom;
+            bottom += LOG_HEIGHT;
+            (0, y, BOARD_WIDTH, LOG_HEIGHT)
+        };
+        let mut panel = tile("Logs", PanelType::Logs, [x, y, width, height]);
         panel.show_time = true;
         panel.sources.push(source(log, None, false));
         tiles.push(panel);
     }
-    tiles
+    bottom
 }
 
-fn state_tiles(state: Uuid) -> Vec<DashboardTile> {
+fn place_rows(
+    tiles: &mut Vec<DashboardTile>,
+    panels: Vec<DashboardTile>,
+    mut y: i32,
+    columns: usize,
+) -> i32 {
+    let mut panels = panels.into_iter();
+    let rows = panels.len().div_ceil(columns);
+    for remaining_rows in (1..=rows).rev() {
+        let count = panels.len().div_ceil(remaining_rows);
+        let row: Vec<_> = panels.by_ref().take(count).collect();
+        let height = row.iter().map(|panel| panel.h).max().unwrap_or(0);
+        for (i, mut panel) in row.into_iter().enumerate() {
+            let x = BOARD_WIDTH * i as i32 / count as i32;
+            let end = BOARD_WIDTH * (i as i32 + 1) / count as i32;
+            panel.x = x;
+            panel.y = y;
+            panel.w = (end - x) as u32;
+            panel.h = height;
+            tiles.push(panel);
+        }
+        y += height as i32;
+    }
+    y
+}
+
+fn state_tiles(state: Uuid, x: i32, width: i32, height: i32) -> Vec<DashboardTile> {
     let mut panels = Vec::new();
     for (index, (title, path, format)) in [
         (
@@ -249,12 +330,27 @@ fn state_tiles(state: Uuid) -> Vec<DashboardTile> {
     .into_iter()
     .enumerate()
     {
-        let mut panel = tile(title, PanelType::Stat, [index as i32 * 5, 3, 5, 3]);
+        let start = (width * index as i32 + 3) / 4;
+        let end = (width * (index as i32 + 1) + 3) / 4;
+        let mut panel = tile(
+            title,
+            PanelType::Stat,
+            [x + start, ABOUT_HEIGHT, end - start, STATE_STATS_HEIGHT],
+        );
         panel.value_format = format;
         panel.sources.push(source(state, Some(path), true));
         panels.push(panel);
     }
-    let mut gauge = tile("RAM used", PanelType::BarGauge, [0, 6, 20, 4]);
+    let mut gauge = tile(
+        "RAM used",
+        PanelType::BarGauge,
+        [
+            x,
+            ABOUT_HEIGHT + STATE_STATS_HEIGHT,
+            width,
+            height - STATE_STATS_HEIGHT,
+        ],
+    );
     gauge.unit = Some("%".into());
     gauge.min = Some(0.0);
     gauge.max = Some(100.0);
@@ -263,15 +359,6 @@ fn state_tiles(state: Uuid) -> Vec<DashboardTile> {
     });
     gauge.sources.push(source(state, None, true));
     panels.push(gauge);
-    for (x, title, path) in [
-        (0, "Free RAM", "memory.ram_free"),
-        (10, "Total RAM", "memory.ram_size"),
-    ] {
-        let mut chart = tile(title, PanelType::TimeSeries, [x, 10, 10, 7]);
-        chart.unit = Some("By".into());
-        chart.sources.push(source(state, Some(path), false));
-        panels.push(chart);
-    }
     panels
 }
 
@@ -309,7 +396,7 @@ fn control(
     buttons: Vec<DashboardControlButton>,
     firmware: bool,
 ) -> DashboardTile {
-    let height = 3 + buttons.len().div_ceil(3).saturating_sub(1).min(3) as i32;
+    let height = COMMAND_HEIGHT + buttons.len().div_ceil(3).saturating_sub(1).min(3) as i32;
     let mut panel = tile(title, PanelType::Controls, [0, 0, 10, height]);
     panel.control = Some(DashboardControl {
         unit_io_uuid: io,

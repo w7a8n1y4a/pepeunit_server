@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt::Write};
 
 use serde_json::json;
 use uuid::Uuid;
@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::entities::dashboards::{
     Dashboard, DashboardSource, DashboardStatistic, DashboardTile, DashboardTileColors, PanelType,
 };
-use crate::entities::devices::topics::Direction;
+use crate::entities::devices::{manifest::Manifest, topics::Direction};
 use crate::interface_adapters::outbound::documents::unit_manifest::UnitManifestRepository;
 use crate::use_cases::dashboards::unit::unit_dashboard_tiles;
 
@@ -343,12 +343,74 @@ fn validates_dashboard_notes_and_axis_transforms() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn dashboard_topics(manifest: &Manifest) -> HashMap<(Direction, String), Uuid> {
+    [Direction::Input, Direction::Output]
+        .into_iter()
+        .flat_map(|direction| {
+            manifest
+                .topics(direction)
+                .keys()
+                .map(move |name| ((direction, name.clone()), Uuid::new_v4()))
+        })
+        .collect()
+}
+
+fn right(tile: &DashboardTile) -> i32 {
+    tile.x + tile.w as i32
+}
+
+fn bottom(tile: &DashboardTile) -> i32 {
+    tile.y + tile.h as i32
+}
+
+fn tile_named<'a>(tiles: &'a [DashboardTile], title: &str) -> &'a DashboardTile {
+    tiles
+        .iter()
+        .find(|tile| tile.title == title)
+        .unwrap_or_else(|| panic!("Missing tile: {title}"))
+}
+
+fn assert_valid_generated_layout(tiles: &[DashboardTile]) {
+    for (index, tile) in tiles.iter().enumerate() {
+        assert!(tile.validate(1).is_ok(), "Invalid tile: {}", tile.title);
+        for other in &tiles[index + 1..] {
+            assert!(
+                right(tile) <= other.x
+                    || right(other) <= tile.x
+                    || bottom(tile) <= other.y
+                    || bottom(other) <= tile.y,
+                "Overlapping tiles: {} and {}",
+                tile.title,
+                other.title,
+            );
+        }
+    }
+    let width =
+        tiles.iter().map(right).max().unwrap() - tiles.iter().map(|tile| tile.x).min().unwrap();
+    let height =
+        tiles.iter().map(bottom).max().unwrap() - tiles.iter().map(|tile| tile.y).min().unwrap();
+    let panel_area = tiles.iter().map(|tile| tile.w * tile.h).sum::<u32>();
+    assert_eq!(
+        panel_area,
+        (width * height) as u32,
+        "Generated board contains empty space",
+    );
+    assert!(
+        width <= 2 * height && height <= 2 * width,
+        "Expected a compact board, got {width} by {height}",
+    );
+}
+
 fn generates_unit_dashboard_from_topic_declarations_and_live_io_ids() -> anyhow::Result<()> {
     let manifest = UnitManifestRepository::new()?.read(
         br#"
 contract_version: v1
 search: {type: sensor, name: dashboard-test, platforms: [linux-amd64], description: Test sensor}
 input:
+  calibrate:
+    type: int
+    examples:
+      Set baseline: 1
   pairing:
     type: object
     qos: 0
@@ -365,20 +427,66 @@ output:
   missing_io: {type: int}
 "#,
     )?;
-    let topics: HashMap<_, _> = [Direction::Input, Direction::Output]
-        .into_iter()
-        .flat_map(|direction| {
-            manifest
-                .topics(direction)
-                .keys()
-                .filter(|name| name.as_str() != "missing_io")
-                .map(move |name| ((direction, name.clone()), Uuid::new_v4()))
-        })
-        .collect();
+    let mut topics = dashboard_topics(&manifest);
+    topics.remove(&(Direction::Output, "missing_io".into()));
     let tiles = unit_dashboard_tiles(&manifest, &topics, |_, _, _| true);
-    assert!(tiles.iter().all(|tile| tile.validate(1).is_ok()));
-    assert!(!tiles.iter().any(|tile| tile.title == "Missing io"));
-    let tiles = serde_json::to_value(tiles)?;
+    assert_valid_generated_layout(&tiles);
+    assert!(
+        !tiles
+            .iter()
+            .any(|tile| { matches!(tile.title.as_str(), "Missing io" | "Free RAM" | "Total RAM") })
+    );
+    let about = tile_named(&tiles, "About");
+    let logs = tile_named(&tiles, "Logs");
+    let gauge = tile_named(&tiles, "RAM used");
+    let state_stats =
+        ["Device time", "Uptime", "IP address", "Version"].map(|title| tile_named(&tiles, title));
+    let basic_commands = [
+        "Reset",
+        "Update environment",
+        "Update firmware",
+        "Update I/O topics",
+        "Sync logs",
+    ]
+    .map(|title| tile_named(&tiles, title));
+    for stat in state_stats {
+        assert!(stat.kind == PanelType::Stat);
+        assert_eq!(stat.y, state_stats[0].y);
+        assert!(bottom(about) <= stat.y);
+        assert!(bottom(stat) <= gauge.y);
+        for command in basic_commands {
+            assert!(right(command) <= stat.x);
+        }
+    }
+    assert!(about.kind == PanelType::Note);
+    assert!(basic_commands.iter().all(|tile| about.x == tile.x));
+    assert!(
+        basic_commands
+            .windows(2)
+            .all(|pair| bottom(pair[0]) <= pair[1].y)
+    );
+    assert!(bottom(gauge) <= logs.y);
+    assert_eq!(logs.x, state_stats[0].x);
+    assert!(logs.w > state_stats.iter().map(|tile| tile.w).max().unwrap());
+    assert!(right(about) >= right(logs));
+    let first_custom = tile_named(&tiles, "Calibrate");
+    let second_custom = tile_named(&tiles, "Pairing");
+    let standard_bottom = basic_commands
+        .into_iter()
+        .chain([about, logs])
+        .map(bottom)
+        .max()
+        .unwrap();
+    assert!(standard_bottom <= first_custom.y);
+    assert_eq!(first_custom.y, second_custom.y);
+    assert!(right(first_custom) <= second_custom.x);
+    let scalar = tile_named(&tiles, "Room temperature");
+    let structured = tile_named(&tiles, "Readings");
+    assert!(bottom(first_custom).max(bottom(second_custom)) <= scalar.y);
+    assert!(bottom(scalar) <= structured.y);
+    assert!(scalar.h < structured.h);
+
+    let tiles = serde_json::to_value(&tiles)?;
     let panel = |title: &str| {
         tiles
             .as_array()
@@ -402,10 +510,18 @@ output:
     );
     assert_eq!(panel("RAM used")["type"], "bargauge");
     assert_eq!(panel("RAM used")["unit"], "%");
+    assert_eq!(panel("RAM used")["min"], 0.0);
+    assert_eq!(panel("RAM used")["max"], 100.0);
+    assert_eq!(
+        panel("RAM used")["x_transform"]["formula"],
+        "100 * (memory.ram_size - memory.ram_free) / memory.ram_size",
+    );
     assert!(panel("RAM used")["sources"][0]["field_path"].is_null());
-    assert_eq!(panel("Free RAM")["sources"][0]["last_only"], false);
+    assert_eq!(panel("RAM used")["sources"][0]["last_only"], true);
     assert_eq!(panel("Logs")["sources"][0]["last_only"], false);
+    assert_eq!(panel("Room temperature")["type"], "stat");
     assert_eq!(panel("Room temperature")["unit"], "Cel");
+    assert_eq!(panel("Room temperature")["sources"][0]["last_only"], true);
     assert_eq!(panel("Readings")["type"], "text");
     assert_eq!(panel("Readings")["sources"][0]["last_only"], true);
     assert_eq!(
@@ -425,10 +541,57 @@ output:
     Ok(())
 }
 
+fn preserves_unit_dashboard_sections_at_the_tile_limit() -> anyhow::Result<()> {
+    let mut document = String::from(
+        "contract_version: v1\nsearch: {type: sensor, name: dashboard-limit, platforms: [linux-amd64], description: Test sensor}\ninput:\n",
+    );
+    for index in 0..Dashboard::MAX_TILES {
+        writeln!(
+            document,
+            "  command_{index:02}:\n    type: int\n    examples:\n      Run: 1",
+        )?;
+    }
+    document.push_str("output:\n");
+    for index in 0..Dashboard::MAX_TILES {
+        writeln!(document, "  sensor_{index:02}: {{type: float}}")?;
+    }
+    let manifest = UnitManifestRepository::new()?.read(document.as_bytes())?;
+    let tiles = unit_dashboard_tiles(&manifest, &dashboard_topics(&manifest), |_, _, _| true);
+    assert_eq!(tiles.len(), Dashboard::MAX_TILES);
+    assert_valid_generated_layout(&tiles);
+    assert!(
+        tile_named(&tiles, "About")
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("limits"))
+    );
+    let logs = tile_named(&tiles, "Logs");
+    let commands = tiles
+        .iter()
+        .filter(|tile| tile.title.starts_with("Command "))
+        .collect::<Vec<_>>();
+    let outputs = tiles
+        .iter()
+        .filter(|tile| tile.title.starts_with("Sensor "))
+        .collect::<Vec<_>>();
+    assert!(commands.len() >= 2 && !outputs.is_empty());
+    assert_eq!(commands[0].title, "Command 00");
+    assert_eq!(outputs[0].title, "Sensor 00");
+    assert!(bottom(logs) <= commands[0].y);
+    assert_eq!(commands[0].y, commands[1].y);
+    assert!(commands.windows(2).all(|pair| {
+        pair[0].title < pair[1].title && (pair[0].y, pair[0].x) < (pair[1].y, pair[1].x)
+    }));
+    let last_command = commands.into_iter().map(bottom).max().unwrap();
+    assert!(outputs.into_iter().all(|tile| last_command <= tile.y));
+    Ok(())
+}
+
 unit_cases!(
     sync validates_dashboard_tile_layout_and_source_choices,
     sync validates_dashboard_tile_colors_and_omits_absent_overrides,
     sync validates_dashboard_control_link_and_image_tiles,
     sync validates_dashboard_notes_and_axis_transforms,
     sync generates_unit_dashboard_from_topic_declarations_and_live_io_ids,
+    sync preserves_unit_dashboard_sections_at_the_tile_limit,
 );

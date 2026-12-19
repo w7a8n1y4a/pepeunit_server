@@ -21,7 +21,7 @@ use crate::use_cases::devices::environment::FirmwareIntervals;
 use crate::use_cases::devices::firmware::revisions::{
     AutomaticRevisions, FirmwareRevisionStore, RevisionResult, RevisionSettings,
 };
-use crate::use_cases::devices::firmware::update::FirmwareUpdateStore;
+use crate::use_cases::devices::firmware::update::{FirmwareRequestOrigin, FirmwareUpdateStore};
 use crate::use_cases::devices::unit_management::{
     CreateUnitRecord, DefaultPipe, NewTopic, PendingUnitRemoval, UnitManagementStore,
     UnitRemovalStore,
@@ -171,10 +171,11 @@ impl FirmwareUpdateStore for PostgresStore {
         unit: &Unit,
         tag: &FirmwareTag,
         requested_at: NaiveDateTime,
+        origin: FirmwareRequestOrigin,
     ) -> Result<bool> {
         let result = sqlx::query(concat!(
             "UPDATE units AS unit SET firmware_update_status = $2, firmware_update_error = NULL,
-                 last_firmware_update_datetime = $3
+                 last_firmware_update_datetime = $3, firmware_request_automatic = $7
              FROM repository_tags AS tag
              WHERE unit.uuid = $1 AND unit.target_firmware_asset = $4
                AND tag.repo_uuid = unit.repo_uuid AND tag.uuid = $5 AND tag.xmin::text = $6
@@ -182,7 +183,7 @@ impl FirmwareUpdateStore for PostgresStore {
                AND tag.release_publish_datetime <= now()
                AND EXISTS (SELECT 1 FROM jsonb_array_elements(tag.assets) AS asset
                            WHERE asset->>'name' = unit.target_firmware_asset)
-               AND (unit.last_firmware_update_datetime IS NULL OR unit.last_firmware_update_datetime <= $3)",
+               AND (unit.last_firmware_update_datetime IS NULL OR unit.last_firmware_update_datetime < $3)",
         ))
         .bind(unit.uuid)
         .bind(FirmwareUpdateStatus::RequestSent.as_wire())
@@ -190,6 +191,7 @@ impl FirmwareUpdateStore for PostgresStore {
         .bind(&unit.target_firmware_asset)
         .bind(tag.uuid)
         .bind(&tag.revision)
+        .bind(matches!(origin, FirmwareRequestOrigin::Automatic))
         .execute(&self.pool)
         .await
         .context("Record Unit firmware request")?;
@@ -207,7 +209,8 @@ impl FirmwareUpdateStore for PostgresStore {
                 UPDATE units SET firmware_update_status = $2, firmware_update_error = $3,
                     last_firmware_update_datetime = NULL
                 WHERE uuid = $1 AND last_firmware_update_datetime = $4 AND firmware_update_status = $5
-                RETURNING uuid, name, creator_uuid, $6::timestamp AS at, firmware_update_error AS error
+                RETURNING uuid, name, creator_uuid, $6::timestamp AS at, firmware_update_error AS error,
+                    firmware_request_automatic AS automatic
              ) ",
             queue_firmware_failure!("$7", "$8"),
         ))
@@ -274,6 +277,8 @@ impl FirmwareRevisionStore for PostgresStore {
              cipher_env_dict = $8, last_update_datetime = $9,
              firmware_update_status = CASE WHEN $5::text IS NULL AND firmware_update_status = 'RequestSent'
                                            THEN NULL ELSE firmware_update_status END,
+             firmware_request_automatic = CASE WHEN $5::text IS NULL AND firmware_update_status = 'RequestSent'
+                                                THEN false ELSE firmware_request_automatic END,
              last_firmware_update_datetime = CASE WHEN $5::text IS NULL AND firmware_update_status = 'RequestSent'
                                                   THEN NULL ELSE last_firmware_update_datetime END
              WHERE uuid = $1",

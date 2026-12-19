@@ -1101,6 +1101,47 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
             );
         }
     }
+    sqlx::query("UPDATE units SET create_datetime = $2 WHERE uuid = $1")
+        .bind(visible)
+        .bind((now - TimeDelta::minutes(61)).naive_utc())
+        .execute(&database.sql)
+        .await?;
+    database.store.touch_unit(visible, now).await?;
+    sqlx::query(
+        "UPDATE units SET firmware_update_status = 'RequestSent',
+            last_firmware_update_datetime = $2 WHERE uuid = ANY($1)",
+    )
+    .bind([visible, internal, granted])
+    .bind((now - TimeDelta::minutes(1)).naive_utc())
+    .execute(&database.sql)
+    .await?;
+    assert_eq!(overview.execute(&creator_agent).await?.offline, 3);
+    for (status, expected) in [
+        (UnitStatusFilter::Offline, vec![visible, hidden, granted]),
+        (UnitStatusFilter::Updating, vec![internal]),
+    ] {
+        let results = list
+            .execute(
+                &creator_agent,
+                UnitListFilter {
+                    status: Some(status),
+                    ..filter()
+                },
+                PageRequest::default(),
+                100,
+            )
+            .await?;
+        assert_eq!(results.total_count, expected.len() as i64);
+        assert_eq!(
+            results
+                .items
+                .into_iter()
+                .map(|row| row.unit.uuid)
+                .collect::<Vec<_>>(),
+            expected,
+        );
+    }
+
     let visible_output = database
         .local_io(
             visible,

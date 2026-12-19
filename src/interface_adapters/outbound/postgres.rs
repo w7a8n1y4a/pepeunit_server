@@ -42,7 +42,7 @@ macro_rules! queue_firmware_failure {
                                        'error', error),
                     creator_uuid, false, false
              FROM changed
-             WHERE error IS NOT NULL AND creator_uuid IS NOT NULL AND EXISTS (
+             WHERE automatic AND error IS NOT NULL AND creator_uuid IS NOT NULL AND EXISTS (
                  SELECT 1 FROM instance_settings
                  WHERE uuid = ",
             $settings_uuid,
@@ -295,6 +295,7 @@ impl PostgresStore {
                         THEN unit.last_firmware_update_datetime END
                 FROM transition WHERE unit.uuid = transition.uuid
                 RETURNING unit.uuid, unit.name, unit.creator_uuid, $4::timestamp AS at,
+                    unit.firmware_request_automatic AS automatic,
                     CASE WHEN transition.status = 'Error' THEN unit.firmware_update_error END AS error
              ) ",
             queue_firmware_failure!("$7", "$8"),

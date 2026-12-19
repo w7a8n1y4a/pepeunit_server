@@ -9,7 +9,7 @@ use chrono::Utc;
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::update::{FirmwareUpdateStore, SendFirmwareUpdate};
+use super::update::{FirmwareRequestOrigin, FirmwareUpdateStore, SendFirmwareUpdate};
 use super::{find_asset, no_selected_tag, select_tag, unit_firmware_tag, validate_tag_branch};
 use crate::entities::devices::{
     firmware::{BackendCommand, FirmwareTag},
@@ -209,7 +209,7 @@ where
                 match self
                     .0
                     .firmware_update
-                    .update(&updated, &version, &manifest)
+                    .update(&updated, &version, &manifest, FirmwareRequestOrigin::Manual)
                     .await
                 {
                     Ok(()) => {}
@@ -311,7 +311,12 @@ where
                 return self
                     .0
                     .firmware_update
-                    .publish(&previous, &version, &manifest)
+                    .publish(
+                        &previous,
+                        &version,
+                        &manifest,
+                        FirmwareRequestOrigin::Manual,
+                    )
                     .await;
             }
             let mut updated = previous.clone();
@@ -330,7 +335,7 @@ where
             return self
                 .0
                 .firmware_update
-                .publish(&current, &version, &manifest)
+                .publish(&current, &version, &manifest, FirmwareRequestOrigin::Manual)
                 .await;
         }
     }
@@ -346,7 +351,7 @@ where
     P: SendDeviceMessage,
     N: ProcessorNotifier,
 {
-    pub async fn execute(&self) -> Result<String, ApplicationError> {
+    pub async fn execute(&self, origin: FirmwareRequestOrigin) -> Result<String, ApplicationError> {
         let AutomaticRevisions { units, manifests } =
             self.0.environments.store.automatic_revisions().await?;
         if units.is_empty() {
@@ -373,7 +378,8 @@ where
                         )
                     }
                 };
-                self.update_unit(unit, &version, manifest, &settings).await
+                self.update_unit(unit, &version, manifest, &settings, origin)
+                    .await
             }
             .await;
             match result {
@@ -394,6 +400,7 @@ where
         initial_tag: &FirmwareTag,
         initial_manifest: &Manifest,
         settings: &RevisionSettings,
+        origin: FirmwareRequestOrigin,
     ) -> Result<bool, ApplicationError> {
         let mut refreshed = None;
         loop {
@@ -411,7 +418,7 @@ where
                 if unit.current_repository_tag_uuid != Some(version.uuid) {
                     self.0
                         .firmware_update
-                        .update(&updated, version, manifest)
+                        .update(&updated, version, manifest, origin)
                         .await?;
                 }
                 return Ok(true);

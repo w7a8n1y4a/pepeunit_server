@@ -5,8 +5,9 @@ use std::{
 
 use crate::entities::{
     devices::{
+        firmware::FirmwareTag,
         topics::{Direction, MqttQos, Visibility},
-        unit::UnitRevision,
+        unit::{FirmwareUpdateStatus, UnitRevision},
     },
     identity::{Agent, UserAgent, UserRole},
     notifications::ActivityNotice,
@@ -35,7 +36,7 @@ use crate::use_cases::{
             revisions::{
                 ChangeFirmware, FirmwareRevisions, PreviewFirmwareChange, UpdateUnitFleet,
             },
-            update::{FirmwareUpdateStore, SendFirmwareUpdate},
+            update::{FirmwareRequestOrigin, FirmwareUpdateStore, SendFirmwareUpdate},
         },
         messages::SendDeviceMessage,
         unit::{ReadUnit, UnitCatalog},
@@ -49,6 +50,7 @@ use crate::use_cases::{
         NotificationCursor, NotificationInbox, NotificationStream,
         delivery::DeliverPendingNotifications,
     },
+    repositories::RepositoryTags,
     telemetry::process_message::UnitState,
 };
 use anyhow::{Context, Result};
@@ -451,37 +453,68 @@ output:
     automatic.target_firmware_asset = Some("linux".into());
     let automatic = creation.execute(&agent, automatic).await?;
     assert_eq!(automatic.selected_repository_tag_uuid, Some(target_tag));
-    assert_eq!(
-        UpdateUnitFleet(revisions.clone()).execute().await?,
-        "Updated 1, failed 0"
-    );
+    for (origin, expected) in [
+        (FirmwareRequestOrigin::Manual, false),
+        (FirmwareRequestOrigin::Automatic, true),
+    ] {
+        assert_eq!(
+            UpdateUnitFleet(revisions.clone()).execute(origin).await?,
+            "Updated 1, failed 0"
+        );
+        let recorded: bool =
+            sqlx::query_scalar("SELECT firmware_request_automatic FROM units WHERE uuid = $1")
+                .bind(automatic.uuid)
+                .fetch_one(&database.sql)
+                .await?;
+        assert_eq!(recorded, expected);
+    }
     assert_eq!(
         revisions.firmware_update.publisher.0.lock().unwrap().len(),
-        2
+        3
     );
     Ok(())
 }
 
-async fn firmware_failures_notify_only_the_unit_owner_once_per_request() -> Result<()> {
+async fn automatic_firmware_failures_notify_the_unit_owner_once_per_request() -> Result<()> {
     let database = TestDatabase::new().await?;
     let owner = database.register(&TestDatabase::key()?).await?.uuid;
     let repo = database.local_repo(owner).await?;
     let unit = database
         .local_unit(owner, repo, "update-sensor", Visibility::Private)
         .await?;
-    let now = Utc::now();
-    let start_request = async |at| {
-        sqlx::query(
-            "UPDATE units SET firmware_update_status = 'RequestSent',
-                last_firmware_update_datetime = $2 WHERE uuid = $1",
+    let target = database
+        .repository_tag(
+            repo,
+            "target",
+            "",
+            &[FirmwareAsset {
+                name: "linux".into(),
+                url: "https://example.test/linux".into(),
+            }],
         )
-        .bind(unit)
-        .bind(at)
-        .execute(&database.sql)
-        .await
+        .await?;
+    sqlx::query(
+        "UPDATE units SET target_repository_tag_uuid = $2, target_firmware_asset = 'linux',
+            is_auto_update_unit = true WHERE uuid = $1",
+    )
+    .bind(unit)
+    .bind(target)
+    .execute(&database.sql)
+    .await?;
+    let store = &database.store;
+    let configured = store.unit(unit).await?.context("Existing Unit")?;
+    let tag = FirmwareTag::from(&store.tag(repo, target).await?.context("Target tag")?);
+    let now = Utc::now();
+    let start_request = async |at, origin| {
+        assert!(
+            store
+                .start_firmware_request(&configured, &tag, at, origin)
+                .await?
+        );
+        Ok::<(), anyhow::Error>(())
     };
     let report_current_version = || {
-        database.store.update_unit_state(UnitState {
+        store.update_unit_state(UnitState {
             unit_uuid: unit,
             json: r#"{"pu_tag_version":"v1"}"#,
             tag_name: "v1",
@@ -490,16 +523,58 @@ async fn firmware_failures_notify_only_the_unit_owner_once_per_request() -> Resu
             firmware_wait: TimeDelta::seconds(30),
         })
     };
+    start_request(
+        (now - TimeDelta::minutes(2)).naive_utc(),
+        FirmwareRequestOrigin::Manual,
+    )
+    .await?;
+    report_current_version().await?;
+    assert!(matches!(
+        store
+            .unit(unit)
+            .await?
+            .context("Existing Unit")?
+            .firmware_update_status,
+        Some(FirmwareUpdateStatus::Error)
+    ));
+
     let expired = (now - TimeDelta::minutes(1)).naive_utc();
-    start_request(expired).await?;
+    start_request(expired, FirmwareRequestOrigin::Automatic).await?;
     tokio::try_join!(report_current_version(), report_current_version())?;
-    let store = &database.store;
     store
         .fail_firmware_request(unit, expired, "Late publish failure")
         .await?;
 
+    let superseded = (now - TimeDelta::seconds(20)).naive_utc();
+    start_request(superseded, FirmwareRequestOrigin::Automatic).await?;
+    let manual = (now - TimeDelta::seconds(10)).naive_utc();
+    start_request(manual, FirmwareRequestOrigin::Manual).await?;
+    store
+        .fail_firmware_request(unit, superseded, "Superseded automatic request")
+        .await?;
+    assert!(matches!(
+        store
+            .unit(unit)
+            .await?
+            .context("Existing Unit")?
+            .firmware_update_status,
+        Some(FirmwareUpdateStatus::RequestSent)
+    ));
+    store
+        .fail_firmware_request(unit, manual, "Cannot publish manual update")
+        .await?;
+    let failed = store.unit(unit).await?.context("Existing Unit")?;
+    assert!(matches!(
+        failed.firmware_update_status,
+        Some(FirmwareUpdateStatus::Error)
+    ));
+    assert_eq!(
+        failed.firmware_update_error.as_deref(),
+        Some("Cannot publish manual update")
+    );
+
     let requested = now.naive_utc();
-    start_request(requested).await?;
+    start_request(requested, FirmwareRequestOrigin::Automatic).await?;
     store
         .fail_firmware_request(unit, expired, "Stale request")
         .await?;
@@ -563,5 +638,5 @@ async fn firmware_failures_notify_only_the_unit_owner_once_per_request() -> Resu
 
 cases! {
     async firmware_revision_commits_the_environment_and_topics_before_publishing,
-    async firmware_failures_notify_only_the_unit_owner_once_per_request,
+    async automatic_firmware_failures_notify_the_unit_owner_once_per_request,
 }

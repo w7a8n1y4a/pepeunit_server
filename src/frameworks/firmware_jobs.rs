@@ -19,6 +19,7 @@ use crate::interface_adapters::outbound::{
 use crate::use_cases::devices::firmware::revisions::{
     FirmwareRevisions, FirmwareScheduler, UpdateUnitFleet,
 };
+use crate::use_cases::devices::firmware::update::FirmwareRequestOrigin;
 use crate::use_cases::operations::{CreateOperation, FinishOperation};
 
 pub(super) type RevisionWorkflow = FirmwareRevisions<
@@ -68,7 +69,7 @@ impl FirmwareJobs {
                 let limits = limits.clone();
                 async move {
                     let Ok(permit) = limits.enter(Job::Firmware) else { return };
-                    match permit.execute(update.execute()).await {
+                    match permit.execute(update.execute(FirmwareRequestOrigin::Automatic)).await {
                         Ok(summary) => tracing::info!("{summary}"),
                         Err(error) => tracing::warn!(error_code = error.error_code(), %error, "Scheduled firmware update failed"),
                     }
@@ -97,7 +98,7 @@ impl FirmwareScheduler for FirmwareJobs {
         let shutdown = self.shutdown.clone();
         drop(self.tasks.spawn(async move {
             let outcome = tokio::select! {
-                result = permit.execute(update.execute()) => result,
+                result = permit.execute(update.execute(FirmwareRequestOrigin::Manual)) => result,
                 () = shutdown.cancelled() => return,
             };
             if let Err(error) = finish.execute(operation, outcome).await {

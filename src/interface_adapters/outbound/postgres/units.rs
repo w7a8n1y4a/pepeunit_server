@@ -50,7 +50,7 @@ impl UnitRow {
         COALESCE(selected_tag.release_publish_datetime <= now()
             AND EXISTS (SELECT 1 FROM jsonb_array_elements(selected_tag.assets) AS asset
                         WHERE asset->>'name' = unit.target_firmware_asset), false) AS selected_asset_available,
-        COALESCE(unit.last_state_datetime < (now() AT TIME ZONE 'UTC') - interval '1 hour', false)
+        COALESCE(unit.last_state_datetime, unit.create_datetime) < (now() AT TIME ZONE 'UTC') - interval '1 hour'
             AS is_offline,
         installed_tag.tag_name AS current_tag_name
         FROM units AS unit

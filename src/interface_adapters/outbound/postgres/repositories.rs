@@ -215,6 +215,8 @@ impl RepositoryMutations for PostgresStore {
                 "UPDATE units AS unit SET target_firmware_asset = NULL,
                      firmware_update_status = CASE WHEN unit.firmware_update_status = 'RequestSent'
                                                    THEN NULL ELSE unit.firmware_update_status END,
+                     firmware_request_automatic = CASE WHEN unit.firmware_update_status = 'RequestSent'
+                                                        THEN false ELSE unit.firmware_request_automatic END,
                      last_firmware_update_datetime = CASE WHEN unit.firmware_update_status = 'RequestSent'
                                                          THEN NULL ELSE unit.last_firmware_update_datetime END
                  FROM repository_tags AS tag

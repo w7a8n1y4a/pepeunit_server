@@ -23,12 +23,19 @@ use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::repositories::RepositoryTags;
 use crate::use_cases::repositories::mutation::TaggedManifestReader;
 
+#[derive(Clone, Copy)]
+pub enum FirmwareRequestOrigin {
+    Manual,
+    Automatic,
+}
+
 pub trait FirmwareUpdateStore: UnitManagementStore {
     fn start_firmware_request(
         &self,
         unit: &Unit,
         tag: &FirmwareTag,
         requested_at: NaiveDateTime,
+        origin: FirmwareRequestOrigin,
     ) -> impl Future<Output = Result<bool>> + Send;
 
     fn fail_firmware_request(
@@ -84,7 +91,8 @@ where
         {
             return Err(unit_io_not_found().into());
         }
-        self.publish(&unit, &tag, &manifest).await
+        self.publish(&unit, &tag, &manifest, FirmwareRequestOrigin::Manual)
+            .await
     }
 
     pub(super) async fn update(
@@ -92,6 +100,7 @@ where
         unit: &Unit,
         expected: &FirmwareTag,
         manifest: &Manifest,
+        origin: FirmwareRequestOrigin,
     ) -> Result<(), ApplicationError> {
         if unit.selected_repository_tag_uuid != Some(expected.uuid)
             || unit.selected_tag_revision.as_deref() != Some(&expected.revision)
@@ -99,7 +108,9 @@ where
         {
             return Ok(());
         }
-        self.publish(unit, expected, manifest).await.map(|_| ())
+        self.publish(unit, expected, manifest, origin)
+            .await
+            .map(|_| ())
     }
 
     pub(super) async fn publish(
@@ -107,6 +118,7 @@ where
         unit: &Unit,
         tag: &FirmwareTag,
         manifest: &Manifest,
+        origin: FirmwareRequestOrigin,
     ) -> Result<bool, ApplicationError> {
         let command = BackendCommand::Update;
         let name = command.topic();
@@ -136,7 +148,7 @@ where
         let requested_at = Utc::now().naive_utc();
         if !self
             .store
-            .start_firmware_request(unit, tag, requested_at)
+            .start_firmware_request(unit, tag, requested_at, origin)
             .await?
         {
             return Ok(false);

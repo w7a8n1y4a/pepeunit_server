@@ -236,7 +236,7 @@ impl<'a> Listings<'a> {
 
     fn match_status(query: &mut QueryBuilder<Postgres>, state: UnitStatusFilter) {
         const FAILED: &str = "unit.firmware_update_status IS NOT DISTINCT FROM 'Error'";
-        const UPDATING: &str = "unit.firmware_update_status IS NOT DISTINCT FROM 'RequestSent'";
+        const UPDATING: &str = "NOT unit.is_offline AND unit.firmware_update_status IS NOT DISTINCT FROM 'RequestSent'";
         const AVAILABLE: &str = "unit.firmware_update_status IS DISTINCT FROM 'RequestSent'
             AND unit.selected_asset_available
             AND unit.current_repository_tag_uuid IS NOT NULL

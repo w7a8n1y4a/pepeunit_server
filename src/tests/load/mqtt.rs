@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use chrono::{SecondsFormat, Utc};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::{Method, StatusCode};
 use serde_json::json;
@@ -473,7 +474,12 @@ impl MqttLoad {
         window: PublishWindow,
         results: &mut Results,
     ) -> Result<()> {
-        println!("[load] Publishing on {} MQTT connections", devices.len());
+        let starts_at = Utc::now() + window.start.saturating_duration_since(Instant::now());
+        println!(
+            "[load] Publishing on {} MQTT connections | Scheduled start {}",
+            devices.len(),
+            starts_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+        );
         let counters: Arc<[AtomicU64; Policy::ALL.len()]> =
             Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
         let mut publishers = JoinSet::new();
@@ -769,7 +775,7 @@ impl Results {
                 self.samples[slot].verified_rows,
             );
         }
-        self.routing.print();
+        self.routing.print(profile.duration);
         if let Some(timing) = self.routing_timing {
             if let Some(p95) = timing.p95_upper_micros {
                 println!(

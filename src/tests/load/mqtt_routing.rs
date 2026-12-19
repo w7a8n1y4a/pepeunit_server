@@ -29,6 +29,7 @@ pub(super) struct RoutingReport {
     sampled: Measurements,
     direct: Measurements,
     invalid: u64,
+    gaps: SequenceGaps,
 }
 
 #[derive(Default)]
@@ -36,6 +37,19 @@ struct Measurements {
     received: u64,
     buckets: BTreeMap<u64, u64>,
     last_sequence: Option<u64>,
+}
+
+#[derive(Default)]
+struct SequenceGaps {
+    buckets: BTreeMap<u64, u64>,
+    largest: Option<SequenceGap>,
+}
+
+struct SequenceGap {
+    count: u64,
+    source: usize,
+    first: Duration,
+    last: Duration,
 }
 
 pub(super) fn routed_payload(sequence: u64, elapsed: Duration) -> Bytes {
@@ -122,9 +136,10 @@ pub(super) async fn receive(
         };
         let message = message?;
         if message.topic.as_ref() == input.name.as_bytes() {
-            report.record(&message.payload, link, window.start);
+            report.record(&message.payload, link, window);
         }
     }
+    report.finish(link, window);
     Ok(report)
 }
 
@@ -133,8 +148,10 @@ impl RoutingReport {
         self.routed.received
     }
 
-    pub(super) fn record(&mut self, payload: &[u8], link: LinkPlan, start: Instant) {
-        let elapsed = Instant::now().saturating_duration_since(start).as_micros() as u64;
+    pub(super) fn record(&mut self, payload: &[u8], link: LinkPlan, window: PublishWindow) {
+        let elapsed = Instant::now()
+            .saturating_duration_since(window.start)
+            .as_micros() as u64;
         let Ok(packet) = serde_json::from_slice::<Readings>(payload) else {
             self.invalid += 1;
             return;
@@ -161,9 +178,13 @@ impl RoutingReport {
             }
         };
         let serial = serial as u64;
-        if path.last_sequence.is_some_and(|last| serial <= last) {
+        let next = path.next_sequence();
+        if serial < next {
             self.invalid += 1;
             return;
+        }
+        if marker == 29_865 {
+            self.gaps.record(next, serial, link, window);
         }
         path.last_sequence = Some(serial);
         path.record(latency);
@@ -172,11 +193,17 @@ impl RoutingReport {
         }
     }
 
+    pub(super) fn finish(&mut self, link: LinkPlan, window: PublishWindow) {
+        self.gaps
+            .record(self.routed.next_sequence(), link.messages, link, window);
+    }
+
     pub fn add(&mut self, rhs: Self) {
         self.routed.add(rhs.routed);
         self.sampled.add(rhs.sampled);
         self.direct.add(rhs.direct);
         self.invalid += rhs.invalid;
+        self.gaps.add(rhs.gaps);
     }
 
     pub fn failures(&self, routed: u64, direct: u64, failures: &mut Vec<String>) {
@@ -196,7 +223,7 @@ impl RoutingReport {
         }
     }
 
-    pub fn print(&self) {
+    pub fn print(&self, duration: Duration) {
         println!("\nMQTT routing under load");
         println!(
             "{:<24} {:>12} {:>9} {:>9} {:>9}",
@@ -219,6 +246,35 @@ impl RoutingReport {
             "Invalid, duplicate or out-of-order deliveries {}",
             self.invalid
         );
+        if let Some([summary, buckets]) = self.gap_summary(duration) {
+            println!("{summary}\n{buckets}");
+        }
+    }
+
+    pub(super) fn gap_summary(&self, duration: Duration) -> Option<[String; 2]> {
+        let largest = self.gaps.largest.as_ref()?;
+        let total: u64 = self.gaps.buckets.values().sum();
+        let width = SequenceGaps::bucket_seconds(duration);
+        let buckets = self
+            .gaps
+            .buckets
+            .iter()
+            .map(|(start, count)| {
+                let end = start.saturating_add(width).min(duration.as_secs());
+                format!("{start}–{end}s {count}")
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        Some([
+            format!(
+                "Missing ordered typed sequences {total} | Largest gap {} on source Unit #{} at {:.3}–{:.3}s",
+                largest.count,
+                largest.source + 1,
+                largest.first.as_secs_f64(),
+                largest.last.as_secs_f64(),
+            ),
+            format!("Gaps by scheduled source time | {buckets}"),
+        ])
     }
 
     fn ms(micros: u64) -> f64 {
@@ -226,7 +282,54 @@ impl RoutingReport {
     }
 }
 
+impl SequenceGaps {
+    const MAX_BUCKETS: u64 = 120;
+
+    fn bucket_seconds(duration: Duration) -> u64 {
+        duration.as_secs().div_ceil(Self::MAX_BUCKETS).max(1)
+    }
+
+    fn record(&mut self, first: u64, end: u64, link: LinkPlan, window: PublishWindow) {
+        if first >= end {
+            return;
+        }
+        let elapsed = |sequence| window.slot(sequence, link.messages, link.source) - window.start;
+        let width = Self::bucket_seconds(window.end - window.start);
+        for sequence in first..end {
+            let seconds = elapsed(sequence).as_secs();
+            *self.buckets.entry(seconds / width * width).or_default() += 1;
+        }
+        self.update_largest(SequenceGap {
+            count: end - first,
+            source: link.source,
+            first: elapsed(first),
+            last: elapsed(end - 1),
+        });
+    }
+
+    fn add(&mut self, other: Self) {
+        for (start, count) in other.buckets {
+            *self.buckets.entry(start).or_default() += count;
+        }
+        if let Some(gap) = other.largest {
+            self.update_largest(gap);
+        }
+    }
+
+    fn update_largest(&mut self, gap: SequenceGap) {
+        if self.largest.as_ref().is_none_or(|largest| {
+            gap.count > largest.count || (gap.count == largest.count && gap.first < largest.first)
+        }) {
+            self.largest = Some(gap);
+        }
+    }
+}
+
 impl Measurements {
+    fn next_sequence(&self) -> u64 {
+        self.last_sequence.map_or(0, |sequence| sequence + 1)
+    }
+
     fn record(&mut self, latency: u64) {
         self.received += 1;
         *self.buckets.entry(latency / LATENCY_BUCKET_US).or_default() += 1;

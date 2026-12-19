@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
+    PublishWindow,
     profile::{LinkPlan, Profile},
     routing::RoutingReport,
     verification::{OutputSamples, Samples},
@@ -118,6 +119,12 @@ fn mqtt_load_counts_a_sequence_gap_once_and_rejects_backward_deliveries() -> Res
         baseline: false,
     };
     let start = tokio::time::Instant::now();
+    let window = PublishWindow {
+        start,
+        end: start + Duration::from_secs(8),
+        units: 2,
+        routing_run: Uuid::nil(),
+    };
     for sequence in [
         "273.15",
         "273.1500002",
@@ -126,7 +133,7 @@ fn mqtt_load_counts_a_sequence_gap_once_and_rejects_backward_deliveries() -> Res
         "273.1500003",
     ] {
         let payload = format!(r#"{{"readings":[298.65,{sequence},273.15]}}"#);
-        report.record(payload.as_bytes(), link, start);
+        report.record(payload.as_bytes(), link, window);
     }
     let mut failures = Vec::new();
     assert_eq!(report.delivered(), 3);
@@ -137,6 +144,58 @@ fn mqtt_load_counts_a_sequence_gap_once_and_rejects_backward_deliveries() -> Res
             "Typed Output → Input delivered 3 of 4 messages",
             "2 invalid, duplicate or out-of-order MQTT deliveries",
         ]
+    );
+    Ok(())
+}
+
+fn mqtt_load_reports_leading_interior_and_trailing_sequence_gaps_on_source_timeline() -> Result<()>
+{
+    let start = tokio::time::Instant::now();
+    let duration = Duration::from_secs(120);
+    let window = PublishWindow {
+        start,
+        end: start + duration,
+        units: 2,
+        routing_run: Uuid::nil(),
+    };
+    let first = LinkPlan {
+        source: 0,
+        target: 1,
+        messages: 4,
+        baseline: false,
+    };
+    let second = LinkPlan {
+        source: 1,
+        target: 0,
+        ..first
+    };
+    let mut report = RoutingReport::default();
+    report.record(
+        br#"{"readings":[298.65,273.1500001,273.15]}"#,
+        first,
+        window,
+    );
+    report.record(
+        br#"{"readings":[298.65,273.1500003,273.15]}"#,
+        first,
+        window,
+    );
+    report.finish(first, window);
+
+    let mut other = RoutingReport::default();
+    other.record(br#"{"readings":[298.65,273.15,273.15]}"#, second, window);
+    other.finish(second, window);
+    report.add(other);
+
+    assert_eq!(report.delivered(), 3);
+    let [summary, buckets] = report.gap_summary(duration).unwrap();
+    assert_eq!(
+        summary,
+        "Missing ordered typed sequences 5 | Largest gap 3 on source Unit #2 at 44.625–104.125s"
+    );
+    assert_eq!(
+        buckets,
+        "Gaps by scheduled source time | 0–1s 1 | 44–45s 1 | 59–60s 1 | 74–75s 1 | 104–105s 1"
     );
     Ok(())
 }
@@ -252,6 +311,7 @@ unit_cases! {
     sync mqtt_load_assigns_all_messages_to_policies_with_uneven_unit_counts,
     sync mqtt_load_requires_capacity_for_the_requested_publish_and_forwarding_rates,
     sync mqtt_load_counts_a_sequence_gap_once_and_rejects_backward_deliveries,
+    sync mqtt_load_reports_leading_interior_and_trailing_sequence_gaps_on_source_timeline,
     sync mqtt_load_reports_samples_before_the_output_is_fully_verified,
     sync mqtt_load_reports_optional_delivery_drop_reasons,
     sync mqtt_routing_budget_uses_server_samples_from_the_current_run,

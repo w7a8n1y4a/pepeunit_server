@@ -276,7 +276,7 @@ impl EmqxProvisioning<'_> {
             "running": true,
             "tcp_options": {
                 "active_n": 100, "backlog": 1024, "buffer": "4KB",
-                "high_watermark": "1MB", "keepalive": "none", "nodelay": true,
+                "high_watermark": "8MB", "keepalive": "none", "nodelay": true,
                 "nolinger": false, "reuseaddr": true,
                 "send_timeout": "15s", "send_timeout_close": true
             },

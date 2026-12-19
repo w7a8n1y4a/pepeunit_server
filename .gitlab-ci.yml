@@ -352,6 +352,10 @@ api_e2e_test:image:master:
 
 load_test_api:image:master:
   stage: test
+  resource_group: pepeunit-backend-dev
+  needs:
+    - job: deploy:image:master
+      artifacts: false
   tags:
     - shell-build-runer
   variables:
@@ -379,6 +383,10 @@ load_test_api:image:master:
 
 load_test_mqtt:image:master:
   stage: test
+  resource_group: pepeunit-backend-dev
+  needs:
+    - job: deploy:image:master
+      artifacts: false
   tags:
     - shell-build-runer
   variables:
@@ -403,6 +411,7 @@ load_test_mqtt:image:master:
         fi
       done
     - |
+      set -o pipefail
       load_env=()
       for name in PU_TEST_LOAD_MQTT_{UNIT_COUNT,RPS,DURATION}; do
         if [[ -v "$name" ]]; then
@@ -416,7 +425,12 @@ load_test_mqtt:image:master:
         --env PU_MQTT_SECURE=false \
         --env PU_MQTT_API_PORT=18083 \
         "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" \
-        /app/bin/pepeunit test-load-mqtt
+        /app/bin/pepeunit test-load-mqtt 2>&1 | tee mqtt-load.log
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - mqtt-load.log
 
 tag:
   stage: tag

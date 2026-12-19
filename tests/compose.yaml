@@ -1,6 +1,12 @@
+x-backend-image: &backend-image
+  image: ${PEPEUNIT_TEST_IMAGE:-${COMPOSE_PROJECT_NAME}-backend}
+  pull_policy: never
+
 services:
   postgres:
     image: postgres:18.7
+    volumes:
+      - postgres-data:/var/lib/postgresql
     environment:
       POSTGRES_USER: pepeunit
       POSTGRES_PASSWORD: pepeunit-test
@@ -21,6 +27,8 @@ services:
 
   clickhouse:
     image: clickhouse/clickhouse-server:26.10.35.16
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
     environment:
       CLICKHOUSE_USER: pepeunit
       CLICKHOUSE_PASSWORD: pepeunit-test
@@ -32,26 +40,18 @@ services:
       retries: 30
 
   integration:
-    build:
-      context: ..
-    environment: &integration-environment
+    <<: *backend-image
+    environment:
       PEPEUNIT_TEST_CLICKHOUSE_URL: clickhouse://pepeunit:pepeunit-test@clickhouse:9000/pepeunit_test
       PEPEUNIT_TEST_POSTGRES_URL: postgresql://pepeunit:pepeunit-test@postgres:5432/pepeunit_test
       PEPEUNIT_TEST_REDIS_URL: redis://redis:6379/0
 
-  rust-coverage:
-    profiles: [coverage]
-    image: rust:1.100.1-trixie
-    working_dir: /src
-    volumes:
-      - ..:/src:ro
-    environment:
-      <<: *integration-environment
-      CARGO_TARGET_DIR: /tmp/target
-
   emqx: &emqx-service
     profiles: [api-e2e]
     image: emqx/emqx:6.3.3
+    volumes:
+      - emqx-data:/opt/emqx/data
+      - emqx-log:/opt/emqx/log
     ulimits: &mqtt-ulimits
       nofile:
         soft: 16384
@@ -69,9 +69,8 @@ services:
       - ./data/nginx.conf:/etc/nginx/nginx.conf:ro
 
   backend:
+    <<: *backend-image
     profiles: [api-e2e]
-    build:
-      context: ..
     depends_on: [postgres, redis, clickhouse, emqx]
     command: [/app/bin/pepeunit, serve, --mqtt-auth-origin, 'http://backend:5000', --mqtt-management-origin, 'http://emqx:18083']
     ulimits: *mqtt-ulimits
@@ -98,12 +97,15 @@ services:
     <<: *redis-service
     profiles: [api-e2e]
 
-  peer-emqx: *emqx-service
+  peer-emqx:
+    <<: *emqx-service
+    volumes:
+      - peer-emqx-data:/opt/emqx/data
+      - peer-emqx-log:/opt/emqx/log
 
   peer:
+    <<: *backend-image
     profiles: [api-e2e]
-    image: ${COMPOSE_PROJECT_NAME}-backend
-    pull_policy: never
     depends_on: [postgres, clickhouse, peer-emqx, peer-redis]
     environment:
       <<: *backend-environment
@@ -113,3 +115,11 @@ services:
       PU_REDIS_URL: redis://peer-redis:6379/0
       PU_MQTT_HOST: peer-emqx
       PU_MQTT_INTERNAL_HOST: peer-emqx
+
+volumes:
+  postgres-data:
+  clickhouse-data:
+  emqx-data:
+  emqx-log:
+  peer-emqx-data:
+  peer-emqx-log:

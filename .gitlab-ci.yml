@@ -2,14 +2,36 @@ variables:
   DOCKER_BUILDKIT: "0"
   DOCKER_IMAGE_TAG: $CI_PIPELINE_IID
   DOCKER_IMAGE_NAME: $CI_REGISTRY_IMAGE/$CI_COMMIT_REF_SLUG
+  PEPEUNIT_CI_JOB_IMAGE: pepeunit-ci/$CI_PROJECT_ID:$CI_JOB_ID
   HUB_IMAGE: w7a8n1y4a/pepeunit-server
 
 .pull_pipeline_image:
   script:
     - >-
-      printf '%s\n' "$CI_ACCESS_TOKEN"
-      | docker login --username "$CI_REGISTRY_USER_MAIN" --password-stdin "$CI_REGISTRY"
-    - docker pull "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
+      bash docker/ci-image.sh pull-for-job
+      "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" "$PEPEUNIT_CI_JOB_IMAGE"
+
+.wait_deployed_backend:
+  script:
+    - |
+      domain=$(sed -n 's/^PU_DOMAIN=//p' "$ENV_FILE")
+      if [[ -z "$domain" ]]; then
+        printf 'PU_DOMAIN is missing from the deployment settings\n' >&2
+        exit 1
+      fi
+      ready=false
+      for i in {1..30}; do
+        if [[ $(curl -sS --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' \
+          "https://$domain/api/v1/instance") == 200 ]]; then
+          ready=true
+          break
+        fi
+        sleep 1
+      done
+      if ! "$ready"; then
+        printf 'The deployed backend did not become ready at %s\n' "$domain" >&2
+        exit 1
+      fi
 
 # Trivy: pinned version, DB cache lives on the runner host in $HOME/.cache/trivy.
 # If ghcr.io is unreachable from the runner, set TRIVY_DB_REPOSITORY and
@@ -194,7 +216,7 @@ security:semgrep_repo:
 security:trivy_image:
   extends: .trivy
   stage: security
-  needs: ["build:image:master"]
+  needs: ["build:image"]
   allow_failure: true
   rules:
     - if: $CI_COMMIT_REF_NAME == "master" && $CI_PIPELINE_SOURCE != "merge_request_event"
@@ -222,25 +244,26 @@ security:trivy_image:
     paths:
       - trivy-image.json
 
-build:image:master:
+build:image:
   stage: build
-  resource_group: pepeunit-backend-dev
   tags:
     - shell-build-runer
   rules:
-    - if: $CI_COMMIT_REF_NAME == "master" && $CI_PIPELINE_SOURCE != "merge_request_event"
-      when: on_success
-    - when: never
-  before_script:
-    - docker login -u $CI_REGISTRY_USER_MAIN -p $CI_ACCESS_TOKEN $CI_REGISTRY
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH || $CI_COMMIT_TAG
   script:
-    - bash docker/build-ci-image.sh "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
-    - docker push "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
-    - docker image rm "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" || true
+    - bash docker/build-ci-image.sh "$PEPEUNIT_CI_JOB_IMAGE"
+    - docker image tag "$PEPEUNIT_CI_JOB_IMAGE" "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
+    - bash docker/ci-image.sh push "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
+  after_script:
+    - bash docker/ci-image.sh cleanup "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
+    - bash docker/ci-image.sh cleanup "$PEPEUNIT_CI_JOB_IMAGE"
+    - bash docker/build-ci-image.sh --cleanup
 
 deploy:image:master:
   stage: deploy
   resource_group: pepeunit-backend-dev
+  dependencies: []
   tags:
     - shell-runer
   variables:
@@ -249,16 +272,12 @@ deploy:image:master:
     - if: $CI_COMMIT_REF_NAME == "master" && $CI_PIPELINE_SOURCE != "merge_request_event"
       when: on_success
     - when: never
-  before_script:
-    - echo $USER
-    - echo $PROJ
-    - docker login -u $CI_REGISTRY_USER_MAIN -p $CI_ACCESS_TOKEN $CI_REGISTRY
   script:
     - previous_image=$(docker inspect --type container --format '{{.Config.Image}}' "$PROJ" 2>/dev/null || true)
-    - docker pull $DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG
+    - bash docker/ci-image.sh pull "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
     - docker stop $PROJ || echo $?
     - docker rm $PROJ || echo $?
-    - docker run -d --name=$PROJ -p 5401:5000 --restart=always --env-file $ENV_FILE $DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG
+    - docker run -d --name="$PROJ" -p 5401:5000 --restart=always --env-file "$ENV_FILE" "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
     - |
       if [[ "$previous_image" == "$DOCKER_IMAGE_NAME:"* && "$previous_image" != "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" ]]; then
         docker image rm "$previous_image" || true
@@ -266,17 +285,50 @@ deploy:image:master:
 
 integration_test:repository:
   stage: test
-  needs: []
-  resource_group: pepeunit-backend-dev
+  dependencies: []
   tags:
     - shell-build-runer
   allow_failure: false
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH || $CI_COMMIT_TAG
+  before_script:
+    - !reference [.pull_pipeline_image, script]
+  script:
+    - bash tests/run-isolated.sh ci --image "$PEPEUNIT_CI_JOB_IMAGE"
+  after_script:
+    - bash tests/run-isolated.sh ci --image "$PEPEUNIT_CI_JOB_IMAGE" --cleanup-only
+    - bash docker/ci-image.sh cleanup "$PEPEUNIT_CI_JOB_IMAGE"
+    - bash docker/ci-image.sh cleanup "pepeunit-coverage-cache:$CI_PROJECT_ID"
+
+lint:repository:
+  stage: test
+  dependencies: []
+  tags:
+    - shell-build-runer
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH || $CI_COMMIT_TAG
+  script:
+    - bash docker/build-ci-image.sh --lint
+  after_script:
+    - bash docker/build-ci-image.sh --cleanup
+
+coverage:repository:
+  stage: test
+  dependencies: []
+  tags:
+    - shell-build-runer
+  allow_failure: true
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH || $CI_COMMIT_TAG
+      when: manual
   script:
     - make test-coverage
+  after_script:
+    - bash tests/run-isolated.sh coverage --cleanup-only
   artifacts:
+    expire_in: 30 days
     paths:
       - target/coverage/summary.json
     reports:
@@ -358,28 +410,20 @@ load_test_api:image:master:
       artifacts: false
   tags:
     - shell-build-runer
-  variables:
-    PROJ: pepeunit-backend-dev
   rules:
     - if: $CI_COMMIT_REF_NAME == "master" && $CI_PIPELINE_SOURCE != "merge_request_event"
       when: manual
     - when: never
   before_script:
     - !reference [.pull_pipeline_image, script]
-    - echo "Waiting for the backend to be responsive..."
-    - export PU_DOMAIN=$(grep '^PU_DOMAIN=' $ENV_FILE | cut -d '=' -f2)
+    - !reference [.wait_deployed_backend, script]
   script:
-    - |
-      for i in {1..30}; do
-        if curl -s -o /dev/null -w "%{http_code}" https://$PU_DOMAIN/api/v1/instance | grep -q "200"; then
-          echo "Backend is responsive, continuing..."
-          break
-        else
-          echo "Waiting for backend to respond..."
-          sleep 1
-        fi
-      done
-    - docker run --rm --env-file "$ENV_FILE" "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" /app/bin/pepeunit test-load-rest
+    - >-
+      docker run --rm --name "pepeunit-ci-load-$CI_JOB_ID" --env-file "$ENV_FILE"
+      "$PEPEUNIT_CI_JOB_IMAGE" /app/bin/pepeunit test-load-rest
+  after_script:
+    - docker container rm -f "pepeunit-ci-load-$CI_JOB_ID" 2>/dev/null || true
+    - bash docker/ci-image.sh cleanup "$PEPEUNIT_CI_JOB_IMAGE"
 
 load_test_mqtt:image:master:
   stage: test
@@ -389,27 +433,14 @@ load_test_mqtt:image:master:
       artifacts: false
   tags:
     - shell-build-runer
-  variables:
-    PROJ: pepeunit-backend-dev
   rules:
     - if: $CI_COMMIT_REF_NAME == "master" && $CI_PIPELINE_SOURCE != "merge_request_event"
       when: manual
     - when: never
   before_script:
     - !reference [.pull_pipeline_image, script]
-    - echo "Waiting for the backend to be responsive..."
-    - export PU_DOMAIN=$(grep '^PU_DOMAIN=' $ENV_FILE | cut -d '=' -f2)
+    - !reference [.wait_deployed_backend, script]
   script:
-    - |
-      for i in {1..30}; do
-        if curl -s -o /dev/null -w "%{http_code}" https://$PU_DOMAIN/api/v1/instance | grep -q "200"; then
-          echo "Backend is responsive, continuing..."
-          break
-        else
-          echo "Waiting for backend to respond..."
-          sleep 1
-        fi
-      done
     - |
       set -o pipefail
       load_env=()
@@ -418,14 +449,17 @@ load_test_mqtt:image:master:
           load_env+=(--env "$name")
         fi
       done
-      docker run --rm --ulimit nofile=16384:16384 \
+      docker run --rm --name "pepeunit-ci-load-$CI_JOB_ID" --ulimit nofile=16384:16384 \
         --add-host devunit.pepeunit.com:192.168.0.10 \
         --add-host devemqx.pepemoss.com:host-gateway \
         --env-file "$ENV_FILE" "${load_env[@]}" \
         --env PU_MQTT_SECURE=false \
         --env PU_MQTT_API_PORT=18083 \
-        "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" \
+        "$PEPEUNIT_CI_JOB_IMAGE" \
         /app/bin/pepeunit test-load-mqtt 2>&1 | tee mqtt-load.log
+  after_script:
+    - docker container rm -f "pepeunit-ci-load-$CI_JOB_ID" 2>/dev/null || true
+    - bash docker/ci-image.sh cleanup "$PEPEUNIT_CI_JOB_IMAGE"
   artifacts:
     when: always
     expire_in: 30 days
@@ -435,19 +469,20 @@ load_test_mqtt:image:master:
 tag:
   stage: tag
   resource_group: release-image-$CI_COMMIT_REF_SLUG
+  dependencies: []
   tags:
     - shell-main-pc
   rules:
     - if: $CI_COMMIT_TAG
       when: on_success
+  before_script:
+    - !reference [.pull_pipeline_image, script]
   script:
-    - >-
-      docker build --platform linux/amd64 --force-rm --pull
-      --build-arg "APK_REFRESH=${CI_JOB_ID:?CI_JOB_ID is required}"
-      -t "$HUB_IMAGE:$CI_COMMIT_TAG" .
+    - docker image tag "$PEPEUNIT_CI_JOB_IMAGE" "$HUB_IMAGE:$CI_COMMIT_TAG"
     - docker push "$HUB_IMAGE:$CI_COMMIT_TAG"
   after_script:
-    - docker image rm "$HUB_IMAGE:$CI_COMMIT_TAG" || true
+    - bash docker/ci-image.sh cleanup "$HUB_IMAGE:$CI_COMMIT_TAG"
+    - bash docker/ci-image.sh cleanup "$PEPEUNIT_CI_JOB_IMAGE"
 
 tag:arm64:
   stage: tag

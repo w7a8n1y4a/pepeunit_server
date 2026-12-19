@@ -73,7 +73,9 @@ struct ProcessorIo {
 
 struct Storage {
     postgres: PostgresStore,
-    clickhouse: ClickHouseStore,
+    records: ClickHouseStore,
+    window: ClickHouseStore,
+    aggregation: ClickHouseStore,
 }
 
 impl DataPipe {
@@ -124,6 +126,12 @@ impl DataPipe {
         let publisher_shutdown = CancellationToken::new();
         let resource_shutdown = CancellationToken::new();
         let resources = ResourceMeter::new(runtime.batch_size);
+        let storage = Storage {
+            postgres: postgres.clone(),
+            records: clickhouse,
+            window: ClickHouseStore::new(&self.environment.clickhouse_dsn)?,
+            aggregation: ClickHouseStore::new(&self.environment.clickhouse_dsn)?,
+        };
         let metrics_storage = ClickHouseStore::new(&self.environment.clickhouse_dsn)?;
         let maintenance_storage = ClickHouseStore::new(&self.environment.clickhouse_dsn)?;
         let (effects, effect_inbox) = mpsc::channel(Self::EFFECT_CAPACITY);
@@ -153,10 +161,7 @@ impl DataPipe {
 
         let mut writer = tokio::spawn(Self::write_effects(
             effect_inbox,
-            Storage {
-                postgres: postgres.clone(),
-                clickhouse,
-            },
+            storage,
             resources.clone(),
             runtime.batch_size,
             runtime.flush_interval,
@@ -341,38 +346,55 @@ impl DataPipe {
         let mut flush = FlushTelemetry::new(storage, traffic);
         let mut log_cutoffs = LogCutoffs::default();
         let mut received = Vec::with_capacity(Self::RECEIVE_BATCH_SIZE);
+        let read_ahead_limit = inbox.max_capacity();
+        let mut closed = false;
         loop {
+            if closed && received.is_empty() {
+                break;
+            }
             let mode = tokio::select! {
+                biased;
                 _ = ticker.tick() => FlushMode::Periodic,
-                count = inbox.recv_many(&mut received, Self::RECEIVE_BATCH_SIZE) => {
-                    if count == 0 {
-                        break;
-                    }
-                    for request in received.drain(..) {
-                        match request {
-                            WriteRequest::Persist(write) if log_cutoffs.accepts(&write) => {
-                                flush.pending.add(write);
-                            }
-                            WriteRequest::Persist(_) => {}
-                            WriteRequest::ClearLogs(reset) => {
-                                log_cutoffs.clear(reset, &mut flush.pending).await;
-                            }
-                        }
-                    }
+                () = std::future::ready(()), if !received.is_empty() => FlushMode::Batch(batch_size),
+                count = inbox.recv_many(&mut received, Self::RECEIVE_BATCH_SIZE), if !closed => {
+                    closed = count == 0;
                     FlushMode::Batch(batch_size)
                 }
             };
-            Self::flush_pending(&mut flush, mode).await;
+            for request in received.drain(..) {
+                match request {
+                    WriteRequest::Persist(write) if log_cutoffs.accepts(&write) => {
+                        flush.pending.add(write);
+                    }
+                    WriteRequest::Persist(_) => {}
+                    WriteRequest::ClearLogs(reset) => {
+                        log_cutoffs.clear(reset, &mut flush.pending).await;
+                    }
+                }
+            }
+            if flush.pending.prepare(mode) {
+                let mut commit = std::pin::pin!(Self::flush_pending(&mut flush));
+                loop {
+                    let remaining = read_ahead_limit - received.len();
+                    tokio::select! {
+                        biased;
+                        () = &mut commit => break,
+                        count = inbox.recv_many(&mut received, remaining), if !closed && remaining != 0 => {
+                            closed = count == 0;
+                        }
+                    }
+                }
+            }
         }
-        Self::flush_pending(&mut flush, FlushMode::Periodic).await;
+        if flush.pending.prepare(FlushMode::Periodic) {
+            Self::flush_pending(&mut flush).await;
+        }
         Ok(())
     }
 
     async fn flush_pending<S: TelemetryStorage, M: RecordTraffic>(
         flush: &mut FlushTelemetry<S, M>,
-        mode: FlushMode,
     ) {
-        flush.pending.prepare(mode);
         while let Err(error) = flush.execute().await {
             tracing::warn!(error = %format_args!("{error:#}"), "Retrying DataPipe flush");
             sleep(Self::RECONNECT_DELAY).await;
@@ -594,15 +616,15 @@ impl TelemetryStorage for Storage {
     }
 
     async fn records(&self, token: Uuid, records: &[Record]) -> Result<()> {
-        self.clickhouse.insert_records(token, records).await
+        self.records.insert_records(token, records).await
     }
 
     async fn window(&self, token: Uuid, records: &[WindowRecord]) -> Result<()> {
-        self.clickhouse.insert_window(token, records).await
+        self.window.insert_window(token, records).await
     }
 
     async fn aggregation(&self, token: Uuid, records: &[AggregationRecord]) -> Result<()> {
-        self.clickhouse.insert_aggregation(token, records).await
+        self.aggregation.insert_aggregation(token, records).await
     }
 
     async fn alerts(&self, alerts: &[Alert]) -> Result<()> {

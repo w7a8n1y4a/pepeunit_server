@@ -222,73 +222,92 @@ impl<S: TelemetryStorage, M: RecordTraffic> FlushTelemetry<S, M> {
         };
         let buffers = &mut self.pending;
         let limit = mode.limit();
+        let storage = &self.storage;
+        let traffic = &self.traffic;
 
-        if let Some(token) = buffers.aggregation.token {
-            let batch = &mut buffers.aggregation;
-            self.storage
-                .aggregation(token, &batch.rows)
-                .await
-                .context("Store DataPipe aggregation")?;
-            let rows = batch.rows.len();
-            self.committed.aggregation_entry += rows;
-            self.committed.batches += 1;
-            Self::record_writes(
-                &self.traffic,
-                batch.rows.iter().map(|record| record.unit_io_uuid),
-                Self::AGGREGATION_RECORD_BYTES,
-            );
-            tracing::debug!(buffer = "Aggregation", rows, "Flushed DataPipe buffer");
-            batch.clear();
+        let (aggregation, values, records, window) = tokio::join!(
+            async {
+                let batch = &mut buffers.aggregation;
+                let Some(token) = batch.token else {
+                    return Ok::<_, anyhow::Error>(0);
+                };
+                storage
+                    .aggregation(token, &batch.rows)
+                    .await
+                    .context("Store DataPipe aggregation")?;
+                Ok(Self::commit_batch(
+                    batch,
+                    traffic,
+                    Self::AGGREGATION_RECORD_BYTES,
+                    "Aggregation",
+                    |row| row.unit_io_uuid,
+                ))
+            },
+            async {
+                let values = &mut buffers.values;
+                if values.len() >= limit {
+                    storage
+                        .last_values(values)
+                        .await
+                        .context("Store DataPipe LastValue records")?;
+                    tracing::debug!(
+                        buffer = "LastValue",
+                        rows = values.len(),
+                        "Flushed DataPipe buffer"
+                    );
+                    values.clear();
+                }
+                Ok::<_, anyhow::Error>(())
+            },
+            async {
+                let batch = &mut buffers.records;
+                let Some(token) = batch.token else {
+                    return Ok::<_, anyhow::Error>(0);
+                };
+                storage
+                    .records(token, &batch.rows)
+                    .await
+                    .context("Store DataPipe NRecords records")?;
+                Ok(Self::commit_batch(
+                    batch,
+                    traffic,
+                    ResourceIncrement::DATA_PIPE_SAMPLE_BYTES,
+                    "NRecords",
+                    |row| row.unit_io_uuid,
+                ))
+            },
+            async {
+                let batch = &mut buffers.window;
+                let Some(token) = batch.token else {
+                    return Ok::<_, anyhow::Error>(0);
+                };
+                storage
+                    .window(token, &batch.rows)
+                    .await
+                    .context("Store DataPipe TimeWindow records")?;
+                Ok(Self::commit_batch(
+                    batch,
+                    traffic,
+                    ResourceIncrement::DATA_PIPE_SAMPLE_BYTES,
+                    "TimeWindow",
+                    |row| row.unit_io_uuid,
+                ))
+            },
+        );
+        for (result, count) in [
+            (&aggregation, &mut self.committed.aggregation_entry),
+            (&records, &mut self.committed.n_last_entry),
+            (&window, &mut self.committed.window_entry),
+        ] {
+            if let Ok(rows) = result {
+                *count += rows;
+                self.committed.batches += usize::from(*rows != 0);
+            }
         }
-
-        if buffers.values.len() >= limit {
-            self.storage
-                .last_values(&buffers.values)
-                .await
-                .context("Store DataPipe LastValue records")?;
-            tracing::debug!(
-                buffer = "LastValue",
-                rows = buffers.values.len(),
-                "Flushed DataPipe buffer"
-            );
-            buffers.values.clear();
-        }
-
-        if let Some(token) = buffers.records.token {
-            let batch = &mut buffers.records;
-            self.storage
-                .records(token, &batch.rows)
-                .await
-                .context("Store DataPipe NRecords records")?;
-            let rows = batch.rows.len();
-            self.committed.n_last_entry += rows;
-            self.committed.batches += 1;
-            Self::record_writes(
-                &self.traffic,
-                batch.rows.iter().map(|record| record.unit_io_uuid),
-                ResourceIncrement::DATA_PIPE_SAMPLE_BYTES,
-            );
-            tracing::debug!(buffer = "NRecords", rows, "Flushed DataPipe buffer");
-            batch.clear();
-        }
-
-        if let Some(token) = buffers.window.token {
-            let batch = &mut buffers.window;
-            self.storage
-                .window(token, &batch.rows)
-                .await
-                .context("Store DataPipe TimeWindow records")?;
-            let rows = batch.rows.len();
-            self.committed.window_entry += rows;
-            self.committed.batches += 1;
-            Self::record_writes(
-                &self.traffic,
-                batch.rows.iter().map(|record| record.unit_io_uuid),
-                ResourceIncrement::DATA_PIPE_SAMPLE_BYTES,
-            );
-            tracing::debug!(buffer = "TimeWindow", rows, "Flushed DataPipe buffer");
-            batch.clear();
-        }
+        aggregation?;
+        values?;
+        records?;
+        window?;
 
         if buffers.alerts.len() >= limit {
             self.storage
@@ -307,6 +326,20 @@ impl<S: TelemetryStorage, M: RecordTraffic> FlushTelemetry<S, M> {
             self.report();
         }
         Ok(())
+    }
+
+    fn commit_batch<T>(
+        batch: &mut PendingBatch<T>,
+        traffic: &M,
+        row_size: u64,
+        buffer: &str,
+        unit_io_uuid: impl Fn(&T) -> Uuid,
+    ) -> usize {
+        let rows = batch.rows.len();
+        Self::record_writes(traffic, batch.rows.iter().map(unit_io_uuid), row_size);
+        tracing::debug!(buffer, rows, "Flushed DataPipe buffer");
+        batch.clear();
+        rows
     }
 
     fn report(&mut self) {

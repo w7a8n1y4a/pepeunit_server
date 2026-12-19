@@ -15,7 +15,10 @@ use uuid::Uuid;
 use crate::entities::telemetry::data_pipe::{Alert, Sample, StatePoint, ValueType};
 use crate::frameworks::data_pipe::{DataPipe, LogResetRequest, WriteRequest};
 use crate::use_cases::telemetry::{
-    buffers::{AggregationRecord, LastValue, Record, TelemetryStorage, WindowRecord},
+    buffers::{
+        AggregationRecord, FlushMode, FlushTelemetry, LastValue, Record, TelemetryStorage,
+        WindowRecord,
+    },
     process_message::TelemetryWrite,
     resources::{RecordTraffic, ResourceIncrement, ResourceWindows},
 };
@@ -31,6 +34,8 @@ struct InterruptedWindowStorage {
     attempts: Mutex<Vec<Attempt>>,
     interrupted: Notify,
     resume: Notify,
+    records: AtomicU64,
+    recorded: Notify,
 }
 
 impl TelemetryStorage for Arc<InterruptedWindowStorage> {
@@ -38,8 +43,10 @@ impl TelemetryStorage for Arc<InterruptedWindowStorage> {
         bail!("Unexpected LastValue write")
     }
 
-    async fn records(&self, _: Uuid, _: &[Record]) -> Result<()> {
-        bail!("Unexpected NRecords write")
+    async fn records(&self, _: Uuid, rows: &[Record]) -> Result<()> {
+        self.records.fetch_add(rows.len() as u64, Ordering::Relaxed);
+        self.recorded.notify_one();
+        Ok(())
     }
 
     async fn window(&self, token: Uuid, records: &[WindowRecord]) -> Result<()> {
@@ -100,6 +107,7 @@ async fn retries_the_same_batch_with_a_bounded_queue_and_drains_on_close() -> Re
     assert_eq!(traffic.0.load(Ordering::Relaxed), 0);
 
     tx.send(window_write(io, at, b"3")).await?;
+    timeout(Duration::from_secs(3), tx.send(window_write(io, at, b"4"))).await??;
     assert!(
         timeout(Duration::from_millis(100), tx.reserve())
             .await
@@ -116,12 +124,52 @@ async fn retries_the_same_batch_with_a_bounded_queue_and_drains_on_close() -> Re
         attempts[1].values,
         [Bytes::from_static(b"1"), Bytes::from_static(b"2")]
     );
-    assert_eq!(attempts[2].values, [Bytes::from_static(b"3")]);
+    assert_eq!(
+        attempts[2].values,
+        [Bytes::from_static(b"3"), Bytes::from_static(b"4")],
+    );
     assert_ne!(attempts[1].token, attempts[2].token);
     assert_eq!(
         traffic.0.load(Ordering::Relaxed),
-        3 * ResourceIncrement::DATA_PIPE_SAMPLE_BYTES
+        4 * ResourceIncrement::DATA_PIPE_SAMPLE_BYTES
     );
+    Ok(())
+}
+
+async fn writes_other_policies_while_one_commit_waits_and_only_retries_failed_rows() -> Result<()> {
+    let storage = Arc::new(InterruptedWindowStorage::default());
+    let io = Uuid::new_v4();
+    let at = Utc::now();
+    let WriteRequest::Persist(window) = window_write(io, at, b"1") else {
+        unreachable!();
+    };
+    let mut flush = FlushTelemetry::new(storage.clone(), StoredBytes::default());
+    flush.pending.add(window);
+    flush.pending.add(TelemetryWrite::Sample(
+        io,
+        Sample::Records {
+            point: StatePoint {
+                value: Bytes::from_static(b"2"),
+                kind: ValueType::Number,
+                at,
+            },
+            max_count: 10,
+        },
+    ));
+    assert!(flush.pending.prepare(FlushMode::Batch(1)));
+    let task = tokio::spawn(async move {
+        assert!(flush.execute().await.is_err());
+        flush.execute().await
+    });
+    timeout(Duration::from_secs(3), storage.interrupted.notified()).await?;
+    timeout(Duration::from_secs(3), storage.recorded.notified()).await?;
+    assert_eq!(storage.records.load(Ordering::Relaxed), 1);
+    storage.resume.notify_one();
+    timeout(Duration::from_secs(3), task).await???;
+    assert_eq!(storage.records.load(Ordering::Relaxed), 1);
+    let attempts = storage.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0], attempts[1]);
     Ok(())
 }
 
@@ -223,6 +271,7 @@ fn resource_batches_count_distinct_unit_io_hours() -> Result<()> {
 
 unit_cases! {
     async retries_the_same_batch_with_a_bounded_queue_and_drains_on_close,
+    async writes_other_policies_while_one_commit_waits_and_only_retries_failed_rows,
     async clearing_logs_discards_buffered_and_delayed_samples_only_for_that_output,
     sync resource_batches_count_distinct_unit_io_hours,
 }

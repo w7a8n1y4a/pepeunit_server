@@ -442,6 +442,13 @@ impl RepositoryRow {
     }
 
     fn order(query: &mut QueryBuilder<Postgres>, filters: &RepositoryFilter) {
+        if let Some(order) = filters.child_unit_count {
+            query
+                .push(" ORDER BY child_unit_count ")
+                .push(sort_direction(order))
+                .push(", repo.repository_url ASC, repo.uuid");
+            return;
+        }
         query
             .push(" ORDER BY repo.create_datetime ")
             .push(sort_direction(filters.creation))
@@ -514,9 +521,12 @@ impl RepositoryCatalog for PostgresStore {
         let search = search_patterns(&filter.search);
         let mut query = QueryBuilder::new(
             "WITH filtered AS MATERIALIZED (
-                SELECT repo.uuid, repo.create_datetime, repo.last_update_datetime, repo.repository_url
-                FROM repo",
+                SELECT repo.uuid, repo.create_datetime, repo.last_update_datetime, repo.repository_url",
         );
+        if filter.child_unit_count.is_some() {
+            query.push(", (SELECT count(*) FROM units WHERE units.repo_uuid = repo.uuid) AS child_unit_count");
+        }
+        query.push(" FROM repo");
         RepositoryRow::filter(&mut query, filter, &search);
         query.push("), page AS (SELECT uuid FROM filtered AS repo");
         RepositoryRow::order(&mut query, filter);

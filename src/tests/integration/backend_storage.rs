@@ -4,7 +4,7 @@ use crate::entities::{
     devices::{
         manifest::Manifest,
         topics::{Direction, TopicLink, Visibility},
-        unit::UnitId,
+        unit::{UnitId, UnitStatusFilter},
     },
     federation::{PeerAddress, PeerTrust},
     identity::permissions::PermissionEntity,
@@ -88,6 +88,7 @@ use crate::use_cases::{
         RepositorySnapshot, TaggedManifestReader,
     },
     repositories::{ListFirmwareAssets, ReadRepository, RepositoryTags},
+    telemetry::process_message::UnitState,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{Json, Router, routing::get};
@@ -948,9 +949,63 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
     assert_eq!(mine.update_failed, 1);
     assert_eq!(mine.low_memory, 1);
     assert_eq!(mine.memory_reporting, 1);
+    assert_eq!(mine.offline, 0);
     assert_eq!(mine.needs_attention, 1);
     assert_eq!(mine.attention.first().map(|unit| unit.uuid), Some(hidden));
     assert_eq!(overview.execute(&owner).await?.total, 0);
+
+    let update = database
+        .repository_tag(
+            repo,
+            "update",
+            "updated manifest",
+            &[FirmwareAsset {
+                name: "linux".into(),
+                url: "https://example.test/update/linux".into(),
+            }],
+        )
+        .await?;
+    sqlx::query(
+        "UPDATE units SET current_repository_tag_uuid = target_repository_tag_uuid,
+         target_repository_tag_uuid = $2, target_firmware_asset = 'linux'
+         WHERE uuid = ANY($1)",
+    )
+    .bind([hidden, internal])
+    .bind(update)
+    .execute(&database.sql)
+    .await?;
+    sqlx::query(
+        "UPDATE units SET current_repository_tag_uuid = target_repository_tag_uuid WHERE uuid = $1",
+    )
+    .bind(visible)
+    .execute(&database.sql)
+    .await?;
+    let now = Utc::now();
+    for (unit_uuid, tag_name, age_minutes) in [
+        (hidden, "fixture", 61),
+        (internal, "fixture", 59),
+        (internal, "fixture", 61),
+        (granted, "unknown", 61),
+    ] {
+        database
+            .store
+            .update_unit_state(UnitState {
+                unit_uuid,
+                json: &serde_json::json!({"pu_tag_version": tag_name}).to_string(),
+                tag_name,
+                at: now,
+                received_at: now - TimeDelta::minutes(age_minutes),
+                firmware_wait: TimeDelta::minutes(1),
+            })
+            .await?;
+    }
+    database.store.touch_unit(granted, now).await?;
+
+    let firmware = overview.execute(&creator_agent).await?;
+    assert_eq!(firmware.updates_available, 2);
+    assert_eq!(firmware.update_failed, 1);
+    assert_eq!(firmware.offline, 2);
+    assert_eq!(firmware.status_needs_attention, 3);
 
     let list = ListUnits {
         units: database.store.clone(),
@@ -962,6 +1017,7 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
         dashboard_shared: false,
         repo: Some(repo),
         auto_update: None,
+        status: None,
         visibility: [
             Visibility::Public,
             Visibility::Internal,
@@ -986,6 +1042,51 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
                 .execute(
                     agent,
                     filter(),
+                    PageRequest {
+                        offset: Some(offset.into()),
+                        limit: Some(1.into()),
+                    },
+                    100,
+                )
+                .await?;
+            assert_eq!(result.total_count, expected.len() as i64);
+            assert_eq!(
+                result.items.first().map(|row| row.unit.uuid),
+                expected.get(offset).copied()
+            );
+        }
+    }
+    for (agent, state, expected) in [
+        (
+            &owner,
+            UnitStatusFilter::NeedsAttention,
+            vec![internal, granted],
+        ),
+        (
+            &creator_agent,
+            UnitStatusFilter::NeedsAttention,
+            vec![hidden, internal, granted],
+        ),
+        (&owner, UnitStatusFilter::UpdateAvailable, vec![internal]),
+        (&owner, UnitStatusFilter::UpdateFailed, vec![]),
+        (&creator_agent, UnitStatusFilter::UpdateFailed, vec![hidden]),
+        (&owner, UnitStatusFilter::UpToDate, vec![visible]),
+        (&owner, UnitStatusFilter::Offline, vec![granted]),
+        (
+            &creator_agent,
+            UnitStatusFilter::Offline,
+            vec![hidden, granted],
+        ),
+        (&owner, UnitStatusFilter::Unknown, vec![]),
+    ] {
+        for offset in 0..=expected.len() {
+            let result = list
+                .execute(
+                    agent,
+                    UnitListFilter {
+                        status: Some(state),
+                        ..filter()
+                    },
                     PageRequest {
                         offset: Some(offset.into()),
                         limit: Some(1.into()),
@@ -1971,7 +2072,6 @@ async fn repository_snapshot_selects_releases_by_publication_and_confirms_report
     use crate::use_cases::repositories::mutation::{
         RepositorySyncUpdate, RepositoryTagGroup, SyncClaim, SyncedTag,
     };
-    use crate::use_cases::telemetry::process_message::UnitState;
 
     let database = TestDatabase::new().await?;
     let user = database.register(&TestDatabase::key()?).await?;
@@ -2180,6 +2280,7 @@ async fn repository_snapshot_selects_releases_by_publication_and_confirms_report
                 json: &serde_json::json!({"pu_tag_version": tag}).to_string(),
                 tag_name: tag,
                 at: now,
+                received_at: now,
                 firmware_wait: TimeDelta::minutes(1),
             })
             .await?;
@@ -2461,6 +2562,7 @@ async fn repository_catalog_versions_use_the_same_manifest_for_search_and_the_re
         creation: SortOrder::Descending,
         update: SortOrder::Descending,
         url: None,
+        child_unit_count: None,
     };
     let page = database
         .store
@@ -2526,6 +2628,30 @@ async fn repository_catalog_versions_use_the_same_manifest_for_search_and_the_re
             .await?,
         3
     );
+    sqlx::query("UPDATE repo SET repository_url = $1 WHERE uuid = $2")
+        .bind("https://github.com/w7a8n1y4a/first-alphabetically.git")
+        .bind(repo)
+        .execute(&database.sql)
+        .await?;
+    let popular = database.local_repo(user.uuid).await?;
+    database
+        .local_unit(user.uuid, popular, "repo-order-unit", Visibility::Public)
+        .await?;
+    let by_units = RepositoryFilter {
+        uuids: vec![repo, popular],
+        has_manifest: None,
+        search: String::new(),
+        child_unit_count: Some(SortOrder::Descending),
+        ..other
+    };
+    for (offset, expected) in [(0, popular), (1, repo)] {
+        let page = database
+            .store
+            .list(&by_units, Page { offset, limit: 1 })
+            .await?;
+        assert_eq!(page.total_count, 2);
+        assert_eq!(page.items[0].repository.uuid, expected);
+    }
     Ok(())
 }
 

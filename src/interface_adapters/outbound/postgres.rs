@@ -282,6 +282,7 @@ impl PostgresStore {
              ), changed AS (
                 UPDATE units AS unit SET
                     unit_state_dict = $2,
+                    last_state_datetime = GREATEST(unit.last_state_datetime, $9),
                     current_repository_tag_uuid = transition.tag_uuid,
                     last_update_datetime = GREATEST(unit.last_update_datetime, $4),
                     firmware_update_status = COALESCE(transition.status, unit.firmware_update_status),
@@ -306,6 +307,7 @@ impl PostgresStore {
             .bind(timeout.reason())
             .bind(ActivityNotice::FirmwareUpdateFailed.as_wire())
             .bind(Self::SETTINGS_UUID)
+            .bind(state.received_at.naive_utc())
             .execute(&self.pool).await.context("Update reported Unit state")?;
         Ok(())
     }

@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::entities::devices::{
     topics::UnitIo,
-    unit::{Unit, UnitOverview},
+    unit::{Unit, UnitOverview, UnitStatusFilter},
 };
 use crate::entities::identity::{Agent, AgentType, UserRole};
 use crate::use_cases::errors::ApplicationError;
@@ -33,6 +33,7 @@ pub struct UnitListFilter {
     pub dashboard_shared: bool,
     pub repo: Option<Uuid>,
     pub auto_update: Option<bool>,
+    pub status: Option<UnitStatusFilter>,
     pub visibility: Vec<String>,
     pub search: String,
     pub create_order: SortOrder,

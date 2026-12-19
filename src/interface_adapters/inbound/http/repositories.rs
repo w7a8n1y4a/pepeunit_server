@@ -233,6 +233,7 @@ impl RepositoryQuery {
     const BY_CREATE_DATE: &str = "order_by_create_date";
     const BY_UPDATE: &str = "order_by_last_update";
     const BY_URL: &str = "order_by_repository_url";
+    const BY_CHILD_UNITS: &str = "order_by_child_unit_count";
     const BRANCH: &str = "repo_branch";
 
     fn parse(query: Option<&str>) -> Result<(RepositoryFilter, PageRequest), ApiError> {
@@ -252,6 +253,7 @@ impl RepositoryQuery {
                 .order(Self::BY_UPDATE, &mut detail)
                 .unwrap_or(SortOrder::Descending),
             url: query.order(Self::BY_URL, &mut detail),
+            child_unit_count: query.order(Self::BY_CHILD_UNITS, &mut detail),
         };
         if !detail.is_empty() {
             return Err(ApiError::Request(ValidationResponse { detail }));

@@ -486,6 +486,7 @@ async fn firmware_failures_notify_only_the_unit_owner_once_per_request() -> Resu
             json: r#"{"pu_tag_version":"v1"}"#,
             tag_name: "v1",
             at: now,
+            received_at: now,
             firmware_wait: TimeDelta::seconds(30),
         })
     };

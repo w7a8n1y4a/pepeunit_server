@@ -2381,6 +2381,15 @@
             }
           },
           {
+            "name": "order_by_child_unit_count",
+            "in": "query",
+            "required": false,
+            "description": "Sort by the number of linked units before pagination.",
+            "schema": {
+              "$ref": "#/components/schemas/OrderByText"
+            }
+          },
+          {
             "name": "offset",
             "in": "query",
             "required": false,
@@ -3210,6 +3219,16 @@
             }
           },
           {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Filter by unit status before pagination. Needs attention matches an available update, a failed update, or an offline unit.",
+            "schema": {
+              "type": "string",
+              "enum": ["needs_attention", "update_available", "update_failed", "offline", "updating", "up_to_date", "unknown"]
+            }
+          },
+          {
             "name": "visibility_level",
             "in": "query",
             "required": false,
@@ -3472,7 +3491,7 @@
           "Units"
         ],
         "summary": "Read the signed-in user's unit overview",
-        "description": "Reports firmware and memory status for all units owned by the signed-in user. Missing or invalid memory telemetry does not count as low memory. Low memory means either RAM or flash has at most 10% free in the last report.",
+        "description": "Reports firmware, offline, and legacy memory counts for all units owned by the signed-in user. Missing or invalid memory telemetry does not count as low memory. Low memory means either RAM or flash has at most 10% free in the last report.",
         "operationId": "getUnitOverview",
         "security": [
           {
@@ -3490,18 +3509,22 @@
                     "total",
                     "updates_available",
                     "update_failed",
+                    "offline",
                     "low_memory",
                     "memory_reporting",
                     "needs_attention",
+                    "status_needs_attention",
                     "attention"
                   ],
                   "properties": {
                     "total": { "type": "integer", "minimum": 0 },
                     "updates_available": { "type": "integer", "minimum": 0 },
                     "update_failed": { "type": "integer", "minimum": 0 },
+                    "offline": { "type": "integer", "minimum": 0 },
                     "low_memory": { "type": "integer", "minimum": 0 },
                     "memory_reporting": { "type": "integer", "minimum": 0 },
                     "needs_attention": { "type": "integer", "minimum": 0 },
+                    "status_needs_attention": { "type": "integer", "minimum": 0, "description": "Units with an available update, a failed update, or an offline status, counted once." },
                     "attention": {
                       "type": "array",
                       "maxItems": 3,
@@ -12491,6 +12514,10 @@
           },
           "selected_asset_available": {
             "type": "boolean"
+          },
+          "is_offline": {
+            "type": "boolean",
+            "description": "More than one hour has elapsed since a state report was received by the instance. Units with no recorded receipt are not classified as offline."
           }
         },
         "type": "object",
@@ -12506,7 +12533,8 @@
           "creator_uuid",
           "repo_uuid",
           "target_firmware_asset",
-          "selected_asset_available"
+          "selected_asset_available",
+          "is_offline"
         ],
         "title": "UnitRead"
       },

@@ -26,6 +26,7 @@ pub(super) struct UnitRow {
     selected_tag_name: Option<String>,
     selected_tag_revision: Option<String>,
     selected_asset_available: bool,
+    is_offline: bool,
     unit_state_dict: Option<String>,
     current_repository_tag_uuid: Option<Uuid>,
     current_tag_name: Option<String>,
@@ -49,6 +50,8 @@ impl UnitRow {
         COALESCE(selected_tag.release_publish_datetime <= now()
             AND EXISTS (SELECT 1 FROM jsonb_array_elements(selected_tag.assets) AS asset
                         WHERE asset->>'name' = unit.target_firmware_asset), false) AS selected_asset_available,
+        COALESCE(unit.last_state_datetime < (now() AT TIME ZONE 'UTC') - interval '1 hour', false)
+            AS is_offline,
         installed_tag.tag_name AS current_tag_name
         FROM units AS unit
         LEFT JOIN repository_tags AS selected_tag
@@ -110,6 +113,7 @@ impl TryFrom<UnitRow> for Unit {
             selected_tag_name: row.selected_tag_name,
             selected_tag_revision: row.selected_tag_revision,
             selected_asset_available: row.selected_asset_available,
+            is_offline: row.is_offline,
             unit_state: row
                 .unit_state_dict
                 .as_deref()

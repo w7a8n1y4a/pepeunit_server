@@ -36,6 +36,7 @@ pub struct UnitState<'a> {
     pub json: &'a str,
     pub tag_name: &'a str,
     pub at: DateTime<Utc>,
+    pub received_at: DateTime<Utc>,
     pub firmware_wait: Duration,
 }
 
@@ -296,6 +297,7 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
                         json: std::str::from_utf8(wire)?,
                         tag_name,
                         at: Utc::now(),
+                        received_at,
                         firmware_wait: self.options.firmware_wait,
                     })
                     .await

@@ -27,6 +27,7 @@ pub struct RepositoryFilter {
     pub creation: SortOrder,
     pub update: SortOrder,
     pub url: Option<SortOrder>,
+    pub child_unit_count: Option<SortOrder>,
 }
 
 pub struct TagFilter {

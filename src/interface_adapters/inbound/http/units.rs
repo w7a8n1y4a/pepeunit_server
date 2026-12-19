@@ -20,7 +20,7 @@ use super::{
 use crate::entities::devices::{
     firmware::FirmwareTag,
     topics::{Direction, Visibility},
-    unit::{FirmwareUpdateStatus, Unit, UnitTelemetry},
+    unit::{FirmwareUpdateStatus, Unit, UnitStatusFilter, UnitTelemetry},
 };
 use crate::entities::telemetry::logs::{LogLevel, UnitLog};
 use crate::use_cases::devices::firmware::ReadFirmwareTag;
@@ -97,6 +97,7 @@ pub(super) struct UnitResponse {
     selected_repository_tag_uuid: Option<Uuid>,
     selected_tag_name: Option<String>,
     selected_asset_available: bool,
+    is_offline: bool,
     unit_state: Option<UnitTelemetry>,
     current_repository_tag_uuid: Option<Uuid>,
     current_tag_name: Option<String>,
@@ -124,6 +125,7 @@ impl From<Unit> for UnitResponse {
             selected_repository_tag_uuid: unit.selected_repository_tag_uuid,
             selected_tag_name: unit.selected_tag_name,
             selected_asset_available: unit.selected_asset_available,
+            is_offline: unit.is_offline,
             unit_state: unit.unit_state,
             current_repository_tag_uuid: unit.current_repository_tag_uuid,
             current_tag_name: unit.current_tag_name,
@@ -327,6 +329,7 @@ impl UnitListQuery {
     const IO_INPUT: &str = "unit_io_input_uuid";
     const IO_UUIDS: &str = "unit_io_uuids";
     const IO_TYPE: &str = "unit_io_type";
+    const STATUS: &str = "status";
 
     fn parse(query: Option<&str>) -> Result<(UnitListFilter, PageRequest), ApiError> {
         let query = Query::new(query);
@@ -345,6 +348,18 @@ impl UnitListQuery {
                 directions: query.values_or(Self::IO_TYPE, Direction::ALL.map(Direction::as_wire)),
             },
         };
+        let status = query.one(Self::STATUS).and_then(|value| {
+            UnitStatusFilter::from_wire(value).or_else(|| {
+                detail.push(ValidationIssue::enum_value(
+                    ["query", Self::STATUS],
+                    value,
+                    UnitStatusFilter::ALL
+                        .map(UnitStatusFilter::as_wire)
+                        .join(", "),
+                ));
+                None
+            })
+        });
         let filter = UnitListFilter {
             uuids: query.uuids("uuids", &mut detail),
             creator: query.uuid("creator_uuid", &mut detail),
@@ -353,6 +368,7 @@ impl UnitListQuery {
                 .unwrap_or_default(),
             repo: query.uuid("repo_uuid", &mut detail),
             auto_update: query.boolean("is_auto_update_unit", &mut detail),
+            status,
             visibility: query
                 .values_or("visibility_level", Visibility::ALL.map(Visibility::as_wire)),
             search: query.one("search_string").unwrap_or_default().to_owned(),

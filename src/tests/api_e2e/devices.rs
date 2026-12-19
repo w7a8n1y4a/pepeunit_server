@@ -176,8 +176,21 @@ impl Run {
             overview["total"] == 1
                 && overview["memory_reporting"] == 0
                 && overview["updates_available"] == 0
+                && overview["offline"] == 0
+                && overview["status_needs_attention"] == 0
                 && overview["attention"] == json!([]),
             "Unit overview did not scope metrics to the signed-in user"
+        );
+        let firmware_filter = self
+            .api
+            .get(
+                &format!("/units?creator_uuid={}&status=unknown&limit=1", user.uuid),
+                Some(&user.token),
+            )
+            .await?;
+        ensure!(
+            firmware_filter["count"] == 1 && firmware_filter["units"][0]["uuid"] == uuid,
+            "Firmware state filter must scope results before pagination"
         );
         ensure!(
             self.api.get(&path, None).await?["name"] == name,

@@ -3,9 +3,49 @@ use uuid::Uuid;
 
 use super::{FirmwareUpdateStatus, UnitTelemetry};
 
+#[derive(Clone, Copy)]
+pub enum UnitStatusFilter {
+    NeedsAttention,
+    UpdateAvailable,
+    UpdateFailed,
+    Offline,
+    Updating,
+    UpToDate,
+    Unknown,
+}
+
+impl UnitStatusFilter {
+    pub const ALL: [Self; 7] = [
+        Self::NeedsAttention,
+        Self::UpdateAvailable,
+        Self::UpdateFailed,
+        Self::Offline,
+        Self::Updating,
+        Self::UpToDate,
+        Self::Unknown,
+    ];
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|state| state.as_wire() == value)
+    }
+
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::NeedsAttention => "needs_attention",
+            Self::UpdateAvailable => "update_available",
+            Self::UpdateFailed => "update_failed",
+            Self::Offline => "offline",
+            Self::Updating => "updating",
+            Self::UpToDate => "up_to_date",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 pub struct UnitHealth {
     update_available: bool,
     update_failed: bool,
+    offline: bool,
     low_memory: bool,
     reports_memory: bool,
 }
@@ -16,6 +56,7 @@ impl UnitHealth {
         selected: Option<Uuid>,
         asset_available: bool,
         update_status: Option<FirmwareUpdateStatus>,
+        offline: bool,
         telemetry: Option<&UnitTelemetry>,
     ) -> Self {
         let updating = matches!(update_status, Some(FirmwareUpdateStatus::RequestSent));
@@ -30,6 +71,7 @@ impl UnitHealth {
         Self {
             update_available,
             update_failed: matches!(update_status, Some(FirmwareUpdateStatus::Error)),
+            offline,
             low_memory: ram == Some(true) || flash == Some(true),
             reports_memory: ram.is_some() || flash.is_some(),
         }
@@ -46,9 +88,11 @@ pub struct UnitOverview {
     pub total: usize,
     pub updates_available: usize,
     pub update_failed: usize,
+    pub offline: usize,
     pub low_memory: usize,
     pub memory_reporting: usize,
     pub needs_attention: usize,
+    pub status_needs_attention: usize,
     pub attention: Vec<UnitAttention>,
 }
 
@@ -67,6 +111,9 @@ impl UnitOverview {
         self.total += 1;
         self.updates_available += usize::from(health.update_available);
         self.update_failed += usize::from(health.update_failed);
+        self.status_needs_attention +=
+            usize::from(health.update_available || health.update_failed || health.offline);
+        self.offline += usize::from(health.offline);
         self.low_memory += usize::from(health.low_memory);
         self.memory_reporting += usize::from(health.reports_memory);
         if health.update_failed || health.low_memory {

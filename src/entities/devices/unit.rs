@@ -5,7 +5,7 @@ use uuid::Uuid;
 use super::{firmware::FirmwareRevision, topics::Visibility};
 
 mod overview;
-pub use overview::{UnitHealth, UnitOverview};
+pub use overview::{UnitHealth, UnitOverview, UnitStatusFilter};
 mod state;
 pub use state::UnitTelemetry;
 
@@ -34,6 +34,7 @@ pub struct Unit {
     pub selected_tag_name: Option<String>,
     pub selected_tag_revision: Option<String>,
     pub selected_asset_available: bool,
+    pub is_offline: bool,
     pub unit_state: Option<UnitTelemetry>,
     pub current_repository_tag_uuid: Option<Uuid>,
     pub current_tag_name: Option<String>,

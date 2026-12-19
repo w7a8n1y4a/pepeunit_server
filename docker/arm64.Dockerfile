@@ -5,7 +5,10 @@ RUN dpkg --add-architecture arm64 \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     gcc-aarch64-linux-gnu libc6-dev-arm64-cross libssl-dev:arm64 pkg-config \
  && rm -rf /var/lib/apt/lists/* \
- && rustup target add aarch64-unknown-linux-gnu
+ && rustup target add aarch64-unknown-linux-gnu \
+ && groupadd --gid 10001 pepeunit \
+ && useradd --uid 10001 --gid 10001 --create-home pepeunit \
+ && install -d -o 10001 -g 10001 /src /out
 
 ENV CARGO_HOME=/tmp/pepeunit-cargo \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
@@ -15,6 +18,7 @@ ENV CARGO_HOME=/tmp/pepeunit-cargo \
     PKG_CONFIG_ALLOW_CROSS=1 \
     PKG_CONFIG_LIBDIR_aarch64_unknown_linux_gnu=/usr/lib/aarch64-linux-gnu/pkgconfig
 
+USER 10001:10001
 COPY Cargo.toml Cargo.lock ./
 COPY docker/build-dependencies.sh /tmp/build-dependencies.sh
 RUN sh /tmp/build-dependencies.sh --target aarch64-unknown-linux-gnu
@@ -28,3 +32,4 @@ RUN cargo build --locked --release --bin pepeunit --target aarch64-unknown-linux
 
 FROM scratch
 COPY --from=builder /out/pepeunit /pepeunit
+USER 10001:10001

@@ -1,6 +1,9 @@
 use serde::Serialize;
 use uuid::Uuid;
 
+use super::Agent;
+use crate::entities::devices::topics::Visibility;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum PermissionEntity {
     User,
@@ -19,6 +22,12 @@ pub enum GrantHolder {
 pub enum DeviceResource {
     Unit(Uuid),
     UnitIo(Uuid),
+}
+
+pub enum VisibilityAccess {
+    Unrestricted,
+    OwnerOrGrant(GrantHolder),
+    Denied,
 }
 
 pub struct ResourceOwners {
@@ -90,6 +99,21 @@ impl DeviceResource {
     pub fn uuid(self) -> Uuid {
         match self {
             Self::Unit(uuid) | Self::UnitIo(uuid) => uuid,
+        }
+    }
+}
+
+impl VisibilityAccess {
+    pub fn for_agent(agent: &Agent, level: Visibility) -> Self {
+        let holder = match agent {
+            Agent::User(user) => Some(GrantHolder::User(user.uuid)),
+            Agent::Unit(uuid) => Some(GrantHolder::Unit(*uuid)),
+            Agent::Bot | Agent::Backend(_) => None,
+        };
+        match (level, holder) {
+            (Visibility::Public, _) | (Visibility::Internal, Some(_)) => Self::Unrestricted,
+            (Visibility::Private, Some(holder)) => Self::OwnerOrGrant(holder),
+            (Visibility::Internal | Visibility::Private, None) => Self::Denied,
         }
     }
 }

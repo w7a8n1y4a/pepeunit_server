@@ -3,6 +3,7 @@ use uuid::Uuid;
 
 use crate::entities::devices::topics::{Direction, Visibility};
 use crate::entities::identity::Agent;
+use crate::entities::identity::permissions::{GrantHolder, VisibilityAccess};
 
 pub(super) enum DeviceTable {
     Unit,
@@ -40,49 +41,40 @@ impl DeviceTable {
             ),
         };
         let level = format!("{alias}.visibility_level");
-        query
-            .push("(")
-            .push(&level)
-            .push(" = ")
-            .push_bind(Visibility::Public.as_wire());
-        let (uuid, owner, actor_column, other_actor) = match viewer {
-            Agent::User(user) => (
-                user.uuid,
-                format!("{alias}.creator_uuid"),
-                "agent_user_uuid",
-                "agent_unit_uuid",
-            ),
-            Agent::Unit(uuid) => (
-                *uuid,
-                docked_unit.to_owned(),
-                "agent_unit_uuid",
-                "agent_user_uuid",
-            ),
-            _ => {
-                query.push(")");
-                return;
+        query.push("(");
+        let mut branches = query.separated(" OR ");
+        for visibility in Visibility::ALL {
+            let access = VisibilityAccess::for_agent(viewer, visibility);
+            if matches!(access, VisibilityAccess::Denied) {
+                continue;
             }
-        };
-        query
-            .push(" OR ")
-            .push(&level)
-            .push(" = ")
-            .push_bind(Visibility::Internal.as_wire())
-            .push(" OR (")
-            .push(&level)
-            .push(" = ")
-            .push_bind(Visibility::Private.as_wire())
-            .push(" AND (")
-            .push(owner)
-            .push(" = ")
-            .push_bind(uuid)
-            .push(" OR EXISTS (SELECT 1 FROM permissions AS access WHERE ")
-            .push(format!(
-                "access.{resource_column} = {alias}.uuid AND access.{other_resource} IS NULL"
-            ))
-            .push(format!(" AND access.{actor_column} = "))
-            .push_bind(uuid)
-            .push(format!(" AND access.{other_actor} IS NULL))))"));
+            branches
+                .push("(")
+                .push_unseparated(&level)
+                .push_unseparated(" = ")
+                .push_bind_unseparated(visibility.as_wire());
+            if let VisibilityAccess::OwnerOrGrant(holder) = access {
+                let creator = format!("{alias}.creator_uuid");
+                let (owner, actor_column, other_actor) = match holder {
+                    GrantHolder::User(_) => {
+                        (creator.as_str(), "agent_user_uuid", "agent_unit_uuid")
+                    }
+                    GrantHolder::Unit(_) => (docked_unit, "agent_unit_uuid", "agent_user_uuid"),
+                };
+                branches
+                    .push_unseparated(format!(" AND ({owner} = "))
+                    .push_bind_unseparated(holder.uuid())
+                    .push_unseparated(format!(
+                        " OR EXISTS (SELECT 1 FROM permissions AS access WHERE
+                          access.{resource_column} = {alias}.uuid AND access.{other_resource} IS NULL
+                          AND access.{actor_column} = "
+                    ))
+                    .push_bind_unseparated(holder.uuid())
+                    .push_unseparated(format!(" AND access.{other_actor} IS NULL))"));
+            }
+            branches.push_unseparated(")");
+        }
+        query.push(")");
     }
 }
 

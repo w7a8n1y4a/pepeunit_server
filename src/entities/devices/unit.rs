@@ -5,7 +5,7 @@ use uuid::Uuid;
 use super::{firmware::FirmwareRevision, topics::Visibility};
 
 mod overview;
-pub use overview::{UnitHealth, UnitOverview, UnitStatusFilter};
+pub use overview::{UnitOverview, UnitStatusFilter, UnitStatusFlags};
 mod state;
 pub use state::UnitTelemetry;
 

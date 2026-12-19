@@ -1,14 +1,25 @@
+macro_rules! published_firmware_asset {
+    ($tag:literal, $asset_name:literal) => {
+        concat!(
+            "(",
+            $tag,
+            ".release_publish_datetime <= now()
+                AND EXISTS (SELECT 1 FROM jsonb_array_elements(",
+            $tag,
+            ".assets) AS asset WHERE asset->>'name' = ",
+            $asset_name,
+            "))"
+        )
+    };
+}
+
 macro_rules! latest_release_tag_uuid {
     ($repo_uuid:literal, $branch:literal, $asset_name:literal) => {
         concat!(
             "(SELECT candidate.uuid FROM repository_tags AS candidate
               WHERE candidate.repo_uuid = ", $repo_uuid, "
                 AND ", $branch, " = ANY(candidate.available_branches)
-                AND candidate.release_publish_datetime <= now()
-                AND EXISTS (
-                    SELECT 1 FROM jsonb_array_elements(candidate.assets) AS asset
-                    WHERE asset->>'name' = ", $asset_name, "
-                )
+                AND ", published_firmware_asset!("candidate", $asset_name), "
               ORDER BY candidate.release_publish_datetime DESC NULLS LAST, candidate.tag_name COLLATE \"C\"
               LIMIT 1)"
         )

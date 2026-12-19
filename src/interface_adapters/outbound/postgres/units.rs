@@ -47,9 +47,8 @@ impl UnitRow {
         unit.cipher_env_dict, unit.firmware_update_status, unit.firmware_update_error, unit.last_firmware_update_datetime,
         selected_tag.uuid AS selected_repository_tag_uuid, selected_tag.tag_name AS selected_tag_name,
         selected_tag.xmin::text AS selected_tag_revision,
-        COALESCE(selected_tag.release_publish_datetime <= now()
-            AND EXISTS (SELECT 1 FROM jsonb_array_elements(selected_tag.assets) AS asset
-                        WHERE asset->>'name' = unit.target_firmware_asset), false) AS selected_asset_available,
+        COALESCE(", published_firmware_asset!("selected_tag", "unit.target_firmware_asset"), ", false)
+            AS selected_asset_available,
         COALESCE(unit.last_state_datetime, unit.create_datetime) < (now() AT TIME ZONE 'UTC') - interval '1 hour'
             AS is_offline,
         installed_tag.tag_name AS current_tag_name

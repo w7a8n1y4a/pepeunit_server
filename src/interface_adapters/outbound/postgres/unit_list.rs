@@ -16,7 +16,7 @@ use super::{
 };
 use crate::entities::devices::topics::UnitIo;
 use crate::entities::devices::unit::{
-    FirmwareUpdateStatus, Unit, UnitHealth, UnitOverview, UnitStatusFilter, UnitTelemetry,
+    Unit, UnitOverview, UnitStatusFilter, UnitStatusFlags, UnitTelemetry,
 };
 use crate::entities::identity::Agent;
 use crate::use_cases::devices::unit_list::{IncludedIo, UnitListFilter, UnitListStore, UnitWithIo};
@@ -29,6 +29,19 @@ struct Listings<'a> {
     linked_viewer: Option<Uuid>,
     reserved_inputs: &'a [String],
 }
+
+const OFFLINE: &str = "unit.is_offline";
+const FAILED: &str = "unit.firmware_update_status IS NOT DISTINCT FROM 'Error'";
+const AVAILABLE: &str = "unit.firmware_update_status IS DISTINCT FROM 'RequestSent'
+    AND unit.selected_asset_available
+    AND unit.current_repository_tag_uuid IS NOT NULL
+    AND unit.selected_repository_tag_uuid IS NOT NULL
+    AND unit.current_repository_tag_uuid <> unit.selected_repository_tag_uuid";
+const ATTENTION_FLAGS: [(UnitStatusFilter, &str); 3] = [
+    (UnitStatusFilter::Offline, OFFLINE),
+    (UnitStatusFilter::UpdateFailed, FAILED),
+    (UnitStatusFilter::UpdateAvailable, AVAILABLE),
+];
 
 impl UnitListStore for PostgresStore {
     async fn list_units(
@@ -69,26 +82,25 @@ impl UnitListStore for PostgresStore {
     }
 
     async fn unit_overview(&self, creator: Uuid) -> Result<UnitOverview> {
-        let mut query = QueryBuilder::new(
-            "SELECT uuid, name, current_repository_tag_uuid, selected_repository_tag_uuid,
-             selected_asset_available, firmware_update_status, is_offline, unit_state_dict FROM (",
-        );
+        let mut query = QueryBuilder::new("SELECT unit.uuid, unit.name, unit.unit_state_dict");
+        for (status, predicate) in ATTENTION_FLAGS {
+            query
+                .push(", (")
+                .push(predicate)
+                .push(") AS ")
+                .push(status.as_wire());
+        }
         query
+            .push(" FROM (")
             .push(UnitRow::DETAIL_SELECT)
             .push(" WHERE unit.creator_uuid = ")
             .push_bind(creator)
             .push(
-                ") AS owned ORDER BY firmware_update_status = 'Error' DESC NULLS LAST, name, uuid",
+                ") AS unit ORDER BY firmware_update_status = 'Error' DESC NULLS LAST, name, uuid",
             );
         let mut rows = query.build_query_as::<OverviewRow>().fetch(&self.pool);
         let mut overview = UnitOverview::default();
         while let Some(row) = rows.try_next().await.context("Read owned Unit health")? {
-            let status = match row.firmware_update_status.as_deref() {
-                Some("Error") => Some(FirmwareUpdateStatus::Error),
-                Some("RequestSent") => Some(FirmwareUpdateStatus::RequestSent),
-                Some("Success") => Some(FirmwareUpdateStatus::Success),
-                _ => None,
-            };
             let telemetry = row
                 .unit_state_dict
                 .as_deref()
@@ -96,14 +108,12 @@ impl UnitListStore for PostgresStore {
             overview.record(
                 row.uuid,
                 row.name,
-                UnitHealth::from_snapshot(
-                    row.current_repository_tag_uuid,
-                    row.selected_repository_tag_uuid,
-                    row.selected_asset_available,
-                    status,
-                    row.is_offline,
-                    telemetry.as_ref(),
-                ),
+                UnitStatusFlags {
+                    update_available: row.update_available,
+                    update_failed: row.update_failed,
+                    offline: row.offline,
+                },
+                telemetry.as_ref(),
             );
         }
         Ok(overview)
@@ -114,12 +124,59 @@ impl UnitListStore for PostgresStore {
 struct OverviewRow {
     uuid: Uuid,
     name: String,
-    current_repository_tag_uuid: Option<Uuid>,
-    selected_repository_tag_uuid: Option<Uuid>,
-    selected_asset_available: bool,
-    firmware_update_status: Option<String>,
-    is_offline: bool,
+    update_available: bool,
+    update_failed: bool,
+    offline: bool,
     unit_state_dict: Option<String>,
+}
+
+fn push_status(query: &mut QueryBuilder<Postgres>, state: UnitStatusFilter) {
+    const UPDATING: &str =
+        "NOT unit.is_offline AND unit.firmware_update_status IS NOT DISTINCT FROM 'RequestSent'";
+    const UP_TO_DATE: &str = "unit.firmware_update_status IS DISTINCT FROM 'RequestSent'
+        AND unit.firmware_update_status IS DISTINCT FROM 'Error'
+        AND unit.current_repository_tag_uuid IS NOT NULL
+        AND unit.selected_repository_tag_uuid IS NOT NULL
+        AND unit.current_repository_tag_uuid = unit.selected_repository_tag_uuid";
+    query.push("(");
+    match state {
+        UnitStatusFilter::NeedsAttention => {
+            let mut predicates = query.separated(" OR ");
+            for (_, predicate) in ATTENTION_FLAGS {
+                predicates.push(predicate);
+            }
+        }
+        UnitStatusFilter::UpdateAvailable => {
+            query.push(AVAILABLE);
+        }
+        UnitStatusFilter::UpdateFailed => {
+            query.push(FAILED);
+        }
+        UnitStatusFilter::Offline => {
+            query.push(OFFLINE);
+        }
+        UnitStatusFilter::Updating => {
+            query.push(UPDATING);
+        }
+        UnitStatusFilter::UpToDate => {
+            query.push(UP_TO_DATE);
+        }
+        UnitStatusFilter::Unknown => {
+            query
+                .push("NOT (")
+                .push(OFFLINE)
+                .push(" OR ")
+                .push(FAILED)
+                .push(" OR ")
+                .push(UPDATING)
+                .push(" OR ")
+                .push(AVAILABLE)
+                .push(" OR ")
+                .push(UP_TO_DATE)
+                .push(")");
+        }
+    }
+    query.push(")");
 }
 
 impl<'a> Listings<'a> {
@@ -230,61 +287,9 @@ impl<'a> Listings<'a> {
                 .push_bind(auto_update);
         }
         if let Some(state) = self.filter.status {
-            Self::match_status(query, state);
+            query.push(" AND ");
+            push_status(query, state);
         }
-    }
-
-    fn match_status(query: &mut QueryBuilder<Postgres>, state: UnitStatusFilter) {
-        const FAILED: &str = "unit.firmware_update_status IS NOT DISTINCT FROM 'Error'";
-        const UPDATING: &str = "NOT unit.is_offline AND unit.firmware_update_status IS NOT DISTINCT FROM 'RequestSent'";
-        const AVAILABLE: &str = "unit.firmware_update_status IS DISTINCT FROM 'RequestSent'
-            AND unit.selected_asset_available
-            AND unit.current_repository_tag_uuid IS NOT NULL
-            AND unit.selected_repository_tag_uuid IS NOT NULL
-            AND unit.current_repository_tag_uuid <> unit.selected_repository_tag_uuid";
-        const UP_TO_DATE: &str = "unit.firmware_update_status IS DISTINCT FROM 'RequestSent'
-            AND unit.firmware_update_status IS DISTINCT FROM 'Error'
-            AND unit.current_repository_tag_uuid IS NOT NULL
-            AND unit.selected_repository_tag_uuid IS NOT NULL
-            AND unit.current_repository_tag_uuid = unit.selected_repository_tag_uuid";
-        query.push(" AND (");
-        match state {
-            UnitStatusFilter::NeedsAttention => {
-                query
-                    .push("unit.is_offline OR ")
-                    .push(FAILED)
-                    .push(" OR ")
-                    .push(AVAILABLE);
-            }
-            UnitStatusFilter::UpdateAvailable => {
-                query.push(AVAILABLE);
-            }
-            UnitStatusFilter::UpdateFailed => {
-                query.push(FAILED);
-            }
-            UnitStatusFilter::Offline => {
-                query.push("unit.is_offline");
-            }
-            UnitStatusFilter::Updating => {
-                query.push(UPDATING);
-            }
-            UnitStatusFilter::UpToDate => {
-                query.push(UP_TO_DATE);
-            }
-            UnitStatusFilter::Unknown => {
-                query
-                    .push("NOT (unit.is_offline OR ")
-                    .push(FAILED)
-                    .push(" OR ")
-                    .push(UPDATING)
-                    .push(" OR ")
-                    .push(AVAILABLE)
-                    .push(" OR ")
-                    .push(UP_TO_DATE)
-                    .push(")");
-            }
-        }
-        query.push(")");
     }
 
     async fn load_ios(

@@ -180,9 +180,7 @@ impl FirmwareUpdateStore for PostgresStore {
              WHERE unit.uuid = $1 AND unit.target_firmware_asset = $4
                AND tag.repo_uuid = unit.repo_uuid AND tag.uuid = $5 AND tag.xmin::text = $6
                AND tag.uuid = ", selected_unit_tag_uuid!(), "
-               AND tag.release_publish_datetime <= now()
-               AND EXISTS (SELECT 1 FROM jsonb_array_elements(tag.assets) AS asset
-                           WHERE asset->>'name' = unit.target_firmware_asset)
+               AND ", published_firmware_asset!("tag", "unit.target_firmware_asset"), "
                AND (unit.last_firmware_update_datetime IS NULL OR unit.last_firmware_update_datetime < $3)",
         ))
         .bind(unit.uuid)

@@ -303,6 +303,8 @@ impl TestDatabase {
 }
 
 async fn unit_io_filters_grants_and_linked_inputs_before_paginating() -> Result<()> {
+    use crate::use_cases::devices::unit_io::ReadUnitIo;
+
     let database = TestDatabase::new().await?;
     let creator = database.register(&TestDatabase::key()?).await?.uuid;
     let viewer = database.register(&TestDatabase::key()?).await?.uuid;
@@ -347,7 +349,8 @@ async fn unit_io_filters_grants_and_linked_inputs_before_paginating() -> Result<
     }
     let [hidden, internal, granted, public, reserved, unlinked, _] =
         inputs.try_into().expect("Seven test inputs");
-    GrantResourcePermission(database.store.clone())
+    let grants = GrantResourcePermission(database.store.clone());
+    grants
         .execute(
             &creator_agent,
             GrantRequest {
@@ -423,6 +426,38 @@ async fn unit_io_filters_grants_and_linked_inputs_before_paginating() -> Result<
             );
         }
     }
+    let unit_agent = Agent::Unit(source);
+    let read = ReadUnitIo(database.store.clone());
+    for uuid in [hidden, granted] {
+        assert!(matches!(
+            read.execute(&unit_agent, uuid).await,
+            Err(ApplicationError::Fault(error)) if error.code == ErrorCode::AccessPrivateVisibility
+        ));
+    }
+    grants
+        .execute(
+            &creator_agent,
+            GrantRequest {
+                agent_uuid: source,
+                agent_type: PermissionEntity::Unit,
+                resource_uuid: granted,
+                resource_type: PermissionEntity::UnitIo,
+            },
+        )
+        .await?;
+    assert_eq!(read.execute(&unit_agent, granted).await?.uuid, granted);
+    let visible = list
+        .execute(&unit_agent, filter(None), PageRequest::default(), 10)
+        .await?;
+    assert_eq!(visible.total_count, 5);
+    assert_eq!(
+        visible
+            .items
+            .into_iter()
+            .map(|io| io.uuid)
+            .collect::<Vec<_>>(),
+        [internal, granted, public, reserved, unlinked],
+    );
     RevokeResourcePermission(database.store.clone())
         .execute(&creator_agent, viewer, granted)
         .await?;
@@ -1008,12 +1043,28 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
             .await?;
     }
     database.store.touch_unit(granted, now).await?;
+    sqlx::query("UPDATE units SET unit_state_dict = $2 WHERE uuid = $1")
+        .bind(visible)
+        .bind(r#"{"pu_tag_version":"fixture","memory":{"ram_free":10,"ram_size":100}}"#)
+        .execute(&database.sql)
+        .await?;
 
     let firmware = overview.execute(&creator_agent).await?;
     assert_eq!(firmware.updates_available, 2);
     assert_eq!(firmware.update_failed, 1);
     assert_eq!(firmware.offline, 2);
     assert_eq!(firmware.status_needs_attention, 3);
+    assert_eq!(firmware.low_memory, 1);
+    assert_eq!(firmware.memory_reporting, 1);
+    assert_eq!(firmware.needs_attention, 2);
+    assert_eq!(
+        firmware
+            .attention
+            .iter()
+            .map(|unit| (unit.uuid, unit.update_failed, unit.low_memory))
+            .collect::<Vec<_>>(),
+        vec![(hidden, true, false), (visible, false, true)],
+    );
 
     let list = ListUnits {
         units: database.store.clone(),
@@ -1076,6 +1127,11 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
             vec![hidden, internal, granted],
         ),
         (&owner, UnitStatusFilter::UpdateAvailable, vec![internal]),
+        (
+            &creator_agent,
+            UnitStatusFilter::UpdateAvailable,
+            vec![hidden, internal],
+        ),
         (&owner, UnitStatusFilter::UpdateFailed, vec![]),
         (&creator_agent, UnitStatusFilter::UpdateFailed, vec![hidden]),
         (&owner, UnitStatusFilter::UpToDate, vec![visible]),
@@ -1115,6 +1171,20 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
         .execute(&database.sql)
         .await?;
     database.store.touch_unit(visible, now).await?;
+    let up_to_date = list
+        .execute(
+            &owner,
+            UnitListFilter {
+                status: Some(UnitStatusFilter::UpToDate),
+                ..filter()
+            },
+            PageRequest::default(),
+            100,
+        )
+        .await?;
+    assert_eq!(up_to_date.total_count, 1);
+    assert_eq!(up_to_date.items[0].unit.uuid, visible);
+    assert!(up_to_date.items[0].unit.is_offline);
     sqlx::query(
         "UPDATE units SET firmware_update_status = 'RequestSent',
             last_firmware_update_datetime = $2 WHERE uuid = ANY($1)",
@@ -1123,7 +1193,10 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
     .bind((now - TimeDelta::minutes(1)).naive_utc())
     .execute(&database.sql)
     .await?;
-    assert_eq!(overview.execute(&creator_agent).await?.offline, 3);
+    let pending = overview.execute(&creator_agent).await?;
+    assert_eq!(pending.offline, 3);
+    assert_eq!(pending.updates_available, 1);
+    assert_eq!(pending.status_needs_attention, 3);
     for (status, expected) in [
         (UnitStatusFilter::Offline, vec![visible, hidden, granted]),
         (UnitStatusFilter::Updating, vec![internal]),
@@ -2162,7 +2235,9 @@ async fn auth_challenges_and_telegram_codes_are_consumed_once() -> Result<()> {
 
 async fn repository_snapshot_selects_releases_by_publication_and_confirms_reported_tags()
 -> Result<()> {
+    use crate::entities::devices::firmware::FirmwareTag;
     use crate::entities::telemetry::data_pipe::{DataPipeConfig, ValueType};
+    use crate::use_cases::devices::firmware::update::{FirmwareRequestOrigin, FirmwareUpdateStore};
     use crate::use_cases::devices::unit::UnitCatalog;
     use crate::use_cases::devices::unit_management::{ListUnitTopics, new_topics};
     use crate::use_cases::pagination::Page;
@@ -2357,16 +2432,47 @@ async fn repository_snapshot_selects_releases_by_publication_and_confirms_report
     let removed = database
         .local_io(unit, "old_input", Direction::Input, Visibility::Private, 2)
         .await?;
-    sqlx::query(
-        "UPDATE units SET target_repository_tag_uuid = $2,
-                   target_firmware_asset = 'linux.zip', firmware_update_status = 'RequestSent',
-                   last_firmware_update_datetime = $3 WHERE uuid = $1",
-    )
-    .bind(unit)
-    .bind(selected.uuid)
-    .bind(started)
-    .execute(&database.sql)
-    .await?;
+    for (name, available) in [
+        ("future", false),
+        ("v3", false),
+        ("dev", false),
+        ("v2", true),
+    ] {
+        let entry = all
+            .items
+            .iter()
+            .find(|tag| tag.tag_name == name)
+            .context("Fixture tag")?;
+        let tag = database
+            .store
+            .tag(repo, entry.uuid)
+            .await?
+            .context("Pinned tag")?;
+        sqlx::query(
+            "UPDATE units SET target_repository_tag_uuid = $2,
+                target_firmware_asset = 'linux.zip' WHERE uuid = $1",
+        )
+        .bind(unit)
+        .bind(tag.uuid)
+        .execute(&database.sql)
+        .await?;
+        let configured = database.store.unit(unit).await?.context("Existing Unit")?;
+        assert_eq!(configured.selected_repository_tag_uuid, Some(tag.uuid));
+        assert_eq!(configured.selected_asset_available, available, "{name}");
+        assert_eq!(
+            database
+                .store
+                .start_firmware_request(
+                    &configured,
+                    &FirmwareTag::from(&tag),
+                    started,
+                    FirmwareRequestOrigin::Manual,
+                )
+                .await?,
+            available,
+            "{name}",
+        );
+    }
     for (tag, tag_uuid, status) in [
         ("v2-rc", candidate.uuid, "RequestSent"),
         ("v2", selected.uuid, "Success"),

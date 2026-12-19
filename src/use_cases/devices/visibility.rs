@@ -6,8 +6,9 @@ use crate::entities::devices::{
     topics::{UnitIo, Visibility},
     unit::Unit,
 };
-use crate::entities::identity::Agent;
-use crate::entities::identity::permissions::{DeviceResource, GrantHolder, ResourceOwners};
+use crate::entities::identity::permissions::{
+    DeviceResource, GrantHolder, ResourceOwners, VisibilityAccess,
+};
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::authorization::Authorization;
@@ -58,13 +59,10 @@ impl Authorization<'_> {
         device: DeviceVisibility,
         grants: &impl VisibilityGrants,
     ) -> Result<(), ApplicationError> {
-        if device.level == Visibility::Public {
-            return Ok(());
-        }
-        let holder = match self.0 {
-            Agent::User(user) => GrantHolder::User(user.uuid),
-            Agent::Unit(unit) => GrantHolder::Unit(*unit),
-            _ => {
+        let holder = match VisibilityAccess::for_agent(self.0, device.level) {
+            VisibilityAccess::Unrestricted => return Ok(()),
+            VisibilityAccess::OwnerOrGrant(holder) => holder,
+            VisibilityAccess::Denied => {
                 return Err(Fault::forbidden(
                     ErrorCode::AccessVisibilityLevelNotAllowed,
                     format!("{} visibility level is not allowed", device.level.as_wire()),
@@ -72,10 +70,7 @@ impl Authorization<'_> {
                 .into());
             }
         };
-        if device.level == Visibility::Internal
-            || device.owners.owns(holder)
-            || grants.has_grant(holder, device.resource).await?
-        {
+        if device.owners.owns(holder) || grants.has_grant(holder, device.resource).await? {
             return Ok(());
         }
         Err(Fault::forbidden(

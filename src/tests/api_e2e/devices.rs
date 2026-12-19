@@ -350,9 +350,9 @@ impl Run {
         let row = self.unit(&user, &repo, "Private").await?;
         let device = Device::configure(&self.api, &user.token, &row).await?;
         let output = device.topic("output", "output_counter")?;
-        for (id, resource, list) in [
-            (device.uuid.as_str(), "Unit", "/units"),
-            (output.uuid.as_str(), "UnitIO", "/unit-io"),
+        for (id, resource, list, items) in [
+            (device.uuid.as_str(), "Unit", "/units", "units"),
+            (output.uuid.as_str(), "UnitIO", "/unit-io", "unit_ios"),
         ] {
             let endpoint = format!("{list}/{id}");
             let details_path = if resource == "UnitIO" {
@@ -362,10 +362,41 @@ impl Run {
             };
             let grant_path = "/permissions";
             let body = json!({"resource_type": resource, "resource_uuid": id, "agent_type": "User", "agent_uuid": other.uuid});
+            let check_listing = |token: Option<&str>, visible: bool| {
+                let request = self
+                    .api
+                    .request(Method::GET, list, token)
+                    .query(&[("uuids", id), ("limit", "1")]);
+                async move {
+                    let result = Api::json(request, StatusCode::OK).await?;
+                    let rows = result[items].as_array().context("Missing device list")?;
+                    let count = usize::from(visible);
+                    ensure!(
+                        result["count"] == count
+                            && rows.len() == count
+                            && (!visible || rows[0]["uuid"] == id),
+                        "{resource} list visibility disagrees with the direct read: {result}"
+                    );
+                    Ok::<_, anyhow::Error>(())
+                }
+            };
+            Api::expect_error(
+                self.api.request(Method::GET, &endpoint, None),
+                StatusCode::FORBIDDEN,
+                "ACCESS_VISIBILITY_LEVEL_NOT_ALLOWED",
+            )
+            .await?;
+            check_listing(None, false).await?;
+            ensure!(
+                self.api.get(&endpoint, Some(&user.token)).await?["uuid"] == id,
+                "Creator could not read its own resource"
+            );
+            check_listing(Some(&user.token), true).await?;
             ensure!(
                 self.api.get(&endpoint, Some(device.token()?)).await?["uuid"] == id,
                 "Unit could not read its own resource"
             );
+            check_listing(Some(device.token()?), true).await?;
             for token in [&other.token, &self.owner] {
                 Api::expect_error(
                     self.api.request(Method::GET, &endpoint, Some(token)),
@@ -373,6 +404,7 @@ impl Run {
                     "ACCESS_PRIVATE_VISIBILITY",
                 )
                 .await?;
+                check_listing(Some(token), false).await?;
                 Api::expect_error(
                     self.api.request(Method::GET, &details_path, Some(token)),
                     StatusCode::FORBIDDEN,
@@ -442,6 +474,7 @@ impl Run {
                 self.api.get(&endpoint, Some(&other.token)).await?["uuid"] == id,
                 "Grant did not allow reading"
             );
+            check_listing(Some(&other.token), true).await?;
             let details = self.api.get(&details_path, Some(&other.token)).await?;
             if resource == "UnitIO" {
                 ensure!(
@@ -468,6 +501,7 @@ impl Run {
                 "ACCESS_PRIVATE_VISIBILITY",
             )
             .await?;
+            check_listing(Some(&other.token), false).await?;
         }
         Ok(())
     }

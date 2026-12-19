@@ -57,6 +57,7 @@ pub struct PublishConnection {
 impl BrokerSettings<'_> {
     const SESSION_SECONDS: u32 = 24 * 60 * 60;
     const REQUEST_CAPACITY: usize = 256;
+    const ROUTING_REQUEST_BATCH: usize = 16;
     const READ_BATCH_SIZE: usize = 128;
     const RECEIVE_BUFFER: u32 = 1024 * 1024;
     const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(100);
@@ -81,12 +82,18 @@ impl BrokerSettings<'_> {
             client,
             connection,
         };
-        let (publisher, publish_connection) = self.publisher()?;
+        let (publisher, publish_connection) =
+            self.publisher_with_batch(Self::ROUTING_REQUEST_BATCH)?;
         Ok((subscriber, publisher, publish_connection))
     }
 
     pub fn publisher(&self) -> Result<(MqttPublisher, PublishConnection)> {
-        let publish = self.options(Uuid::new_v4().simple().to_string());
+        self.publisher_with_batch(1)
+    }
+
+    fn publisher_with_batch(&self, batch: usize) -> Result<(MqttPublisher, PublishConnection)> {
+        let mut publish = self.options(Uuid::new_v4().simple().to_string());
+        publish.set_max_request_batch(batch);
         let (client, connection) = AsyncClient::builder(publish)
             .capacity(Self::REQUEST_CAPACITY)
             .try_build()?;

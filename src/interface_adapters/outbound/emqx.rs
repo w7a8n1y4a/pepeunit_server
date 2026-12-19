@@ -67,6 +67,14 @@ pub(crate) struct BrokerCounters {
     pub publish_denied: u64,
     #[serde(rename = "delivery.dropped")]
     pub delivery_dropped: u64,
+    #[serde(rename = "delivery.dropped.queue_full")]
+    pub delivery_queue_full: Option<u64>,
+    #[serde(rename = "delivery.dropped.qos0_msg")]
+    pub delivery_qos0: Option<u64>,
+    #[serde(rename = "delivery.dropped.expired")]
+    pub delivery_expired: Option<u64>,
+    #[serde(rename = "delivery.dropped.no_local")]
+    pub delivery_no_local: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -87,7 +95,7 @@ impl AuthorizationSource {
 }
 
 impl EmqxProvisioning<'_> {
-    const AUTH_CACHE_CAPACITY: usize = 128;
+    const AUTH_CACHE_CAPACITY: usize = 2_048;
     const AUTH_CACHE_TTL: &str = "30s";
     const MAX_MAILBOX_SIZE: u32 = 8192;
     const READINESS_ATTEMPTS: usize = 61;
@@ -481,6 +489,11 @@ impl Management<'_> {
 
 impl BrokerCounters {
     pub(crate) fn difference(self, before: Self) -> Option<Self> {
+        let drop_reason = |current: Option<u64>, previous: Option<u64>| {
+            current
+                .zip(previous)
+                .and_then(|(current, previous)| current.checked_sub(previous))
+        };
         Some(Self {
             received: self.received.checked_sub(before.received)?,
             published: self.published.checked_sub(before.published)?,
@@ -489,6 +502,10 @@ impl BrokerCounters {
             no_subscriber: self.no_subscriber.checked_sub(before.no_subscriber)?,
             publish_denied: self.publish_denied.checked_sub(before.publish_denied)?,
             delivery_dropped: self.delivery_dropped.checked_sub(before.delivery_dropped)?,
+            delivery_queue_full: drop_reason(self.delivery_queue_full, before.delivery_queue_full),
+            delivery_qos0: drop_reason(self.delivery_qos0, before.delivery_qos0),
+            delivery_expired: drop_reason(self.delivery_expired, before.delivery_expired),
+            delivery_no_local: drop_reason(self.delivery_no_local, before.delivery_no_local),
         })
     }
 }

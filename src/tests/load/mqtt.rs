@@ -684,10 +684,10 @@ impl Results {
                 .iter()
                 .filter(|unit| unit.policy == policy)
                 .count() as u64;
-            if self.samples[slot].outputs != outputs {
+            if self.samples[slot].verified != outputs {
                 failures.push(format!(
-                    "{name} data verified on {} of {outputs} outputs",
-                    self.samples[slot].outputs
+                    "{name} data fully verified on {} of {outputs} outputs",
+                    self.samples[slot].verified
                 ));
             }
         }
@@ -754,18 +754,19 @@ impl Results {
         };
         println!("Client publishes on wire {written} | {rate:.2} msg/s");
         println!(
-            "\n{:<12} {:>10} {:>10} {:>10} {:>10} {:>10}",
-            "Policy", "Planned", "On wire", "Ingress", "Outputs", "Rows"
+            "\n{:<12} {:>10} {:>10} {:>10} {:>10} {:>10} {:>13}",
+            "Policy", "Planned", "On wire", "Ingress", "With data", "Verified", "Verified rows"
         );
         for (slot, policy) in Policy::ALL.into_iter().enumerate() {
             println!(
-                "{:<12} {:>10} {:>10} {:>10} {:>10} {:>10}",
+                "{:<12} {:>10} {:>10} {:>10} {:>10} {:>10} {:>13}",
                 policy.as_wire(),
                 profile.policy_targets[slot],
                 self.written[slot],
                 self.traffic[slot].received,
-                self.samples[slot].outputs,
-                self.samples[slot].rows
+                self.samples[slot].seen,
+                self.samples[slot].verified,
+                self.samples[slot].verified_rows,
             );
         }
         self.routing.print();
@@ -797,6 +798,19 @@ impl Results {
                 broker.delivery_dropped,
                 broker.no_subscriber
             );
+            let reasons = [
+                ("Queue full", broker.delivery_queue_full),
+                ("QoS 0", broker.delivery_qos0),
+                ("Expired", broker.delivery_expired),
+                ("No local", broker.delivery_no_local),
+            ];
+            if reasons.iter().any(|(_, count)| count.is_some()) {
+                let reasons = reasons.map(|(label, count)| {
+                    let value = count.map_or_else(|| "—".to_owned(), |count| count.to_string());
+                    format!("{label} {value}")
+                });
+                println!("EMQX delivery drop reasons | {}", reasons.join(" | "));
+            }
         }
     }
 }

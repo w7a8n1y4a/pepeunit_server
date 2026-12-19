@@ -1,18 +1,19 @@
 use std::{collections::HashSet, time::Duration};
 
 use anyhow::Result;
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
     profile::{LinkPlan, Profile},
     routing::RoutingReport,
+    verification::{OutputSamples, Samples},
 };
 use crate::entities::identity::Agent;
 use crate::entities::shared::name::NamePolicy;
 use crate::entities::telemetry::data_pipe::Policy;
 use crate::frameworks::settings::MqttLoadEnvironment;
-use crate::interface_adapters::outbound::routing_meter::RoutingMeter;
+use crate::interface_adapters::outbound::{emqx::BrokerCounters, routing_meter::RoutingMeter};
 use crate::use_cases::telemetry::routing_timing::{
     ReadRoutingTiming, RemoveRoutingTiming, RoutingTiming, StartRoutingTiming,
 };
@@ -140,6 +141,26 @@ fn mqtt_load_counts_a_sequence_gap_once_and_rejects_backward_deliveries() -> Res
     Ok(())
 }
 
+fn mqtt_load_reports_samples_before_the_output_is_fully_verified() -> Result<()> {
+    let mut report = Samples::default();
+    let mut first_seen = false;
+    assert!(!report.record(OutputSamples::Empty, &mut first_seen));
+    assert_eq!(report.seen, 0);
+    assert!(!report.record(OutputSamples::Present, &mut first_seen));
+    assert!(!report.record(OutputSamples::Present, &mut first_seen));
+    assert_eq!(report.seen, 1);
+    assert_eq!(report.verified, 0);
+    assert_eq!(report.verified_rows, 0);
+
+    let mut second_seen = false;
+    assert!(report.record(OutputSamples::Verified(120), &mut first_seen));
+    assert!(report.record(OutputSamples::Verified(100), &mut second_seen));
+    assert_eq!(report.seen, 2);
+    assert_eq!(report.verified, 2);
+    assert_eq!(report.verified_rows, 220);
+    Ok(())
+}
+
 fn mqtt_routing_budget_uses_server_samples_from_the_current_run() -> Result<()> {
     let meter = RoutingMeter::default();
     let start = StartRoutingTiming(meter.clone());
@@ -175,10 +196,63 @@ fn mqtt_routing_budget_uses_server_samples_from_the_current_run() -> Result<()> 
     Ok(())
 }
 
+fn mqtt_load_reports_optional_delivery_drop_reasons() -> Result<()> {
+    let snapshot = |dropped: u64, reasons: Value| -> Result<BrokerCounters> {
+        let mut metrics = json!({
+            "messages.received": 0,
+            "messages.publish": 0,
+            "packets.publish.sent": 0,
+            "messages.dropped.quota_exceeded": 0,
+            "messages.dropped.no_subscribers": 0,
+            "packets.publish.auth_error": 0,
+            "delivery.dropped": dropped,
+        });
+        metrics
+            .as_object_mut()
+            .unwrap()
+            .extend(reasons.as_object().unwrap().clone());
+        Ok(serde_json::from_value(metrics)?)
+    };
+    let before = snapshot(
+        10,
+        json!({
+            "delivery.dropped.queue_full": 2,
+            "delivery.dropped.qos0_msg": 3,
+            "delivery.dropped.no_local": 1,
+        }),
+    )?;
+    let after = snapshot(
+        20,
+        json!({
+            "delivery.dropped.queue_full": 5,
+            "delivery.dropped.qos0_msg": 3,
+            "delivery.dropped.expired": 1,
+            "delivery.dropped.no_local": 0,
+        }),
+    )?;
+    let change = after.difference(before).unwrap();
+    assert_eq!(change.delivery_dropped, 10);
+    assert_eq!(change.delivery_queue_full, Some(3));
+    assert_eq!(change.delivery_qos0, Some(0));
+    assert_eq!(change.delivery_expired, None);
+    assert_eq!(change.delivery_no_local, None);
+
+    let change = snapshot(30, json!({}))?.difference(after).unwrap();
+    assert_eq!(change.delivery_dropped, 10);
+    assert_eq!(change.delivery_queue_full, None);
+    assert_eq!(change.delivery_qos0, None);
+    assert_eq!(change.delivery_expired, None);
+    assert_eq!(change.delivery_no_local, None);
+    assert!(before.difference(after).is_none());
+    Ok(())
+}
+
 unit_cases! {
     sync mqtt_load_default_exercises_all_four_policies_and_links_half_the_units,
     sync mqtt_load_assigns_all_messages_to_policies_with_uneven_unit_counts,
     sync mqtt_load_requires_capacity_for_the_requested_publish_and_forwarding_rates,
     sync mqtt_load_counts_a_sequence_gap_once_and_rejects_backward_deliveries,
+    sync mqtt_load_reports_samples_before_the_output_is_fully_verified,
+    sync mqtt_load_reports_optional_delivery_drop_reasons,
     sync mqtt_routing_budget_uses_server_samples_from_the_current_run,
 }

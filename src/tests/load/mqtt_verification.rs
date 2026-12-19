@@ -29,8 +29,15 @@ pub(super) struct Traffic {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Samples {
-    pub outputs: u64,
-    pub rows: u64,
+    pub seen: u64,
+    pub verified: u64,
+    pub verified_rows: u64,
+}
+
+pub(super) enum OutputSamples {
+    Empty,
+    Present,
+    Verified(u64),
 }
 
 pub(super) struct IsolatedCounters(Client);
@@ -95,30 +102,27 @@ pub(super) async fn wait_for_samples(
     samples: &mut [Samples; POLICIES],
 ) -> Result<()> {
     let deadline = Instant::now() + CHECK_TIMEOUT;
-    let mut pending: Vec<_> = outputs.iter().collect();
+    let mut pending: Vec<_> = outputs.iter().map(|output| (output, false)).collect();
     let mut next_report = Instant::now();
     while !pending.is_empty() {
         let mut batch = stream::iter(std::mem::take(&mut pending).into_iter().map(
-            |output| async move {
-                let count = verify_output(run, user, output).await.with_context(|| {
+            |(output, seen)| async move {
+                let evidence = verify_output(run, user, output).await.with_context(|| {
                     format!(
                         "Check {} output {}",
                         output.unit.policy.as_wire(),
                         output.uuid
                     )
                 })?;
-                Ok::<_, anyhow::Error>((output, count))
+                Ok::<_, anyhow::Error>((output, seen, evidence))
             },
         ))
         .buffer_unordered(READ_WORKERS);
         while let Ok(Some(result)) = timeout_at(deadline, batch.next()).await {
-            let (output, count) = result?;
-            if let Some(count) = count {
-                let slot = &mut samples[output.unit.index % POLICIES];
-                slot.outputs += 1;
-                slot.rows += count;
-            } else {
-                pending.push(output);
+            let (output, mut seen, evidence) = result?;
+            let slot = &mut samples[output.unit.index % POLICIES];
+            if !slot.record(evidence, &mut seen) {
+                pending.push((output, seen));
             }
         }
         if Instant::now() >= deadline {
@@ -127,9 +131,11 @@ pub(super) async fn wait_for_samples(
         if !pending.is_empty() {
             if Instant::now() >= next_report {
                 println!(
-                    "[verify] DataPipe data confirmed for {}/{} outputs",
-                    outputs.len() - pending.len(),
-                    outputs.len()
+                    "[verify] DataPipe outputs with samples {}/{} | Fully verified {}/{}",
+                    samples.iter().map(|slot| slot.seen).sum::<u64>(),
+                    outputs.len(),
+                    samples.iter().map(|slot| slot.verified).sum::<u64>(),
+                    outputs.len(),
                 );
                 next_report = Instant::now() + LOAD_REPORT_INTERVAL;
             }
@@ -139,7 +145,7 @@ pub(super) async fn wait_for_samples(
     Ok(())
 }
 
-async fn verify_output(run: &Run, user: &Account, output: &Output) -> Result<Option<u64>> {
+async fn verify_output(run: &Run, user: &Account, output: &Output) -> Result<OutputSamples> {
     let unit = output.unit;
     if unit.policy == Policy::Aggregation {
         return verify_aggregates(run, user, output).await;
@@ -159,10 +165,10 @@ async fn verify_output(run: &Run, user: &Account, output: &Output) -> Result<Opt
         .as_array()
         .context("Missing DataPipe sample page")?;
     let Some(last) = rows.first() else {
-        return Ok(None);
+        return Ok(OutputSamples::Empty);
     };
     if last["unit_io_uuid"] != output.uuid {
-        return Ok(None);
+        return Ok(OutputSamples::Empty);
     }
     let state = last["state"].as_str().unwrap_or_default();
     let final_message = unit.messages - 1;
@@ -189,13 +195,18 @@ async fn verify_output(run: &Run, user: &Account, output: &Output) -> Result<Opt
         }
         Policy::Aggregation => unreachable!(),
     };
-    Ok(valid.then_some(count))
+    Ok(if valid {
+        OutputSamples::Verified(count)
+    } else {
+        OutputSamples::Present
+    })
 }
 
-async fn verify_aggregates(run: &Run, user: &Account, output: &Output) -> Result<Option<u64>> {
+async fn verify_aggregates(run: &Run, user: &Account, output: &Output) -> Result<OutputSamples> {
     let expected = output.unit.messages as f64 * output.unit.number(0) as f64;
     let mut offset = 0;
     let mut sum = 0.0;
+    let mut observed = OutputSamples::Empty;
     loop {
         let page = run
             .pipe_page(
@@ -215,26 +226,33 @@ async fn verify_aggregates(run: &Run, user: &Account, output: &Output) -> Result
             .as_array()
             .context("Missing DataPipe sample page")?;
         if rows.is_empty() {
-            return Ok(None);
+            return Ok(observed);
         }
         for row in rows {
+            if row["unit_io_uuid"] != output.uuid {
+                return Ok(observed);
+            }
+            observed = OutputSamples::Present;
             let Some(value) = row["state"]
                 .as_f64()
                 .or_else(|| row["state"].as_str()?.parse().ok())
             else {
-                return Ok(None);
+                return Ok(observed);
             };
-            if row["unit_io_uuid"] != output.uuid
-                || row["aggregation_type"] != "Sum"
+            if row["aggregation_type"] != "Sum"
                 || row["time_window_size"].as_u64() != Some(Profile::AGGREGATION_SECONDS)
             {
-                return Ok(None);
+                return Ok(observed);
             }
             sum += value;
         }
         offset += rows.len() as u64;
         if offset >= count {
-            return Ok((offset == count && sum == expected).then_some(count));
+            return Ok(if offset == count && sum == expected {
+                OutputSamples::Verified(count)
+            } else {
+                observed
+            });
         }
     }
 }
@@ -332,6 +350,21 @@ impl IsolatedCounters {
 impl Output {
     fn needs_counters(&self) -> bool {
         !self.unit.source || writes_history(self.unit.policy)
+    }
+}
+
+impl Samples {
+    pub(super) fn record(&mut self, samples: OutputSamples, seen: &mut bool) -> bool {
+        if !*seen && !matches!(samples, OutputSamples::Empty) {
+            self.seen += 1;
+            *seen = true;
+        }
+        if let OutputSamples::Verified(rows) = samples {
+            self.verified += 1;
+            self.verified_rows += rows;
+            return true;
+        }
+        false
     }
 }
 

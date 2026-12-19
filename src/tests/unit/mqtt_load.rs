@@ -230,26 +230,36 @@ fn mqtt_routing_budget_uses_server_samples_from_the_current_run() -> Result<()> 
     let other_run = Uuid::new_v4();
     let limit = Duration::from_micros(RoutingTiming::BUDGET_MICROS);
     let slow = limit + Duration::from_nanos(1);
+    let record = |run, total| {
+        meter.record(
+            run,
+            total,
+            Duration::from_micros(450),
+            Duration::from_micros(950),
+        );
+    };
 
     assert!(start.execute(&Agent::Bot, run).is_err());
     start.execute(&backend, run)?;
     start.execute(&backend, other_run)?;
     assert!(!read.execute(&backend, run)?.unwrap().meets_budget());
     for _ in 0..19 {
-        meter.record(run, limit);
-        meter.record(other_run, slow);
+        record(run, limit);
+        record(other_run, slow);
     }
-    meter.record(run, slow);
+    record(run, slow);
     start.execute(&backend, run)?;
     let timing = read.execute(&backend, run)?.unwrap();
     assert_eq!(timing.samples, 20);
+    assert_eq!(timing.queue_p95_upper_micros, Some(500));
+    assert_eq!(timing.publish_p95_upper_micros, Some(1_000));
     assert!(timing.meets_budget());
     assert!(!read.execute(&backend, other_run)?.unwrap().meets_budget());
 
-    meter.record(run, slow);
+    record(run, slow);
     assert!(!read.execute(&backend, run)?.unwrap().meets_budget());
     remove.execute(&backend, run)?;
-    meter.record(run, limit);
+    record(run, limit);
     assert!(read.execute(&backend, run)?.is_none());
     assert_eq!(read.execute(&backend, other_run)?.unwrap().samples, 19);
     Ok(())

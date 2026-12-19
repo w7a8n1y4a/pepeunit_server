@@ -224,6 +224,7 @@ security:trivy_image:
 
 build:image:master:
   stage: build
+  resource_group: pepeunit-backend-dev
   tags:
     - shell-build-runer
   rules:
@@ -233,10 +234,7 @@ build:image:master:
   before_script:
     - docker login -u $CI_REGISTRY_USER_MAIN -p $CI_ACCESS_TOKEN $CI_REGISTRY
   script:
-    - >-
-      docker build --platform linux/amd64 --force-rm --pull
-      --build-arg "APK_REFRESH=${CI_JOB_ID:?CI_JOB_ID is required}"
-      -t "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" .
+    - bash docker/build-ci-image.sh "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
     - docker push "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
     - docker image rm "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" || true
 
@@ -268,6 +266,8 @@ deploy:image:master:
 
 integration_test:repository:
   stage: test
+  needs: []
+  resource_group: pepeunit-backend-dev
   tags:
     - shell-build-runer
   allow_failure: false

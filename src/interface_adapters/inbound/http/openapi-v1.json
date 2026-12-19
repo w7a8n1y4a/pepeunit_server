@@ -13662,6 +13662,16 @@
               "null"
             ],
             "minimum": 0
+          },
+          "queue_p95_upper_micros": {
+            "description": "Upper bound for the p95 time from MQTT ingress to the start of message processing, in microseconds.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "publish_p95_upper_micros": {
+            "description": "Upper bound for the p95 time from enqueueing the MQTT publication to its completion, in microseconds.",
+            "type": "integer",
+            "minimum": 0
           }
         }
       }

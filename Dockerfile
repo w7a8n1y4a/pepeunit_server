@@ -1,21 +1,31 @@
 ARG ALPINE_VERSION=3.24
-FROM rust:1.100.1-alpine${ALPINE_VERSION} AS builder
+FROM alpine:${ALPINE_VERSION} AS runtime-base
+
+FROM rust:1.100.1-alpine${ALPINE_VERSION} AS toolchain
 WORKDIR /src
 RUN apk add --no-cache gcc musl-dev openssl-dev pkgconf
 
 ENV CARGO_HOME=/tmp/pepeunit-cargo \
     RUSTFLAGS="-C target-feature=-crt-static"
+
+FROM toolchain AS builder
+ARG PEPEUNIT_PREBUILT=0
 COPY Cargo.toml Cargo.lock ./
 COPY docker/build-dependencies.sh /tmp/build-dependencies.sh
-RUN sh /tmp/build-dependencies.sh
+RUN if [ "$PEPEUNIT_PREBUILT" = 0 ]; then sh /tmp/build-dependencies.sh; fi
 
 COPY src/ ./src/
 COPY migrations/ ./migrations/
-RUN cargo build --locked --release --bin pepeunit \
- && install -D target/release/pepeunit /out/pepeunit \
- && rm -rf target /tmp/pepeunit-cargo
+COPY docker/ /out/
+RUN if [ "$PEPEUNIT_PREBUILT" = 1 ]; then \
+      test -x /out/pepeunit; \
+    else \
+      cargo build --locked --release --bin pepeunit \
+        && install -D target/release/pepeunit /out/pepeunit \
+        && rm -rf target /tmp/pepeunit-cargo; \
+    fi
 
-FROM alpine:${ALPINE_VERSION} AS runtime
+FROM runtime-base AS runtime
 ARG APK_REFRESH=local
 WORKDIR /app
 RUN apk upgrade --no-cache \

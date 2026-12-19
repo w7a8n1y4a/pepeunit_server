@@ -24,6 +24,9 @@ esac
 cleanup() {
     local status=0
     "${compose[@]}" down --volumes --rmi local --remove-orphans || status=$?
+    if [[ "$suite" = coverage ]] && docker image inspect "$project-rust-coverage" >/dev/null 2>&1; then
+        docker image rm "$project-rust-coverage" || status=$?
+    fi
     if [[ -n "$network_file" ]]; then
         rm -f -- "$network_file"
     fi
@@ -71,15 +74,18 @@ printf '\nPreparing %s tests in isolated Compose project %s\n' "$suite" "$projec
 
 case "$suite" in
     coverage)
-        start_storage
         mkdir -p target/coverage
+        rm -f target/coverage/cobertura.xml target/coverage/summary.json
+        DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-0}" docker build \
+            --file docker/coverage.Dockerfile --tag "$project-rust-coverage" .
+        docker image tag "$project-rust-coverage" "pepeunit-coverage-cache:${CI_PROJECT_ID:-local}"
+        start_storage
         "${compose[@]}" up -d --no-deps rust-coverage
-        "${compose[@]}" exec -T rust-coverage sh -ec 'rustup component add llvm-tools-preview
-            cargo install cargo-llvm-cov --version 0.9.2 --locked
-            cargo fmt --all --check
-            cargo clippy --locked --all-targets -- -D warnings
-            cargo llvm-cov run --locked --bin pepeunit --no-report -- test-module
-            cargo llvm-cov run --locked --bin pepeunit --no-report -- test-integration --isolated-instance
+        "${compose[@]}" exec -T rust-coverage sh -ec 'cargo fmt --all --check
+            cargo clippy --offline --locked --all-targets -- -D warnings
+            cargo llvm-cov run --offline --locked --bin pepeunit --no-report -- test-module
+            LLVM_PROFILE_FILE="$CARGO_LLVM_COV_TARGET_DIR/integration-%m.profraw" \
+                "$CARGO_LLVM_COV_TARGET_DIR/debug/pepeunit" test-integration --isolated-instance
             install "$CARGO_LLVM_COV_TARGET_DIR/debug/pepeunit" /app/bin/pepeunit'
         start_api
         run_api_e2e --require-case mqtt_to_data_pipe_storage \

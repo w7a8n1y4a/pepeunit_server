@@ -101,6 +101,7 @@ impl MqttLoad {
     const SETUP_WORKERS: usize = 32;
     const SETUP_TIMEOUT: Duration = Duration::from_secs(480);
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(45);
+    const WARMUP_INTERVAL: Duration = Duration::from_millis(2);
     const WARMUP: Bytes = Bytes::from_static(br#"{"readings":[0]}"#);
 
     pub async fn execute(
@@ -133,7 +134,7 @@ impl MqttLoad {
                 "The MQTT load requires the {}s Aggregation window",
                 Profile::AGGREGATION_SECONDS
             );
-            let verification_budget = Self::DRAIN_TIMEOUT + verification::CHECK_TIMEOUT * 2;
+            let verification_budget = Self::DRAIN_TIMEOUT + verification::CHECK_TIMEOUT;
             let required_window = (profile.duration + verification_budget)
                 .as_secs()
                 .max(Profile::MIN_WINDOW_SECONDS);
@@ -221,13 +222,14 @@ impl MqttLoad {
             .await
             .context("MQTT test connection setup timed out")??;
 
-        Self::warm_routes(&mut devices, profile).await?;
+        Self::warm_outputs(&mut devices, profile).await?;
 
         let outputs: Vec<_> = devices
             .iter()
             .map(|device| Output {
                 uuid: device.output.uuid.clone(),
                 unit: device.plan,
+                warmup_writes: device.warmup_writes,
             })
             .collect();
         let baselines: Vec<_> = profile
@@ -281,8 +283,11 @@ impl MqttLoad {
                 Err(error) => eprintln!("[verify] EMQX counters unavailable: {error:#}"),
             }
         }
-        let evidence = async {
-            println!("[verify] Checking MQTT ingress and DataPipe writes for all four policies");
+        println!(
+            "[verify] Checking MQTT ingress, DataPipe writes, and stored values for all four policies"
+        );
+        let expected_routes = profile.forwarded();
+        let (ingress, samples, ()) = tokio::join!(
             verification::wait_for_ingress(
                 run,
                 &user,
@@ -290,28 +295,36 @@ impl MqttLoad {
                 storage.as_ref(),
                 results.routed_ingress,
                 &mut results.traffic,
-            )
-            .await?;
-            println!("[verify] Checking LastValue, retained history and completed aggregates");
-            verification::wait_for_samples(run, &user, &outputs, &mut results.samples).await?;
-            let response = Api::expect(
-                run.api
-                    .request(Method::GET, &timing_path, Some(&run.backend)),
-                StatusCode::OK,
-            )
-            .await
-            .context("Read server-side MQTT routing timing")?;
-            results.routing_timing = response
-                .json()
-                .await
-                .map_err(reqwest::Error::without_url)
-                .context("Decode server-side MQTT routing timing")?;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
+            ),
+            verification::wait_for_samples(run, &user, &outputs, &mut results.samples),
+            async {
+                if let Ok(Some(timing)) = Self::read_routing_timing(run, &timing_path).await
+                    && timing.samples >= expected_routes
+                {
+                    Results::print_routing_timing(timing, expected_routes);
+                }
+            },
+        );
+        let timing = Self::read_routing_timing(run, &timing_path).await;
         results.verification = verification_started.elapsed();
-        evidence?;
+        results.routing_timing = timing?;
+        ingress.context("Verify MQTT ingress and DataPipe writes")?;
+        samples.context("Verify stored DataPipe samples")?;
         results.check(profile, storage.is_some())
+    }
+
+    async fn read_routing_timing(run: &Run, path: &str) -> Result<Option<RoutingTiming>> {
+        let response = Api::expect(
+            run.api.request(Method::GET, path, Some(&run.backend)),
+            StatusCode::OK,
+        )
+        .await
+        .context("Read server-side MQTT routing timing")?;
+        response
+            .json()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("Decode server-side MQTT routing timing")
     }
 
     async fn prepare(
@@ -431,13 +444,47 @@ impl MqttLoad {
         Ok(devices)
     }
 
-    async fn warm_routes(devices: &mut [ConnectedUnit], profile: &Profile) -> Result<()> {
+    async fn warm_outputs(devices: &mut [ConnectedUnit], profile: &Profile) -> Result<()> {
+        let pacer = &ConnectionPacer::new(Self::WARMUP_INTERVAL);
+        Self::warm_routes(devices, profile, pacer).await?;
+        println!(
+            "[setup] Warming {} remaining MQTT outputs",
+            devices.len() - profile.links.len(),
+        );
+        stream::iter(devices.iter_mut().filter(|device| !device.plan.source).map(
+            |device| async move {
+                pacer.wait().await;
+                let probe = if device.plan.text() {
+                    Bytes::from_static(br#""0""#)
+                } else {
+                    Bytes::from_static(b"0")
+                };
+                device
+                    .connection
+                    .publish(&device.output, probe)
+                    .await
+                    .with_context(|| format!("Warm up MQTT output {}", device.output.name))?;
+                device.warmup_writes = 1;
+                Ok::<_, anyhow::Error>(())
+            },
+        ))
+        .buffer_unordered(Self::SETUP_WORKERS)
+        .try_collect::<()>()
+        .await
+    }
+
+    async fn warm_routes(
+        devices: &mut [ConnectedUnit],
+        profile: &Profile,
+        pacer: &ConnectionPacer,
+    ) -> Result<()> {
         println!("[setup] Checking {} typed MQTT routes", profile.links.len());
         let mut endpoints: Vec<_> = devices.iter_mut().map(Some).collect();
         let mut routes = stream::iter(profile.links.iter().map(|link| {
             let source = endpoints[link.source].take();
             let target = endpoints[link.target].take();
             async move {
+                pacer.wait().await;
                 let source = source.context("Missing warmup Output Unit")?;
                 let target = target.context("Missing warmup Input Unit")?;
                 let input = target.input.as_ref().context("Missing warmup Input")?;
@@ -777,21 +824,7 @@ impl Results {
         }
         self.routing.print(profile.duration);
         if let Some(timing) = self.routing_timing {
-            if let Some(p95) = timing.p95_upper_micros {
-                println!(
-                    "Server routing p95 ≤ {:.3} ms | Budget {:.2} ms | Samples {}/{}",
-                    p95 as f64 / 1_000.0,
-                    RoutingTiming::BUDGET_MICROS as f64 / 1_000.0,
-                    timing.samples,
-                    profile.forwarded()
-                );
-            } else {
-                println!(
-                    "Server routing samples {}/{}",
-                    timing.samples,
-                    profile.forwarded()
-                );
-            }
+            Self::print_routing_timing(timing, profile.forwarded());
         }
         if let Some(broker) = self.broker {
             println!(
@@ -817,6 +850,29 @@ impl Results {
                 });
                 println!("EMQX delivery drop reasons | {}", reasons.join(" | "));
             }
+        }
+    }
+
+    fn print_routing_timing(timing: RoutingTiming, expected: u64) {
+        if let Some(p95) = timing.p95_upper_micros {
+            println!(
+                "Server routing p95 ≤ {:.3} ms | Budget {:.2} ms | Samples {}/{expected}",
+                p95 as f64 / 1_000.0,
+                RoutingTiming::BUDGET_MICROS as f64 / 1_000.0,
+                timing.samples,
+            );
+        } else {
+            println!("Server routing samples {}/{expected}", timing.samples);
+        }
+        if let (Some(queue), Some(publish)) = (
+            timing.queue_p95_upper_micros,
+            timing.publish_p95_upper_micros,
+        ) {
+            println!(
+                "Server routing phases | Worker queue p95 ≤ {:.3} ms | MQTT publish p95 ≤ {:.3} ms",
+                queue as f64 / 1_000.0,
+                publish as f64 / 1_000.0,
+            );
         }
     }
 }

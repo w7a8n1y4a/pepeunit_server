@@ -19,6 +19,7 @@ use crate::use_cases::telemetry::resources::ResourceIncrement;
 pub(super) struct Output {
     pub uuid: String,
     pub unit: UnitPlan,
+    pub warmup_writes: u64,
 }
 
 #[derive(Clone, Copy, Default, Row)]
@@ -57,9 +58,13 @@ pub(super) async fn wait_for_ingress(
     let deadline = Instant::now() + CHECK_TIMEOUT;
     let mut next_report = Instant::now();
     let mut expected = [0; POLICIES];
+    let mut warmup = [0; POLICIES];
     for output in outputs {
         let policy = output.unit.index % POLICIES;
         expected[policy] += output.unit.messages;
+        if !output.unit.source {
+            warmup[policy] += output.warmup_writes;
+        }
     }
     loop {
         let read = async {
@@ -74,7 +79,8 @@ pub(super) async fn wait_for_ingress(
         *snapshot = traffic?;
         let mut ready = true;
         for (index, policy) in Policy::ALL.into_iter().enumerate() {
-            snapshot[index].received += routed_ingress[index];
+            snapshot[index].received =
+                snapshot[index].received.saturating_sub(warmup[index]) + routed_ingress[index];
             let minimum = required_ingress(expected[index], isolated.is_some());
             ready &= snapshot[index].received >= minimum
                 && (!writes_history(policy)

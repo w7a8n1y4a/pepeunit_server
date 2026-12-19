@@ -232,10 +232,7 @@ async fn mqtt_processing_preserves_payload_qos_and_the_selected_recipient() -> R
             json!({"input_uuid": input, "data": value}).to_string(),
         )
     };
-    let timing = RoutingTimestamp {
-        run: Uuid::new_v4(),
-        received: std::time::Instant::now(),
-    };
+    let timing = RoutingTimestamp::new(Uuid::new_v4());
     let mut measured = selected(a, 10);
     measured.routing_timestamp = Some(timing);
     process.execute(&fixture.snapshot, None, measured).await?;

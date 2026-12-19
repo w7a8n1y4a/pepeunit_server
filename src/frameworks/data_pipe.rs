@@ -3,7 +3,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -28,7 +28,7 @@ use crate::entities::telemetry::data_pipe::Alert;
 use crate::frameworks::settings::{DataPipeEnvironment, PipeRuntimeSettings};
 use crate::frameworks::{lifecycle, resource_meter::ResourceMeter};
 use crate::interface_adapters::inbound::mqtt::{
-    BrokerSettings, MqttPublisher, metrics::MqttMetrics,
+    BrokerSettings, MqttPublisher, QueuedMessage, metrics::MqttMetrics,
 };
 use crate::interface_adapters::outbound::clickhouse::ClickHouseStore;
 use crate::interface_adapters::outbound::postgres::{DataPipeSettingsRow, PostgresStore};
@@ -43,7 +43,7 @@ use crate::use_cases::telemetry::configuration::{
     PipeConfigurations, RefreshConfiguration, Snapshot,
 };
 use crate::use_cases::telemetry::process_message::{
-    IncomingMessage, MessageEffect, MessagePorts, OutgoingMessage, ProcessMessage, UnitState,
+    MessageEffect, MessagePorts, OutgoingMessage, ProcessMessage, UnitState,
 };
 use crate::use_cases::telemetry::resources::RecordTraffic;
 
@@ -77,8 +77,10 @@ struct Storage {
 }
 
 impl DataPipe {
-    const MAX_SHARDS: usize = 32;
-    const INBOX_CAPACITY: usize = 1024;
+    const SHARDS_PER_RUNTIME_THREAD: usize = 4;
+    const MAX_SHARDS: usize = 64;
+    const INBOX_CAPACITY_PER_SHARD: usize = 1024;
+    const MAX_INBOX_CAPACITY: usize = 32 * Self::INBOX_CAPACITY_PER_SHARD;
     const EFFECT_CAPACITY: usize = 8192;
     const RECEIVE_BATCH_SIZE: usize = 256;
     const RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -100,7 +102,9 @@ impl DataPipe {
 
     async fn run_session(&self, shutdown: CancellationToken) -> Result<()> {
         let scheduler_threads = std::thread::available_parallelism().map_or(1, usize::from);
-        let shards = scheduler_threads.min(Self::MAX_SHARDS);
+        let shards = (scheduler_threads * Self::SHARDS_PER_RUNTIME_THREAD).min(Self::MAX_SHARDS);
+        let inbox_capacity =
+            (shards * Self::INBOX_CAPACITY_PER_SHARD).min(Self::MAX_INBOX_CAPACITY);
         let (clickhouse, settings, signals, refresh, configuration) = tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
             result = self.connect() => result?,
@@ -136,7 +140,7 @@ impl DataPipe {
         let mut workers = JoinSet::new();
         let mut inboxes = Vec::with_capacity(shards);
         for _ in 0..shards {
-            let (sender, inbox) = mpsc::channel(Self::INBOX_CAPACITY);
+            let (sender, inbox) = mpsc::unbounded_channel();
             inboxes.push(sender);
             workers.spawn(Self::process(
                 inbox,
@@ -163,8 +167,12 @@ impl DataPipe {
             resource_shutdown.clone(),
         ));
         let mut publish_worker = tokio::spawn(publish_connection.run(publisher_shutdown.clone()));
-        let mut ingress =
-            tokio::spawn(subscriber.run(inboxes, self.mqtt_metrics.clone(), shutdown.clone()));
+        let mut ingress = tokio::spawn(subscriber.run(
+            inboxes,
+            inbox_capacity,
+            self.mqtt_metrics.clone(),
+            shutdown.clone(),
+        ));
         let (changes, change_inbox) = mpsc::channel(1);
         let mut maintenance = JoinSet::new();
         maintenance.spawn(Self::read_signals(
@@ -292,7 +300,7 @@ impl DataPipe {
     }
 
     async fn process(
-        mut inbox: mpsc::Receiver<IncomingMessage>,
+        mut inbox: mpsc::UnboundedReceiver<QueuedMessage>,
         io: Arc<ProcessorIo>,
         configuration: Arc<LiveConfiguration>,
         runtime: Arc<PipeRuntimeSettings>,
@@ -300,7 +308,11 @@ impl DataPipe {
         let mut processor = ProcessMessage::new(io.as_ref(), &runtime.processing);
         let mut batch = Vec::with_capacity(Self::RECEIVE_BATCH_SIZE);
         while inbox.recv_many(&mut batch, Self::RECEIVE_BATCH_SIZE).await != 0 {
-            for message in batch.drain(..) {
+            for queued in batch.drain(..) {
+                let mut message = queued.into_message();
+                if let Some(timing) = &mut message.routing_timestamp {
+                    timing.processing_started = Instant::now();
+                }
                 let snapshot = configuration.snapshot.load_full();
                 let pipes = configuration
                     .enabled
@@ -542,11 +554,17 @@ impl MessagePorts for ProcessorIo {
 
     async fn publish(&self, message: OutgoingMessage) -> Result<()> {
         let timing = message.routing_timestamp;
+        let publishing_started = timing.map(|_| Instant::now());
         self.publisher.publish(message).await?;
         self.mqtt_metrics.forwarded();
-        if let Some(timing) = timing {
-            self.routing_meter
-                .record(timing.run, timing.received.elapsed());
+        if let Some((timing, publishing_started)) = timing.zip(publishing_started) {
+            let finished = Instant::now();
+            self.routing_meter.record(
+                timing.run,
+                finished - timing.received,
+                timing.processing_started - timing.received,
+                finished - publishing_started,
+            );
         }
         Ok(())
     }

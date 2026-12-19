@@ -11,12 +11,28 @@ use crate::use_cases::identity::authorization::Authorization;
 pub struct RoutingTimestamp {
     pub run: Uuid,
     pub received: Instant,
+    pub processing_started: Instant,
+}
+
+impl RoutingTimestamp {
+    pub fn new(run: Uuid) -> Self {
+        let received = Instant::now();
+        Self {
+            run,
+            received,
+            processing_started: received,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub struct RoutingTiming {
     pub samples: u64,
     pub p95_upper_micros: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_p95_upper_micros: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publish_p95_upper_micros: Option<u64>,
 }
 
 impl RoutingTiming {

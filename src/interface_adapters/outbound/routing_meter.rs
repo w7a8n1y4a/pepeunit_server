@@ -9,7 +9,14 @@ use uuid::Uuid;
 use crate::use_cases::telemetry::routing_timing::{RoutingTiming, RoutingTimings};
 
 #[derive(Clone)]
-pub struct RoutingMeter(Cache<Uuid, Arc<Mutex<Histogram>>>);
+pub struct RoutingMeter(Cache<Uuid, Arc<Mutex<RunTimings>>>);
+
+#[derive(Default)]
+struct RunTimings {
+    total: Histogram,
+    queue: Histogram,
+    publish: Histogram,
+}
 
 #[derive(Default)]
 struct Histogram {
@@ -26,12 +33,12 @@ impl Default for RoutingMeter {
 impl RoutingMeter {
     const RUN_LIFETIME: Duration = Duration::from_secs(48 * 60 * 60);
 
-    pub fn record(&self, run: Uuid, elapsed: Duration) {
-        if let Some(histogram) = self.0.get(&run) {
-            histogram
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .record(elapsed);
+    pub fn record(&self, run: Uuid, total: Duration, queue: Duration, publish: Duration) {
+        if let Some(timings) = self.0.get(&run) {
+            let mut timings = timings.lock().unwrap_or_else(|error| error.into_inner());
+            timings.total.record(total);
+            timings.queue.record(queue);
+            timings.publish.record(publish);
         }
     }
 }
@@ -42,11 +49,16 @@ impl RoutingTimings for RoutingMeter {
     }
 
     fn read(&self, run: Uuid) -> Option<RoutingTiming> {
-        self.0.get(&run).map(|histogram| {
-            histogram
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .snapshot()
+        self.0.get(&run).map(|timings| {
+            let timings = timings.lock().unwrap_or_else(|error| error.into_inner());
+            let samples = timings.total.buckets.iter().sum();
+            let rank = RoutingTiming::p95_rank(samples);
+            RoutingTiming {
+                samples,
+                p95_upper_micros: timings.total.upper_bound(rank),
+                queue_p95_upper_micros: timings.queue.upper_bound(rank),
+                publish_p95_upper_micros: timings.publish.upper_bound(rank),
+            }
         })
     }
 
@@ -88,21 +100,14 @@ impl Histogram {
         self.maximum = self.maximum.max(micros);
     }
 
-    fn snapshot(&self) -> RoutingTiming {
-        let samples = self.buckets.iter().sum();
-        let mut rank = RoutingTiming::p95_rank(samples);
-        let p95_upper_micros = self
-            .buckets
+    fn upper_bound(&self, mut rank: u64) -> Option<u64> {
+        self.buckets
             .iter()
             .zip(Self::BOUNDS_MICROS.into_iter().chain([self.maximum]))
             .find_map(|(&count, upper)| {
                 let reached = rank > 0 && rank <= count;
                 rank = rank.saturating_sub(count);
                 reached.then_some(upper)
-            });
-        RoutingTiming {
-            samples,
-            p95_upper_micros,
-        }
+            })
     }
 }

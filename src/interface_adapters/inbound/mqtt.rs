@@ -11,7 +11,7 @@ use rumqttc::{
     Publish, PublishOptions, QoS, SubscribeReasonCode,
 };
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -39,6 +39,17 @@ pub struct MqttSubscriber {
     domain: Arc<str>,
     client: AsyncClient,
     connection: EventLoop,
+}
+
+pub(crate) struct QueuedMessage {
+    message: IncomingMessage,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl QueuedMessage {
+    pub(crate) fn into_message(self) -> IncomingMessage {
+        self.message
+    }
 }
 
 #[derive(Clone)]
@@ -129,9 +140,10 @@ impl BrokerSettings<'_> {
 impl MqttSubscriber {
     const BACKPRESSURE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
-    pub async fn run(
+    pub(crate) async fn run(
         mut self,
-        workers: Vec<mpsc::Sender<IncomingMessage>>,
+        workers: Vec<mpsc::UnboundedSender<QueuedMessage>>,
+        capacity: usize,
         metrics: Arc<MqttMetrics>,
         shutdown: CancellationToken,
     ) -> Result<()> {
@@ -139,6 +151,7 @@ impl MqttSubscriber {
             !workers.is_empty(),
             "MQTT subscriber requires a processing worker"
         );
+        let slots = Arc::new(Semaphore::new(capacity));
         let filter = format!("{}/+", self.domain);
         let mut subscribe_by = None;
         let mut retry_delay = BrokerSettings::INITIAL_RECONNECT_DELAY;
@@ -184,30 +197,33 @@ impl MqttSubscriber {
                     if let Some(message) = self.decode(packet) {
                         let key = message.unit_io_uuid.as_u128();
                         let index = ((key ^ (key >> u64::BITS)) % workers.len() as u128) as usize;
-                        match workers[index].try_send(message) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                bail!("UnitIO processing worker stopped");
-                            }
-                            Err(mpsc::error::TrySendError::Full(message)) => {
+                        let slot = match Arc::clone(&slots).try_acquire_owned() {
+                            Ok(slot) => slot,
+                            Err(_) => {
                                 queue_full += 1;
                                 let now = Instant::now();
                                 if now >= report_at {
                                     tracing::warn!(
                                         queue_full,
-                                        "MQTT ingest waited for a UnitIO processing worker"
+                                        "MQTT ingest waited for shared processing capacity"
                                     );
                                     queue_full = 0;
                                     report_at = now + Self::BACKPRESSURE_REPORT_INTERVAL;
                                 }
                                 tokio::select! {
                                     () = shutdown.cancelled() => break,
-                                    result = workers[index].send(message) => {
-                                        result.context("UnitIO processing worker stopped")?;
-                                    }
+                                    result = Arc::clone(&slots).acquire_owned() => {
+                                        result.context("MQTT processing capacity closed")?
+                                    },
                                 }
                             }
-                        }
+                        };
+                        workers[index]
+                            .send(QueuedMessage {
+                                message,
+                                _slot: slot,
+                            })
+                            .context("UnitIO processing worker stopped")?;
                     }
                 }
                 Ok(_) => {}
@@ -235,10 +251,7 @@ impl MqttSubscriber {
                     .find(|(key, _)| key == ROUTING_RUN_PROPERTY)
             })
             .and_then(|(_, value)| Uuid::try_parse(value).ok())
-            .map(|run| RoutingTimestamp {
-                run,
-                received: std::time::Instant::now(),
-            });
+            .map(RoutingTimestamp::new);
         let (domain, address) = std::str::from_utf8(&packet.topic).ok()?.split_once('/')?;
         let unit_io_uuid = Uuid::try_parse(address).ok()?;
         if domain != &*self.domain

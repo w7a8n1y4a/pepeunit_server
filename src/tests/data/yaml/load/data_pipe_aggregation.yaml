@@ -6,7 +6,7 @@ filters:
   type_input_value: "Number"
 
   type_value_filtering: "BlackList"
-  filtering_values: [12.3, 432, 134.5234]
+  filtering_values: [0, 12.3, 432, 134.5234]
 
   type_value_threshold: "Range"
   threshold_min: -60

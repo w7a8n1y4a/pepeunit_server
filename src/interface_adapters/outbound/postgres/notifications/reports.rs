@@ -9,7 +9,7 @@ use crate::entities::{
 };
 use crate::interface_adapters::outbound::postgres::PostgresStore;
 use crate::use_cases::notifications::reports::{
-    ActivityReport, ActivityReports, ScheduledRecipient, ScheduledReports,
+    ActivityReport, ActivityReports, ScheduledRecipient, ScheduledReports, ScheduledUnit,
 };
 
 impl ActivityReports for PostgresStore {
@@ -69,11 +69,21 @@ impl ScheduledReports for PostgresStore {
             .collect()
     }
 
-    async fn recipient_units(&self, user: Uuid) -> Result<Vec<(Uuid, String)>> {
-        sqlx::query_as("SELECT uuid, name FROM units WHERE creator_uuid = $1")
-            .bind(user)
-            .fetch_all(&self.pool)
-            .await
-            .context("Read Units for a daily summary")
+    async fn recipient_units(&self, recipients: &[Uuid]) -> Result<Vec<ScheduledUnit>> {
+        let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT creator_uuid, uuid, name FROM units WHERE creator_uuid = ANY($1)",
+        )
+        .bind(recipients)
+        .fetch_all(&self.pool)
+        .await
+        .context("Read Units for daily summaries")?;
+        Ok(rows
+            .into_iter()
+            .map(|(recipient, uuid, name)| ScheduledUnit {
+                recipient,
+                uuid,
+                name,
+            })
+            .collect())
     }
 }

@@ -272,6 +272,60 @@ impl Run {
                 .all(|entry| entry["uuid"] != json!(note)),
             "A note appeared in the data preview"
         );
+        let state = device.topic("output", "state")?;
+        device
+            .update(&self.api, &connection, &repo.tag, &repo.tag)
+            .await?;
+        let mut field_draft = draft.clone();
+        field_draft["tiles"][0]["sources"] = json!([
+            {"unit_io_uuid": state.uuid, "last_only": true, "field_path": "memory.ram_free"},
+            {"unit_io_uuid": output.uuid, "last_only": true}
+        ]);
+        field_draft["tiles"][4]["sources"] = json!([
+            {"unit_io_uuid": output.uuid, "last_only": true},
+            {"unit_io_uuid": state.uuid, "last_only": true, "field_path": "network.ip"}
+        ]);
+        field_draft["tiles"]
+            .as_array_mut()
+            .context("The draft tiles are not an array")?
+            .extend([
+                json!({"uuid": uuid::Uuid::new_v4(), "title": "Missing field", "type": "table",
+                    "x": -4, "y": 10, "w": 8, "h": 4,
+                    "sources": [{"unit_io_uuid": state.uuid, "last_only": true, "field_path": "missing"}]}),
+                json!({"uuid": uuid::Uuid::new_v4(), "title": "Raw state", "type": "table",
+                    "x": 4, "y": 10, "w": 8, "h": 4,
+                    "sources": [{"unit_io_uuid": state.uuid, "last_only": true}]}),
+            ]);
+        let fields = Api::wait(
+            Api::EVENT_TIMEOUT,
+            "The state sample was not available to the dashboard",
+            || {
+                Api::json(
+                    self.api
+                        .request(Method::POST, &data_path, Some(&account.token))
+                        .json(&field_draft),
+                    StatusCode::OK,
+                )
+            },
+            |data| data["tiles"][0]["series"][0]["points"][0]["value"] == 16384,
+        )
+        .await?;
+        let first = &fields["tiles"][0]["series"];
+        let following = &fields["tiles"][3]["series"];
+        ensure!(
+            first[0]["data_type"] == "number"
+                && first[1]["points"][0]["value"] == 70.0
+                && following[0]["points"][0]["value"] == 70.0
+                && following[1]["points"][0]["value"] == "192.0.2.2"
+                && fields["tiles"][5]["series"][0]["points"]
+                    .as_array()
+                    .is_some_and(|points| points.len() == 1 && points[0]["value"].is_null())
+                && fields["tiles"][6]["series"][0]["points"][0]["value"]
+                    .as_str()
+                    .and_then(|value| serde_json::from_str::<Value>(value).ok())
+                    .is_some_and(|value| value["memory"]["ram_free"] == 16384),
+            "Grouped dashboard projections changed the source order or values"
+        );
         let unchanged = self.api.get(&path, Some(&account.token)).await?;
         ensure!(
             unchanged["tiles"] == json!([]) && unchanged["revision"] == dashboard["revision"],

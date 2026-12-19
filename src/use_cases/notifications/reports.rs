@@ -30,6 +30,12 @@ pub struct ScheduledRecipient {
     pub role: UserRole,
 }
 
+pub struct ScheduledUnit {
+    pub recipient: Uuid,
+    pub uuid: Uuid,
+    pub name: String,
+}
+
 pub struct ActivityReport {
     pub uuid: Uuid,
     pub recipient: Uuid,
@@ -57,8 +63,8 @@ pub trait ScheduledReports: ActivityReports + NotificationRuntime + UnitLogTopic
     ) -> impl Future<Output = Result<Vec<ScheduledRecipient>>> + Send;
     fn recipient_units(
         &self,
-        user: Uuid,
-    ) -> impl Future<Output = Result<Vec<(Uuid, String)>>> + Send;
+        recipients: &[Uuid],
+    ) -> impl Future<Output = Result<Vec<ScheduledUnit>>> + Send;
 }
 
 pub trait BackendErrorLogs: Send + Sync {
@@ -91,6 +97,8 @@ impl<R: ScheduledReports, B: BackendErrorLogs, U: UnitErrorLogs>
     const ERROR_GROUPS: usize = 3;
     const TOP_UNITS: usize = 10;
     const LOG_WINDOW: TimeDelta = TimeDelta::days(1);
+    const RECIPIENT_BATCH: usize = 64;
+    const UNIT_BATCH: usize = 1_000;
 
     fn report_uuid(recipient: Uuid, kind: ActivityNotice, moment: DateTime<Utc>) -> Uuid {
         let slot = moment.format("%Y-%m-%dT%H:%M");
@@ -116,11 +124,25 @@ impl<R: ScheduledReports, B: BackendErrorLogs, U: UnitErrorLogs>
                 Vec::new()
             }
         };
-        for user in users {
-            match self.unit_summary(user.uuid, moment).await {
-                Ok(report) => reports.extend(report),
-                Err(error) => {
-                    tracing::warn!(user = %user.uuid, %error, "Cannot generate a daily Unit summary")
+        for batch in users.chunks(Self::RECIPIENT_BATCH) {
+            let recipients: Vec<_> = batch.iter().map(|user| user.uuid).collect();
+            if recipients.len() > 1 {
+                match self.unit_summaries(&recipients, moment).await {
+                    Ok(summaries) => {
+                        reports.extend(summaries);
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "Cannot generate daily Unit summaries as a batch");
+                    }
+                }
+            }
+            for recipient in recipients {
+                match self.unit_summaries(&[recipient], moment).await {
+                    Ok(summaries) => reports.extend(summaries),
+                    Err(error) => {
+                        tracing::warn!(user = %recipient, %error, "Cannot generate a daily Unit summary");
+                    }
                 }
             }
         }
@@ -149,38 +171,50 @@ impl<R: ScheduledReports, B: BackendErrorLogs, U: UnitErrorLogs>
             .collect())
     }
 
-    async fn unit_summary(
+    async fn unit_summaries(
         &self,
-        recipient: Uuid,
+        recipients: &[Uuid],
         moment: DateTime<Utc>,
-    ) -> Result<Option<ActivityReport>> {
-        let units = self.store.recipient_units(recipient).await?;
-        if units.is_empty() {
-            return Ok(None);
+    ) -> Result<Vec<ActivityReport>> {
+        let units = self.store.recipient_units(recipients).await?;
+        let mut by_recipient = HashMap::<_, Vec<_>>::new();
+        for batch in units.chunks(Self::UNIT_BATCH) {
+            let uuids: Vec<_> = batch.iter().map(|unit| unit.uuid).collect();
+            let topics = self.store.log_topics(&uuids).await?;
+            let counts = self
+                .unit_logs
+                .unit_error_counts(&topics, moment - Self::LOG_WINDOW, moment)
+                .await?;
+            for unit in batch {
+                by_recipient
+                    .entry(unit.recipient)
+                    .or_default()
+                    .push(UnitErrorCount {
+                        unit_name: unit.name.clone(),
+                        error_count: counts.get(&unit.uuid).copied().unwrap_or_default(),
+                    });
+            }
         }
-        let uuids: Vec<_> = units.iter().map(|(uuid, _)| *uuid).collect();
-        let topics = self.store.log_topics(&uuids).await?;
-        let counts = self
-            .unit_logs
-            .unit_error_counts(&topics, moment - Self::LOG_WINDOW, moment)
-            .await?;
-        let mut units: Vec<_> = units
-            .into_iter()
-            .map(|(uuid, name)| UnitErrorCount {
-                unit_name: name,
-                error_count: counts.get(&uuid).copied().unwrap_or_default(),
+        recipients
+            .iter()
+            .filter_map(|recipient| {
+                by_recipient
+                    .remove(recipient)
+                    .map(|units| (*recipient, units))
             })
-            .collect();
-        units.sort_by_key(|unit| std::cmp::Reverse(unit.error_count));
-        units.truncate(Self::TOP_UNITS);
-        let data = serde_json::to_value(UnitDailySummary { units })?;
-        Ok(Some(ActivityReport {
-            uuid: Self::report_uuid(recipient, ActivityNotice::UnitDailySummary, moment),
-            recipient,
-            kind: ActivityNotice::UnitDailySummary,
-            at: moment.naive_utc(),
-            data,
-        }))
+            .map(|(recipient, mut units)| {
+                units.sort_by_key(|unit| std::cmp::Reverse(unit.error_count));
+                units.truncate(Self::TOP_UNITS);
+                let data = serde_json::to_value(UnitDailySummary { units })?;
+                Ok(ActivityReport {
+                    uuid: Self::report_uuid(recipient, ActivityNotice::UnitDailySummary, moment),
+                    recipient,
+                    kind: ActivityNotice::UnitDailySummary,
+                    at: moment.naive_utc(),
+                    data,
+                })
+            })
+            .collect()
     }
 }
 

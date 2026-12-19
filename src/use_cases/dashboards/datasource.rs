@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
@@ -111,16 +111,12 @@ impl DashboardPoint {
             omitted,
         }
     }
+}
 
-    fn field(&self, path: &str) -> Option<Value> {
-        let value = serde_json::from_str::<Value>(self.value.as_str()?).ok()?;
-        path.split('.')
-            .try_fold(&value, |value, segment| match value {
-                Value::Array(values) => values.get(segment.parse::<usize>().ok()?),
-                _ => value.get(segment),
-            })
-            .cloned()
-    }
+struct SeriesSlot {
+    tile: usize,
+    order: usize,
+    source: DashboardSource,
 }
 
 struct ReadSeries {
@@ -139,22 +135,45 @@ struct SeriesSource {
 }
 
 impl ReadSeries {
-    fn for_source(&self, source: &DashboardSource) -> SeriesData {
-        let points: Vec<_> = self
-            .points
+    fn for_sources(&self, slots: &[SeriesSlot]) -> Vec<SeriesData> {
+        let project_fields = slots.iter().any(|slot| slot.source.field_path.is_some());
+        let mut projected: Vec<_> = slots
             .iter()
-            .map(|point| {
-                let value = match &source.field_path {
-                    Some(path) => point.field(path).unwrap_or(Value::Null),
+            .map(|_| Vec::with_capacity(self.points.len()))
+            .collect();
+        for point in &self.points {
+            let json = if project_fields {
+                point
+                    .value
+                    .as_str()
+                    .and_then(|value| serde_json::from_str::<Value>(value).ok())
+            } else {
+                None
+            };
+            for (slot, points) in slots.iter().zip(&mut projected) {
+                let value = match &slot.source.field_path {
+                    Some(path) => json
+                        .as_ref()
+                        .and_then(|json| read_field(json, path))
+                        .cloned()
+                        .unwrap_or(Value::Null),
                     None => point.value.clone(),
                 };
-                DashboardPoint {
+                points.push(DashboardPoint {
                     time: point.time,
                     value,
                     omitted: point.omitted,
-                }
-            })
-            .collect();
+                });
+            }
+        }
+        slots
+            .iter()
+            .zip(projected)
+            .map(|(slot, points)| self.for_source(&slot.source, points))
+            .collect()
+    }
+
+    fn for_source(&self, source: &DashboardSource, points: Vec<DashboardPoint>) -> SeriesData {
         let data_type = match points.iter().rev().find(|point| !point.value.is_null()) {
             Some(point) => match &point.value {
                 Value::Number(_) => "number",
@@ -181,6 +200,14 @@ impl ReadSeries {
             error: None,
         }
     }
+}
+
+fn read_field<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split('.')
+        .try_fold(value, |value, segment| match value {
+            Value::Array(values) => values.get(segment.parse::<usize>().ok()?),
+            _ => value.get(segment),
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -339,21 +366,28 @@ impl<R: DashboardStore + SampleUnits, H: SampleHistory, D: DataPipeDocuments>
         draft_tiles.retain(|tile| tile.pending_bindings.is_empty());
         let window = DashboardWindow::from_query(from, to, time_range_seconds, &draft_tiles)?;
         let window = &window;
-        let mut sources = HashMap::<_, HashSet<_>>::new();
-        for tile in &draft_tiles {
-            for source in &tile.sources {
+        let mut sources = HashMap::<_, HashMap<_, Vec<_>>>::new();
+        for (index, tile) in draft_tiles.iter().enumerate() {
+            for (order, source) in tile.sources.iter().enumerate() {
                 sources
                     .entry(source.unit_io_uuid)
                     .or_default()
-                    .insert(SeriesMode::for_source(tile, source));
+                    .entry(SeriesMode::for_source(tile, source))
+                    .or_default()
+                    .push(SeriesSlot {
+                        tile: index,
+                        order,
+                        source: source.clone(),
+                    });
             }
         }
-        let series_cache: HashMap<_, _> = stream::iter(sources)
+        let projected: Vec<_> = stream::iter(sources)
             .flat_map(|(uuid, modes)| {
                 let metadata = Arc::new(OnceCell::new());
-                stream::iter(modes).map(move |mode| (uuid, mode, Arc::clone(&metadata)))
+                stream::iter(modes)
+                    .map(move |(mode, slots)| (uuid, mode, slots, Arc::clone(&metadata)))
             })
-            .map(|(uuid, mode, metadata)| async move {
+            .map(|(uuid, mode, slots, metadata)| async move {
                 let source = metadata
                     .get_or_try_init(|| async {
                         match self.read_source(agent, uuid).await {
@@ -365,48 +399,53 @@ impl<R: DashboardStore + SampleUnits, H: SampleHistory, D: DataPipeDocuments>
                         }
                     })
                     .await?;
-                let source = match source {
-                    Ok(source) => source,
-                    Err(message) => return Ok(((uuid, mode), Err(message.clone()))),
+                let result = match source {
+                    Ok(source) => match self.read_series(source, mode, window).await {
+                        Ok(series) => Ok(series),
+                        Err(ApplicationError::Fault(fault)) => Err(fault.message.into_owned()),
+                        Err(error) => return Err(error),
+                    },
+                    Err(message) => Err(message.clone()),
                 };
-                let result = match self.read_series(source, mode, window).await {
-                    Ok(series) => Ok(series),
-                    Err(ApplicationError::Fault(fault)) => Err(fault.message.into_owned()),
-                    Err(error) => return Err(error),
+                let series = match result {
+                    Ok(values) => values.for_sources(&slots),
+                    Err(message) => slots
+                        .iter()
+                        .map(|_| SeriesData {
+                            unit_io_uuid: uuid,
+                            name: uuid.to_string(),
+                            data_type: "unknown",
+                            points: Vec::new(),
+                            sample_count: None,
+                            truncated: false,
+                            error: Some(message.clone()),
+                        })
+                        .collect(),
                 };
-                Ok(((uuid, mode), result))
+                Ok(slots.into_iter().zip(series))
             })
             .buffer_unordered(Self::CONCURRENT_SERIES)
             .try_collect()
             .await?;
-        let mut tiles = Vec::with_capacity(draft_tiles.len());
-        for tile in draft_tiles
-            .into_iter()
-            .filter(|tile| tile.kind != PanelType::Note)
-        {
-            let mut series = Vec::with_capacity(tile.sources.len());
-            for source in &tile.sources {
-                let io = source.unit_io_uuid;
-                let mode = SeriesMode::for_source(&tile, source);
-                let values = match &series_cache[&(io, mode)] {
-                    Ok(values) => values.for_source(source),
-                    Err(message) => SeriesData {
-                        unit_io_uuid: io,
-                        name: io.to_string(),
-                        data_type: "unknown",
-                        points: Vec::new(),
-                        sample_count: None,
-                        truncated: false,
-                        error: Some(message.clone()),
-                    },
-                };
-                series.push(values);
-            }
-            tiles.push(TileData {
-                uuid: tile.uuid,
-                series,
-            });
+        let mut by_tile: Vec<_> = draft_tiles
+            .iter()
+            .map(|tile| Vec::with_capacity(tile.sources.len()))
+            .collect();
+        for (slot, series) in projected.into_iter().flatten() {
+            by_tile[slot.tile].push((slot.order, series));
         }
+        let tiles = draft_tiles
+            .into_iter()
+            .zip(by_tile)
+            .filter(|(tile, _)| tile.kind != PanelType::Note)
+            .map(|(tile, mut series)| {
+                series.sort_unstable_by_key(|(order, _)| *order);
+                TileData {
+                    uuid: tile.uuid,
+                    series: series.into_iter().map(|(_, series)| series).collect(),
+                }
+            })
+            .collect();
         Ok(DashboardData { tiles })
     }
 

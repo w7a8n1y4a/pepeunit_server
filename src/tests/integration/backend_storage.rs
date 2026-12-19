@@ -1,4 +1,12 @@
-use std::{collections::BTreeMap, env, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    env,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use crate::entities::{
     devices::{
@@ -1207,7 +1215,11 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
     Ok(())
 }
 
-struct ReportLogs;
+#[derive(Default)]
+struct ReportLogs {
+    count_calls: AtomicUsize,
+    unavailable_unit: Option<Uuid>,
+}
 
 impl BackendErrorLogs for ReportLogs {
     async fn error_groups(&self, _: usize) -> Result<Vec<BackendErrorGroup>> {
@@ -1222,6 +1234,13 @@ impl UnitErrorLogs for ReportLogs {
         _: DateTime<Utc>,
         _: DateTime<Utc>,
     ) -> Result<std::collections::HashMap<Uuid, i64>> {
+        self.count_calls.fetch_add(1, Ordering::Relaxed);
+        ensure!(
+            !topics
+                .iter()
+                .any(|topic| Some(topic.unit_uuid) == self.unavailable_unit),
+            "Unit logs are unavailable",
+        );
         Ok(topics.iter().map(|topic| (topic.unit_uuid, 3)).collect())
     }
 }
@@ -1245,21 +1264,29 @@ async fn scheduled_reports_are_delivered_once_per_recipient_and_slot() -> Result
     let unit = database
         .local_unit(user, repo, "sensor", Visibility::Private)
         .await?;
-    let log = database
-        .local_io(unit, "log", Direction::Output, Visibility::Private, 1)
+    let admin_unit = database
+        .local_unit(admin, repo, "admin-sensor", Visibility::Private)
         .await?;
-    sqlx::query("UPDATE units_io SET data_pipe_yml = $1 WHERE uuid = $2")
+    database
+        .local_unit(user, repo, "no-logs", Visibility::Private)
+        .await?;
+    for unit in [unit, admin_unit] {
+        database
+            .local_io(unit, "log", Direction::Output, Visibility::Private, 1)
+            .await?;
+    }
+    sqlx::query("UPDATE units_io SET data_pipe_yml = $1 WHERE unit_uuid = ANY($2)")
         .bind(serde_json::to_string(
             &crate::entities::telemetry::data_pipe::DataPipeConfig::default_log_window(),
         )?)
-        .bind(log)
+        .bind([admin_unit, unit])
         .execute(&database.sql)
         .await?;
 
     let reports = GenerateScheduledNotifications {
         store: database.store.clone(),
-        backend_logs: ReportLogs,
-        unit_logs: ReportLogs,
+        backend_logs: ReportLogs::default(),
+        unit_logs: ReportLogs::default(),
     };
     let slot = Utc
         .with_ymd_and_hms(2026, 12, 1, 10, 15, 0)
@@ -1274,17 +1301,47 @@ async fn scheduled_reports_are_delivered_once_per_recipient_and_slot() -> Result
         sqlx::query_as("SELECT user_uuid, type, data FROM notifications ORDER BY type")
             .fetch_all(&database.sql)
             .await?;
-    assert_eq!(rows.len(), 2);
+    assert_eq!(reports.unit_logs.count_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(rows.len(), 3);
     assert_eq!(
         (rows[0].0, rows[0].1.as_str()),
         (admin, ActivityNotice::InstanceDailyState.as_wire())
     );
+    let unit_reports: BTreeMap<_, _> = rows
+        .iter()
+        .filter(|row| row.1 == ActivityNotice::UnitDailySummary.as_wire())
+        .map(|row| (row.0, &row.2["units"]))
+        .collect();
     assert_eq!(
-        (rows[1].0, rows[1].1.as_str()),
-        (user, ActivityNotice::UnitDailySummary.as_wire())
+        unit_reports[&user],
+        &serde_json::json!([
+            {"unit_name": "sensor", "error_count": 3},
+            {"unit_name": "no-logs", "error_count": 0}
+        ]),
     );
-    assert_eq!(rows[1].2["units"][0]["unit_name"], "sensor");
-    assert_eq!(rows[1].2["units"][0]["error_count"], 3);
+    assert_eq!(
+        unit_reports[&admin],
+        &serde_json::json!([{"unit_name": "admin-sensor", "error_count": 3}]),
+    );
+
+    let partial = GenerateScheduledNotifications {
+        unit_logs: ReportLogs {
+            unavailable_unit: Some(admin_unit),
+            ..Default::default()
+        },
+        ..reports
+    };
+    let next_day = slot + TimeDelta::days(1);
+    partial.execute(next_day).await?;
+    assert_eq!(partial.unit_logs.count_calls.load(Ordering::Relaxed), 3);
+    let notified: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT user_uuid FROM notifications WHERE create_datetime = $1 AND type = $2",
+    )
+    .bind(next_day.naive_utc())
+    .bind(ActivityNotice::UnitDailySummary.as_wire())
+    .fetch_all(&database.sql)
+    .await?;
+    assert_eq!(notified, [user]);
     Ok(())
 }
 

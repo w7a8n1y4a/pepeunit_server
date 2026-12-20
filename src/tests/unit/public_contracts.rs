@@ -22,7 +22,7 @@ use crate::interface_adapters::{
 };
 use crate::use_cases::{
     devices::{
-        access::{AuthorizeMqttTopic, MqttTopics, TopicOwner},
+        access::{AuthorizeMqttTopic, MqttTopicAccess, MqttTopics, TopicOwner},
         environment::FirmwareCredentials,
         manifest::ManifestDocuments,
         visibility::{DeviceVisibility, VisibilityGrants},
@@ -506,13 +506,17 @@ impl AgentAccounts for MqttDirectory {
 }
 
 impl MqttTopics for MqttDirectory {
-    async fn owner(&self, uuid: Uuid) -> Result<Option<TopicOwner>> {
-        Ok(self.topics.iter().find_map(|&(id, unit_uuid, direction)| {
+    async fn topic_access(&self, uuid: Uuid, unit: Option<Uuid>) -> Result<MqttTopicAccess> {
+        let owner = self.topics.iter().find_map(|&(id, unit_uuid, direction)| {
             (id == uuid).then_some(TopicOwner {
                 unit_uuid,
                 direction,
             })
-        }))
+        });
+        Ok(MqttTopicAccess {
+            unit_exists: unit.is_none_or(|uuid| uuid == self.accounts.unit),
+            owner,
+        })
     }
 }
 
@@ -610,6 +614,18 @@ async fn mqtt_permissions_bind_tokens_to_the_instance_unit_direction_and_action(
             domain(Uuid::nil()),
             MqttAction::Subscribe,
             ErrorCode::UnitIoNotFound,
+        ),
+        (
+            &removed_unit,
+            domain(foreign),
+            MqttAction::Subscribe,
+            ErrorCode::AccessUnitNotFound,
+        ),
+        (
+            &removed_unit,
+            "other/".into(),
+            MqttAction::Subscribe,
+            ErrorCode::AccessUnitNotFound,
         ),
         (
             &unit_token,

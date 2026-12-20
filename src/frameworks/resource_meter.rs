@@ -14,15 +14,15 @@ use crate::use_cases::telemetry::resources::{
 pub struct ResourceMeter(Arc<MeterState>);
 
 struct MeterState {
-    limit: usize,
     pending: Mutex<ResourceWindows>,
     ready: Notify,
 }
 
 impl ResourceMeter {
-    pub fn new(limit: usize) -> Self {
+    const EAGER_FLUSH_WINDOWS: usize = 16_384;
+
+    pub fn new() -> Self {
         Self(Arc::new(MeterState {
-            limit,
             pending: Mutex::new(ResourceWindows::default()),
             ready: Notify::new(),
         }))
@@ -80,9 +80,9 @@ impl RecordTraffic for ResourceMeter {
             .pending
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let previously_ready = pending.ready(self.0.limit);
+        let previously_ready = pending.ready(Self::EAGER_FLUSH_WINDOWS);
         pending.add(increment);
-        let notify = !previously_ready && pending.ready(self.0.limit);
+        let notify = !previously_ready && pending.ready(Self::EAGER_FLUSH_WINDOWS);
         drop(pending);
         if notify {
             self.0.ready.notify_one();

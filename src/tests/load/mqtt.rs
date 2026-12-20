@@ -71,7 +71,7 @@ struct PublishWindow {
     routing_run: Uuid,
 }
 
-struct ConnectionPacer {
+struct Pacer {
     interval: Duration,
     next: Mutex<Instant>,
 }
@@ -100,6 +100,10 @@ impl MqttLoad {
     const REPOSITORY: &str = "https://git.pepemoss.com/pepe/pepeunit/units/universal_test_unit.git";
     const SETUP_WORKERS: usize = 32;
     const SETUP_TIMEOUT: Duration = Duration::from_secs(480);
+    const HTTP_REQUEST_INTERVAL: Duration = Duration::from_millis(3);
+    const UNIT_SETUP_REQUESTS: u32 = 5;
+    const UNIT_SETUP_INTERVAL: Duration =
+        Self::HTTP_REQUEST_INTERVAL.saturating_mul(Self::UNIT_SETUP_REQUESTS);
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(45);
     const WARMUP_INTERVAL: Duration = Duration::from_millis(2);
     const WARMUP: Bytes = Bytes::from_static(br#"{"readings":[0]}"#);
@@ -216,7 +220,7 @@ impl MqttLoad {
             baseline_environment["PU_MQTT_PORT"],
             baseline_environment["PU_MQTT_KEEPALIVE"],
         );
-        let pacer = ConnectionPacer::new(interval);
+        let pacer = Pacer::new(interval);
         let connect_timeout = interval * prepared.len() as u32 + Duration::from_secs(90);
         let mut devices = timeout(connect_timeout, Self::connect(prepared, &pacer))
             .await
@@ -287,6 +291,7 @@ impl MqttLoad {
             "[verify] Checking MQTT ingress, DataPipe writes, and stored values for all four policies"
         );
         let expected_routes = profile.forwarded();
+        let read_pacer = Pacer::new(Self::HTTP_REQUEST_INTERVAL);
         let (ingress, samples, ()) = tokio::join!(
             verification::wait_for_ingress(
                 run,
@@ -295,8 +300,9 @@ impl MqttLoad {
                 storage.as_ref(),
                 results.routed_ingress,
                 &mut results.traffic,
+                &read_pacer,
             ),
-            verification::wait_for_samples(run, &user, &outputs, &mut results.samples),
+            verification::wait_for_samples(run, &user, &outputs, &mut results.samples, &read_pacer),
             async {
                 if let Ok(Some(timing)) = Self::read_routing_timing(run, &timing_path).await
                     && timing.samples >= expected_routes
@@ -338,7 +344,9 @@ impl MqttLoad {
             "[setup] Creating {} Units and configuring DataPipe",
             profile.units.len()
         );
+        let unit_pacer = &Pacer::new(Self::UNIT_SETUP_INTERVAL);
         let mut setups = stream::iter(profile.units.iter().map(|&plan| async move {
+            unit_pacer.wait().await;
             let name = plan.name(&run.id);
             let row = run
                 .named_unit(user, repo, "Private", &name)
@@ -379,18 +387,22 @@ impl MqttLoad {
             profile.links.len()
         );
         {
+            let link_pacer = Pacer::new(Self::HTTP_REQUEST_INTERVAL);
             let mut links = stream::iter(profile.links.iter().map(|link| async {
                 let source = &devices[link.source].output;
                 let input = devices[link.target]
                     .input
                     .as_ref()
                     .context("Missing typed Input")?;
+                link_pacer.wait().await;
                 Api::expect(
                     run.api
                         .request(Method::POST, "/io-links", Some(&user.token))
                         .json(&json!({"output_uuid": source.uuid, "input_uuid": input.uuid})),
                     StatusCode::CREATED,
                 )
+                .await?
+                .bytes()
                 .await?;
                 Ok::<_, anyhow::Error>(())
             }))
@@ -407,10 +419,7 @@ impl MqttLoad {
         Ok(devices)
     }
 
-    async fn connect(
-        prepared: Vec<PreparedUnit>,
-        pacer: &ConnectionPacer,
-    ) -> Result<Vec<ConnectedUnit>> {
+    async fn connect(prepared: Vec<PreparedUnit>, pacer: &Pacer) -> Result<Vec<ConnectedUnit>> {
         let total = prepared.len();
         println!("[setup] Connecting {total} load clients to MQTT");
         let mut connections = stream::iter(prepared.into_iter().map(|unit| async move {
@@ -445,7 +454,7 @@ impl MqttLoad {
     }
 
     async fn warm_outputs(devices: &mut [ConnectedUnit], profile: &Profile) -> Result<()> {
-        let pacer = &ConnectionPacer::new(Self::WARMUP_INTERVAL);
+        let pacer = &Pacer::new(Self::WARMUP_INTERVAL);
         Self::warm_routes(devices, profile, pacer).await?;
         println!(
             "[setup] Warming {} remaining MQTT outputs",
@@ -476,7 +485,7 @@ impl MqttLoad {
     async fn warm_routes(
         devices: &mut [ConnectedUnit],
         profile: &Profile,
-        pacer: &ConnectionPacer,
+        pacer: &Pacer,
     ) -> Result<()> {
         println!("[setup] Checking {} typed MQTT routes", profile.links.len());
         let mut endpoints: Vec<_> = devices.iter_mut().map(Some).collect();
@@ -691,7 +700,7 @@ impl PublishWindow {
     }
 }
 
-impl ConnectionPacer {
+impl Pacer {
     fn new(interval: Duration) -> Self {
         Self {
             interval,

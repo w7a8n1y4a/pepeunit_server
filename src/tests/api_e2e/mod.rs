@@ -239,7 +239,7 @@ impl Options {
 impl Run {
     const CLEANUP_TIMEOUT: Duration = Duration::from_secs(130);
     const PRE_RUN_CLEANUP_ATTEMPTS: usize = 8;
-    const ACCOUNT_CLEANUP_ATTEMPTS: usize = 2;
+    const RUN_CLEANUP_ATTEMPTS: usize = 2;
 
     async fn new(api: Api) -> Result<Self> {
         let owner = env::var(ApiE2eEnvironment::OWNER_TOKEN).context("Missing test Owner token")?;
@@ -562,7 +562,7 @@ impl Run {
             .split_off(checkpoint);
         let mut failures = Vec::new();
         for record in requests.into_iter().rev() {
-            let test_account = matches!(record, Cleanup::Account { .. });
+            let retryable = matches!(record, Cleanup::Account { .. } | Cleanup::RoutingTiming(_));
             let (request, status) = match record {
                 Cleanup::Resource { path, token } if clear => (
                     self.api.request(Method::DELETE, &path, Some(&token)),
@@ -602,8 +602,8 @@ impl Run {
                 _ => continue,
             };
             let request = request.timeout(Self::CLEANUP_TIMEOUT);
-            let removed = if test_account {
-                Api::expect_cleanup(request, Self::ACCOUNT_CLEANUP_ATTEMPTS).await
+            let removed = if retryable {
+                Api::expect_cleanup(request, Self::RUN_CLEANUP_ATTEMPTS).await
             } else {
                 Api::expect(request, status).await
             };

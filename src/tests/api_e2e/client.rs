@@ -192,7 +192,7 @@ impl Api {
     }
 
     pub async fn expect_cleanup(request: RequestBuilder, attempts: usize) -> Result<Response> {
-        const RETRY_DELAY: Duration = Duration::from_secs(1);
+        const RETRY_DELAY: Duration = Duration::from_secs(5);
 
         for attempt in 1..attempts {
             let Some(request) = request.try_clone() else {
@@ -204,7 +204,7 @@ impl Api {
                 return Self::expect_status(operation, response, StatusCode::NO_CONTENT).await;
             }
             eprintln!(
-                "[cleanup] Retrying after a gateway timeout or connection loss (attempt {} of {attempts})",
+                "[cleanup] Retrying after a gateway error or connection loss (attempt {} of {attempts})",
                 attempt + 1
             );
             tokio::time::sleep(RETRY_DELAY).await;
@@ -214,7 +214,10 @@ impl Api {
 
     fn retryable_cleanup(removal: &Result<(String, Response)>) -> bool {
         match removal {
-            Ok((_, response)) => response.status() == StatusCode::GATEWAY_TIMEOUT,
+            Ok((_, response)) => matches!(
+                response.status(),
+                StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+            ),
             Err(error) => error.chain().any(|cause| {
                 use std::io::{Error, ErrorKind};
 

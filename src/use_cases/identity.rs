@@ -118,7 +118,7 @@ impl<T: AgentTokens, A: AgentAccounts> ResolveAgent<T, A> {
         Fault::forbidden(ErrorCode::AccessUserNotFound, "User not found")
     }
 
-    fn unit_missing() -> Fault {
+    pub(crate) fn unit_missing() -> Fault {
         Fault::forbidden(ErrorCode::AccessUnitNotFound, "Unit not found")
     }
 

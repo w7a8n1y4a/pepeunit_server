@@ -268,6 +268,7 @@ deploy:image:master:
     - shell-runer
   variables:
     PROJ: pepeunit-backend-dev
+    DEV_MQTT_AUTH_ORIGIN: "http://192.168.0.15:5401"
   rules:
     - if: $CI_COMMIT_REF_NAME == "master" && $CI_PIPELINE_SOURCE != "merge_request_event"
       when: on_success
@@ -277,7 +278,10 @@ deploy:image:master:
     - bash docker/ci-image.sh pull "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
     - docker stop $PROJ || echo $?
     - docker rm $PROJ || echo $?
-    - docker run -d --name="$PROJ" -p 5401:5000 --restart=always --env-file "$ENV_FILE" "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
+    - >-
+      docker run -d --name="$PROJ" -p 5401:5000 --restart=always --env-file "$ENV_FILE"
+      "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" /app/bin/pepeunit serve
+      --mqtt-auth-origin "$DEV_MQTT_AUTH_ORIGIN"
     - |
       if [[ "$previous_image" == "$DOCKER_IMAGE_NAME:"* && "$previous_image" != "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" ]]; then
         docker image rm "$previous_image" || true

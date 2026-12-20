@@ -8,7 +8,7 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 use url::Url;
 
 use super::{
-    Account, Api, LOAD_REPORT_INTERVAL, Run,
+    Account, Api, LOAD_REPORT_INTERVAL, Pacer, Run,
     profile::{Profile, UnitPlan},
     routing,
 };
@@ -54,6 +54,7 @@ pub(super) async fn wait_for_ingress(
     isolated: Option<&IsolatedCounters>,
     routed_ingress: [u64; POLICIES],
     snapshot: &mut [Traffic; POLICIES],
+    pacer: &Pacer,
 ) -> Result<()> {
     let deadline = Instant::now() + CHECK_TIMEOUT;
     let mut next_report = Instant::now();
@@ -70,7 +71,7 @@ pub(super) async fn wait_for_ingress(
         let read = async {
             match isolated {
                 Some(counters) => counters.read(outputs).await,
-                None => api_traffic(run, user, outputs).await,
+                None => api_traffic(run, user, outputs, pacer).await,
             }
         };
         let Ok(traffic) = timeout_at(deadline, read).await else {
@@ -106,6 +107,7 @@ pub(super) async fn wait_for_samples(
     user: &Account,
     outputs: &[Output],
     samples: &mut [Samples; POLICIES],
+    pacer: &Pacer,
 ) -> Result<()> {
     let deadline = Instant::now() + CHECK_TIMEOUT;
     let mut pending: Vec<_> = outputs.iter().map(|output| (output, false)).collect();
@@ -113,13 +115,16 @@ pub(super) async fn wait_for_samples(
     while !pending.is_empty() {
         let mut batch = stream::iter(std::mem::take(&mut pending).into_iter().map(
             |(output, seen)| async move {
-                let evidence = verify_output(run, user, output).await.with_context(|| {
-                    format!(
-                        "Check {} output {}",
-                        output.unit.policy.as_wire(),
-                        output.uuid
-                    )
-                })?;
+                let evidence =
+                    verify_output(run, user, output, pacer)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Check {} output {}",
+                                output.unit.policy.as_wire(),
+                                output.uuid
+                            )
+                        })?;
                 Ok::<_, anyhow::Error>((output, seen, evidence))
             },
         ))
@@ -151,11 +156,17 @@ pub(super) async fn wait_for_samples(
     Ok(())
 }
 
-async fn verify_output(run: &Run, user: &Account, output: &Output) -> Result<OutputSamples> {
+async fn verify_output(
+    run: &Run,
+    user: &Account,
+    output: &Output,
+    pacer: &Pacer,
+) -> Result<OutputSamples> {
     let unit = output.unit;
     if unit.policy == Policy::Aggregation {
-        return verify_aggregates(run, user, output).await;
+        return verify_aggregates(run, user, output, pacer).await;
     }
+    pacer.wait().await;
     let page = run
         .pipe_page(
             &user.token,
@@ -208,12 +219,18 @@ async fn verify_output(run: &Run, user: &Account, output: &Output) -> Result<Out
     })
 }
 
-async fn verify_aggregates(run: &Run, user: &Account, output: &Output) -> Result<OutputSamples> {
+async fn verify_aggregates(
+    run: &Run,
+    user: &Account,
+    output: &Output,
+    pacer: &Pacer,
+) -> Result<OutputSamples> {
     let expected = output.unit.messages as f64 * output.unit.number(0) as f64;
     let mut offset = 0;
     let mut sum = 0.0;
     let mut observed = OutputSamples::Empty;
     loop {
+        pacer.wait().await;
         let page = run
             .pipe_page(
                 &user.token,
@@ -263,9 +280,15 @@ async fn verify_aggregates(run: &Run, user: &Account, output: &Output) -> Result
     }
 }
 
-async fn api_traffic(run: &Run, user: &Account, outputs: &[Output]) -> Result<[Traffic; POLICIES]> {
+async fn api_traffic(
+    run: &Run,
+    user: &Account,
+    outputs: &[Output],
+    pacer: &Pacer,
+) -> Result<[Traffic; POLICIES]> {
     let mut requests = stream::iter(outputs.iter().filter(|output| output.needs_counters()).map(
         |output| async move {
+            pacer.wait().await;
             let before = Utc::now();
             let page = run
                 .api

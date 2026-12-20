@@ -15,7 +15,7 @@ use crate::entities::telemetry::{
     data_pipe::{DataPipeConfig, Policy},
     logs::{LogOutput, LogSamples, LogTopic},
 };
-use crate::use_cases::devices::access::{MqttTopics, TopicOwner};
+use crate::use_cases::devices::access::{MqttTopicAccess, MqttTopics, TopicOwner};
 use crate::use_cases::devices::messages::{InputStateStore, MqttPayloadLimit};
 use crate::use_cases::devices::unit::unit_not_found;
 use crate::use_cases::devices::unit_io::{
@@ -235,20 +235,28 @@ impl TryFrom<UnitIoDetailsRow> for UnitIo {
 }
 
 impl MqttTopics for PostgresStore {
-    async fn owner(&self, uuid: Uuid) -> Result<Option<TopicOwner>> {
-        let row: Option<(Uuid, String)> =
-            sqlx::query_as("SELECT unit_uuid, type::text FROM units_io WHERE uuid = $1")
-                .bind(uuid)
-                .fetch_optional(&self.pool)
-                .await
-                .context("Read UnitIO for MQTT authorization")?;
-        row.map(|(unit_uuid, direction)| {
-            Ok(TopicOwner {
-                unit_uuid,
+    async fn topic_access(&self, uuid: Uuid, unit: Option<Uuid>) -> Result<MqttTopicAccess> {
+        let (unit_exists, owner_uuid, direction): (bool, Option<Uuid>, Option<String>) =
+            sqlx::query_as(
+                "SELECT $2::uuid IS NULL OR EXISTS (SELECT 1 FROM units WHERE uuid = $2),
+                        topic.unit_uuid, topic.type::text
+                 FROM (SELECT 1) AS request
+                 LEFT JOIN units_io AS topic ON topic.uuid = $1",
+            )
+            .bind(uuid)
+            .bind(unit)
+            .fetch_one(&self.pool)
+            .await
+            .context("Read Unit and UnitIO for MQTT authorization")?;
+        let owner = if let (true, Some(direction)) = (unit_exists, direction) {
+            Some(TopicOwner {
+                unit_uuid: owner_uuid.context("UnitIO has no owning Unit")?,
                 direction: Direction::from_wire(&direction).context("Invalid UnitIO direction")?,
             })
-        })
-        .transpose()
+        } else {
+            None
+        };
+        Ok(MqttTopicAccess { unit_exists, owner })
     }
 }
 

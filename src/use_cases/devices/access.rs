@@ -8,11 +8,16 @@ use crate::entities::devices::topics::{Direction, MqttAction};
 use crate::entities::identity::{Agent, AgentType};
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
-use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
+use crate::use_cases::identity::{AgentAccounts, AgentClaims, AgentTokens, ResolveAgent};
 
 pub struct TopicOwner {
     pub unit_uuid: Uuid,
     pub direction: Direction,
+}
+
+pub struct MqttTopicAccess {
+    pub unit_exists: bool,
+    pub owner: Option<TopicOwner>,
 }
 
 pub struct MqttPermit {
@@ -20,7 +25,11 @@ pub struct MqttPermit {
 }
 
 pub trait MqttTopics: Send + Sync {
-    fn owner(&self, uuid: Uuid) -> impl Future<Output = Result<Option<TopicOwner>>> + Send;
+    fn topic_access(
+        &self,
+        uuid: Uuid,
+        unit: Option<Uuid>,
+    ) -> impl Future<Output = Result<MqttTopicAccess>> + Send;
 }
 
 pub struct AuthorizeMqttTopic<A, T> {
@@ -35,7 +44,7 @@ impl<A: MqttTopics + AgentAccounts, T: AgentTokens> AuthorizeMqttTopic<A, T> {
         token: &str,
         at: DateTime<Utc>,
     ) -> Result<MqttPermit, ApplicationError> {
-        let (_, permit) = self.authenticate(token, at).await?;
+        let (_, permit) = self.resolve(self.claims(token, at)?).await?;
         Ok(permit)
     }
 
@@ -46,46 +55,33 @@ impl<A: MqttTopics + AgentAccounts, T: AgentTokens> AuthorizeMqttTopic<A, T> {
         action: MqttAction,
         at: DateTime<Utc>,
     ) -> Result<MqttPermit, ApplicationError> {
-        let (unit, permit) = self.authenticate(token, at).await?;
-        let (domain, address) = topic.split_once('/').unwrap_or((topic, ""));
-        if domain != self.domain {
-            return Err(Fault::invalid(
-                ErrorCode::MqttTopicDomain,
-                "MQTT topic belongs to another instance",
-            )
-            .into());
-        }
-        if address.is_empty() || address.contains('/') {
-            return Err(Fault::invalid(
-                ErrorCode::MqttTopicStruct,
-                "MQTT topic must contain exactly two levels",
-            )
-            .into());
-        }
-        if unit.is_none() && action == MqttAction::Subscribe && address == "+" {
-            return Ok(permit);
-        }
-        let uuid = Uuid::try_parse(address).map_err(|_| {
-            Fault::invalid(
-                ErrorCode::UnitIoUuidInvalid,
-                format!("Unit IO '{address}' is not a UUID"),
-            )
-        })?;
-        if uuid
-            .as_hyphenated()
-            .encode_lower(&mut Uuid::encode_buffer())
-            != address
-        {
-            return Err(Fault::invalid(
-                ErrorCode::MqttTopicStruct,
-                "MQTT topic must contain a canonical UnitIO UUID",
-            )
-            .into());
-        }
-        let owner =
-            self.topics.owner(uuid).await?.ok_or_else(|| {
-                Fault::invalid(ErrorCode::UnitIoNotFound, "Unit IO does not exist")
-            })?;
+        let claims = self.claims(token, at)?;
+        let target = self.topic_address(topic, action, claims.kind);
+        let (unit, permit, access) = match (claims.kind, claims.uuid, target.as_ref()) {
+            (AgentType::Unit, Some(unit), Ok(Some(uuid))) => {
+                let access = self.topics.topic_access(*uuid, Some(unit)).await?;
+                if !access.unit_exists {
+                    return Err(ResolveAgent::<T, A>::unit_missing().into());
+                }
+                (
+                    Some(unit),
+                    MqttPermit {
+                        expires_at: claims.expires_at,
+                    },
+                    access,
+                )
+            }
+            _ => {
+                let (unit, permit) = self.resolve(claims).await?;
+                let Some(uuid) = target? else {
+                    return Ok(permit);
+                };
+                (unit, permit, self.topics.topic_access(uuid, unit).await?)
+            }
+        };
+        let owner = access
+            .owner
+            .ok_or_else(|| Fault::invalid(ErrorCode::UnitIoNotFound, "Unit IO does not exist"))?;
         if unit.is_some_and(|uuid| uuid != owner.unit_uuid) {
             return Err(Fault::forbidden(
                 ErrorCode::AccessDockedUnitOnly,
@@ -108,15 +104,59 @@ impl<A: MqttTopics + AgentAccounts, T: AgentTokens> AuthorizeMqttTopic<A, T> {
         Ok(permit)
     }
 
-    async fn authenticate(
+    fn topic_address(
         &self,
-        token: &str,
-        at: DateTime<Utc>,
-    ) -> Result<(Option<Uuid>, MqttPermit), ApplicationError> {
+        topic: &str,
+        action: MqttAction,
+        kind: AgentType,
+    ) -> Result<Option<Uuid>, Fault> {
+        let (domain, address) = topic.split_once('/').unwrap_or((topic, ""));
+        if domain != self.domain {
+            return Err(Fault::invalid(
+                ErrorCode::MqttTopicDomain,
+                "MQTT topic belongs to another instance",
+            ));
+        }
+        if address.is_empty() || address.contains('/') {
+            return Err(Fault::invalid(
+                ErrorCode::MqttTopicStruct,
+                "MQTT topic must contain exactly two levels",
+            ));
+        }
+        if kind == AgentType::Backend && action == MqttAction::Subscribe && address == "+" {
+            return Ok(None);
+        }
+        let uuid = Uuid::try_parse(address).map_err(|_| {
+            Fault::invalid(
+                ErrorCode::UnitIoUuidInvalid,
+                format!("Unit IO '{address}' is not a UUID"),
+            )
+        })?;
+        if uuid
+            .as_hyphenated()
+            .encode_lower(&mut Uuid::encode_buffer())
+            != address
+        {
+            return Err(Fault::invalid(
+                ErrorCode::MqttTopicStruct,
+                "MQTT topic must contain a canonical UnitIO UUID",
+            ));
+        }
+        Ok(Some(uuid))
+    }
+
+    fn claims(&self, token: &str, at: DateTime<Utc>) -> Result<AgentClaims, Fault> {
         let claims = self.identity.tokens.verify(token, at)?;
         if !matches!(claims.kind, AgentType::Backend | AgentType::Unit) {
-            return Err(Self::invalid_agent().into());
+            return Err(Self::invalid_agent());
         }
+        Ok(claims)
+    }
+
+    async fn resolve(
+        &self,
+        claims: AgentClaims,
+    ) -> Result<(Option<Uuid>, MqttPermit), ApplicationError> {
         let session = self.identity.execute_verified(claims).await?;
         let unit = match session.agent {
             Agent::Backend(domain) if domain == self.domain => None,

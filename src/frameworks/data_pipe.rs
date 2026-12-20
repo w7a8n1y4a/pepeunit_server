@@ -125,7 +125,7 @@ impl DataPipe {
         let (subscriber, publisher, publish_connection) = broker.connections()?;
         let publisher_shutdown = CancellationToken::new();
         let resource_shutdown = CancellationToken::new();
-        let resources = ResourceMeter::new(runtime.batch_size);
+        let resources = ResourceMeter::new();
         let storage = Storage {
             postgres: postgres.clone(),
             records: clickhouse,

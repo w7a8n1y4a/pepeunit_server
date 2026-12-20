@@ -73,7 +73,13 @@ impl FederationRuntime for PeerStore {
 
 impl PeerCollections for PeerStore {
     async fn trusted_peers(&self) -> Result<Vec<Peer>> {
-        bail!("Unexpected peer listing")
+        Ok(self
+            .peer
+            .lock()
+            .unwrap()
+            .take_if(|peer| peer.trust_status == PeerTrust::Trust)
+            .into_iter()
+            .collect())
     }
 
     async fn begin_peer_collection(&self, uuid: Uuid, at: DateTime<Utc>) -> Result<Option<Peer>> {
@@ -161,6 +167,24 @@ fn successful_response() -> PeerCollection {
             platform: GitPlatform::Gitlab,
         }],
     }
+}
+
+async fn startup_collection_selects_only_an_unchecked_trusted_local_peer() -> Result<()> {
+    for (url, trust, checked, selected) in [
+        (LOCAL, PeerTrust::Trust, false, true),
+        (LOCAL, PeerTrust::Trust, true, false),
+        (LOCAL, PeerTrust::Blocking, false, false),
+        (REMOTE, PeerTrust::Trust, false, false),
+    ] {
+        let mut peer = Peer::new(url.into(), trust, DateTime::UNIX_EPOCH);
+        if checked {
+            peer.record_collection(successful_response().state, 8.5, DateTime::UNIX_EPOCH);
+        }
+        let expected = selected.then_some(peer.uuid);
+        let operation = collect_peer(peer, None, Ok(successful_response()));
+        assert_eq!(operation.uncollected_local_peer().await?, expected);
+    }
+    Ok(())
 }
 
 async fn federation_discovers_unique_pending_peers_after_a_successful_collection() -> Result<()> {
@@ -319,6 +343,7 @@ async fn restricts_blocked_peers_and_diagnostics_to_moderators() -> Result<()> {
 
 unit_cases! {
     sync accepts_only_the_fixed_peer_discovery_path,
+    async startup_collection_selects_only_an_unchecked_trusted_local_peer,
     async federation_discovers_unique_pending_peers_after_a_successful_collection,
     async federation_keeps_the_last_successful_state_after_a_collection_timeout,
     async federation_discards_discoveries_when_peer_trust_changes_during_collection,

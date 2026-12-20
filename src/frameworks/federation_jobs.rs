@@ -55,7 +55,12 @@ impl<C: PeerCollector + 'static, D: DiscoveredRepositories + 'static> Federation
         drop(self.tasks.spawn(async move {
             tokio::select! {
                 () = shutdown.cancelled() => {}
-                () = worker.periodic(limits) => {}
+                () = async {
+                    tokio::join!(
+                        worker.initial_local_collection(&limits),
+                        worker.periodic(limits.clone()),
+                    );
+                } => {}
             }
         }));
     }
@@ -119,6 +124,8 @@ impl<C: PeerCollector + 'static, D: DiscoveredRepositories + 'static> Federation
 impl<C: PeerCollector, D: DiscoveredRepositories> FederationWorker<C, D> {
     const SCHEDULED_MAX_DELAY_SECONDS: u64 = 3599;
     const MANUAL_MAX_DELAY_SECONDS: u64 = 599;
+    const INITIAL_LOCAL_ATTEMPTS: usize = 3;
+    const INITIAL_LOCAL_RETRY: Duration = Duration::from_secs(3);
 
     async fn run(&self, scan: PeerScan) -> Result<String, ApplicationError> {
         if matches!(scan, PeerScan::All) {
@@ -135,6 +142,34 @@ impl<C: PeerCollector, D: DiscoveredRepositories> FederationWorker<C, D> {
         let random = Uuid::new_v4().as_u128();
         let delay = (random % u128::from(maximum_delay + 1)) as u64;
         tokio::time::sleep(Duration::from_secs(delay))
+    }
+
+    async fn collect_unchecked_local(&self, limits: &JobLimits) -> Result<(), ApplicationError> {
+        let Some(uuid) = self.collect.uncollected_local_peer().await? else {
+            return Ok(());
+        };
+        let Ok(permit) = limits.enter(Job::Peer(Some(uuid))) else {
+            return Ok(());
+        };
+        permit
+            .execute(
+                ScanPeers(&self.collect).execute(PeerScan::One(uuid), || std::future::ready(())),
+            )
+            .await?;
+        self.publish.notify_one();
+        Ok(())
+    }
+
+    async fn initial_local_collection(&self, limits: &JobLimits) {
+        for attempt in 1..=Self::INITIAL_LOCAL_ATTEMPTS {
+            match self.collect_unchecked_local(limits).await {
+                Ok(()) => return,
+                Err(error) if attempt == Self::INITIAL_LOCAL_ATTEMPTS => {
+                    tracing::warn!(error_code = error.error_code(), %error, "Initial local peer collection failed");
+                }
+                Err(_) => tokio::time::sleep(Self::INITIAL_LOCAL_RETRY).await,
+            }
+        }
     }
 
     async fn periodic(&self, limits: JobLimits) {

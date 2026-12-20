@@ -159,6 +159,21 @@ impl<R: PeerCollections, C: PeerCollector, D: DiscoveredRepositories>
 }
 
 impl<R: PeerCollections, C: PeerCollector, D: DiscoveredRepositories> CollectPeer<R, C, D> {
+    pub async fn uncollected_local_peer(&self) -> Result<Option<Uuid>> {
+        if !self.store.federation_settings().await?.enabled {
+            return Ok(None);
+        }
+        Ok(self
+            .store
+            .trusted_peers()
+            .await?
+            .into_iter()
+            .find_map(|peer| {
+                (peer.url == self.local_address && peer.last_success_datetime.is_none())
+                    .then_some(peer.uuid)
+            }))
+    }
+
     pub async fn execute(&self, uuid: Uuid) -> Result<Peer, ApplicationError> {
         let settings = self.store.federation_settings().await?.enabled()?;
         let Some(mut peer) = self.store.begin_peer_collection(uuid, Utc::now()).await? else {

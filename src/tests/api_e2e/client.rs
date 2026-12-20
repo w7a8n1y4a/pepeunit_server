@@ -271,7 +271,7 @@ impl Api {
         Ok(())
     }
 
-    fn error_diagnostics(response: &Response) -> String {
+    pub(crate) fn error_diagnostics(response: &Response) -> String {
         let headers = response.headers();
         let mut diagnostics = String::new();
         if let Some(id) = headers

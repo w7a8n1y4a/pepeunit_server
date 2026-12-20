@@ -1,0 +1,1 @@
+DROP INDEX units_io_visibility_created_idx;

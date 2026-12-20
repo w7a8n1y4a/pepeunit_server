@@ -359,7 +359,11 @@ impl RestLoad {
         {
             return Ok(RequestResult::Overloaded);
         }
-        ensure!(status == StatusCode::OK, "HTTP {status}");
+        ensure!(
+            status == StatusCode::OK,
+            "HTTP {status}{}",
+            Api::error_diagnostics(&response)
+        );
         let value: Value = response.json().await?;
         let valid = match collection {
             None if path == Api::INSTANCE => value["settings"]["pu_instance_max_pagination_size"]

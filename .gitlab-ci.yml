@@ -306,9 +306,7 @@ unit_test:repository:
 
 integration_test:repository:
   stage: test
-  needs:
-    - job: unit_test:repository
-      artifacts: false
+  dependencies: []
   tags:
     - shell-build-runer
   rules:
@@ -325,9 +323,7 @@ integration_test:repository:
 api_e2e_test:image:master:
   stage: test
   resource_group: pepeunit-backend-dev
-  needs:
-    - job: integration_test:repository
-      artifacts: false
+  dependencies: []
   tags:
     - shell-runer
   allow_failure: false
@@ -390,9 +386,7 @@ api_e2e_test:image:master:
 load_test_api:image:master:
   stage: test
   resource_group: pepeunit-backend-dev
-  needs:
-    - job: api_e2e_test:image:master
-      artifacts: false
+  dependencies: []
   tags:
     - shell-build-runer
   rules:
@@ -414,9 +408,7 @@ load_test_api:image:master:
 load_test_mqtt:image:master:
   stage: test
   resource_group: pepeunit-backend-dev
-  needs:
-    - job: api_e2e_test:image:master
-      artifacts: false
+  dependencies: []
   tags:
     - shell-build-runer
   rules:

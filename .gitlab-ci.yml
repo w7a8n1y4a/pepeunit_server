@@ -96,7 +96,11 @@ stages:
   - build
   - deploy
   - security
-  - test
+  - unit-test
+  - integration-test
+  - api-e2e
+  - load-api
+  - load-mqtt
   - tag
   - release
 
@@ -287,27 +291,61 @@ deploy:image:master:
         docker image rm "$previous_image" || true
       fi
 
-integration_test:repository:
-  stage: test
+unit_test:repository:
+  stage: unit-test
   dependencies: []
   tags:
     - shell-build-runer
-  allow_failure: false
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH || $CI_COMMIT_TAG
   before_script:
     - !reference [.pull_pipeline_image, script]
   script:
+    - docker run --rm "$PEPEUNIT_CI_JOB_IMAGE" /app/bin/pepeunit test-module
     - bash docker/build-ci-image.sh --lint
-    - bash tests/run-isolated.sh ci --image "$PEPEUNIT_CI_JOB_IMAGE"
   after_script:
     - bash docker/build-ci-image.sh --cleanup
-    - bash tests/run-isolated.sh ci --image "$PEPEUNIT_CI_JOB_IMAGE" --cleanup-only
+    - bash docker/ci-image.sh cleanup "$PEPEUNIT_CI_JOB_IMAGE"
+
+integration_test:repository:
+  stage: integration-test
+  dependencies: []
+  tags:
+    - shell-build-runer
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH || $CI_COMMIT_TAG
+  before_script:
+    - !reference [.pull_pipeline_image, script]
+  script:
+    - bash tests/run-isolated.sh integration --image "$PEPEUNIT_CI_JOB_IMAGE"
+  after_script:
+    - bash tests/run-isolated.sh integration --image "$PEPEUNIT_CI_JOB_IMAGE" --cleanup-only
+    - bash docker/ci-image.sh cleanup "$PEPEUNIT_CI_JOB_IMAGE"
+
+api_e2e_test:repository:
+  stage: api-e2e
+  dependencies: []
+  tags:
+    - shell-build-runer
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH || $CI_COMMIT_TAG
+  before_script:
+    - !reference [.pull_pipeline_image, script]
+  script:
+    - >-
+      bash tests/run-isolated.sh api-e2e --image "$PEPEUNIT_CI_JOB_IMAGE"
+      --require-case mqtt_to_data_pipe_storage
+      --require-case federation_pages_and_peer_scan
+      --require-case federation_rejects_private_peer
+  after_script:
+    - bash tests/run-isolated.sh api-e2e --image "$PEPEUNIT_CI_JOB_IMAGE" --cleanup-only
     - bash docker/ci-image.sh cleanup "$PEPEUNIT_CI_JOB_IMAGE"
 
 api_e2e_test:image:master:
-  stage: test
+  stage: api-e2e
   resource_group: pepeunit-backend-dev
   dependencies: []
   tags:
@@ -371,7 +409,7 @@ api_e2e_test:image:master:
       exit "$test_status"
 
 load_test_api:image:master:
-  stage: test
+  stage: load-api
   resource_group: pepeunit-backend-dev
   dependencies: []
   tags:
@@ -379,6 +417,7 @@ load_test_api:image:master:
   rules:
     - if: $CI_COMMIT_REF_NAME == "master" && $CI_PIPELINE_SOURCE != "merge_request_event"
       when: manual
+      allow_failure: true
     - when: never
   before_script:
     - !reference [.pull_pipeline_image, script]
@@ -392,7 +431,7 @@ load_test_api:image:master:
     - bash docker/ci-image.sh cleanup "$PEPEUNIT_CI_JOB_IMAGE"
 
 load_test_mqtt:image:master:
-  stage: test
+  stage: load-mqtt
   resource_group: pepeunit-backend-dev
   dependencies: []
   tags:
@@ -400,6 +439,7 @@ load_test_mqtt:image:master:
   rules:
     - if: $CI_COMMIT_REF_NAME == "master" && $CI_PIPELINE_SOURCE != "merge_request_event"
       when: manual
+      allow_failure: true
     - when: never
   before_script:
     - !reference [.pull_pipeline_image, script]

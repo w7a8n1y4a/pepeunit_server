@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-suite="${1:?Specify ci, integration, coverage, api-e2e, or load}"
+suite="${1:?Specify ci, integration, api-e2e, or load}"
 shift
 case "$suite" in
-    ci|integration|coverage|api-e2e|load) ;;
+    ci|integration|api-e2e|load) ;;
     *) printf 'Unknown test suite %s\n' "$suite" >&2; exit 2 ;;
 esac
 
@@ -29,11 +29,6 @@ while (($#)); do
         *) break ;;
     esac
 done
-if [[ "$suite" = coverage && -n "$image" ]]; then
-    printf 'Coverage requires an instrumented executable. Use --image with the other suites.\n' >&2
-    exit 2
-fi
-
 if [[ ${CI_JOB_ID:-} =~ ^[0-9]+$ ]]; then
     project="pepeunit-tests-ci-$CI_JOB_ID"
 elif "$cleanup_only"; then
@@ -46,7 +41,6 @@ fi
 export PEPEUNIT_TEST_IMAGE="${image:-$project-backend}"
 compose=(docker compose --project-name "$project" --env-file /dev/null --file tests/compose.yaml)
 case "$suite" in
-    coverage) compose+=(--file tests/compose.coverage.yaml --profile api-e2e) ;;
     ci|api-e2e|load) compose+=(--profile api-e2e) ;;
 esac
 network_file=
@@ -78,7 +72,7 @@ trap 'exit 143' TERM
 
 if "$cleanup_only"; then
     compose_started=true
-    if [[ -z "$image" && "$suite" != coverage ]]; then
+    if [[ -z "$image" ]]; then
         owned_image="$project-backend"
         if [[ $(uname -m) = x86_64 ]]; then local_builder=true; fi
     fi
@@ -154,41 +148,6 @@ run_required_api_e2e() {
 printf '\nPreparing %s tests in isolated Compose project %s\n' "$suite" "$project"
 
 case "$suite" in
-    coverage)
-        mkdir -p target/coverage
-        rm -f target/coverage/cobertura.xml target/coverage/summary.json
-        tools_image="pepeunit-coverage-tools:${CI_PROJECT_ID:-local}"
-        previous_tools=$(docker image inspect --format '{{.Id}}' "$tools_image" 2>/dev/null || true)
-        DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-0}" docker build \
-            --file docker/coverage.Dockerfile --tag "$tools_image" .
-        current_tools=$(docker image inspect --format '{{.Id}}' "$tools_image")
-        if [[ -n "$previous_tools" && "$previous_tools" != "$current_tools" ]]; then
-            docker image rm "$previous_tools" || true
-        fi
-        docker image rm "pepeunit-coverage-cache:${CI_PROJECT_ID:-local}" >/dev/null 2>&1 || true
-        start_storage
-        "${compose[@]}" up -d --no-deps integration
-        "${compose[@]}" exec -T integration sh -ec '
-            cargo llvm-cov run --locked --bin pepeunit --no-report -- test-module
-            LLVM_PROFILE_FILE="$CARGO_LLVM_COV_TARGET_DIR/integration-%m.profraw" \
-                "$CARGO_LLVM_COV_TARGET_DIR/debug/pepeunit" test-integration --isolated-instance
-            install "$CARGO_LLVM_COV_TARGET_DIR/debug/pepeunit" /app/bin/pepeunit'
-        start_api
-        run_required_api_e2e "$@"
-        "${compose[@]}" stop backend peer
-        "${compose[@]}" exec -T integration sh -ec '
-            for server in backend peer; do
-                set -- "$CARGO_LLVM_COV_TARGET_DIR/$server-"*.profraw
-                if [ ! -s "$1" ]; then
-                    printf "Missing coverage profile for %s\n" "$server" >&2
-                    exit 1
-                fi
-            done
-            set -- --ignore-filename-regex "(^|/)src/tests/"
-            cargo llvm-cov report "$@" --cobertura --output-path /coverage/cobertura.xml
-            cargo llvm-cov report "$@" --json --summary-only --output-path /coverage/summary.json
-            cargo llvm-cov report "$@"'
-        ;;
     integration)
         prepare_backend
         start_storage

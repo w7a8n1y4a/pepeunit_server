@@ -287,7 +287,7 @@ deploy:image:master:
         docker image rm "$previous_image" || true
       fi
 
-unit_test:repository:
+test:unit:
   stage: test
   dependencies: []
   tags:
@@ -304,7 +304,7 @@ unit_test:repository:
     - bash docker/build-ci-image.sh --cleanup
     - bash docker/ci-image.sh cleanup "$PEPEUNIT_CI_JOB_IMAGE"
 
-integration_test:repository:
+test:integration:
   stage: test
   dependencies: []
   tags:
@@ -320,7 +320,7 @@ integration_test:repository:
     - bash tests/run-isolated.sh integration --image "$PEPEUNIT_CI_JOB_IMAGE" --cleanup-only
     - bash docker/ci-image.sh cleanup "$PEPEUNIT_CI_JOB_IMAGE"
 
-api_e2e_test:image:master:
+test:api-e2e:
   stage: test
   resource_group: pepeunit-backend-dev
   dependencies: []
@@ -383,7 +383,7 @@ api_e2e_test:image:master:
       fi
       exit "$test_status"
 
-load_test_api:image:master:
+test:load-api:
   stage: test
   resource_group: pepeunit-backend-dev
   dependencies: []
@@ -405,7 +405,7 @@ load_test_api:image:master:
     - docker container rm -f "pepeunit-ci-load-$CI_JOB_ID" 2>/dev/null || true
     - bash docker/ci-image.sh cleanup "$PEPEUNIT_CI_JOB_IMAGE"
 
-load_test_mqtt:image:master:
+test:load-mqtt:
   stage: test
   resource_group: pepeunit-backend-dev
   dependencies: []

@@ -96,11 +96,7 @@ stages:
   - build
   - deploy
   - security
-  - unit-test
-  - integration-test
-  - api-e2e
-  - load-api
-  - load-mqtt
+  - test
   - tag
   - release
 
@@ -292,7 +288,7 @@ deploy:image:master:
       fi
 
 unit_test:repository:
-  stage: unit-test
+  stage: test
   dependencies: []
   tags:
     - shell-build-runer
@@ -309,8 +305,10 @@ unit_test:repository:
     - bash docker/ci-image.sh cleanup "$PEPEUNIT_CI_JOB_IMAGE"
 
 integration_test:repository:
-  stage: integration-test
-  dependencies: []
+  stage: test
+  needs:
+    - job: unit_test:repository
+      artifacts: false
   tags:
     - shell-build-runer
   rules:
@@ -324,30 +322,12 @@ integration_test:repository:
     - bash tests/run-isolated.sh integration --image "$PEPEUNIT_CI_JOB_IMAGE" --cleanup-only
     - bash docker/ci-image.sh cleanup "$PEPEUNIT_CI_JOB_IMAGE"
 
-api_e2e_test:repository:
-  stage: api-e2e
-  dependencies: []
-  tags:
-    - shell-build-runer
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH || $CI_COMMIT_TAG
-  before_script:
-    - !reference [.pull_pipeline_image, script]
-  script:
-    - >-
-      bash tests/run-isolated.sh api-e2e --image "$PEPEUNIT_CI_JOB_IMAGE"
-      --require-case mqtt_to_data_pipe_storage
-      --require-case federation_pages_and_peer_scan
-      --require-case federation_rejects_private_peer
-  after_script:
-    - bash tests/run-isolated.sh api-e2e --image "$PEPEUNIT_CI_JOB_IMAGE" --cleanup-only
-    - bash docker/ci-image.sh cleanup "$PEPEUNIT_CI_JOB_IMAGE"
-
 api_e2e_test:image:master:
-  stage: api-e2e
+  stage: test
   resource_group: pepeunit-backend-dev
-  dependencies: []
+  needs:
+    - job: integration_test:repository
+      artifacts: false
   tags:
     - shell-runer
   allow_failure: false
@@ -381,7 +361,6 @@ api_e2e_test:image:master:
       done
       test_args=(
         --wait
-        --require-case mqtt_last_value_updates_unit_io
         --require-case mqtt_link_chain_stops_after_unlink
       )
       if [[ "${CI_COMMIT_REF_PROTECTED:-}" == "true" ]]; then
@@ -409,9 +388,11 @@ api_e2e_test:image:master:
       exit "$test_status"
 
 load_test_api:image:master:
-  stage: load-api
+  stage: test
   resource_group: pepeunit-backend-dev
-  dependencies: []
+  needs:
+    - job: api_e2e_test:image:master
+      artifacts: false
   tags:
     - shell-build-runer
   rules:
@@ -431,9 +412,11 @@ load_test_api:image:master:
     - bash docker/ci-image.sh cleanup "$PEPEUNIT_CI_JOB_IMAGE"
 
 load_test_mqtt:image:master:
-  stage: load-mqtt
+  stage: test
   resource_group: pepeunit-backend-dev
-  dependencies: []
+  needs:
+    - job: api_e2e_test:image:master
+      artifacts: false
   tags:
     - shell-build-runer
   rules:

@@ -745,20 +745,16 @@ use crate::{entities::account_migration::ArchiveRepo, use_cases::account_migrati
 
 impl<R: GitHostingRuntime> ArchiveGit for HostingApi<R> {
     async fn read_repo(&self, repo: &ArchiveRepo) -> Result<RepositorySnapshot, ApplicationError> {
-        if let Some(credentials) = repo.credentials.as_ref()
-            && !self
-                .validate_credentials(repo.platform, &repo.url, credentials)
-                .await
-        {
-            return Err(Fault::git_platform_invalid(
-                ErrorCode::GitPlatformInvalidCredentials,
-                "Private repository access denied",
-            )
-            .into());
-        }
         let project = self
             .project(repo.platform, &repo.url, repo.credentials.as_ref())
             .await?;
+        if repo.credentials.is_some() {
+            Project::check(
+                project
+                    .send(project.request("", "application/json"))
+                    .await?,
+            )?;
+        }
         Self::snapshot_project(
             project,
             Some(repo.tags.iter().map(|tag| tag.name.as_str()).collect()),

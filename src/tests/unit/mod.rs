@@ -11,6 +11,7 @@ mod firmware_environment;
 mod instance_dashboard;
 mod instance_resources;
 mod message_processing;
+mod notifications;
 mod public_contracts;
 
 pub(super) const SUITES: &[&[Case]] = &[
@@ -25,5 +26,6 @@ pub(super) const SUITES: &[&[Case]] = &[
     instance_resources::CASES,
     message_processing::CASES,
     mqtt_load::tests::CASES,
+    notifications::CASES,
     public_contracts::CASES,
 ];

@@ -15,14 +15,18 @@ use crate::{
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Multipart, State, multipart::MultipartRejection},
+    extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
 };
+use futures_util::StreamExt;
 use serde::Serialize;
 use std::sync::Arc;
-use tokio::{sync::oneshot, time::timeout};
+use tokio::{
+    sync::oneshot,
+    time::{Duration, timeout},
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
@@ -42,18 +46,18 @@ struct ImportStarted {
     task_uuid: Uuid,
 }
 
-fn failure(error: &ApplicationError) -> &'static str {
+fn failure(error: &ApplicationError) -> &str {
     match error {
         ApplicationError::Fault(fault) if fault.code == ErrorCode::AccountArchiveInvalid => {
-            match &fault.message {
-                std::borrow::Cow::Borrowed(message) => message,
-                _ => "Account archive is invalid",
-            }
+            &fault.message
         }
         ApplicationError::Fault(fault) if fault.code == ErrorCode::AccountArchiveTooLarge => {
             "Account archive exceeds 10 MiB"
         }
-        ApplicationError::Fault(_) => "Repository synchronization or validation failed",
+        ApplicationError::Fault(fault) if fault.code == ErrorCode::AccountArchiveUnavailable => {
+            "Unable to store a private export notification"
+        }
+        ApplicationError::Fault(_) => "Account data validation failed",
         ApplicationError::Internal(_) => "Account data conflict or storage error",
     }
 }
@@ -77,6 +81,21 @@ async fn read_upload(mut form: Multipart) -> Result<(Vec<u8>, String), ApiError>
     let key = key.unwrap_or_default();
     validate_upload(&file, &key).map_err(ApiError::Fault)?;
     Ok((file, key))
+}
+
+async fn discard_rejected_upload(body: Body) {
+    const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+    let mut stream = body.into_data_stream();
+    let _ = timeout(DRAIN_TIMEOUT, async {
+        let mut remaining = AccountArchive::MAX_BYTES;
+        while let Some(Ok(chunk)) = stream.next().await {
+            let Some(left) = remaining.checked_sub(chunk.len()) else {
+                break;
+            };
+            remaining = left;
+        }
+    })
+    .await;
 }
 
 impl<
@@ -114,26 +133,26 @@ impl<
             .execute(&slot, OperationKind::ExportAccount)
             .await?;
         let filename = format!("pepeunit-{task}.tar.gz.cms");
-        let (sender, receiver) = oneshot::channel::<Option<&'static str>>();
+        let (sender, receiver) = oneshot::channel::<Option<String>>();
         let watcher = Arc::clone(&api);
         let slot = Arc::new(slot);
         let guard = Arc::clone(&slot);
         api.jobs.spawn(async move {
             let failed = tokio::select! {
-                _ = watcher.shutdown.cancelled() => Some("Instance shutdown"),
+                _ = watcher.shutdown.cancelled() => Some("Instance shutdown".into()),
                 outcome = timeout(TRANSFER_TIMEOUT, receiver) => match outcome {
                     Ok(Ok(reason)) => reason,
-                    Ok(Err(_)) => Some("Download interrupted"),
-                    Err(_) => Some("Download timed out"),
+                    Ok(Err(_)) => Some("Download interrupted".into()),
+                    Err(_) => Some("Download timed out".into()),
                 },
             };
-            watcher.finish(task, failed).await;
+            watcher.finish(task, failed.as_deref()).await;
             drop(guard);
         });
-        let file = match timeout(TRANSFER_TIMEOUT, api.export.execute(&slot, &filename)).await {
+        let file = match timeout(TRANSFER_TIMEOUT, api.export.execute(&slot)).await {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(error)) => {
-                let _ = sender.send(Some(failure(&error)));
+                let _ = sender.send(Some(failure(&error).to_owned()));
                 return Err(error.into());
             }
             Err(_) => return Err(ApiError::Fault(invalid("Export timed out"))),
@@ -172,14 +191,21 @@ impl<
     async fn import(
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
-        form: Result<Multipart, MultipartRejection>,
+        request: Request,
     ) -> Result<impl IntoResponse, ApiError> {
-        let identity = session(&api.identity, &headers).await?;
-        let slot = api
-            .slots
-            .execute(&identity.agent)
-            .map_err(ApiError::Fault)?;
-        let form = form.map_err(|_| ApiError::MalformedBody)?;
+        let slot = match session(&api.identity, &headers)
+            .await
+            .and_then(|identity| api.slots.execute(&identity.agent).map_err(ApiError::Fault))
+        {
+            Ok(slot) => slot,
+            Err(error) => {
+                discard_rejected_upload(request.into_body()).await;
+                return Err(error);
+            }
+        };
+        let form = Multipart::from_request(request, &())
+            .await
+            .map_err(|_| ApiError::MalformedBody)?;
         let (file, key) = timeout(TRANSFER_TIMEOUT, read_upload(form))
             .await
             .map_err(|_| ApiError::MalformedBody)??;
@@ -190,14 +216,14 @@ impl<
         let worker = api.clone();
         api.jobs.spawn(async move {
             let reason = tokio::select! {
-                _ = worker.shutdown.cancelled() => "Instance shutdown",
+                _ = worker.shutdown.cancelled() => "Instance shutdown".to_owned(),
                 result = timeout(TRANSFER_TIMEOUT, worker.import.execute(&slot, task, file, key)) => match result {
                     Ok(Ok(())) => return,
-                    Ok(Err(error)) => failure(&error),
-                    Err(_) => "Account import timed out",
+                    Ok(Err(error)) => failure(&error).to_owned(),
+                    Err(_) => "Account import timed out".to_owned(),
                 }
             };
-            worker.finish(task, Some(reason)).await;
+            worker.finish(task, Some(&reason)).await;
         });
         Ok((
             StatusCode::ACCEPTED,

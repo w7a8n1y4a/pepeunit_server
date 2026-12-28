@@ -80,18 +80,12 @@ impl NotificationRenderer for RenderNotification {
             NotificationKind::Operation(OperationKind::ExportAccount)
                 if payload.get("key").is_some() =>
             {
-                let filename = payload["filename"]
-                    .as_str()
-                    .context("Missing archive name")?;
+                const TITLE: &str = "Account Export Key";
                 let key = payload["key"].as_str().context("Missing export key")?;
                 Ok(NotificationText {
-                    small: short_line("Account export key", limit),
-                    table: MonospaceTable::render(
-                        &[row("Archive", filename), row("Key", key)],
-                        "Account export",
-                        Self::NO_WIDTHS,
-                    ),
-                    body: Some(format!("{filename}\n{key}")),
+                    small: short_line(TITLE, limit),
+                    table: MonospaceTable::render(&[row("Result", key)], TITLE, Self::NO_WIDTHS),
+                    body: None,
                 })
             }
             NotificationKind::Operation(OperationKind::ImportAccount)
@@ -361,6 +355,22 @@ impl OperationAlert {
             last_lowercase = character.is_ascii_lowercase();
         }
         let result = self.result.filter(|result| !result.is_empty());
+        let mut rows = vec![
+            row("Status", self.status.as_wire()),
+            row("Started", DisplayTime::show(self.start_datetime)),
+            row("Finished", DisplayTime::show(self.finish_datetime)),
+        ];
+        if matches!(operation, OperationKind::ImportAccount)
+            && matches!(self.status, OperationStatus::Error)
+            && let Some(detail) = result.as_deref()
+        {
+            rows.extend(detail.lines().map(|line| row("Result", one_line(line))));
+            return NotificationText {
+                small: short_line("ImportAccount: Error", limit),
+                table: MonospaceTable::render(&rows, &title, [Some(10), Some(64)]),
+                body: None,
+            };
+        }
         let summary = result
             .as_deref()
             .and_then(IntegrationTestsStats::parse)
@@ -377,11 +387,6 @@ impl OperationAlert {
             ),
             limit,
         );
-        let mut rows = vec![
-            row("Status", self.status.as_wire()),
-            row("Started", DisplayTime::show(self.start_datetime)),
-            row("Finished", DisplayTime::show(self.finish_datetime)),
-        ];
         if let Some(line) = result
             .as_deref()
             .map(|result| summary.unwrap_or_else(|| IntegrationTestsStats::result_line(result)))

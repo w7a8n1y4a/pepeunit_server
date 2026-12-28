@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use crate::interface_adapters::outbound::documents::account_archive::AccountDocuments;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use reqwest::{Method, RequestBuilder, StatusCode, header, multipart};
@@ -15,6 +16,7 @@ use super::{
 
 const SETTINGS: &str = "/notifications/settings";
 const EXPORT: &str = "/account/export";
+const EXPORT_KEY_TITLE: &str = "Account Export Key";
 const IMPORT: &str = "/account/import";
 const STORAGE: &str = "dGVzdC12YWx1ZQ==";
 
@@ -113,24 +115,33 @@ impl Run {
             "Missing private key or successful export notification",
             || self.transfer_notices(user, "ExportAccount"),
             |rows| {
-                rows.iter().any(|row| row["big_text"].is_string())
+                rows.iter().any(|row| row["small_text"] == EXPORT_KEY_TITLE)
                     && rows.iter().any(|row| table(row).contains("Success"))
             },
         )
         .await?;
         let secret = rows
             .iter()
-            .find(|row| row["big_text"].is_string())
+            .find(|row| row["small_text"] == EXPORT_KEY_TITLE)
             .context("Missing export key")?;
-        let (archive, key) = Api::field(secret, "big_text")?
-            .split_once('\n')
-            .context("Incomplete export key notice")?;
+        let mut lines = table(secret)
+            .lines()
+            .filter_map(|line| Some(line.strip_prefix('|')?.strip_suffix('|')?.trim()));
+        let title = lines.next();
+        let (label, key) = lines
+            .next()
+            .and_then(|line| line.split_once('|'))
+            .context("Missing export key result row")?;
+        let key = key.trim();
         ensure!(
-            archive == filename
+            title == Some(EXPORT_KEY_TITLE)
+                && label.trim() == "Result"
+                && lines.next().is_none()
                 && key.len() == 64
                 && key.bytes().all(|b| b.is_ascii_hexdigit())
-                && table(secret).contains(key),
-            "The private notification did not pair the downloaded archive with a usable key"
+                && secret["big_text"].is_null()
+                && !secret.to_string().contains(&filename),
+            "Expected one complete export key in the private notification's Result row"
         );
         ensure!(
             rows.iter()
@@ -205,11 +216,55 @@ impl Run {
             table(failure).contains("decryption") && !failure.to_string().contains(&wrong),
             "The incorrect-key report did not explain decryption failure safely"
         );
+        let mut snapshot = AccountDocuments::decode(&archive.bytes, &archive.key)?;
+        let repo = snapshot
+            .repositories
+            .first_mut()
+            .context("Missing repository in archive")?;
+        let url = repo.url.clone();
+        let missing = self.name('t');
+        repo.tags
+            .first_mut()
+            .context("Missing tag in archive")?
+            .name = missing.clone();
+        let encrypted = AccountDocuments::encode(&snapshot)?;
+        let outdated = Archive {
+            bytes: encrypted.file.into(),
+            key: encrypted.key,
+            filename: archive.filename.clone(),
+        };
+        outdated.submit(&self.api, target, &outdated.key).await?;
+        let is_repo_failure =
+            |row: &Value| row["uuid"] != failure["uuid"] && table(row).contains("Error");
+        let notices = Api::wait(
+            Duration::from_secs(120),
+            "Missing failed repository report",
+            || self.transfer_notices(target, "ImportAccount"),
+            |rows| rows.iter().any(is_repo_failure),
+        )
+        .await?;
+        let repo_error = notices
+            .iter()
+            .find(|row| is_repo_failure(row))
+            .context("No repository error")?;
+        let result: String = table(repo_error)
+            .lines()
+            .filter_map(|line| line.split('|').nth(2))
+            .flat_map(str::split_whitespace)
+            .collect();
+        ensure!(
+            table(repo_error).contains("Result")
+                && result.contains(&url)
+                && result.contains(&missing)
+                && result.contains("nolongeravailable")
+                && !repo_error.to_string().contains(&outdated.key),
+            "The failed import must identify the repository, missing tag and cause without the key"
+        );
         ensure!(
             self.api.get(&target_path, Some(&target.token)).await?["login"] == target.login
                 && self.api.get(SETTINGS, Some(&target.token)).await? == before
                 && self.api.get("/units/overview", Some(&target.token)).await?["total"] == 0,
-            "An incorrect key changed the destination account"
+            "A failed import changed the destination account"
         );
         let source_path = format!("/users/{}", source.uuid);
         let renamed = self.name('m');
@@ -232,6 +287,7 @@ impl Run {
             |rows| {
                 rows.iter().any(|row| {
                     row["uuid"] != failure["uuid"]
+                        && row["uuid"] != repo_error["uuid"]
                         && (table(row).contains("Updated repositories")
                             || table(row).contains("Error"))
                 })

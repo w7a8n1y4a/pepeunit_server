@@ -12,7 +12,7 @@ use crate::entities::{
 use crate::use_cases::{
     account_migration::{
         ExistingRepo, ExportSnapshot, MigrationStore, RestoreLimits, RestorePlan, RestoreRepo,
-        RestoreUnit, invalid, too_large,
+        RestoreUnit, invalid, repository_issue, repository_name, too_large,
     },
     errors::{ApplicationError, Fault},
 };
@@ -271,14 +271,14 @@ impl MigrationStore for PostgresStore {
         Ok(result)
     }
 
-    async fn save_export_key(&self, creator: Uuid, filename: &str, key: &str) -> Result<()> {
+    async fn save_export_key(&self, creator: Uuid, key: &str) -> Result<()> {
         sqlx::query("INSERT INTO notifications(uuid,create_datetime,type,data,user_uuid,is_read,is_processed)
             SELECT gen_random_uuid(),now() AT TIME ZONE 'UTC','ExportAccount',
-                jsonb_build_object('filename',$2::text,'key',$3::text),$1,false,false
-            FROM instance_settings s WHERE s.uuid=$4 AND s.pu_ff_notification_enable AND
+                jsonb_build_object('key',$2::text),$1,false,false
+            FROM instance_settings s WHERE s.uuid=$3 AND s.pu_ff_notification_enable AND
                 EXISTS(SELECT 1 FROM notification_settings n JOIN users u ON u.uuid=n.user_uuid
                     WHERE n.user_uuid=$1 AND u.status='Active') RETURNING uuid")
-            .bind(creator).bind(filename).bind(key).bind(Self::SETTINGS_UUID)
+            .bind(creator).bind(key).bind(Self::SETTINGS_UUID)
             .fetch_one(&self.pool).await.context("Deliver export key")?;
         Ok(())
     }
@@ -402,8 +402,14 @@ async fn stage_repo(
     creator: Uuid,
     repo: RestoreRepo,
     ids: &mut HashMap<Uuid, Uuid>,
-) -> Result<()> {
+) -> Result<(), ApplicationError> {
     let data = repo.data;
+    let conflict = |tag: Option<&str>, reason| {
+        Fault::invalid(
+            crate::entities::shared::error_code::ErrorCode::AccountArchiveInvalid,
+            repository_issue(&repository_name(&data), tag, None, reason),
+        )
+    };
     let now = Utc::now().naive_utc();
     let repo_id = if let Some(previous) = repo.previous {
         sqlx::query_scalar::<_,Uuid>(
@@ -416,7 +422,8 @@ async fn stage_repo(
              RETURNING uuid")
             .bind(previous.uuid).bind(repo.encrypted_credentials).bind(&data.url).bind(data.platform.as_wire()).bind(data.public)
             .bind(repo.branches).bind(now).bind(repo.search.map(Json)).bind(repo.latest_release.map(Json)).bind(previous.encrypted_credentials)
-            .fetch_one(&mut **tx).await.context("Repository changed during import")?
+            .fetch_optional(&mut **tx).await.context("Restore existing repository")?
+            .ok_or_else(|| conflict(None, "Repository changed or is syncing. Retry the import"))?
     } else {
         let icon = stage_icon(tx, repo.icon, now).await?;
         sqlx::query_scalar(
@@ -436,9 +443,10 @@ async fn stage_repo(
              ON CONFLICT(repo_uuid,tag_name) DO UPDATE SET available_branches=excluded.available_branches,
                 release_publish_datetime=excluded.release_publish_datetime,assets=excluded.assets
              WHERE repository_tags.unit_yml_file=excluded.unit_yml_file RETURNING uuid")
-            .bind(repo_id).bind(tag.tag_name).bind(version.branches.as_ref()).bind(version.manifest.as_slice())
+            .bind(repo_id).bind(&tag.tag_name).bind(version.branches.as_ref()).bind(version.manifest.as_slice())
             .bind(tag.release_publish_datetime).bind(tag.assets.map(Json))
-            .fetch_one(&mut **tx).await.context("Conflicting Git tag")?;
+            .fetch_optional(&mut **tx).await.context("Restore repository tag")?
+            .ok_or_else(|| conflict(Some(&tag.tag_name), "unit.yml differs from the tag stored on this instance"))?;
         ids.insert(version.uuid, uuid);
     }
     Ok(())

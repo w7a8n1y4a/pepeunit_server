@@ -130,7 +130,7 @@ impl<
                     let line = match kind {
                         crate::entities::notifications::NotificationKind::Operation(
                             crate::entities::operations::OperationKind::ExportAccount,
-                        ) => text.body.as_ref().unwrap_or(&text.small),
+                        ) if notice.data.get("key").is_some() => &text.table,
                         crate::entities::notifications::NotificationKind::Operation(
                             crate::entities::operations::OperationKind::ImportAccount,
                         ) => &text.table,

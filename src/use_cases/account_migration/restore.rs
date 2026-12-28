@@ -7,7 +7,7 @@ use crate::entities::{
     },
     identity::accounts::UserProfile,
     notifications::NotificationSettings,
-    repositories::{CredentialStatus, RepositoryAddress, RepositoryCredential},
+    repositories::{CredentialStatus, RepositoryCredential},
     shared::name::NamePolicy,
 };
 use crate::use_cases::{
@@ -288,6 +288,218 @@ async fn icon(images: &impl IconImages, encoded: &str) -> Result<IconContent, Ap
     images.read(bytes).await
 }
 
+fn repository_reason(error: &ApplicationError) -> &'static str {
+    let ApplicationError::Fault(fault) = error else {
+        return "Cannot read or prepare repository data";
+    };
+    match fault.code {
+        ErrorCode::AccountArchiveInvalid => match &fault.message {
+            std::borrow::Cow::Borrowed(reason) => reason,
+            _ => "Invalid repository in archive",
+        },
+        ErrorCode::GitPlatformTimeout => "Git hosting request timed out",
+        ErrorCode::GitPlatformRequestFailed => "Git hosting request failed",
+        ErrorCode::GitPlatformInvalidCredentials => "Git hosting denied access. Check credentials",
+        ErrorCode::GitPlatformRateLimit => "Git hosting API rate limit exceeded",
+        ErrorCode::GitRepoNotExist => "Git resource not found or inaccessible",
+        ErrorCode::GitRepoUnitManifestInvalid => "Invalid unit.yml",
+        ErrorCode::GitRepoUnitManifestTooLarge => "unit.yml exceeds the size limit",
+        ErrorCode::GitRepoTooLarge | ErrorCode::HttpResultTooLarge => {
+            "Git data exceeds the instance limit"
+        }
+        ErrorCode::HttpCapacity => "Git hosting request capacity exceeded",
+        _ => "Repository validation failed",
+    }
+}
+
+struct RepositoryChecks<'a> {
+    refs: References,
+    urls: HashSet<String>,
+    units: HashSet<Uuid>,
+    assets: HashMap<(Uuid, Uuid), HashSet<&'a str>>,
+    budget: usize,
+    tag: Option<String>,
+    asset: Option<&'a str>,
+}
+
+impl<'a> RepositoryChecks<'a> {
+    fn new(units: &'a [ArchiveUnit]) -> Self {
+        let mut assets = HashMap::<_, HashSet<_>>::new();
+        for unit in units {
+            if let Some(name) = unit.asset.as_deref() {
+                assets
+                    .entry((unit.repo, unit.selected_tag))
+                    .or_default()
+                    .insert(name);
+            }
+        }
+        Self {
+            refs: References::default(),
+            urls: HashSet::new(),
+            units: units.iter().map(|unit| unit.repo).collect(),
+            assets,
+            budget: RepositorySnapshot::MAX_BYTES,
+            tag: None,
+            asset: None,
+        }
+    }
+}
+
+impl<
+    R: MigrationStore,
+    A,
+    V: RepositoryCredentialVault,
+    G: ArchiveGit,
+    M: TaggedManifestReader,
+    E,
+    I: IconImages,
+    D,
+    N,
+> ImportAccount<R, A, V, G, M, E, I, D, N>
+{
+    async fn prepare_repository(
+        &self,
+        creator: Uuid,
+        repo: ArchiveRepo,
+        checks: &mut RepositoryChecks<'_>,
+    ) -> Result<RestoreRepo, ApplicationError> {
+        if !RepositoryAddress::is_valid(&repo.url) {
+            return Err(invalid("Invalid repository URL").into());
+        }
+        if !checks.urls.insert(repo.url.clone()) {
+            return Err(invalid("Duplicate repository in archive").into());
+        }
+        if repo.tags.is_empty() || !checks.units.contains(&repo.uuid) {
+            return Err(invalid("Missing tags or units in archive").into());
+        }
+        if repo.public == repo.credentials.is_some() {
+            return Err(invalid("Credentials do not match repository visibility").into());
+        }
+        checks.refs.allocate(repo.uuid)?;
+        let previous = self.store.existing_repo(&repo.url).await?;
+        if let Some(existing) = &previous {
+            if existing.blocked {
+                return Err(invalid("Repository is blocked on this instance").into());
+            }
+            if existing.public != repo.public || existing.platform != repo.platform.as_wire() {
+                return Err(invalid(
+                    "Repository visibility or Git platform differs on this instance",
+                )
+                .into());
+            }
+        }
+        let encrypted_credentials = if let Some(credentials) = &repo.credentials {
+            if credentials.username.is_empty() || credentials.pat_token.is_empty() {
+                return Err(invalid("Invalid private repository credentials").into());
+            }
+            let mut entries = self.vault.open(
+                previous
+                    .as_ref()
+                    .and_then(|r| r.encrypted_credentials.as_deref()),
+            )?;
+            entries.set(
+                creator,
+                RepositoryCredential {
+                    credentials: credentials.clone(),
+                    status: CredentialStatus::Valid,
+                },
+            );
+            Some(self.vault.seal(&entries)?)
+        } else {
+            None
+        };
+        let mut wanted = HashMap::new();
+        for tag in &repo.tags {
+            checks.refs.allocate(tag.uuid)?;
+            if tag.name.is_empty() || wanted.insert(tag.name.as_str(), tag.uuid).is_some() {
+                return Err(invalid("Missing or duplicate tag name").into());
+            }
+        }
+        let snapshot = self.git.read_repo(&repo).await?;
+        let mut tags = Vec::with_capacity(wanted.len());
+        let mut front = RepositoryFront::default();
+        let now = Utc::now();
+        for group in snapshot.tag_groups {
+            let mut matches = group
+                .tags
+                .into_iter()
+                .filter_map(|tag| wanted.remove(tag.tag_name.as_str()).map(|uuid| (uuid, tag)))
+                .peekable();
+            let Some((_, first)) = matches.peek() else {
+                continue;
+            };
+            checks.tag = Some(first.tag_name.clone());
+            let bytes = group
+                .unit_yml_file
+                .ok_or_else(|| invalid("Tag has no unit.yml"))?;
+            ManifestFile::validate_size(bytes.len())?;
+            if bytes.len() > checks.budget {
+                checks.budget = 0;
+                return Err(invalid("Verified Git data exceeds the instance limit").into());
+            }
+            checks.budget -= bytes.len();
+            let manifest = Arc::new(self.manifests.parse(bytes.clone()).await?);
+            let content = Arc::new(bytes);
+            let branches: Arc<[String]> = group.available_branches.into();
+            for (uuid, tag) in matches {
+                let published = tag.release_publish_datetime.is_some_and(|date| date <= now);
+                for name in checks
+                    .assets
+                    .remove(&(repo.uuid, uuid))
+                    .into_iter()
+                    .flatten()
+                {
+                    checks.tag = Some(tag.tag_name.clone());
+                    checks.asset = Some(name);
+                    if !published {
+                        return Err(invalid("Release is not published").into());
+                    }
+                    let asset = tag
+                        .assets
+                        .iter()
+                        .flatten()
+                        .find(|asset| asset.name == name)
+                        .ok_or_else(|| invalid("Release asset is missing"))?;
+                    self.git.check_asset(&repo, asset).await?;
+                    checks.asset = None;
+                }
+                front.consider(&tag, &branches, &manifest, now);
+                checks.refs.versions.insert(
+                    uuid,
+                    Version {
+                        repo: repo.uuid,
+                        branches: branches.clone(),
+                        name: tag.tag_name.clone(),
+                        manifest: manifest.clone(),
+                    },
+                );
+                tags.push(RestoreTag {
+                    uuid,
+                    tag,
+                    branches: branches.clone(),
+                    manifest: content.clone(),
+                });
+            }
+        }
+        checks.tag = None;
+        if let Some(name) = wanted.keys().min() {
+            checks.tag = Some((*name).to_owned());
+            return Err(invalid("Repository tag is no longer available").into());
+        }
+        let generated = self.images.generate(repo.url.clone()).await?;
+        Ok(RestoreRepo {
+            data: repo,
+            previous,
+            encrypted_credentials,
+            tags,
+            icon: generated,
+            branches: snapshot.branches,
+            search: front.search,
+            latest_release: front.latest_release,
+        })
+    }
+}
+
 impl<
     R: MigrationStore,
     A: ArchiveCodec,
@@ -331,131 +543,35 @@ impl<
         }
         let limits = self.store.restore_limits().await?;
         let profile_icon = icon(&self.images, &archive.profile.icon).await?;
-        let mut refs = References::default();
+        let mut checks = RepositoryChecks::new(&archive.units);
         let mut repositories = Vec::new();
-        let mut urls = HashSet::new();
-        let mut assets = HashMap::<_, HashSet<_>>::new();
-        for unit in &archive.units {
-            if let Some(name) = unit.asset.as_deref() {
-                assets
-                    .entry((unit.repo, unit.selected_tag))
-                    .or_default()
-                    .insert(name);
-            }
-        }
-        let mut budget = RepositorySnapshot::MAX_BYTES;
+        let mut failures = Vec::new();
         for repo in archive.repositories {
-            if !urls.insert(repo.url.clone())
-                || !RepositoryAddress::is_valid(&repo.url)
-                || repo.tags.is_empty()
-                || repo.public == repo.credentials.is_some()
-                || !archive.units.iter().any(|unit| unit.repo == repo.uuid)
-            {
-                return Err(invalid("Invalid repository in archive").into());
-            }
-            refs.allocate(repo.uuid)?;
-            let previous = self.store.existing_repo(&repo.url).await?;
-            if previous.as_ref().is_some_and(|r| {
-                r.blocked || r.public != repo.public || r.platform != repo.platform.as_wire()
-            }) {
-                return Err(
-                    invalid("Repository is blocked or conflicts with the target catalog").into(),
-                );
-            }
-            let encrypted_credentials = if let Some(credentials) = &repo.credentials {
-                if credentials.username.is_empty() || credentials.pat_token.is_empty() {
-                    return Err(invalid("Invalid private repository credentials").into());
-                }
-                let mut entries = self.vault.open(
-                    previous
-                        .as_ref()
-                        .and_then(|r| r.encrypted_credentials.as_deref()),
-                )?;
-                entries.set(
-                    creator,
-                    RepositoryCredential {
-                        credentials: credentials.clone(),
-                        status: CredentialStatus::Valid,
-                    },
-                );
-                Some(self.vault.seal(&entries)?)
-            } else {
-                None
-            };
-            let mut wanted = HashMap::new();
-            for tag in &repo.tags {
-                refs.allocate(tag.uuid)?;
-                if tag.name.is_empty() || wanted.insert(tag.name.as_str(), tag.uuid).is_some() {
-                    return Err(invalid("Missing or duplicate tag name").into());
-                }
-            }
-            let snapshot = self.git.read_repo(&repo).await?;
-            let mut tags = Vec::with_capacity(wanted.len());
-            let mut front = RepositoryFront::default();
-            let now = Utc::now();
-            for group in snapshot.tag_groups {
-                let mut matches = group
-                    .tags
-                    .into_iter()
-                    .filter_map(|tag| wanted.remove(tag.tag_name.as_str()).map(|uuid| (uuid, tag)))
-                    .peekable();
-                if matches.peek().is_none() {
-                    continue;
-                }
-                let bytes = group
-                    .unit_yml_file
-                    .ok_or_else(|| invalid("Tag has no unit.yml"))?;
-                ManifestFile::validate_size(bytes.len())?;
-                budget = budget
-                    .checked_sub(bytes.len())
-                    .ok_or_else(|| invalid("Verified Git data exceeds the instance limit"))?;
-                let manifest = Arc::new(self.manifests.parse(bytes.clone()).await?);
-                let content = Arc::new(bytes);
-                let branches: Arc<[String]> = group.available_branches.into();
-                for (uuid, tag) in matches {
-                    let published = tag.release_publish_datetime.is_some_and(|date| date <= now);
-                    for name in assets.remove(&(repo.uuid, uuid)).into_iter().flatten() {
-                        let asset = tag
-                            .assets
-                            .iter()
-                            .flatten()
-                            .find(|asset| published && asset.name == name)
-                            .ok_or_else(|| invalid("Release asset is missing"))?;
-                        self.git.check_asset(&repo, asset).await?;
+            let name = repository_name(&repo);
+            match self.prepare_repository(creator, repo, &mut checks).await {
+                Ok(repo) => repositories.push(repo),
+                Err(error) => {
+                    let reason = repository_reason(&error);
+                    failures.push(repository_issue(
+                        &name,
+                        checks.tag.as_deref(),
+                        checks.asset,
+                        reason,
+                    ));
+                    if matches!(error, ApplicationError::Internal(_)) || checks.budget == 0 {
+                        break;
                     }
-                    front.consider(&tag, &branches, &manifest, now);
-                    refs.versions.insert(
-                        uuid,
-                        Version {
-                            repo: repo.uuid,
-                            branches: branches.clone(),
-                            name: tag.tag_name.clone(),
-                            manifest: manifest.clone(),
-                        },
-                    );
-                    tags.push(RestoreTag {
-                        uuid,
-                        tag,
-                        branches: branches.clone(),
-                        manifest: content.clone(),
-                    });
                 }
             }
-            if !wanted.is_empty() {
-                return Err(invalid("Repository tag is no longer available").into());
-            }
-            let generated = self.images.generate(repo.url.clone()).await?;
-            repositories.push(RestoreRepo {
-                data: repo,
-                previous,
-                encrypted_credentials,
-                tags,
-                icon: generated,
-                branches: snapshot.branches,
-                search: front.search,
-                latest_release: front.latest_release,
-            });
+            checks.tag = None;
+            checks.asset = None;
         }
+        if !failures.is_empty() {
+            return Err(
+                Fault::invalid(ErrorCode::AccountArchiveInvalid, failures.join("\n")).into(),
+            );
+        }
+        let mut refs = checks.refs;
         let mut units = Vec::new();
         for mut unit in archive.units {
             let version = refs.unit(&mut unit, &limits)?;

@@ -37,7 +37,7 @@ use crate::{
                 CreateUnit, NewUnitCommand, ReadSelectedManifest, UnitManagementStore,
             },
         },
-        errors::ApplicationError,
+        errors::{ApplicationError, Fault},
         identity::accounts::{ChangeProfile, ProfileChanges, ReadUser},
         repositories::{
             RepositoryCredentialVault,
@@ -71,7 +71,14 @@ fn firmware(url: &str) -> FirmwareAsset {
 }
 
 impl ArchiveGit for FixtureGit {
-    async fn read_repo(&self, _: &ArchiveRepo) -> Result<RepositorySnapshot, ApplicationError> {
+    async fn read_repo(&self, repo: &ArchiveRepo) -> Result<RepositorySnapshot, ApplicationError> {
+        if repo.url == "https://github.com/example/limited.git" {
+            return Err(Fault::git_platform_invalid(
+                ErrorCode::GitPlatformRateLimit,
+                "Untrusted upstream detail with sample-token",
+            )
+            .into());
+        }
         Ok(RepositorySnapshot {
             branches: vec!["main".into()],
             tag_groups: vec![RepositoryTagGroup {
@@ -258,12 +265,12 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
         cipher,
         vault,
     }
-    .execute(&export, "file.cms")
+    .execute(&export)
     .await?;
     finish.execute(task, None).await?;
     drop(export);
     let key: String = sqlx::query_scalar(
-        "SELECT data->>'key' FROM notifications WHERE user_uuid=$1 AND data ? 'key'",
+        "SELECT data->>'key' FROM notifications WHERE user_uuid=$1 AND data ? 'key' AND data - 'key' = '{}'::jsonb",
     )
     .bind(owner)
     .fetch_one(&db.sql)
@@ -301,6 +308,31 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     };
     let slot = slots.execute(&target)?;
     let import = start.execute(&slot, OperationKind::ImportAccount).await?;
+    let mut broken = AccountDocuments::decode(&file, &key)?;
+    broken.repositories[0].tags[0].name = "retired".into();
+    let mut limited = AccountDocuments::decode(&file, &key)?;
+    let mut second = limited.repositories.remove(0);
+    second.uuid = Uuid::new_v4();
+    second.url = "https://github.com/example/limited.git".into();
+    for tag in &mut second.tags {
+        tag.uuid = Uuid::new_v4();
+    }
+    let mut second_unit = limited.units.remove(0);
+    second_unit.repo = second.uuid;
+    broken.units.push(second_unit);
+    broken.repositories.push(second);
+    let bad = AccountDocuments::encode(&broken)?;
+    let report = importer
+        .execute(&slot, import, bad.file, bad.key)
+        .await
+        .unwrap_err()
+        .to_string();
+    let issues: Vec<_> = report.lines().collect();
+    assert_eq!(issues.len(), 2);
+    assert!(issues[0].contains(&snapshot.repositories[0].url));
+    assert!(issues[0].contains("tag retired") && issues[0].contains("no longer available"));
+    assert!(issues[1].contains("example/limited.git") && issues[1].contains("rate limit"));
+    assert!(!issues[1].contains("retired") && !report.contains("sample-token"));
     for (field, replacement) in [
         ("/format_version", json!(999)),
         ("/profile/schedule", json!("27:93")),
@@ -331,6 +363,12 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
             Some(ErrorCode::AccountArchiveInvalid.number()),
             "Invalid {field} was accepted"
         );
+        if field == "/units/0/asset" {
+            let report = error.to_string();
+            assert!(report.contains(&snapshot.repositories[0].url));
+            assert!(report.contains("tag v1, asset missing"));
+            assert!(report.contains("Release asset is missing"));
+        }
     }
     let changed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM units WHERE creator_uuid=$1) OR EXISTS(SELECT 1 FROM dashboards WHERE creator_uuid=$1)")
         .bind(recipient).fetch_one(&db.sql).await?;
@@ -339,12 +377,12 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
         .bind(repo)
         .execute(&db.sql)
         .await?;
-    assert!(
-        importer
-            .execute(&slot, import, file.clone(), key.clone())
-            .await
-            .is_err()
-    );
+    let blocked = importer
+        .execute(&slot, import, file.clone(), key.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(blocked.contains(&snapshot.repositories[0].url) && blocked.contains("blocked"));
     sqlx::query("UPDATE repo SET is_creation_blocked=false WHERE uuid=$1")
         .bind(repo)
         .execute(&db.sql)

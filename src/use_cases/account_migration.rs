@@ -28,7 +28,7 @@ use crate::entities::{
     identity::{Agent, UserRole, icons::IconContent},
     instances::http_limits::HttpLimits,
     operations::{OperationKind, OperationStatus},
-    repositories::{FirmwareAsset, RepositoryReleaseSummary},
+    repositories::{FirmwareAsset, RepositoryAddress, RepositoryReleaseSummary},
     shared::error_code::ErrorCode,
 };
 use anyhow::{Context, Result};
@@ -161,12 +161,7 @@ pub trait MigrationStore: OperationJournal + NotificationRuntime {
         &self,
         creator: Uuid,
     ) -> impl Future<Output = Result<ExportSnapshot, ApplicationError>> + Send;
-    fn save_export_key(
-        &self,
-        creator: Uuid,
-        filename: &str,
-        key: &str,
-    ) -> impl Future<Output = Result<()>> + Send;
+    fn save_export_key(&self, creator: Uuid, key: &str) -> impl Future<Output = Result<()>> + Send;
     fn restore_limits(&self) -> impl Future<Output = Result<RestoreLimits>> + Send;
     fn existing_repo(&self, url: &str)
     -> impl Future<Output = Result<Option<ExistingRepo>>> + Send;
@@ -230,7 +225,6 @@ pub trait Export: Send + Sync {
     fn execute(
         &self,
         slot: &MigrationSlot,
-        filename: &str,
     ) -> impl Future<Output = Result<Vec<u8>, ApplicationError>> + Send;
 }
 
@@ -260,11 +254,7 @@ fn clear_runtime(settings: &mut Map<String, Value>) {
 impl<R: MigrationStore, A: ArchiveCodec, C: UnitStateCipher, V: RepositoryCredentialVault> Export
     for ExportAccount<R, A, C, V>
 {
-    async fn execute(
-        &self,
-        slot: &MigrationSlot,
-        filename: &str,
-    ) -> Result<Vec<u8>, ApplicationError> {
+    async fn execute(&self, slot: &MigrationSlot) -> Result<Vec<u8>, ApplicationError> {
         let ExportSnapshot {
             mut archive,
             encrypted_credentials,
@@ -296,7 +286,7 @@ impl<R: MigrationStore, A: ArchiveCodec, C: UnitStateCipher, V: RepositoryCreden
         archive.detach_external_sources();
         let EncryptedArchive { file, key } = self.archive.pack(archive).await?;
         self.store
-            .save_export_key(slot.creator, filename, &key)
+            .save_export_key(slot.creator, &key)
             .await
             .map_err(|_| {
                 Fault::invalid(
@@ -349,4 +339,36 @@ pub fn too_large() -> Fault {
 }
 pub fn invalid(message: &'static str) -> Fault {
     Fault::invalid(ErrorCode::AccountArchiveInvalid, message)
+}
+
+pub(crate) fn repository_name(repo: &ArchiveRepo) -> String {
+    if RepositoryAddress::is_valid(&repo.url)
+        && repo.url.len() <= 256
+        && !repo.url.contains(['|', '\\'])
+        && !repo.url.contains(char::is_control)
+    {
+        repo.url.clone()
+    } else {
+        format!("Repository {}", repo.uuid)
+    }
+}
+
+pub(crate) fn repository_issue(
+    name: &str,
+    tag: Option<&str>,
+    asset: Option<&str>,
+    reason: &'static str,
+) -> String {
+    let mut location = name.to_owned();
+    for (field, value) in [("tag", tag), ("asset", asset)] {
+        if let Some(value) = value
+            && !value.is_empty()
+            && value.len() <= 128
+            && !value.contains(char::is_control)
+            && !value.contains(['|', '?', '#', '@', ':'])
+        {
+            location.push_str(&format!(", {field} {value}"));
+        }
+    }
+    format!("{location} — {reason}")
 }

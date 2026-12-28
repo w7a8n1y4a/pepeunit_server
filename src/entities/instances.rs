@@ -156,11 +156,10 @@ pub struct PublishedOperation {
 pub struct CurrentInstance {
     #[serde(default)]
     pub schema_version: SchemaVersion,
-    pub name: String,
     pub version: String,
-    pub description: String,
     pub license: String,
     pub swagger: String,
+    #[serde(skip_serializing, default)]
     pub telegram_bot: String,
     pub feature_flags: FeatureFlags,
     pub settings: PublicSettings,
@@ -168,6 +167,8 @@ pub struct CurrentInstance {
     pub metrics: PublicMetrics,
     pub contacts: PublicContacts,
     pub icon_uuid: Uuid,
+    #[serde(default)]
+    pub image_bin: String,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
 }

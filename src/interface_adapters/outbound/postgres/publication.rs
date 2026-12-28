@@ -28,6 +28,7 @@ struct PublicationRow {
     email: String,
     telegram: String,
     icon_uuid: Uuid,
+    image_bin: Vec<u8>,
     latitude: Option<f64>,
     longitude: Option<f64>,
 }
@@ -239,7 +240,7 @@ impl PublicationStore for PostgresStore {
     async fn instance_settings(&self) -> Result<PublicationSettings> {
         let row: PublicationRow = sqlx::query_as(
             "SELECT pu_telegram_bot_link AS telegram_bot, pu_instance_owner_email AS email,
-                    pu_instance_owner_tg AS telegram, icon_uuid, pu_instance_lat AS latitude, pu_instance_lon AS longitude,
+                    pu_instance_owner_tg AS telegram, icon_uuid, icons.image_bin, pu_instance_lat AS latitude, pu_instance_lon AS longitude,
                     (SELECT to_jsonb(flags) FROM (SELECT
                         pu_ff_datapipe_enable, pu_ff_federation_enable, pu_ff_telegram_bot_enable
                     ) AS flags) AS feature_flags,
@@ -254,7 +255,8 @@ impl PublicationStore for PostgresStore {
                         pu_mqtt_max_client_id_len, pu_mqtt_max_clients, pu_mqtt_max_len_message_queue,
                         pu_mqtt_max_payload_size, pu_mqtt_max_qos, pu_mqtt_max_topic_alias, pu_mqtt_max_topic_levels
                     ) AS settings) AS settings
-             FROM instance_settings WHERE uuid = $1",
+             FROM instance_settings JOIN icons ON icons.uuid = instance_settings.icon_uuid
+             WHERE instance_settings.uuid = $1",
         ).bind(Self::SETTINGS_UUID).fetch_one(&self.pool).await.context("Read public instance settings")?;
         Ok(PublicationSettings {
             telegram_bot: row.telegram_bot,
@@ -265,6 +267,7 @@ impl PublicationStore for PostgresStore {
                 telegram: row.telegram,
             },
             icon_uuid: row.icon_uuid,
+            image: row.image_bin,
             latitude: row.latitude,
             longitude: row.longitude,
         })

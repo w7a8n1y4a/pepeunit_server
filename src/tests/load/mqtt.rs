@@ -121,55 +121,16 @@ impl MqttLoad {
         profile.print(&api, Self::REPOSITORY);
         let start = Instant::now();
         let mut results = Results::default();
-        let result = async {
-            println!("[setup] Reading instance capabilities");
-            let run = Run::with_tokens(api, String::new(), backend).await?;
-            ensure!(
-                run.feature("pu_ff_datapipe_enable"),
-                "Enable DataPipe on the test instance"
-            );
-            let settings = &run.instance["settings"];
-            let interval = profile.connection_interval(settings)?;
-            let windows = settings["pu_time_window_sizes"]
-                .as_array()
-                .context("Missing DataPipe time windows")?;
-            ensure!(
-                windows.iter().any(|value| value.as_u64() == Some(Profile::AGGREGATION_SECONDS)),
-                "The MQTT load requires the {}s Aggregation window",
-                Profile::AGGREGATION_SECONDS
-            );
-            let verification_budget = Self::DRAIN_TIMEOUT + verification::CHECK_TIMEOUT;
-            let required_window = (profile.duration + verification_budget)
-                .as_secs()
-                .max(Profile::MIN_WINDOW_SECONDS);
-            let time_window = windows
-                .iter()
-                .filter_map(serde_json::Value::as_u64)
-                .filter(|&seconds| seconds >= required_window)
-                .min()
-                .with_context(|| {
-                    format!("PU_TEST_LOAD_MQTT_DURATION requires a DataPipe retention window of at least {required_window}s")
-                })?;
-            let outcome = Self::run(
-                &run,
-                &profile,
-                &environment,
-                interval,
-                time_window,
-                &mut results,
-                start,
-            )
-            .await;
-            println!("[cleanup] Removing the test account and its resources");
-            let cleanup_started = Instant::now();
-            let cleanup = run.clean_load().await;
-            results.cleanup = cleanup_started.elapsed();
-            if let Err(error) = &cleanup {
-                eprintln!("[cleanup] {error:#}");
-            }
-            outcome.and(cleanup)
+        let mut run = Run::with_tokens(api, String::new(), backend);
+        let outcome = Self::run(&mut run, &profile, &environment, &mut results, start).await;
+        println!("[cleanup] Removing the test account and its resources");
+        let cleanup_started = Instant::now();
+        let cleanup = run.clean_load().await;
+        results.cleanup = cleanup_started.elapsed();
+        if let Err(error) = &cleanup {
+            eprintln!("[cleanup] {error:#}");
         }
-        .await;
+        let result = outcome.and(cleanup);
         let elapsed = start.elapsed();
         if results.setup.is_zero() {
             results.setup = elapsed.saturating_sub(results.cleanup);
@@ -179,14 +140,43 @@ impl MqttLoad {
     }
 
     async fn run(
-        run: &Run,
+        run: &mut Run,
         profile: &Profile,
         environment: &MqttLoadEnvironment,
-        interval: Duration,
-        time_window: u64,
         results: &mut Results,
         started: Instant,
     ) -> Result<()> {
+        println!("[setup] Registering a test account and reading instance capabilities");
+        let user = run.account('l').await?;
+        run.instance = run.api.get(Api::INSTANCE, Some(&user.token)).await?;
+        ensure!(
+            run.feature("pu_ff_datapipe_enable"),
+            "Enable DataPipe on the test instance"
+        );
+        let settings = &run.instance["settings"];
+        let interval = profile.connection_interval(settings)?;
+        let windows = settings["pu_time_window_sizes"]
+            .as_array()
+            .context("Missing DataPipe time windows")?;
+        ensure!(
+            windows
+                .iter()
+                .any(|value| value.as_u64() == Some(Profile::AGGREGATION_SECONDS)),
+            "The MQTT load requires the {}s Aggregation window",
+            Profile::AGGREGATION_SECONDS
+        );
+        let verification_budget = Self::DRAIN_TIMEOUT + verification::CHECK_TIMEOUT;
+        let required_window = (profile.duration + verification_budget)
+            .as_secs()
+            .max(Profile::MIN_WINDOW_SECONDS);
+        let time_window = windows
+            .iter()
+            .filter_map(serde_json::Value::as_u64)
+            .filter(|&seconds| seconds >= required_window)
+            .min()
+            .with_context(|| {
+                format!("PU_TEST_LOAD_MQTT_DURATION requires a DataPipe retention window of at least {required_window}s")
+            })?;
         let routing_run = Uuid::new_v4();
         let timing_path = routing_timing::path(routing_run);
         run.track(Cleanup::RoutingTiming(routing_run));
@@ -197,8 +187,7 @@ impl MqttLoad {
         )
         .await
         .context("Start server-side MQTT routing timing")?;
-        println!("[setup] Registering a test account and synchronizing the firmware repository");
-        let user = run.account('l').await?;
+        println!("[setup] Synchronizing the firmware repository");
         let repo = run
             .repo(&user.token, Self::REPOSITORY, "Gitlab", None)
             .await?;

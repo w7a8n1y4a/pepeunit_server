@@ -59,9 +59,7 @@ impl TestNode {
         let snapshot = PublishInstance::new(
             db.store.clone(),
             InstanceDescriptor {
-                name: "Test",
                 version: "1.7.0",
-                description: "",
                 license: "AGPL-3.0-only",
                 swagger: String::new(),
                 mqtt_host: "localhost".into(),

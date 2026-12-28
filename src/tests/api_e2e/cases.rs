@@ -1,6 +1,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use reqwest::{Method, StatusCode, header::HeaderValue};
 use serde_json::{Value, json};
@@ -11,6 +12,14 @@ use crate::entities::instances::http_limits::HttpLimits;
 use crate::interface_adapters::inbound::http::{API_V1_PATH, documentation::ApiDocumentation};
 
 impl Run {
+    pub(super) fn account_read_paths(&self) -> Result<[String; 3]> {
+        Ok([
+            Api::INSTANCE.to_owned(),
+            "/error-codes".to_owned(),
+            format!("/icons/{}", Api::field(&self.instance, "icon_uuid")?),
+        ])
+    }
+
     pub(super) async fn check_instance(&self, isolated: bool) -> Result<()> {
         const FEATURE_FLAGS: [&str; 3] = [
             "pu_ff_datapipe_enable",
@@ -21,10 +30,11 @@ impl Run {
             self.instance["schema_version"] == "v1",
             "Unexpected instance schema version"
         );
-        Api::field(&self.instance, "name")?;
         Api::field(&self.instance, "version")?;
         ensure!(
-            self.instance.get("grafana").is_none()
+            ["grafana", "name", "description", "telegram_bot"]
+                .iter()
+                .all(|key| self.instance.get(*key).is_none())
                 && self.instance["feature_flags"]
                     .as_object()
                     .is_some_and(|flags| {
@@ -33,7 +43,7 @@ impl Run {
                                 .iter()
                                 .all(|flag| flags.get(*flag).is_some_and(Value::is_boolean))
                     }),
-            "Unexpected public instance feature fields"
+            "Unexpected instance fields or feature flags"
         );
         DateTime::parse_from_rfc3339(Api::field(&self.instance["state"], "instance_datetime")?)?;
         let metrics = self.instance["metrics"]
@@ -200,7 +210,7 @@ impl Run {
         } else {
             ensure!(history.is_null(), "Invalid federation device history");
         }
-        let catalog = self.api.get("/error-codes", None).await?;
+        let catalog = self.api.get("/error-codes", Some(&self.owner)).await?;
         for (name, number) in Api::error_codes()
             .as_object()
             .context("Read expected error catalog")?
@@ -235,11 +245,17 @@ impl Run {
         let paths = openapi["paths"].as_object().context("OpenAPI paths")?;
         let base = self.api.base()?;
         let prefix = base.path().trim_end_matches('/');
-        let version = self.api.get("", None).await?;
         ensure!(
-            version["version"] == self.instance["version"],
-            "API root returned a different server version"
+            !paths.contains_key(prefix),
+            "Removed API root is still present in OpenAPI"
         );
+        for token in [None, Some(self.owner.as_str())] {
+            Api::expect(
+                self.api.request(Method::GET, "", token),
+                StatusCode::NOT_FOUND,
+            )
+            .await?;
+        }
         let docs = Api::new(base.join(ApiDocumentation::SWAGGER_PATH)?.into())?;
         let swagger = Api::expect(docs.request(Method::GET, "", None), StatusCode::OK)
             .await?
@@ -250,8 +266,9 @@ impl Run {
             "Swagger does not fetch the public OpenAPI URL"
         );
         for (verb, route) in [
-            ("get", ""),
             ("get", Api::INSTANCE),
+            ("get", "/error-codes"),
+            ("get", "/icons/{uuid}"),
             ("get", dashboard_path),
             ("get", versions_path),
             ("get", devices_path),
@@ -305,7 +322,7 @@ impl Run {
                         .iter()
                         .all(|key| current[*key] == self.instance["feature_flags"][*key])
             }),
-            "Owner and public instance flags differ"
+            "Owner settings and instance flags differ"
         );
         ensure!(
             current["pu_instance_max_pagination_size"]
@@ -400,21 +417,50 @@ impl Run {
                 "Invalid storage usage for {database}"
             );
         }
-        let icon = Api::expect(
-            self.api.request(
-                Method::GET,
-                &format!("/icons/{}", Api::field(&current, "icon_uuid")?),
-                None,
-            ),
-            StatusCode::OK,
-        )
-        .await?;
         ensure!(
-            icon.headers()
-                .get("content-type")
-                .is_some_and(|value| value == "image/png"),
-            "Default instance icon has the wrong format"
+            current["icon_uuid"] == self.instance["icon_uuid"],
+            "Instance icon UUID differs from settings"
         );
+        for path in self.account_read_paths()? {
+            let response = Api::expect(
+                self.api.request(Method::GET, &path, Some(&self.owner)),
+                StatusCode::OK,
+            )
+            .await?;
+            ensure!(
+                response
+                    .headers()
+                    .get("cache-control")
+                    .is_some_and(|value| value == "private, no-store"),
+                "GET {path} can be cached outside the account session"
+            );
+            if path.starts_with("/icons/") {
+                ensure!(
+                    response
+                        .headers()
+                        .get("content-type")
+                        .is_some_and(|value| value == "image/png"),
+                    "Default instance icon has the wrong format"
+                );
+                let image = STANDARD.decode(Api::field(&self.instance, "image_bin")?)?;
+                let downloaded = response.bytes().await?;
+                ensure!(
+                    image.starts_with(b"\x89PNG\r\n\x1a\n")
+                        && downloaded.as_ref() == image.as_slice(),
+                    "Embedded instance image differs from the downloaded PNG"
+                );
+            } else {
+                response.bytes().await?;
+            }
+            for token in [None, Some(self.backend.as_str())] {
+                Api::expect_error(
+                    self.api.request(Method::GET, &path, token),
+                    StatusCode::FORBIDDEN,
+                    "ACCESS_AGENT_TYPE_NOT_ALLOWED",
+                )
+                .await?;
+            }
+        }
         Ok(())
     }
 
@@ -762,6 +808,13 @@ impl Run {
         let other = self.account('o').await?;
         let admin_path = format!("/users/{}/admin", other.uuid);
         for token in [&user.token, &admin.token] {
+            for path in self.account_read_paths()? {
+                Api::expect(
+                    self.api.request(Method::GET, &path, Some(token)),
+                    StatusCode::OK,
+                )
+                .await?;
+            }
             for method in [Method::PUT, Method::DELETE] {
                 Api::expect_error(
                     self.api.request(method, &admin_path, Some(token)),
@@ -1322,22 +1375,19 @@ impl Run {
     pub(super) async fn check_federation_private_peer(&self) -> Result<()> {
         const PEER: &str = "http://peer:5000";
         let remote_api = Api::new(format!("{PEER}{API_V1_PATH}"))?;
-        let remote = Api::wait(
+        Api::wait(
             Api::EVENT_TIMEOUT,
-            "The second Pepeunit instance did not publish its state",
-            || async {
-                Ok(remote_api
-                    .get(Api::INSTANCE, None)
-                    .await
-                    .unwrap_or_default())
+            "The second Pepeunit instance did not become ready",
+            || {
+                Api::expect_error(
+                    remote_api.request(Method::GET, Api::INSTANCE, None),
+                    StatusCode::FORBIDDEN,
+                    "ACCESS_AGENT_TYPE_NOT_ALLOWED",
+                )
             },
-            |state| state["schema_version"] == "v1",
+            |()| true,
         )
         .await?;
-        ensure!(
-            remote["swagger"] != self.instance["swagger"],
-            "Use a separate instance for federation"
-        );
         let admin = self.admin().await?;
         Api::expect_error(
             self.api
@@ -1390,7 +1440,7 @@ impl Run {
     }
 
     pub(super) async fn check_launcher(&self) -> Result<()> {
-        let before = self.api.get(Api::INSTANCE, None).await?["state"].clone();
+        let before = self.api.get(Api::INSTANCE, Some(&self.owner)).await?["state"].clone();
         let notifications = || {
             Api::json(
                 self.api
@@ -1414,7 +1464,7 @@ impl Run {
         let result = Api::wait(
             Duration::from_secs(900),
             "Owner API test run did not finish",
-            || self.api.get(Api::INSTANCE, None),
+            || self.api.get(Api::INSTANCE, Some(&self.owner)),
             |row| {
                 let state = &row["state"];
                 state["integration_tests_datetime"] != before["integration_tests_datetime"]

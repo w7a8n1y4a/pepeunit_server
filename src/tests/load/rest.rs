@@ -21,9 +21,7 @@ use super::{LOAD_REPORT_INTERVAL, client::Api};
 use crate::frameworks::lifecycle;
 use crate::interface_adapters::inbound::http::rate_limit::MODE_HEADER;
 
-pub(crate) struct RestLoad;
-
-struct Profile {
+pub(crate) struct RestLoad {
     users: usize,
     spawn_rate: u64,
     duration: u64,
@@ -31,6 +29,7 @@ struct Profile {
 }
 
 struct ClientWindow {
+    token: Arc<str>,
     start: Instant,
     steady: Instant,
     end: Instant,
@@ -81,21 +80,24 @@ impl RestLoad {
         ("/unit-io", Some("unit_ios")),
     ];
 
-    pub async fn execute(args: &[OsString]) -> Result<()> {
-        let profile = Profile::parse(args)?;
-        let api = Api::from_env()?;
-        let delays = (0..profile.users)
-            .map(|index| Duration::from_secs_f64(index as f64 / profile.spawn_rate as f64))
+    pub fn duration_seconds(&self) -> i64 {
+        (self.duration + (self.users as u64).div_ceil(self.spawn_rate)) as i64
+    }
+
+    pub async fn execute(self, api: Api, token: String) -> Result<()> {
+        let token = Arc::<str>::from(token);
+        let delays = (0..self.users)
+            .map(|index| Duration::from_secs_f64(index as f64 / self.spawn_rate as f64))
             .collect::<Vec<_>>();
         let clients = delays.len();
         let ramp = delays.last().copied().unwrap_or_default();
-        let duration = ramp + Duration::from_secs(profile.duration);
-        let interval_nanos = (1_000_000_000 * profile.users as u64).div_ceil(profile.rps());
+        let duration = ramp + Duration::from_secs(self.duration);
+        let interval_nanos = (1_000_000_000 * self.users as u64).div_ceil(self.rps());
         let interval = Duration::from_nanos(interval_nanos);
-        profile.print(&api, clients, ramp);
+        self.print(&api, clients, ramp);
         println!("[setup] Checking HTTP limiter mode and reading the instance pagination limit");
         let current = Api::expect(
-            api.request(Method::GET, Api::INSTANCE, None),
+            api.request(Method::GET, Api::INSTANCE, Some(&token)),
             StatusCode::OK,
         )
         .await?;
@@ -112,7 +114,7 @@ impl RestLoad {
             .filter(|&limit| limit > 0)
             .context("Invalid pagination limit")?;
         println!(
-            "[load] Starting public GET requests with a page size up to {}",
+            "[load] Starting authenticated GET requests with a page size up to {}",
             maximum.min(100)
         );
         let start = Instant::now();
@@ -125,6 +127,7 @@ impl RestLoad {
                 api.clone(),
                 index,
                 ClientWindow {
+                    token: token.clone(),
                     start: start + delay,
                     steady,
                     end,
@@ -296,7 +299,7 @@ impl RestLoad {
         let started = Instant::now();
         let result = timeout_at(
             window.end + Self::DRAIN_TIMEOUT,
-            Self::request(api, index, requests, maximum),
+            Self::request(api, &window.token, index, requests, maximum),
         )
         .await;
         let Ok(result) = result else {
@@ -337,12 +340,13 @@ impl RestLoad {
 
     async fn request(
         api: &Api,
+        token: &str,
         index: usize,
         requests: usize,
         maximum: u64,
     ) -> Result<RequestResult> {
         let (path, collection) = Self::ROUTES[(index + requests) % Self::ROUTES.len()];
-        let mut request = api.request(Method::GET, path, None);
+        let mut request = api.request(Method::GET, path, Some(token));
         let limit = 1 + ((index + requests) as u64 % maximum.min(100));
         if collection.is_some() {
             request = request.query(&[("limit", limit), ("offset", requests as u64 % 31)]);
@@ -487,7 +491,7 @@ impl Requests {
     }
 }
 
-impl Profile {
+impl RestLoad {
     fn rps(&self) -> u64 {
         self.rps.unwrap_or(self.users as u64)
     }
@@ -504,7 +508,7 @@ impl Profile {
         println!("  GET routes         {}", routes.join(", "));
     }
 
-    fn parse(args: &[OsString]) -> Result<Self> {
+    pub fn parse(args: &[OsString]) -> Result<Self> {
         let mut profile = Self {
             users: setting("PU_TEST_LOAD_REST_USERS", 400)?,
             spawn_rate: setting("PU_TEST_LOAD_REST_SPAWN_RATE", 10)?,

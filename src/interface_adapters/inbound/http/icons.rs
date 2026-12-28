@@ -1,18 +1,24 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Multipart, Path, State, multipart::MultipartRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use moka::{policy::EvictionPolicy, sync::Cache};
 use serde::Serialize;
 use serde_json::Value;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::validation::utc_timestamp;
-use super::{ApiError, ValidationIssue, ValidationResponse, get_only, request_token, upload};
+use super::{
+    ApiError, PRIVATE_NO_STORE, SessionHeaders, ValidationIssue, ValidationResponse,
+    account_access, get_only, request_token, upload,
+};
 use crate::entities::identity::icons::{IconContent, IconMetadata, IconTarget, IconTargetKind};
 use crate::use_cases::identity::icons::{
     IconImages, IconReplacements, IconStore, ReadIcon, UploadIcon,
@@ -22,7 +28,10 @@ use crate::use_cases::identity::{AgentAccounts, AgentTokens};
 pub struct IconsApi<R, T, I> {
     pub read: ReadIcon<R>,
     pub upload: UploadIcon<R, T, I>,
+    pub publication_requested: Arc<Notify>,
 }
+
+type IconCache = Cache<Uuid, (HeaderValue, Bytes)>;
 
 #[derive(Serialize)]
 struct IconResponse {
@@ -49,49 +58,74 @@ where
     T: AgentTokens + 'static,
     I: IconImages + 'static,
 {
+    const CACHE_CAPACITY: u64 = 50;
+    const CACHE_TTL: Duration = Duration::from_secs(5);
+
     pub fn router(self, prefix: &str) -> Router {
+        let cache = IconCache::builder()
+            .max_capacity(Self::CACHE_CAPACITY)
+            .time_to_live(Self::CACHE_TTL)
+            .eviction_policy(EvictionPolicy::lru())
+            .build();
         Router::new()
             .route(&format!("{prefix}/icons"), post(Self::upload))
             .route(
                 &format!("{prefix}/icons/{{uuid}}"),
                 get(Self::read).head(get_only),
             )
+            .layer(Extension(cache))
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))
     }
 
     async fn read(
         State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Extension(cache): Extension<IconCache>,
         Path(uuid): Path<String>,
     ) -> Result<Response, ApiError> {
+        account_access(&api.upload.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        let icon = api.read.execute(uuid).await?;
-        let etag = HeaderValue::from_str(&format!("\"{}\"", icon.image_hash))
-            .map_err(anyhow::Error::from)?;
+        let (etag, png) = if let Some(icon) = cache.get(&uuid) {
+            icon
+        } else {
+            let icon = api.read.execute(uuid).await?;
+            let etag = HeaderValue::from_str(&format!("\"{}\"", icon.image_hash))
+                .map_err(anyhow::Error::from)?;
+            let content = (etag, Bytes::from(icon.png));
+            cache.insert(uuid, content.clone());
+            content
+        };
         Ok((
             [
                 (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
                 (header::ETAG, etag),
                 (
                     header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                    HeaderValue::from_static(PRIVATE_NO_STORE),
                 ),
             ],
-            icon.png,
+            png,
         )
             .into_response())
     }
 
     async fn upload(
         State(api): State<Arc<Self>>,
+        Extension(cache): Extension<IconCache>,
         headers: HeaderMap,
         form: Result<Multipart, MultipartRejection>,
     ) -> Result<(StatusCode, Json<IconResponse>), ApiError> {
         let (target, file) = IconUpload::read(form).await?;
+        let instance = target.kind == IconTargetKind::Instance;
         let icon = api
             .upload
             .execute(request_token(&headers)?, target, file)
             .await?;
+        cache.invalidate_all();
+        if instance {
+            api.publication_requested.notify_one();
+        }
         Ok((StatusCode::CREATED, Json(icon.into())))
     }
 }

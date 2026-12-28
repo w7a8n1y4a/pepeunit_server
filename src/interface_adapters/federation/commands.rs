@@ -1,10 +1,7 @@
 use super::*;
 use crate::{
     entities::{devices::topics::Direction, repositories::RepositoryAddress},
-    use_cases::{
-        federation::protocol::{Page, Search, fingerprint_valid, public_address},
-        identity::icons::IconStore,
-    },
+    use_cases::federation::protocol::{Page, Search, fingerprint_valid, public_address},
 };
 use chrono::{DateTime, Utc};
 
@@ -73,17 +70,11 @@ impl Federation {
                 json!(timing.federation_publication_interval);
         }
         let state = self.store().local_counters().await?;
-        let image = self
-            .store()
-            .icon_content(data.icon_uuid)
-            .await?
-            .map(|v| STANDARD.encode(v.png))
-            .unwrap_or_default();
         let stamp =
             DateTime::<Utc>::from_timestamp_millis(self.now()).context("InvalidResponse")?;
         Ok(
             json!({"instance":instance,"time":{"instance_datetime":stamp,"last_successful_start_datetime":data.state.last_successful_start_datetime},
-             "state":state,"image_bin":image}),
+             "state":state,"image_bin":data.image_bin}),
         )
     }
     pub(super) async fn save_card(

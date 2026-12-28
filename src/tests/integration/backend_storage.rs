@@ -1693,9 +1693,7 @@ async fn stores_hourly_device_counts_from_recently_successful_trusted_peers() ->
     let mut snapshot = PublishInstance::new(
         database.store.clone(),
         InstanceDescriptor {
-            name: "Test instance",
             version: "1.6.0",
-            description: "",
             license: "",
             swagger: String::new(),
             mqtt_host: "local.test".into(),
@@ -1706,6 +1704,11 @@ async fn stores_hourly_device_counts_from_recently_successful_trusted_peers() ->
     )
     .execute()
     .await?;
+    let response = serde_json::to_value(&snapshot.instance)?;
+    for field in ["name", "description", "telegram_bot"] {
+        assert!(response.get(field).is_none());
+    }
+    assert!(!snapshot.instance.image_bin.is_empty());
     snapshot.instance.feature_flags.pu_ff_federation_enable = true;
     let dashboard = || ReadPublicDashboard::new(database.store.clone(), LOCAL.into());
     assert_eq!(

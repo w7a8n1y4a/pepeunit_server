@@ -44,7 +44,10 @@ async fn api_e2e_requires_pre_run_cleanup_when_post_run_cleanup_is_disabled() ->
             )
             .route(
                 "/instance",
-                get(|State(seen): State<Arc<Mutex<Vec<Method>>>>| async move {
+                get(|State(seen): State<Arc<Mutex<Vec<Method>>>>, headers: HeaderMap| async move {
+                    if headers.get("x-auth-token").is_none_or(|token| token != "test-owner") {
+                        return StatusCode::FORBIDDEN;
+                    }
                     seen.lock().unwrap().push(Method::GET);
                     StatusCode::SERVICE_UNAVAILABLE
                 }),

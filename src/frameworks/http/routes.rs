@@ -170,6 +170,7 @@ pub(super) struct HttpRoutes<'a> {
     pub(super) postgres: &'a PostgresStore,
     pub(super) tokens: &'a JwtTokens,
     pub(super) published: &'a Arc<PublishedView>,
+    pub(super) publication_requested: &'a Arc<tokio::sync::Notify>,
     pub(super) domain: &'a str,
     pub(super) resources: &'a ClickHouseStore,
     pub(super) samples: &'a ClickHouseStore,
@@ -321,6 +322,7 @@ impl HttpRoutes<'_> {
             .merge(
                 IconsApi {
                     read: ReadIcon(self.postgres.clone()),
+                    publication_requested: self.publication_requested.clone(),
                     upload: UploadIcon {
                         identity: self.identity(),
                         images: PngIcons,

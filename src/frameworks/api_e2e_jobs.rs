@@ -18,7 +18,7 @@ use crate::interface_adapters::outbound::{
     monitoring::readiness::ApiReadiness, postgres::PostgresStore, security::jwt::JwtTokens,
 };
 use crate::tests::api_e2e::{
-    MqttLoad,
+    MqttLoad, RestLoad,
     client::{Api, UserKey},
 };
 use crate::use_cases::errors::{ApplicationError, Fault};
@@ -145,12 +145,29 @@ impl ApiE2eJobs {
             return Ok(status);
         }
         println!("[setup] Getting the instance Owner for the test run");
-        let postgres = PostgresStore::connect(&dsn, 1).await?;
-        let owner = postgres
+        let owner = Self::owner_uuid(&dsn).await?;
+        runner.command(owner)?.print(args).await
+    }
+
+    async fn owner_uuid(dsn: &str) -> Result<Uuid> {
+        PostgresStore::connect(dsn, 1)
+            .await?
             .owner_uuid()
             .await?
-            .context("The configured instance has no active Owner")?;
-        runner.command(owner)?.print(args).await
+            .context("The configured instance has no active Owner")
+    }
+
+    pub async fn run_rest_load(args: &[OsString]) -> Result<()> {
+        let load = RestLoad::parse(args)?;
+        if let Ok(token) = env::var(ApiE2eEnvironment::OWNER_TOKEN) {
+            return load.execute(Api::from_env()?, token).await;
+        }
+        let (environment, secret) = ApiE2eEnvironment::for_command()?;
+        let owner = Self::owner_uuid(&DatabaseEnvironment::postgres_dsn()?).await?;
+        let expires =
+            Utc::now().timestamp() + load.duration_seconds() + SuiteLauncher::LIFETIME_SECONDS;
+        let token = JwtTokens::new(&secret)?.issue_session(owner, expires)?;
+        load.execute(Api::new(environment.base_url)?, token).await
     }
 
     pub async fn run_mqtt_load() -> Result<()> {

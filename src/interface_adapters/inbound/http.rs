@@ -36,7 +36,7 @@ use crate::entities::language::Language;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::{
-    Arc,
+    Arc, LazyLock,
     atomic::{AtomicI32, Ordering},
 };
 use std::{convert::Infallible, ops::Deref};
@@ -99,14 +99,23 @@ pub(crate) fn authenticated<R: AgentAccounts + 'static, T: AgentTokens + 'static
 }
 async fn require_account<R: AgentAccounts, T: AgentTokens>(
     State(identity): State<Arc<ResolveAgent<T, R>>>,
+    headers: SessionHeaders,
     request: Request,
     next: axum::middleware::Next,
 ) -> Result<Response, ApiError> {
-    let viewer = request_session(&identity, &request).await?;
+    account_access(&identity, &headers).await?;
+    Ok(next.run(request).await)
+}
+
+async fn account_access<R: AgentAccounts, T: AgentTokens>(
+    identity: &ResolveAgent<T, R>,
+    headers: &SessionHeaders,
+) -> Result<(), ApiError> {
+    let viewer = session(identity, headers).await?;
     crate::use_cases::identity::authorization::Authorization(&viewer.agent)
         .user(crate::entities::identity::UserRole::User)
         .map_err(ApiError::Fault)?;
-    Ok(next.run(request).await)
+    Ok(())
 }
 
 pub const API_V1_PATH: &str = "/api/v1";
@@ -213,7 +222,6 @@ struct PeerQuery {
 impl<R: PeerStore + AgentAccounts + 'static, T: AgentTokens + 'static> PublicApi<R, T> {
     pub fn router(self, api_prefix: &str) -> Router {
         Router::new()
-            .route(api_prefix, get(Self::version))
             .route(
                 &format!("{api_prefix}/error-codes"),
                 get(Self::error_codes).head(get_only),
@@ -239,21 +247,23 @@ impl<R: PeerStore + AgentAccounts + 'static, T: AgentTokens + 'static> PublicApi
             .with_state(Arc::new(self))
     }
 
-    async fn error_codes() -> impl IntoResponse {
-        Json(ErrorCode::catalog())
-    }
-
-    async fn version() -> impl IntoResponse {
-        Json(serde_json::json!({ "version": env!("CARGO_PKG_VERSION") }))
+    async fn error_codes(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+    ) -> Result<Response, ApiError> {
+        static CODES: LazyLock<std::collections::BTreeMap<&str, u32>> =
+            LazyLock::new(ErrorCode::catalog);
+        account_access(&api.identity, &headers).await?;
+        Ok(private_json(&*CODES))
     }
 
     async fn instance(
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
     ) -> Result<Response, ApiError> {
-        anonymous_session(&api.identity, &headers).await?;
+        account_access(&api.identity, &headers).await?;
         let snapshot = api.published.snapshot.load();
-        Ok(Json(&snapshot.instance).into_response())
+        Ok(private_json(&snapshot.instance))
     }
 
     async fn peers(

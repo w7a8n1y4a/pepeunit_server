@@ -18,13 +18,13 @@ impl ApiReadiness {
             .context("Configure API readiness client")?;
         Ok(Self {
             client,
-            url: format!("{base_url}/instance"),
+            url: format!("{base_url}/openapi.json"),
         })
     }
 
     pub(crate) async fn is_ready(&self) -> bool {
         self.client
-            .get(&self.url)
+            .head(&self.url)
             .send()
             .await
             .is_ok_and(|response| response.status().is_success())

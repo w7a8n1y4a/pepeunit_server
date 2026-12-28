@@ -426,6 +426,14 @@ impl Run {
         let repo = self.universal(&user.token).await?;
         let row = self.unit(&user, &repo, "Private").await?;
         let device = Device::configure(&self.api, &user.token, &row).await?;
+        for path in self.account_read_paths()? {
+            Api::expect_error(
+                self.api.request(Method::GET, &path, Some(device.token()?)),
+                StatusCode::FORBIDDEN,
+                "ACCESS_AGENT_TYPE_NOT_ALLOWED",
+            )
+            .await?;
+        }
         let output = device.topic("output", "output_counter")?;
         let unit_fields = [
             "uuid",

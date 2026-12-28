@@ -21,8 +21,8 @@ variables:
       fi
       ready=false
       for i in {1..30}; do
-        if [[ $(curl -sS --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' \
-          "https://$domain/api/v1/instance") == 200 ]]; then
+        if [[ $(curl -sSI --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' \
+          "https://$domain/api/v1/openapi.json") == 200 ]]; then
           ready=true
           break
         fi

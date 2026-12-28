@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
@@ -54,15 +55,14 @@ pub struct PublicationSettings {
     pub settings: RuntimePublicSettings,
     pub contacts: PublicContacts,
     pub icon_uuid: Uuid,
+    pub image: Vec<u8>,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
 }
 
 #[derive(Clone)]
 pub struct InstanceDescriptor {
-    pub name: &'static str,
     pub version: &'static str,
-    pub description: &'static str,
     pub license: &'static str,
     pub swagger: String,
     pub mqtt_host: String,
@@ -127,9 +127,7 @@ impl<R: PublicationStore> PublishInstance<R> {
         let descriptor = &self.descriptor;
         let instance = CurrentInstance {
             schema_version: SchemaVersion::V1,
-            name: descriptor.name.to_owned(),
             version: descriptor.version.to_owned(),
-            description: descriptor.description.to_owned(),
             license: descriptor.license.to_owned(),
             swagger: descriptor.swagger.clone(),
             telegram_bot: data.telegram_bot,
@@ -149,6 +147,7 @@ impl<R: PublicationStore> PublishInstance<R> {
             metrics,
             contacts: data.contacts,
             icon_uuid: data.icon_uuid,
+            image_bin: STANDARD.encode(data.image),
             latitude: data.latitude,
             longitude: data.longitude,
         };

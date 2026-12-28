@@ -435,6 +435,7 @@ impl HttpServer {
             postgres: &self.postgres,
             tokens: &self.tokens,
             published: &published,
+            publication_requested: &publication_requested,
             domain: &domain,
             resources: &resources,
             samples: &samples,

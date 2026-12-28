@@ -424,9 +424,7 @@ impl HttpEnvironment {
             overrides.mqtt_management_origin,
         )?;
         let descriptor = crate::use_cases::instances::InstanceDescriptor {
-            name: "pepeunit-backend",
             version: env!("CARGO_PKG_VERSION"),
-            description: "Pepeunit - Federated IoT Platform",
             license: "AGPL v3 License",
             swagger: format!("{origin}{}", ApiDocumentation::SWAGGER_PATH),
             mqtt_host: network.mqtt_host.clone(),

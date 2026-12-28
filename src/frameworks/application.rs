@@ -27,10 +27,7 @@ use crate::interface_adapters::outbound::{
     emqx::EmqxProvisioning, postgres::PostgresStore, routing_meter::RoutingMeter,
     security::jwt::JwtTokens,
 };
-use crate::tests::{
-    self,
-    api_e2e::{RestLoad, Suite},
-};
+use crate::tests::{self, api_e2e::Suite};
 use crate::use_cases::instances::{InstanceHttpRuntime, PublicationStore};
 use crate::use_cases::{errors::ApplicationError, identity::accounts::AssignInstanceOwner};
 
@@ -141,7 +138,7 @@ impl Application {
             Command::ApiE2eChild(args) => {
                 return Self::finish_test(runtime.block_on(Suite::execute(args))?);
             }
-            Command::RestLoad(args) => return runtime.block_on(RestLoad::execute(&args)),
+            Command::RestLoad(args) => return runtime.block_on(ApiE2eJobs::run_rest_load(&args)),
             Command::MqttLoad => return runtime.block_on(ApiE2eJobs::run_mqtt_load()),
             _ => unreachable!("Command handled before runtime initialization"),
         };

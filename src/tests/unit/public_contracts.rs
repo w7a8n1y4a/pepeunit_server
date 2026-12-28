@@ -54,6 +54,47 @@ fn profile_preferences_match_the_public_schema() -> Result<()> {
     Ok(())
 }
 
+fn instance_openapi_requires_an_account_and_includes_the_icon() -> Result<()> {
+    let schema: serde_json::Value = serde_json::from_str(include_str!(
+        "../../interface_adapters/inbound/http/openapi-v1.json"
+    ))?;
+    let paths = &schema["paths"];
+    assert!(paths.get("/api/v1").is_none());
+    for path in [
+        "/api/v1/instance",
+        "/api/v1/error-codes",
+        "/api/v1/icons/{uuid}",
+    ] {
+        let read = &paths[path]["get"];
+        assert_eq!(read["security"], json!([{"APIKeyHeader": []}]), "{path}");
+        assert!(read["responses"]["403"].is_object(), "{path}");
+    }
+    let instance = &schema["components"]["schemas"]["CurrentInstanceSchemaV1"];
+    let fields = &instance["properties"];
+    let required = instance["required"]
+        .as_array()
+        .context("Required instance fields")?;
+    for key in ["name", "description", "telegram_bot"] {
+        assert!(fields.get(key).is_none());
+        assert!(!required.iter().any(|field| field == key));
+    }
+    for key in [
+        "image_bin",
+        "icon_uuid",
+        "settings",
+        "state",
+        "metrics",
+        "contacts",
+    ] {
+        assert!(fields.get(key).is_some());
+        assert!(required.iter().any(|field| field == key));
+    }
+    assert_eq!(fields["image_bin"]["type"], "string");
+    assert_eq!(fields["image_bin"]["contentEncoding"], "base64");
+    assert_eq!(fields["image_bin"]["contentMediaType"], "image/png");
+    Ok(())
+}
+
 fn tagged_manifest_preserves_markdown_documentation() -> Result<()> {
     let manifest = UnitManifestRepository::new()?
         .read_tagged(include_bytes!("../api_e2e/data/unit_manifest/unit.yml"))?;
@@ -837,6 +878,7 @@ fn backend_tokens_preserve_claims_and_reject_another_signing_key() -> Result<()>
 
 unit_cases! {
     sync profile_preferences_match_the_public_schema,
+    sync instance_openapi_requires_an_account_and_includes_the_icon,
     sync tagged_manifest_preserves_markdown_documentation,
     async readme_uses_compact_tables_and_command_names,
     sync aborted_api_e2e_runs_count_only_executed_scenarios_in_pass_rate,

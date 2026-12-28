@@ -3,7 +3,7 @@
   "info": {
     "title": "pepeunit-backend",
     "version": "1.7.0",
-    "description": "Pepeunit REST API v1. Read the local instance and discover peers at /api/v1/instance."
+    "description": "Pepeunit REST API v1. Use an account JWT in x-auth-token to read the local instance at /api/v1/instance."
   },
   "tags": [
     {
@@ -68,42 +68,6 @@
     }
   ],
   "paths": {
-    "/api/v1": {
-      "get": {
-        "tags": [
-          "Instance"
-        ],
-        "summary": "Read the server version",
-        "operationId": "getApiVersion",
-        "responses": {
-          "200": {
-            "description": "Running server version",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": [
-                    "version"
-                  ],
-                  "properties": {
-                    "version": {
-                      "type": "string"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          }
-        },
-        "security": []
-      }
-    },
     "/api/v1/metrics": {
       "get": {
         "tags": [
@@ -151,6 +115,9 @@
               }
             }
           },
+          "403": {
+            "description": "Requires an account JWT for User, Admin, or Owner."
+          },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
           },
@@ -159,7 +126,6 @@
           }
         },
         "security": [
-          {},
           {
             "APIKeyHeader": []
           }
@@ -1104,6 +1070,9 @@
               }
             }
           },
+          "403": {
+            "description": "Requires an account JWT for User, Admin, or Owner."
+          },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
           },
@@ -1111,7 +1080,11 @@
             "$ref": "#/components/responses/CapacityReached"
           }
         },
-        "security": []
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ]
       }
     },
     "/api/v1/peers": {
@@ -2447,7 +2420,11 @@
         ],
         "summary": "Download an icon",
         "operationId": "getIcon",
-        "security": [],
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
         "parameters": [
           {
             "name": "uuid",
@@ -2471,6 +2448,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Requires an account JWT for User, Admin, or Owner."
           },
           "422": {
             "description": "Validation Error",
@@ -9617,17 +9597,9 @@
             "title": "Schema Version",
             "default": "v1"
           },
-          "name": {
-            "type": "string",
-            "title": "Name"
-          },
           "version": {
             "type": "string",
             "title": "Version"
-          },
-          "description": {
-            "type": "string",
-            "title": "Description"
           },
           "license": {
             "type": "string",
@@ -9636,10 +9608,6 @@
           "swagger": {
             "type": "string",
             "title": "Swagger"
-          },
-          "telegram_bot": {
-            "type": "string",
-            "title": "Telegram Bot"
           },
           "feature_flags": {
             "$ref": "#/components/schemas/FeatureFlags"
@@ -9660,6 +9628,11 @@
             "type": "string",
             "format": "uuid",
             "title": "Icon Uuid"
+          },
+          "image_bin": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "contentMediaType": "image/png"
           },
           "latitude": {
             "anyOf": [
@@ -9686,18 +9659,16 @@
         },
         "type": "object",
         "required": [
-          "name",
           "version",
-          "description",
           "license",
           "swagger",
-          "telegram_bot",
           "feature_flags",
           "settings",
           "state",
           "metrics",
           "contacts",
-          "icon_uuid"
+          "icon_uuid",
+          "image_bin"
         ],
         "title": "CurrentInstanceSchemaV1"
       },

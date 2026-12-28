@@ -270,20 +270,21 @@ impl Run {
         .await
         .context("Clean data from previous API E2E runs")?;
         println!("[setup] Reading instance capabilities");
-        Self::with_tokens(api, owner, backend).await
+        let mut run = Self::with_tokens(api, owner, backend);
+        run.instance = run.api.get(Api::INSTANCE, Some(&run.owner)).await?;
+        Ok(run)
     }
 
-    async fn with_tokens(api: Api, owner: String, backend: String) -> Result<Self> {
-        let instance = api.get(Api::INSTANCE, None).await?;
-        Ok(Self {
+    fn with_tokens(api: Api, owner: String, backend: String) -> Self {
+        Self {
             api,
-            instance,
+            instance: Value::Null,
             owner,
             backend,
             id: Uuid::new_v4().simple().to_string()[..7].to_owned(),
             sequence: AtomicU32::new(0),
             cleanup: Mutex::new(Vec::new()),
-        })
+        }
     }
 
     fn feature(&self, name: &str) -> bool {

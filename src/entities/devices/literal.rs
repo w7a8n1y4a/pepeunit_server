@@ -87,6 +87,17 @@ impl LiteralError {
         self
     }
 
+    pub(crate) fn field(&self) -> Option<&str> {
+        match self.0.path.first() {
+            Some(ManifestPath::Key(field)) => Some(field),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn problem(&self) -> &LiteralProblem {
+        &self.0.problem
+    }
+
     pub fn into_issue(self) -> LiteralIssue {
         self.0
     }

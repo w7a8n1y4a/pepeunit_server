@@ -155,7 +155,11 @@ impl<R: ScheduledReports, B: BackendErrorLogs, U: UnitErrorLogs>
         if admins.clone().next().is_none() {
             return Ok(Vec::new());
         }
-        let errors = self.backend_logs.error_groups(Self::ERROR_GROUPS).await?;
+        let mut errors = self.backend_logs.error_groups(Self::ERROR_GROUPS).await?;
+        errors.retain(|entry| entry.count > 0);
+        if errors.is_empty() {
+            return Ok(Vec::new());
+        }
         let data = serde_json::to_value(InstanceDailySummary { errors })?;
         Ok(admins
             .map(|user| ActivityReport {
@@ -183,12 +187,16 @@ impl<R: ScheduledReports, B: BackendErrorLogs, U: UnitErrorLogs>
                 .unit_error_counts(&topics, moment - Self::LOG_WINDOW, moment)
                 .await?;
             for unit in batch {
+                let error_count = counts.get(&unit.uuid).copied().unwrap_or_default();
+                if error_count <= 0 {
+                    continue;
+                }
                 by_recipient
                     .entry(unit.recipient)
                     .or_default()
                     .push(UnitErrorCount {
                         unit_name: unit.name.clone(),
-                        error_count: counts.get(&unit.uuid).copied().unwrap_or_default(),
+                        error_count,
                     });
             }
         }
@@ -223,6 +231,7 @@ impl<R: ActivityReports + NotificationInbox + OwnerAccount> NotifyResourceLimits
         &self,
         then: DateTime<Utc>,
         metrics: impl IntoIterator<Item = (ResourceMetric, f64)>,
+        limits: impl IntoIterator<Item = (ResourceMetric, u64)>,
     ) -> Result<(), ApplicationError> {
         let metrics: IndexMap<_, _> = metrics
             .into_iter()
@@ -241,8 +250,12 @@ impl<R: ActivityReports + NotificationInbox + OwnerAccount> NotifyResourceLimits
         }
         let recipient = self.0.owner_uuid().await?.ok_or_else(user_not_found)?;
         self.0.notification_settings(recipient).await?;
-        let data =
-            serde_json::to_value(ResourceLimitReport { metrics }).map_err(anyhow::Error::new)?;
+        let limits = limits
+            .into_iter()
+            .filter(|(metric, _)| metrics.contains_key(metric))
+            .collect();
+        let data = serde_json::to_value(ResourceLimitReport { metrics, limits })
+            .map_err(anyhow::Error::new)?;
         self.0
             .record_reports(vec![ActivityReport {
                 uuid: Uuid::new_v4(),

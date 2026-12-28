@@ -28,4 +28,6 @@ pub struct UnitDailySummary {
 #[derive(Deserialize, Serialize)]
 pub struct ResourceLimitReport {
     pub metrics: IndexMap<ResourceMetric, f64>,
+    #[serde(default)]
+    pub limits: IndexMap<ResourceMetric, u64>,
 }

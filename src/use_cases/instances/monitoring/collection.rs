@@ -94,6 +94,16 @@ where
             (ResourceMetric::ClickHouse, sample.cc_disk_percent),
         ];
         self.history.append_resource_sample(sample).await?;
-        self.alerts.execute(at, metrics).await
+        self.alerts
+            .execute(
+                at,
+                metrics,
+                [
+                    (ResourceMetric::Network, limits.network_bytes_per_second),
+                    (ResourceMetric::Postgres, limits.postgres_bytes),
+                    (ResourceMetric::ClickHouse, limits.clickhouse_bytes),
+                ],
+            )
+            .await
     }
 }

@@ -93,16 +93,15 @@ impl<R: UserProfiles> ChangeProfile<R> {
         &self,
         agent: &Agent,
         uuid: Uuid,
-        mut changes: ProfileChanges,
+        changes: ProfileChanges,
     ) -> Result<UserProfile, ApplicationError> {
         let authorization = Authorization(agent);
         authorization.user(UserRole::User)?;
         authorization.check_creator(Some(uuid), "User")?;
-        changes.login = changes.login.filter(|login| !login.is_empty());
         if changes
             .login
             .as_deref()
-            .is_some_and(|login| !NamePolicy::allows(login))
+            .is_some_and(|login| !login.is_empty() && !NamePolicy::allows(login))
         {
             return Err(
                 Fault::user_invalid(ErrorCode::UserLoginInvalid, "Login is not correct").into(),

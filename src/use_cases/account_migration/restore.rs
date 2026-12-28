@@ -8,7 +8,6 @@ use crate::entities::{
     identity::accounts::UserProfile,
     notifications::NotificationSettings,
     repositories::{CredentialStatus, RepositoryCredential},
-    shared::name::NamePolicy,
 };
 use crate::use_cases::{
     dashboards::management::validate_timing,
@@ -25,6 +24,37 @@ use crate::use_cases::{
     telemetry::configuration::RepositoryDefinitions,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+fn environment_issue(
+    definition: &Manifest,
+    error: crate::entities::devices::literal::LiteralError,
+) -> Fault {
+    use crate::entities::devices::literal::LiteralProblem;
+    let Some(name) = error.field().filter(|name| {
+        definition.environment().contains_key(*name)
+            && !name.starts_with("PU_")
+            && name.len() <= 64
+            && !AccountArchive::valid_key(name)
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    }) else {
+        return invalid("Unit environment differs from its manifest");
+    };
+    let reason = match error.problem() {
+        LiteralProblem::Type { .. } => "Use the type declared in unit.yml",
+        LiteralProblem::NumberRange { .. } | LiteralProblem::ItemRange { .. } => {
+            "Use a value within the limits declared in unit.yml"
+        }
+        LiteralProblem::MaxLength { .. } | LiteralProblem::MaxBytes { .. } => {
+            "Reduce the value to the size allowed by unit.yml"
+        }
+        LiteralProblem::Enum => "Choose a value listed in unit.yml",
+        _ => "Check the variable against unit.yml and export again",
+    };
+    Fault::invalid(
+        ErrorCode::AccountArchiveInvalid,
+        format!(".env {name}: {reason}"),
+    )
+}
 
 impl<
     R: EnvironmentStore,
@@ -46,7 +76,7 @@ impl<
                 serde_json::from_str(&text).map_err(|_| invalid("Invalid Unit environment"))?;
             clear_runtime(&mut edits);
             env.apply_edits(definition, edits)
-                .map_err(|_| invalid("Unit environment differs from its manifest"))?;
+                .map_err(|error| environment_issue(definition, error))?;
         }
         for var in [RuntimeVariable::SigningKey, RuntimeVariable::EncryptionKey] {
             let name = var.name();
@@ -67,7 +97,7 @@ impl<
         let intervals = self.store.firmware_intervals().await?;
         env.0.extend(self.runtime(unit.uuid, tag, &intervals)?);
         env.validate(definition)
-            .map_err(|_| invalid("Unit environment differs from its manifest"))?;
+            .map_err(|error| environment_issue(definition, error))?;
         env.0.shift_remove(RuntimeVariable::TagVersion.name());
         unit.environment = Some(self.cipher.encrypt(&Value::Object(env.0).to_string())?);
         unit.storage = unit
@@ -113,27 +143,54 @@ impl References {
             .versions
             .get(&unit.selected_tag)
             .ok_or_else(|| invalid("Missing selected tag"))?;
-        if !NamePolicy::allows(&unit.name)
-            || version.repo != unit.repo
-            || !version.branches.contains(&unit.branch)
-            || unit
-                .current_tag
-                .is_some_and(|tag| self.versions.get(&tag).is_none_or(|v| v.repo != unit.repo))
-            || unit.unit_ios.len() != version.manifest.topic_count()
-            || unit.automatic && unit.asset.is_none()
-            || unit
-                .storage
-                .as_ref()
-                .is_some_and(|text| text.chars().count() > limits.secret)
-            || unit
-                .environment
-                .as_ref()
-                .is_some_and(|text| text.chars().count() > limits.secret)
-            || unit.state.as_ref().is_some_and(|text| {
-                text.len() > limits.state || UnitTelemetry::from_stored_report(text).is_none()
-            })
+        if !NamePolicy::allows(&unit.name) {
+            return Err(invalid("Invalid Unit name"));
+        }
+        if version.repo != unit.repo {
+            return Err(invalid("The selected tag belongs to another repository"));
+        }
+        if !version.branches.contains(&unit.branch) {
+            return Err(invalid(
+                "The selected tag is unavailable on the target branch",
+            ));
+        }
+        if unit
+            .current_tag
+            .is_some_and(|tag| self.versions.get(&tag).is_none_or(|v| v.repo != unit.repo))
         {
-            return Err(invalid("Invalid Unit, tag, state or storage"));
+            return Err(invalid(
+                "The current tag is missing or belongs to another repository",
+            ));
+        }
+        if unit.unit_ios.len() != version.manifest.topic_count() {
+            return Err(invalid(
+                "The UnitIO count differs from the selected unit.yml",
+            ));
+        }
+        if unit.automatic && unit.asset.is_none() {
+            return Err(invalid("Automatic updates require a release asset"));
+        }
+        if unit
+            .storage
+            .as_ref()
+            .is_some_and(|text| text.chars().count() > limits.secret)
+        {
+            return Err(invalid("Unit storage exceeds the instance limit"));
+        }
+        if unit
+            .environment
+            .as_ref()
+            .is_some_and(|text| text.chars().count() > limits.secret)
+        {
+            return Err(invalid("The Unit environment exceeds the instance limit"));
+        }
+        if let Some(state) = &unit.state {
+            if state.len() > limits.state {
+                return Err(invalid("The Unit state exceeds the instance limit"));
+            }
+            if UnitTelemetry::from_stored_report(state).is_none() {
+                return Err(invalid("Invalid Unit state report"));
+            }
         }
         let mut names = HashSet::new();
         for io in &mut unit.unit_ios {
@@ -143,18 +200,21 @@ impl References {
                 .get(&io.topic)
                 .ok_or_else(|| invalid("UnitIO differs from the selected manifest"))?;
             let uuid = Uuid::new_v4();
-            if io.uuid.is_nil()
-                || !names.insert((io.direction, &io.topic))
-                || self.ids.insert(io.uuid, uuid).is_some()
-                || (!io.signals.is_empty()
-                    && (io.direction != Direction::Input
-                        || version.manifest.is_reserved_input(&io.topic)))
+            if io.uuid.is_nil() || self.ids.insert(io.uuid, uuid).is_some() {
+                return Err(invalid("Invalid or duplicate UnitIO identifier"));
+            }
+            if !names.insert((io.direction, &io.topic)) {
+                return Err(invalid("Duplicate UnitIO topic"));
+            }
+            if (!io.signals.is_empty()
+                && (io.direction != Direction::Input
+                    || version.manifest.is_reserved_input(&io.topic)))
                 || io
                     .signals
                     .iter()
                     .any(|signal| signal.name.trim().is_empty())
             {
-                return Err(invalid("Duplicate or invalid UnitIO"));
+                return Err(invalid("Invalid saved input signals"));
             }
             self.topics.insert(
                 io.uuid,
@@ -173,7 +233,16 @@ impl References {
         self.topics
             .get(&id)
             .filter(|topic| topic.direction == direction)
-            .ok_or_else(|| invalid("Unknown or incompatible UnitIO reference"))
+            .ok_or_else(|| {
+                invalid(match direction {
+                    Direction::Input => {
+                        "The link input is missing from the archive or is not an input"
+                    }
+                    Direction::Output => {
+                        "The link output is missing from the archive or is not an output"
+                    }
+                })
+            })
     }
 
     async fn links(
@@ -227,7 +296,8 @@ impl References {
             if !Dashboard::permitted_name(&board.name) || board.tiles.len() > Dashboard::MAX_TILES {
                 return Err(invalid("Invalid dashboard"));
             }
-            validate_timing(board.time_range_seconds, board.refresh_seconds)?;
+            validate_timing(board.time_range_seconds, board.refresh_seconds)
+                .map_err(|error| dashboard_issue(&board.name, board.uuid, &error.message))?;
             let mut target = Dashboard::new(board.name, creator, Utc::now().naive_utc());
             target.uuid = self.ids[&board.uuid];
             target.time_range_seconds = board.time_range_seconds;
@@ -240,7 +310,11 @@ impl References {
                     if self.topics.contains_key(&hint.key)
                         || pending.insert(hint.key, key).is_some()
                     {
-                        return Err(invalid("Invalid pending binding"));
+                        return Err(dashboard_issue(
+                            &target.name,
+                            target.uuid,
+                            "Invalid pending binding",
+                        ));
                     }
                     hint.key = key;
                 }
@@ -254,7 +328,9 @@ impl References {
                                 .filter(|io| !input || io.direction == Direction::Input)
                                 .map(|io| io.uuid)
                         })
-                        .ok_or_else(|| invalid("Invalid dashboard source"))
+                        .ok_or_else(|| {
+                            dashboard_issue(&target.name, target.uuid, "Invalid dashboard source")
+                        })
                 };
                 for source in &mut tile.sources {
                     source.unit_io_uuid = binding(source.unit_io_uuid, false)?;
@@ -269,7 +345,8 @@ impl References {
                         command.unit_io_uuid = binding(command.unit_io_uuid, true)?;
                     }
                 }
-                tile.validate(limits.sources).map_err(invalid)?;
+                tile.validate(limits.sources)
+                    .map_err(|reason| dashboard_issue(&target.name, target.uuid, reason))?;
                 target.tiles.push(tile);
             }
             result.push(target);
@@ -285,7 +362,10 @@ async fn icon(images: &impl IconImages, encoded: &str) -> Result<IconContent, Ap
     if bytes.len() > IconContent::MAX_BYTES {
         return Err(invalid("Image exceeds the instance limit").into());
     }
-    images.read(bytes).await
+    images
+        .read(bytes)
+        .await
+        .map_err(|_| invalid("Invalid account image").into())
 }
 
 fn repository_reason(error: &ApplicationError) -> &'static str {
@@ -392,11 +472,16 @@ impl<
             if credentials.username.is_empty() || credentials.pat_token.is_empty() {
                 return Err(invalid("Invalid private repository credentials").into());
             }
-            let mut entries = self.vault.open(
-                previous
-                    .as_ref()
-                    .and_then(|r| r.encrypted_credentials.as_deref()),
-            )?;
+            let mut entries = self
+                .vault
+                .open(
+                    previous
+                        .as_ref()
+                        .and_then(|r| r.encrypted_credentials.as_deref()),
+                )
+                .map_err(|_| {
+                    invalid("Could not read the saved Git credentials on this instance")
+                })?;
             entries.set(
                 creator,
                 RepositoryCredential {
@@ -404,7 +489,11 @@ impl<
                     status: CredentialStatus::Valid,
                 },
             );
-            Some(self.vault.seal(&entries)?)
+            Some(
+                self.vault
+                    .seal(&entries)
+                    .map_err(|_| invalid("Could not encrypt Git credentials on this instance"))?,
+            )
         } else {
             None
         };
@@ -521,27 +610,46 @@ impl<
     ) -> Result<(), ApplicationError> {
         validate_upload(&file, &key)?;
         let creator = slot.creator;
-        let archive = self.archive.unpack(file, key).await?;
-        if archive.format_version != AccountArchive::VERSION
-            || !NotificationSettings::valid_schedule(&archive.profile.schedule)
-            || archive
-                .profile
-                .language
-                .as_deref()
-                .is_some_and(|language| !UserProfile::LANGUAGES.contains(&language))
-            || archive
-                .profile
-                .time_zone
-                .is_some_and(|offset| !UserProfile::TIME_ZONES.contains(&offset))
-            || archive
-                .profile
-                .login
-                .as_deref()
-                .is_some_and(|login| !NamePolicy::allows(login))
-        {
-            return Err(invalid("Unsupported version or invalid profile").into());
+        let archive = self
+            .archive
+            .unpack(file, key)
+            .await
+            .map_err(|error| transfer_failure(error, "Could not read the account archive"))?;
+        if archive.format_version != AccountArchive::VERSION {
+            return Err(invalid("This account archive version is not supported").into());
         }
-        let limits = self.store.restore_limits().await?;
+        if !NotificationSettings::valid_schedule(&archive.profile.schedule) {
+            return Err(invalid("Invalid notification schedule in the archived profile").into());
+        }
+        if archive
+            .profile
+            .language
+            .as_deref()
+            .is_some_and(|language| !UserProfile::LANGUAGES.contains(&language))
+        {
+            return Err(invalid("Unsupported language in the archived profile").into());
+        }
+        if archive
+            .profile
+            .time_zone
+            .is_some_and(|offset| !UserProfile::TIME_ZONES.contains(&offset))
+        {
+            return Err(invalid("Unsupported time zone in the archived profile").into());
+        }
+        if archive
+            .profile
+            .login
+            .as_deref()
+            .is_some_and(|login| !NamePolicy::allows(login))
+        {
+            return Err(invalid("Invalid login in the archived profile").into());
+        }
+        let limits = self.store.restore_limits().await.map_err(|_| {
+            Fault::invalid(
+                ErrorCode::AccountArchiveUnavailable,
+                "Could not read the data limits on this instance",
+            )
+        })?;
         let profile_icon = icon(&self.images, &archive.profile.icon).await?;
         let mut checks = RepositoryChecks::new(&archive.units);
         let mut repositories = Vec::new();
@@ -574,18 +682,31 @@ impl<
         let mut refs = checks.refs;
         let mut units = Vec::new();
         for mut unit in archive.units {
-            let version = refs.unit(&mut unit, &limits)?;
-            let image = icon(&self.images, &unit.icon).await?;
+            let original = unit.uuid;
+            let version = refs
+                .unit(&mut unit, &limits)
+                .map_err(|error| unit_issue(&unit.name, original, &error.message))?;
+            let image = icon(&self.images, &unit.icon).await.map_err(|error| {
+                let fault = transfer_failure(error, "Could not read the Unit image");
+                unit_issue(&unit.name, original, &fault.message)
+            })?;
             self.environments
                 .restore(&mut unit, &version.manifest, &version.name)
-                .await?;
+                .await
+                .map_err(|error| {
+                    let fault =
+                        transfer_failure(error, "Could not prepare the new environment or storage");
+                    unit_issue(&unit.name, original, &fault.message)
+                })?;
             units.push(RestoreUnit {
                 data: unit,
                 icon: image,
             });
         }
         let mut links = archive.links;
-        refs.links(&mut links, &self.definitions).await?;
+        refs.links(&mut links, &self.definitions)
+            .await
+            .map_err(|error| transfer_failure(error, "Could not check the internal links"))?;
         let dashboards = refs.dashboards(archive.dashboards, creator, &limits)?;
         self.store
             .restore_account(
@@ -601,7 +722,10 @@ impl<
                     identifiers: refs.ids,
                 },
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                transfer_failure(error, "Could not save the imported data. Try again")
+            })?;
         self.notifier.reload().await;
         Ok(())
     }

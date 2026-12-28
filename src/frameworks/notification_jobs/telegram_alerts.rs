@@ -13,7 +13,7 @@ use crate::interface_adapters::outbound::{
 };
 use crate::use_cases::{
     identity::telegram::{TelegramRuntime, TelegramSettings},
-    notifications::delivery::{TelegramAlertLimits, TelegramAlerts},
+    notifications::delivery::{TelegramAlertLimits, TelegramAlertText, TelegramAlerts},
 };
 
 pub(super) struct TelegramAlertQueue {
@@ -23,7 +23,7 @@ pub(super) struct TelegramAlertQueue {
 
 pub(super) struct Alert {
     chat: String,
-    text: String,
+    text: TelegramAlertText,
 }
 
 pub(super) struct AlertDelivery {
@@ -33,7 +33,7 @@ pub(super) struct AlertDelivery {
 
 #[derive(Default)]
 struct WaitingAlerts {
-    chats: HashMap<String, VecDeque<String>>,
+    chats: HashMap<String, VecDeque<TelegramAlertText>>,
     turns: VecDeque<String>,
     last_per_chat: HashMap<String, Instant>,
     last_sent: Option<Instant>,
@@ -50,8 +50,8 @@ impl TelegramAlertQueue {
 }
 
 impl TelegramAlerts for TelegramAlertQueue {
-    async fn enqueue(&self, chat: String, text: String) {
-        if text.is_empty() {
+    async fn enqueue(&self, chat: String, text: TelegramAlertText) {
+        if matches!(&text, TelegramAlertText::Message(line) if line.is_empty()) {
             return;
         }
         tokio::select! {
@@ -111,7 +111,7 @@ impl AlertDelivery {
     }
 
     async fn send(&self, settings: &TelegramSettings, alert: &Alert, limit: usize) -> bool {
-        let text: String = alert.text.chars().take(limit).collect();
+        let text = alert.text.render(limit);
         loop {
             match self.api.send_alert(settings, &alert.chat, &text).await {
                 Ok(()) => return false,

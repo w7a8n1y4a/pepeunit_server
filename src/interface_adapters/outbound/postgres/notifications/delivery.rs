@@ -7,6 +7,7 @@ use uuid::Uuid;
 use crate::entities::{
     identity::UserStatus,
     notifications::{ActivityNotice, NotificationUnit},
+    operations::{OperationKind, OperationStatus},
 };
 use crate::interface_adapters::outbound::postgres::PostgresStore;
 use crate::use_cases::notifications::delivery::{
@@ -26,6 +27,7 @@ struct PendingRow {
     is_read: bool,
     read_datetime: Option<NaiveDateTime>,
     status: String,
+    language: Option<String>,
     telegram_chat_id: Option<String>,
     notification_settings_uuid: Uuid,
     user_uuid: Uuid,
@@ -72,15 +74,22 @@ impl TryFrom<PendingRow> for PendingNotification {
             .and_then(|id| id.parse::<u64>().ok())
             .filter(|id| *id != 0)
             .map(|id| id.to_string());
+        let mut data = row.data.0;
+        if row.kind == OperationKind::ExportAccount.as_wire()
+            && let Some(key) = data.get("key").and_then(Value::as_str)
+        {
+            data = serde_json::json!({"status": OperationStatus::Success, "result": key});
+        }
         Ok(Self {
             uuid: row.uuid,
             kind: row.kind,
             at: row.create_datetime,
-            data: row.data.0,
+            data,
             unit: row.unit.map(|unit| unit.0),
             is_read: row.is_read,
             read_at: row.read_datetime,
             status,
+            language: crate::entities::language::Language::from_code(row.language.as_deref()),
             chat,
             settings: SettingsRow {
                 uuid: row.notification_settings_uuid,
@@ -120,7 +129,7 @@ impl NotificationDeliveries for PostgresStore {
         let mut transaction = self.pool.begin().await?;
         let rows: Vec<PendingRow> = sqlx::query_as(
             "SELECT n.uuid, n.type AS kind, n.create_datetime, n.data, n.data->'unit' AS unit, n.is_read, n.read_datetime,
-                    u.status, u.telegram_chat_id, s.uuid AS notification_settings_uuid, s.user_uuid,
+                    u.status, u.language, u.telegram_chat_id, s.uuid AS notification_settings_uuid, s.user_uuid,
                     s.is_scheduled_alert_enable, s.scheduled_notification_time,
                     s.is_data_pipe_alert_enable, s.is_telegram_alert_enable
              FROM notifications n

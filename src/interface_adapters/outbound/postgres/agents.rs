@@ -62,14 +62,15 @@ impl LoginAccounts for PostgresStore {
 
 impl AgentAccounts for PostgresStore {
     async fn user_status(&self, uuid: Uuid) -> Result<Option<AccountStatus>> {
-        let row: Option<(String, String)> =
-            sqlx::query_as("SELECT role, status FROM users WHERE uuid = $1")
+        let row: Option<(String, String, Option<String>)> =
+            sqlx::query_as("SELECT role, status, language FROM users WHERE uuid = $1")
                 .bind(uuid)
                 .fetch_optional(&self.pool)
                 .await
                 .context("Read user session")?;
-        row.map(|(role, status)| {
+        row.map(|(role, status, language)| {
             Ok(AccountStatus {
+                language: crate::entities::language::Language::from_code(language.as_deref()),
                 role: UserRole::from_wire(&role).context("Invalid user role")?,
                 status: UserStatus::from_wire(&status).context("Invalid user status")?,
             })

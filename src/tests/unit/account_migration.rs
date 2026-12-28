@@ -10,10 +10,14 @@ use crate::{
         dashboards::Dashboard,
         devices::environment::DeviceEnvironment,
         identity::{Agent, UserAgent, UserRole},
+        language::Language,
         shared::error_code::ErrorCode,
     },
     interface_adapters::outbound::documents::account_archive::AccountDocuments,
-    use_cases::account_migration::{ReserveMigration, RestorePlan, validate_upload},
+    use_cases::account_migration::{
+        ReserveMigration, RestorePlan, dashboard_issue, repository_issue, transfer_failure,
+        validate_upload,
+    },
 };
 
 fn sample() -> AccountArchive {
@@ -82,6 +86,59 @@ fn account_migration_marks_external_dashboard_sources_for_rebinding() -> Result<
     assert_eq!(tile.pending_bindings.len(), 1);
     assert_eq!(tile.pending_bindings[0].key, tile.sources[0].unit_io_uuid);
     assert_ne!(tile.pending_bindings[0].key, external);
+    Ok(())
+}
+
+fn account_migration_reports_safe_localized_details() -> Result<()> {
+    let archive = AccountDocuments::encode(&sample())?;
+    let other = AccountDocuments::encode(&sample())?;
+    let failure = AccountDocuments::decode(&archive.file, &other.key)
+        .err()
+        .context("Accepted a different export key")?;
+    let message = failure.to_string();
+    assert!(message.contains("same export"));
+    assert!(!message.contains(&other.key) && !message.contains(&archive.key));
+    assert!(
+        Language::Ru
+            .transfer_detail(&message)
+            .contains("при одном и том же экспорте")
+    );
+    let bad_key = validate_upload(&archive.file, "short").unwrap_err();
+    let empty = validate_upload(&[], &archive.key).unwrap_err();
+    assert_ne!(bad_key.message, empty.message);
+    for fault in [bad_key, empty] {
+        assert_eq!(
+            Language::En.transfer_detail(&fault.message),
+            fault.message.as_ref()
+        );
+        assert_ne!(
+            Language::Ru.transfer_detail(&fault.message),
+            fault.message.as_ref()
+        );
+    }
+    let repository = repository_issue(
+        "Repository test",
+        Some(&archive.key),
+        Some("file?token=sample-token"),
+        "Release asset is missing",
+    );
+    let dashboard = dashboard_issue(
+        "https://name:sample-token@example.test",
+        Uuid::new_v4(),
+        "Invalid dashboard source",
+    );
+    let detail = format!("{repository}\n{dashboard}");
+    for language in [Language::En, Language::Ru] {
+        let report = language.transfer_detail(&detail);
+        assert_eq!(report.lines().count(), 2);
+        assert!(!report.contains("sample-token") && !report.contains(&archive.key));
+    }
+    let failure = transfer_failure(
+        anyhow::anyhow!("SQL connection error with sample-token").into(),
+        "Could not restore the account data",
+    );
+    assert_eq!(failure.code, ErrorCode::AccountArchiveUnavailable);
+    assert!(!failure.message.contains("sample-token"));
     Ok(())
 }
 
@@ -197,6 +254,7 @@ fn unit_environment_override_requires_a_complete_canonical_file() -> Result<()> 
 unit_cases! {
     sync account_migration_archive_authenticates_the_complete_document,
     sync account_migration_archive_limits_plaintext_and_ciphertext,
+    sync account_migration_reports_safe_localized_details,
     sync account_migration_marks_external_dashboard_sources_for_rebinding,
     sync account_migration_remaps_only_local_dashboard_destinations,
     sync account_migration_claims_one_slot_per_user_and_ten_per_instance,

@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use super::{ApiError, SessionHeaders, session, upload};
 use crate::entities::devices::manifest::ManifestKey;
 use crate::entities::identity::UserRole;
+use crate::entities::language::Language;
 use crate::use_cases::identity::authorization::Authorization;
 use crate::use_cases::{
     devices::manifest::{
@@ -49,9 +50,13 @@ where
         headers: SessionHeaders,
         form: Result<Multipart, MultipartRejection>,
     ) -> Result<Json<Vec<ManifestIssue>>, ApiError> {
-        session(&api.identity, &headers).await?;
+        let viewer = session(&api.identity, &headers).await?;
         let content = Self::upload(form).await?;
-        Ok(Json(api.preview.execute(content).await?))
+        let mut issues = api.preview.execute(content).await?;
+        for issue in &mut issues {
+            issue.message = viewer.language.diagnostic(&issue.message);
+        }
+        Ok(Json(issues))
     }
 
     async fn readme(
@@ -65,7 +70,7 @@ where
             .map_err(ApiError::Fault)?;
         let content = Self::upload(form).await?;
         let documentation = api.readme.execute(&identity.agent, content).await?;
-        let markup = ManifestReadme::render(documentation);
+        let markup = ManifestReadme::render(&documentation, identity.language);
         Ok((
             [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
             markup,
@@ -84,46 +89,67 @@ pub(crate) struct ManifestReadme {
 }
 
 impl ManifestReadme {
-    const TOPIC_COLUMNS: [&str; 4] = ["Topic", "Type", "QoS", "Description"];
-
-    pub(crate) fn render(document: ManifestDocumentation) -> String {
+    pub(crate) fn render(document: &ManifestDocumentation, lang: Language) -> String {
         let mut readme = Self::default();
-        let search = document.search;
+        let search = &document.search;
+        let kind = lang.text("Type", "Тип");
+        let description = lang.text("Description", "Описание");
+        let topic_columns = [lang.text("Topic", "Топик"), kind, "QoS", description];
         readme.heading(1, &search.name);
         readme.paragraph(search.description.trim_end());
         readme.lines.extend([
-            "Parameter | Implementation".into(),
+            lang.text("Parameter | Implementation", "Параметр | Значение")
+                .into(),
             "-- | --".into(),
-            format!("Type | {}", search.unit_type),
-            format!("Platforms | {}", search.platforms.join(", ")),
-            format!("Contract version | {}", document.version.as_wire()),
+            format!("{kind} | {}", search.unit_type),
+            format!(
+                "{} | {}",
+                lang.text("Platforms", "Платформы"),
+                search.platforms.join(", ")
+            ),
+            format!(
+                "{} | {}",
+                lang.text("Contract version", "Версия контракта"),
+                document.version.as_wire()
+            ),
             String::new(),
         ]);
-        let docs = document.docs;
-        if let Some(video) = docs.video {
-            readme.heading(2, "Video");
-            let link = video.preview.filter(|url| !url.is_empty()).map_or_else(
-                || video.link.clone(),
-                |preview| format!("[![Video]({preview})]({})", video.link),
-            );
+        let docs = &document.docs;
+        if let Some(video) = &docs.video {
+            let title = lang.text("Video", "Видео");
+            readme.heading(2, title);
+            let link = video
+                .preview
+                .as_deref()
+                .filter(|url| !url.is_empty())
+                .map_or_else(
+                    || video.link.clone(),
+                    |preview| format!("[![{title}]({preview})]({})", video.link),
+                );
             readme.paragraph(link);
         }
-        if let Some(schema) = docs.schema {
-            readme.image("Schema", &schema.link);
+        if let Some(schema) = &docs.schema {
+            readme.image(lang.text("Schema", "Схема"), &schema.link);
         }
-        for (title, url) in docs.images.into_iter().flatten() {
-            readme.image(&title, &url);
+        for (title, url) in docs.images.iter().flatten() {
+            readme.image(title, url);
         }
-        if let Some(models) = docs.models.filter(|models| !models.is_empty()) {
-            readme.heading(2, "Models");
-            for (index, (name, url)) in models.into_iter().enumerate() {
+        if let Some(models) = docs.models.as_ref().filter(|models| !models.is_empty()) {
+            readme.heading(2, lang.text("Models", "Модели"));
+            for (index, (name, url)) in models.iter().enumerate() {
                 readme.lines.push(format!("{}. [{name}]({url})", index + 1));
             }
             readme.lines.push(String::new());
         }
         for (title, text) in [
-            ("Work algorithm", docs.algorithm),
-            ("Installation", docs.installation),
+            (
+                lang.text("Work algorithm", "Алгоритм работы"),
+                docs.algorithm.as_deref(),
+            ),
+            (
+                lang.text("Installation", "Установка"),
+                docs.installation.as_deref(),
+            ),
         ] {
             if let Some(text) = text.filter(|text| !text.is_empty()) {
                 readme.heading(2, title);
@@ -131,21 +157,26 @@ impl ManifestReadme {
             }
         }
         readme.declarations(
-            "Environment",
-            ["Name", "Type", "Default", "Description"],
+            lang.text("Environment", "Переменные окружения"),
+            [
+                lang.text("Name", "Имя"),
+                kind,
+                lang.text("Default", "По умолчанию"),
+                description,
+            ],
             ManifestKey::Default,
             &document.env,
         );
         readme.declarations(
-            "Input",
-            Self::TOPIC_COLUMNS,
+            lang.text("Input", "Входы"),
+            topic_columns,
             ManifestKey::Qos,
             &document.input,
         );
-        readme.commands(&document.input);
+        readme.commands(lang.text("Commands", "Команды"), &document.input);
         readme.declarations(
-            "Output",
-            Self::TOPIC_COLUMNS,
+            lang.text("Output", "Выходы"),
+            topic_columns,
             ManifestKey::Qos,
             &document.output,
         );
@@ -184,7 +215,7 @@ impl ManifestReadme {
         self.lines.push(String::new());
     }
 
-    fn commands(&mut self, fields: &Map<String, Value>) {
+    fn commands(&mut self, title: &str, fields: &Map<String, Value>) {
         let rows: Vec<_> = fields
             .iter()
             .filter_map(|(topic, field)| {
@@ -197,7 +228,7 @@ impl ManifestReadme {
             })
             .collect();
         if !rows.is_empty() {
-            self.heading(3, "Commands");
+            self.heading(3, title);
             self.lines.extend(rows);
             self.lines.push(String::new());
         }

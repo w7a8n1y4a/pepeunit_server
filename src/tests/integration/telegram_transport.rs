@@ -33,7 +33,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const TOKEN: &str = "42:telegram-fixture";
+pub(super) const TOKEN: &str = "42:telegram-fixture";
 const SECRET: &str = "fixture-webhook-secret";
 const CALLBACK: &str = "/api/v1/bot";
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -90,7 +90,7 @@ impl TelegramDispatcher for Dispatch {
 
 type Requests = mpsc::UnboundedReceiver<(String, Value)>;
 
-async fn api_fixture() -> Result<(SocketAddr, Requests)> {
+pub(super) async fn api_fixture() -> Result<(SocketAddr, Requests)> {
     let (sent, received) = mpsc::unbounded_channel();
     let router = Router::new()
         .route(&format!("/bot{TOKEN}/{{method}}"), post(bot_api))
@@ -107,7 +107,8 @@ async fn bot_api(
         "getWebhookInfo" => json!({"url": "", "allowed_updates": []}),
         "getUpdates" if body["offset"].is_null() => json!([{"update_id": 42}]),
         "getUpdates" => json!([]),
-        "setMyCommands" | "setWebhook" | "deleteWebhook" => json!(true),
+        "setMyCommands" | "setWebhook" | "deleteWebhook" | "answerCallbackQuery" => json!(true),
+        "sendMessage" | "editMessageText" => json!({"message_id": 91}),
         _ => {
             return Json(
                 json!({"ok": false, "description": "Unexpected method", "error_code": 400}),
@@ -129,7 +130,7 @@ async fn listen(router: Router) -> Result<SocketAddr> {
     Ok(endpoint)
 }
 
-async fn expect_method(requests: &mut Requests, expected: &str) -> Result<Value> {
+pub(super) async fn expect_method(requests: &mut Requests, expected: &str) -> Result<Value> {
     let (method, body) = timeout(DEADLINE, requests.recv())
         .await?
         .context("Telegram Bot API request")?;
@@ -285,7 +286,40 @@ async fn socks_route(mut connection: TcpStream, target: SocketAddr) -> Result<()
     Ok(())
 }
 
+async fn telegram_notices_preserve_table_spacing_and_the_complete_export_key() -> Result<()> {
+    use crate::{
+        entities::language::Language, use_cases::notifications::delivery::TelegramAlertText,
+    };
+    let (origin, mut requests) = api_fixture().await?;
+    let runtime = Runtime::new(TelegramMode::Webhook, String::new());
+    let api = TelegramApi::with_origin(runtime.clone(), &format!("http://{origin}"));
+    let key = "f5".repeat(32);
+    let table = format!("| Статус    | a & <b> |\n| Результат | {key} |");
+    for (notice, expected) in [
+        (
+            TelegramAlertText::Table(table),
+            format!("<pre>| Статус    | a &amp; &lt;b&gt; |\n| Результат | {key} |</pre>"),
+        ),
+        (
+            TelegramAlertText::ExportKey(Language::Ru, key.clone()),
+            format!("Экспорт аккаунта: Успешно: Ключ: <code>{key}</code>"),
+        ),
+        (
+            TelegramAlertText::Message("1 < 2 & 3 > 2".into()),
+            "1 &lt; 2 &amp; 3 &gt; 2".into(),
+        ),
+    ] {
+        api.send_alert(&runtime.0, "42", &notice.render(4096))
+            .await?;
+        let sent = expect_method(&mut requests, "sendMessage").await?;
+        assert_eq!(sent["parse_mode"], "HTML");
+        assert_eq!(sent["text"], expected);
+    }
+    Ok(())
+}
+
 cases! {
+    async telegram_notices_preserve_table_spacing_and_the_complete_export_key,
     async registers_the_webhook_and_dispatches_only_authenticated_updates,
     async polling_deletes_the_webhook_and_advances_the_offset,
     async polling_uses_the_configured_socks_proxy_with_remote_dns,

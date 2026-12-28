@@ -273,6 +273,10 @@ pub(super) fn utc_timestamp(time: NaiveDateTime) -> String {
 }
 
 impl ValidationIssue {
+    pub(super) fn localize(&mut self, lang: crate::entities::language::Language) {
+        self.msg = lang.diagnostic(&self.msg);
+    }
+
     pub fn new<const N: usize>(
         kind: impl Into<Cow<'static, str>>,
         location: [&'static str; N],

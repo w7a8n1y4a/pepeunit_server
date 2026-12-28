@@ -488,7 +488,9 @@ impl HttpServer {
             self.tokens.clone(),
         );
         let router = metrics
-            .observe_router(router)
+            .observe_router(router.layer(axum::middleware::from_fn(
+                crate::interface_adapters::inbound::http::localized_response,
+            )))
             .merge(federation.grpc_router());
         RecordInstanceStarted(self.postgres.clone())
             .execute()

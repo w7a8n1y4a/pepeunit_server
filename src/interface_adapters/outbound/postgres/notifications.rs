@@ -7,7 +7,8 @@ use uuid::Uuid;
 
 use super::{PostgresStore, listing::append_page};
 use crate::entities::notifications::{
-    NotificationKind, NotificationMessage, NotificationSettings, NotificationUnit,
+    NotificationContext, NotificationKind, NotificationMessage, NotificationSettings,
+    NotificationUnit,
 };
 use crate::use_cases::notifications::{ChangePreferences, NotificationFilter, NotificationInbox};
 use crate::use_cases::pagination::{Page, Paged};
@@ -20,6 +21,7 @@ struct MessageRow {
     create_datetime: NaiveDateTime,
     kind: String,
     unit: Option<Json<NotificationUnit>>,
+    context_data: Option<Json<serde_json::Value>>,
     small_text: String,
     table_text: String,
     big_text: Option<String>,
@@ -39,18 +41,22 @@ struct SettingsRow {
 
 impl MessageRow {
     const COLUMNS: &str = "uuid, user_uuid, create_datetime, type AS kind, small_text, table_text,
-        big_text, is_read, read_datetime, data->'unit' AS unit";
-    const VISIBLE: &str = "is_processed AND table_text IS NOT NULL";
+        big_text, is_read, read_datetime, data->'unit' AS unit,
+        CASE WHEN type IN ('FederationLink', 'FederationKeyMismatch') THEN data END AS context_data";
+
+    fn where_visible(query: &mut QueryBuilder<Postgres>, filter: Option<&NotificationFilter>) {
+        let kinds: Vec<_> = NotificationKind::wire_names()
+            .filter(|kind| filter.is_none_or(|f| f.kinds.iter().any(|name| name == kind)))
+            .collect();
+        query
+            .push(" WHERE is_processed AND table_text IS NOT NULL AND type = ANY(")
+            .push_bind(kinds)
+            .push(")");
+    }
 
     fn filter_list(query: &mut QueryBuilder<Postgres>, user: Uuid, filter: &NotificationFilter) {
-        query
-            .push(" WHERE ")
-            .push(Self::VISIBLE)
-            .push(" AND user_uuid = ")
-            .push_bind(user)
-            .push(" AND type = ANY(")
-            .push_bind(&filter.kinds)
-            .push(")");
+        Self::where_visible(query, Some(filter));
+        query.push(" AND user_uuid = ").push_bind(user);
         if let Some(is_read) = filter.is_read {
             query.push(" AND is_read = ").push_bind(is_read);
         }
@@ -61,11 +67,15 @@ impl TryFrom<MessageRow> for NotificationMessage {
     type Error = anyhow::Error;
 
     fn try_from(row: MessageRow) -> Result<Self> {
+        let kind = NotificationKind::from_wire(&row.kind).context("Decode notification type")?;
         Ok(Self {
             uuid: row.uuid,
             user_uuid: row.user_uuid,
             create_datetime: row.create_datetime,
-            kind: NotificationKind::from_wire(&row.kind).context("Decode notification type")?,
+            kind,
+            data: row
+                .context_data
+                .and_then(|data| NotificationContext::from_payload(kind, &data)),
             unit: row.unit.map(|unit| unit.0),
             small_text: row.small_text,
             table_text: row.table_text,
@@ -96,12 +106,9 @@ impl NotificationInbox for PostgresStore {
 
     async fn message(&self, uuid: Uuid) -> Result<Option<NotificationMessage>> {
         let mut query = QueryBuilder::new("SELECT ");
-        query
-            .push(MessageRow::COLUMNS)
-            .push(" FROM notifications WHERE ")
-            .push(MessageRow::VISIBLE)
-            .push(" AND uuid = ")
-            .push_bind(uuid);
+        query.push(MessageRow::COLUMNS).push(" FROM notifications");
+        MessageRow::where_visible(&mut query, None);
+        query.push(" AND uuid = ").push_bind(uuid);
         let row: Option<MessageRow> = query
             .build_query_as()
             .fetch_optional(&self.pool)
@@ -150,10 +157,9 @@ impl NotificationInbox for PostgresStore {
         let mut query = QueryBuilder::new(
             "UPDATE notifications SET read_datetime = CASE WHEN is_read THEN read_datetime ELSE ",
         );
+        query.push_bind(time).push(" END, is_read = true");
+        MessageRow::where_visible(&mut query, None);
         query
-            .push_bind(time)
-            .push(" END, is_read = true WHERE ")
-            .push(MessageRow::VISIBLE)
             .push(" AND uuid = ")
             .push_bind(uuid)
             .push(" RETURNING ")
@@ -169,11 +175,10 @@ impl NotificationInbox for PostgresStore {
     async fn mark_all_read(&self, user: Uuid, time: NaiveDateTime) -> Result<u64> {
         let mut query =
             QueryBuilder::new("UPDATE notifications SET is_read = true, read_datetime = ");
+        query.push_bind(time);
+        MessageRow::where_visible(&mut query, None);
         query
-            .push_bind(time)
-            .push(" WHERE NOT is_read AND ")
-            .push(MessageRow::VISIBLE)
-            .push(" AND user_uuid = ")
+            .push(" AND NOT is_read AND user_uuid = ")
             .push_bind(user);
         Ok(query
             .build()

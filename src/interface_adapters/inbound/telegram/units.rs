@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::{
     catalog::{detail, detail_buttons, display_bool, display_bytes, display_time, row, rows_table},
     dispatch::{BotDocument, BotOutcome, BotPresentation, DocumentContent},
-    transport::{BotReply, Button},
+    transport::{BotDisplay, BotReply, Button},
     views::{Callback, Decree, View},
 };
 use crate::entities::{
@@ -17,6 +17,7 @@ use crate::entities::{
         unit::{FirmwareUpdateStatus, Unit, UnitTelemetry},
     },
     identity::Agent,
+    language::Language,
 };
 use crate::interface_adapters::inbound::presentation::table::MonospaceTable;
 use crate::use_cases::{
@@ -31,7 +32,7 @@ use crate::use_cases::{
         unit_management::ListUnitTopics,
     },
     errors::{ApplicationError, FaultKind},
-    identity::{authorization::Authorization, telegram::TelegramSettings},
+    identity::authorization::Authorization,
     repositories::{RepositoryTags, mutation::TaggedManifestReader},
 };
 
@@ -41,13 +42,14 @@ pub trait UnitBotOperations: Send + Sync {
         agent: &Agent,
         uuid: Uuid,
         page: i64,
-        settings: &TelegramSettings,
+        display: BotDisplay<'_>,
     ) -> impl Future<Output = Result<BotOutcome, ApplicationError>> + Send;
     fn action(
         &self,
         agent: &Agent,
         uuid: Uuid,
         action: &str,
+        lang: Language,
     ) -> impl Future<Output = Result<BotOutcome, ApplicationError>> + Send;
 }
 
@@ -83,8 +85,12 @@ where
         agent: &Agent,
         uuid: Uuid,
         page: i64,
-        settings: &TelegramSettings,
+        display: BotDisplay<'_>,
     ) -> Result<BotOutcome, ApplicationError> {
+        let BotDisplay {
+            settings,
+            language: lang,
+        } = display;
         let unit = self.read.execute(agent, uuid).await?;
         let creator = Authorization(agent)
             .check_creator(Some(unit.creator_uuid), "Unit")
@@ -102,7 +108,7 @@ where
                 Err(ApplicationError::Fault(fault))
                     if matches!(fault.kind, FaultKind::GitInvalid) =>
                 {
-                    card.version_error = Some(fault.message.into_owned());
+                    card.version_error = Some(lang.fault(fault.code, fault.message.as_ref()));
                 }
                 Err(error) => return Err(error),
             }
@@ -123,9 +129,9 @@ where
             .chars()
             .take(settings.entity_header_chars)
             .collect();
-        let title = format!("{name} · {}", card.unit.visibility_level.as_wire());
-        let keyboard = card.keyboard(page, &self.presentation);
-        Ok(detail(title, card.body(), keyboard, None))
+        let title = format!("{name} · {}", lang.visibility(card.unit.visibility_level));
+        let keyboard = card.keyboard(page, &self.presentation, lang);
+        Ok(detail(title, card.body(lang), keyboard, None))
     }
 
     async fn action(
@@ -133,8 +139,9 @@ where
         agent: &Agent,
         uuid: Uuid,
         action: &str,
+        lang: Language,
     ) -> Result<BotOutcome, ApplicationError> {
-        const ENV_TITLE: &str = "Unit environment";
+        let env_title = lang.text("Unit environment", "Окружение аппарата");
         match action.parse::<Decree>() {
             Ok(Decree::GetEnv) => {
                 let env = self.environment.execute(agent, uuid).await?;
@@ -147,9 +154,9 @@ where
                     .context("Encode Unit environment for Telegram")?;
                 let body = String::from_utf8(json.into_inner())
                     .context("Read serialized Unit environment")?;
-                if body.encode_utf16().count() <= BotReply::body_budget(ENV_TITLE) {
+                if body.encode_utf16().count() <= BotReply::body_budget(env_title) {
                     return Ok(BotOutcome::Message(BotReply {
-                        title: ENV_TITLE.into(),
+                        title: env_title.into(),
                         body,
                         ..BotReply::default()
                     }));
@@ -177,14 +184,12 @@ where
                     }
                 };
                 if sent {
-                    Ok(BotOutcome::Answer(format!(
-                        "{} sent to unit.",
-                        command.as_wire()
-                    )))
+                    Ok(BotOutcome::Answer(lang.command_sent(command)))
                 } else {
-                    Ok(BotOutcome::Alert(
+                    Ok(BotOutcome::Alert(lang.text(
                         "This command is no longer available. Refresh the unit card.",
-                    ))
+                        "Команда больше недоступна. Обновите карточку аппарата.",
+                    )))
                 }
             }
         }
@@ -192,22 +197,29 @@ where
 }
 
 impl UnitCard {
-    fn body(&self) -> String {
+    fn body(&self, lang: Language) -> String {
         let unit = &self.unit;
         let rows = vec![
-            row("Auto-update", display_bool(unit.is_auto_update_unit)),
-            row("Branch", &unit.target_branch),
             row(
-                "Release asset",
+                lang.text("Auto-update", "Автообновление"),
+                display_bool(lang, unit.is_auto_update_unit),
+            ),
+            row(lang.text("Branch", "Ветка"), &unit.target_branch),
+            row(
+                lang.text("Release asset", "Файл релиза"),
                 unit.target_firmware_asset.as_deref().unwrap_or("—"),
             ),
         ];
-        let mut sections = vec![MonospaceTable::render(&rows, "Unit", [Some(18), Some(38)])];
+        let mut sections = vec![MonospaceTable::render(
+            &rows,
+            lang.text("Unit", "Аппарат"),
+            [Some(18), Some(38)],
+        )];
         if self.selected.is_some() || self.version_error.is_some() {
-            sections.push(self.version());
+            sections.push(self.version(lang));
         }
         if let Some(state) = &unit.unit_state {
-            let body = Self::state(state);
+            let body = Self::state(state, lang);
             if !body.is_empty() {
                 sections.push(body);
             }
@@ -215,7 +227,7 @@ impl UnitCard {
         sections.join("\n")
     }
 
-    fn version(&self) -> String {
+    fn version(&self, lang: Language) -> String {
         let unit = &self.unit;
         let current = unit.current_tag_name.as_deref().or_else(|| {
             unit.unit_state
@@ -231,26 +243,34 @@ impl UnitCard {
             unit.current_repository_tag_uuid,
             unit.selected_repository_tag_uuid,
         ) {
-            (Some(status), _, _) => status.as_wire(),
-            (None, Some(current), Some(target)) if current == target => "Up to date",
-            (None, Some(_), Some(_)) => "Update available",
-            _ => "Unknown",
+            (Some(status), _, _) => lang.firmware_status(status),
+            (None, Some(current), Some(target)) if current == target => {
+                lang.text("Up to date", "Актуальна")
+            }
+            (None, Some(_), Some(_)) => lang.text("Update available", "Есть обновление"),
+            _ => lang.text("Unknown", "Неизвестно"),
         };
         let mut rows = vec![
-            row("Device tag", current.unwrap_or("-")),
-            row("Selected tag", target.unwrap_or("-")),
-            row("Update status", status),
+            row(
+                lang.text("Device tag", "Тег аппарата"),
+                current.unwrap_or("-"),
+            ),
+            row(
+                lang.text("Selected tag", "Выбранный тег"),
+                target.unwrap_or("-"),
+            ),
+            row(lang.text("Update status", "Обновление"), status),
         ];
         if let Some(error) = self
             .version_error
             .as_deref()
             .filter(|error| !error.is_empty())
         {
-            rows.push(row("Version error", error));
+            rows.push(row(lang.text("Version error", "Ошибка версии"), error));
         }
         match unit.firmware_update_status {
             Some(FirmwareUpdateStatus::RequestSent) => rows.push(row(
-                "Requested at",
+                lang.text("Requested at", "Время запроса"),
                 display_time(unit.last_firmware_update_datetime),
             )),
             Some(FirmwareUpdateStatus::Error) => {
@@ -259,42 +279,59 @@ impl UnitCard {
                     .as_deref()
                     .filter(|error| !error.is_empty())
                 {
-                    rows.push(row("Update error", error));
+                    rows.push(row(
+                        lang.text("Update error", "Ошибка обновл."),
+                        lang.firmware_error(error),
+                    ));
                 }
             }
             _ => {}
         }
-        rows_table(&rows, "Firmware")
+        rows_table(&rows, lang.text("Firmware", "Прошивка"))
     }
 
-    fn state(state: &UnitTelemetry) -> String {
+    fn state(state: &UnitTelemetry, lang: Language) -> String {
         let mut rows = Vec::new();
         if let Some(time) = &state.time {
             if let Some(uptime) = time.uptime {
-                rows.push(row("Uptime", Self::display_uptime(uptime)));
+                rows.push(row(
+                    lang.text("Uptime", "Время работы"),
+                    Self::display_uptime(uptime, lang),
+                ));
             }
             if let Some(millis) = time.current_datetime {
                 let at = i64::try_from(millis)
                     .ok()
                     .and_then(DateTime::from_timestamp_millis);
                 let value = at.map_or_else(
-                    || format!("{millis} ms"),
+                    || format!("{millis} {}", lang.text("ms", "мс")),
                     |at| display_time(Some(at.naive_utc())),
                 );
-                rows.push(row("Device time UTC", value));
+                rows.push(row(lang.text("Device time UTC", "Время UTC"), value));
             }
         }
         if let Some(memory) = &state.memory {
             for (name, free, size) in [
-                ("RAM", memory.ram_free, memory.ram_size),
-                ("Flash", memory.flash_free, memory.flash_size),
+                (lang.text("RAM", "ОЗУ"), memory.ram_free, memory.ram_size),
+                (
+                    lang.text("Flash", "Флеш"),
+                    memory.flash_free,
+                    memory.flash_size,
+                ),
             ] {
                 let used = size
                     .zip(free)
                     .and_then(|(size, free)| size.checked_sub(free));
-                for (label, value) in [("total", size), ("free", free), ("used", used)] {
+                for (label, value) in [
+                    (lang.text("total", "всего"), size),
+                    (lang.text("free", "свободно"), free),
+                    (lang.text("used", "занято"), used),
+                ] {
                     if let Some(value) = value {
-                        rows.push(row(&format!("{name} {label}"), display_bytes(value as f64)));
+                        rows.push(row(
+                            &format!("{name} {label}"),
+                            display_bytes(lang, value as f64),
+                        ));
                     }
                 }
             }
@@ -302,8 +339,8 @@ impl UnitCard {
         if let Some(network) = &state.network {
             for (label, value) in [
                 ("IP", &network.ip),
-                ("Netmask", &network.netmask),
-                ("Gateway", &network.gateway),
+                (lang.text("Netmask", "Маска сети"), &network.netmask),
+                (lang.text("Gateway", "Шлюз"), &network.gateway),
             ] {
                 if let Some(value) = value {
                     rows.push(row(label, value));
@@ -312,45 +349,54 @@ impl UnitCard {
         }
         if let Some(cpu) = &state.cpu {
             if let Some(frequency) = cpu.frequency {
-                rows.push(row("CPU frequency", format!("{frequency} Hz")));
+                rows.push(row(
+                    lang.text("CPU frequency", "Частота ЦП"),
+                    format!("{frequency} {}", lang.text("Hz", "Гц")),
+                ));
             }
             if let Some(cores) = cpu.cores {
-                rows.push(row("CPU cores", cores));
+                rows.push(row(lang.text("CPU cores", "Ядра ЦП"), cores));
             }
         }
-        rows_table(&rows, "Unit state")
+        rows_table(&rows, lang.text("Unit state", "Состояние аппарата"))
     }
 
-    fn display_uptime(millis: u64) -> String {
+    fn display_uptime(millis: u64, lang: Language) -> String {
         let seconds = millis / 1_000;
         let minutes = seconds / 60;
         let hours = minutes / 60;
         let days = hours / 24;
         format!(
-            "{days}d {:02}:{:02}:{:02}",
+            "{days}{} {:02}:{:02}:{:02}",
+            lang.text("d", " д."),
             hours % 24,
             minutes % 60,
             seconds % 60
         )
     }
 
-    fn keyboard(&self, page: i64, presentation: &BotPresentation) -> Vec<Vec<Button>> {
+    fn keyboard(
+        &self,
+        page: i64,
+        presentation: &BotPresentation,
+        lang: Language,
+    ) -> Vec<Vec<Button>> {
         let view = View::Unit;
         let uuid = self.unit.uuid;
         let mut keyboard = Vec::new();
         if self.creator {
             keyboard.push(vec![Decree::GetEnv.button(
                 view,
-                "Get environment",
+                lang.text("Get environment", "Получить окружение"),
                 Some(uuid),
             )]);
-            for group in self.commands.chunks(3) {
+            for group in self.commands.chunks(2) {
                 keyboard.push(
                     group
                         .iter()
                         .map(|command| {
                             Button::callback(
-                                command.as_wire(),
+                                lang.device_command(*command),
                                 Callback::Action.key(view, format!("{}_{uuid}", command.as_wire())),
                             )
                         })
@@ -359,17 +405,18 @@ impl UnitCard {
             }
         }
         let mut views = vec![Button::callback(
-            "Unit IO",
+            lang.text("Unit IO", "Входы и выходы"),
             Callback::Unit.key(View::UnitIo, uuid.to_string()),
         )];
         if self.creator {
             views.push(Button::callback(
-                "Unit logs",
+                lang.text("Unit logs", "Журнал аппарата"),
                 Callback::Unit.key(View::UnitLog, uuid.to_string()),
             ));
         }
         keyboard.push(views);
         keyboard.push(detail_buttons(
+            lang,
             view,
             uuid,
             page,

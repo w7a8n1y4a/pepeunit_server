@@ -32,7 +32,37 @@ pub struct NotificationUnit {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum NotificationContext {
+    Link {
+        status: super::federation::links::LinkStatus,
+    },
+    Peer {
+        url: String,
+        instance_key_hash: String,
+    },
+}
+
+impl NotificationContext {
+    pub fn from_payload(kind: NotificationKind, payload: &serde_json::Value) -> Option<Self> {
+        match kind {
+            NotificationKind::Activity(ActivityNotice::FederationLink) => Some(Self::Link {
+                status: super::federation::links::LinkStatus::deserialize(&payload["status"])
+                    .ok()?,
+            }),
+            NotificationKind::Activity(ActivityNotice::FederationKeyMismatch) => Some(Self::Peer {
+                url: payload["url"].as_str()?.into(),
+                instance_key_hash: payload["instance_key_hash"].as_str()?.into(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
 pub struct NotificationMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<NotificationContext>,
     pub uuid: Uuid,
     pub user_uuid: Uuid,
     pub create_datetime: NaiveDateTime,

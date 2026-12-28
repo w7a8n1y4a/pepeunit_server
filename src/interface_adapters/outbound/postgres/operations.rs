@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use chrono::{NaiveDateTime, Timelike};
 use serde::Serialize;
@@ -21,7 +23,7 @@ struct FinishedTask {
 struct OperationReport<'a> {
     status: OperationStatus,
     start_datetime: Option<String>,
-    finish_datetime: Option<String>,
+    finish_datetime: String,
     result: Option<&'a str>,
 }
 
@@ -32,24 +34,17 @@ impl OperationJournal for PostgresStore {
         kind: OperationKind,
         time: NaiveDateTime,
     ) -> Result<Uuid> {
-        let mut transaction = self.pool.begin().await?;
-        let uuid = Self::stage_operation_start(&mut transaction, creator, kind, time).await?;
-        transaction
-            .commit()
-            .await
-            .context("Commit operation start and report")?;
-        Ok(uuid)
+        Self::stage_operation_start(&self.pool, creator, kind, time).await
     }
 
     async fn finish_operation(
         &self,
         uuid: Uuid,
-        status: OperationStatus,
-        result: Option<String>,
+        outcome: Result<String, String>,
         time: NaiveDateTime,
     ) -> Result<()> {
         let mut transaction = self.pool.begin().await?;
-        Self::stage_operation_finish(&mut transaction, uuid, status, result, time).await?;
+        Self::stage_operation_finish(&mut transaction, uuid, outcome, time).await?;
         transaction
             .commit()
             .await
@@ -86,7 +81,7 @@ impl CooledOperationJournal for PostgresStore {
             }
             .check(previous)?;
         }
-        let uuid = Self::stage_operation_start(&mut transaction, creator, kind, time).await?;
+        let uuid = Self::stage_operation_start(&mut *transaction, creator, kind, time).await?;
         transaction
             .commit()
             .await
@@ -96,26 +91,17 @@ impl CooledOperationJournal for PostgresStore {
 }
 
 impl PostgresStore {
-    async fn stage_operation_start(
-        transaction: &mut Transaction<'_, Postgres>,
+    async fn stage_operation_start<'a>(
+        executor: impl sqlx::PgExecutor<'a>,
         creator: Uuid,
         kind: OperationKind,
         time: NaiveDateTime,
     ) -> Result<Uuid> {
         let uuid = Uuid::new_v4();
-        let status = OperationStatus::Running;
         sqlx::query("INSERT INTO operation_tasks (uuid, creator_uuid, task_type, status, create_datetime, start_datetime)
                      VALUES ($1, $2, $3, $4, $5, $5)")
-            .bind(uuid).bind(creator).bind(kind.as_wire()).bind(status.as_wire()).bind(time)
-            .execute(&mut **transaction).await.context("Create background operation")?;
-        OperationReport {
-            status,
-            start_datetime: Some(iso_time(time)),
-            finish_datetime: None,
-            result: None,
-        }
-        .stage(transaction, creator, kind, time)
-        .await?;
+            .bind(uuid).bind(creator).bind(kind.as_wire()).bind(OperationStatus::Running.as_wire()).bind(time)
+            .execute(executor).await.context("Create background operation")?;
         Ok(uuid)
     }
 }
@@ -132,23 +118,6 @@ impl RestartJournal for PostgresStore {
     }
 }
 
-impl OperationReport<'_> {
-    async fn stage(
-        &self,
-        transaction: &mut Transaction<'_, Postgres>,
-        user: Uuid,
-        kind: OperationKind,
-        at: NaiveDateTime,
-    ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO notifications (uuid, create_datetime, type, data, user_uuid, is_read, is_processed)
-             VALUES ($1, $2, $3, $4, $5, false, false)",
-        ).bind(Uuid::new_v4()).bind(at).bind(kind.as_wire()).bind(Json(self)).bind(user)
-            .execute(&mut **transaction).await.context("Store operation notification")?;
-        Ok(())
-    }
-}
-
 fn iso_time(time: NaiveDateTime) -> String {
     let format = if time.nanosecond() == 0 {
         "%Y-%m-%dT%H:%M:%S"
@@ -157,42 +126,58 @@ fn iso_time(time: NaiveDateTime) -> String {
     };
     time.format(format).to_string()
 }
-use std::time::Duration;
 
 impl PostgresStore {
     pub(super) async fn stage_operation_finish(
         transaction: &mut Transaction<'_, Postgres>,
         uuid: Uuid,
-        status: OperationStatus,
-        result: Option<String>,
+        outcome: Result<String, String>,
         time: NaiveDateTime,
     ) -> Result<bool> {
+        let (status, message) = match outcome {
+            Ok(message) => (OperationStatus::Success, message),
+            Err(message) => (OperationStatus::Error, message),
+        };
+        let result = (!message.is_empty()).then_some(message.as_str());
         let finished: Option<FinishedTask> = sqlx::query_as(
-            "UPDATE operation_tasks SET status = $2, result = $3, finish_datetime = $4
+            "UPDATE operation_tasks SET status = $2, finish_datetime = $4,
+                 result = CASE WHEN task_type = $6 AND $2 = $7 THEN NULL ELSE $3 END
              WHERE uuid = $1 AND status = $5 RETURNING creator_uuid, task_type, start_datetime",
         )
         .bind(uuid)
         .bind(status.as_wire())
-        .bind(&result)
+        .bind(result)
         .bind(time)
         .bind(OperationStatus::Running.as_wire())
+        .bind(OperationKind::ExportAccount.as_wire())
+        .bind(OperationStatus::Success.as_wire())
         .fetch_optional(&mut **transaction)
         .await
         .context("Finish background operation")?;
-        let updated = finished.is_some();
-        if let Some(task) = finished {
-            let kind =
-                OperationKind::from_wire(&task.task_type).context("Decode operation kind")?;
-            let report = OperationReport {
-                status,
-                start_datetime: task.start_datetime.map(iso_time),
-                finish_datetime: Some(iso_time(time)),
-                result: result.as_deref(),
-            };
-            report
-                .stage(transaction, task.creator_uuid, kind, time)
-                .await?;
-        }
-        Ok(updated)
+        let Some(task) = finished else {
+            return Ok(false);
+        };
+        let kind = OperationKind::from_wire(&task.task_type).context("Decode operation kind")?;
+        let report = OperationReport {
+            status,
+            start_datetime: task.start_datetime.map(iso_time),
+            finish_datetime: iso_time(time),
+            result,
+        };
+        let private_key = matches!(
+            (kind, status),
+            (OperationKind::ExportAccount, OperationStatus::Success)
+        );
+        sqlx::query(
+            "INSERT INTO notifications (uuid, create_datetime, type, data, user_uuid, is_read, is_processed)
+             SELECT $1, $2, $3, $4, $5, false, false
+             WHERE NOT $6 OR EXISTS (
+                 SELECT 1 FROM users u JOIN notification_settings n ON n.user_uuid=u.uuid
+                 WHERE u.uuid=$5 AND u.status='Active'
+             )",
+        ).bind(Uuid::new_v4()).bind(time).bind(kind.as_wire()).bind(Json(report)).bind(task.creator_uuid)
+            .bind(private_key)
+            .execute(&mut **transaction).await.context("Store operation notification")?;
+        Ok(true)
     }
 }

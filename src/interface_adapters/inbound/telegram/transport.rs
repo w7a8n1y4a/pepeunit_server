@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::protocol::{BotEvent, TelegramTransport};
-use crate::use_cases::identity::telegram::TelegramSettings;
+use crate::entities::language::Language;
+use crate::use_cases::identity::telegram::{MenuAccess, TelegramSettings};
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -36,10 +37,17 @@ pub struct BotReply {
     pub body_limit: Option<usize>,
 }
 
+#[derive(Clone, Copy)]
+pub struct BotDisplay<'a> {
+    pub settings: &'a TelegramSettings,
+    pub language: Language,
+}
+
 pub struct Respond<'a, T> {
     pub api: &'a T,
     pub settings: &'a TelegramSettings,
     pub event: BotEvent<'a>,
+    pub access: MenuAccess,
 }
 
 #[derive(Deserialize)]
@@ -49,6 +57,13 @@ struct SentMessage {
 
 impl<T: TelegramTransport> Respond<'_, T> {
     const MAX_CALLBACK_UNITS: usize = 200;
+
+    pub fn display(&self) -> BotDisplay<'_> {
+        BotDisplay {
+            settings: self.settings,
+            language: self.access.language,
+        }
+    }
 
     pub async fn reply(&self, reply: BotReply, edit: Option<i64>, send_new: bool) -> Result<i64> {
         let text = reply.render();
@@ -123,7 +138,10 @@ impl<T: TelegramTransport> Respond<'_, T> {
 
     pub async fn expired(&self) -> Result<()> {
         self.answer(
-            Some("This menu has expired. Open it again from the command menu."),
+            Some(self.access.language.text(
+                "This menu has expired. Open it again from the command menu.",
+                "Меню устарело. Откройте его заново из списка команд.",
+            )),
             true,
         )
         .await
@@ -183,7 +201,7 @@ impl BotReply {
         excerpt
     }
 
-    fn escape(text: &str) -> String {
+    pub(crate) fn escape(text: &str) -> String {
         let mut output = String::with_capacity(text.len());
         for character in text.chars() {
             match character {

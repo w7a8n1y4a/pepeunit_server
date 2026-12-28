@@ -4,10 +4,7 @@ use anyhow::Result;
 use chrono::{NaiveDateTime, Utc};
 use uuid::Uuid;
 
-use crate::entities::{
-    operations::{OperationKind, OperationStatus},
-    shared::error_code::ErrorCode,
-};
+use crate::entities::{operations::OperationKind, shared::error_code::ErrorCode};
 use crate::use_cases::errors::{ApplicationError, Fault};
 
 pub trait OperationJournal: Send + Sync {
@@ -20,8 +17,7 @@ pub trait OperationJournal: Send + Sync {
     fn finish_operation(
         &self,
         uuid: Uuid,
-        status: OperationStatus,
-        result: Option<String>,
+        outcome: Result<String, String>,
         time: NaiveDateTime,
     ) -> impl Future<Output = Result<()>> + Send;
 }
@@ -90,13 +86,12 @@ impl<R: OperationJournal> FinishOperation<R> {
         uuid: Uuid,
         outcome: Result<String, ApplicationError>,
     ) -> Result<()> {
-        let (status, message) = match outcome {
-            Ok(result) => (OperationStatus::Success, result),
-            Err(error) => (OperationStatus::Error, error.to_string()),
-        };
-        let result = (!message.is_empty()).then_some(message);
         self.0
-            .finish_operation(uuid, status, result, Utc::now().naive_utc())
+            .finish_operation(
+                uuid,
+                outcome.map_err(|error| error.to_string()),
+                Utc::now().naive_utc(),
+            )
             .await
     }
 }

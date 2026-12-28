@@ -50,10 +50,22 @@ impl AccountDocuments {
         }
         Ok(EncryptedArchive { file, key })
     }
-    pub(crate) fn decode(file: &[u8], key: &str) -> Result<AccountArchive> {
-        ensure!(file.len() <= MAX, "File too large");
-        let gzip = cms::decrypt(file, key)?;
-        let mut reader = GzDecoder::new(gzip.as_slice());
+    pub(crate) fn decode(file: &[u8], key: &str) -> Result<AccountArchive, ApplicationError> {
+        if file.len() > MAX {
+            return Err(too_large().into());
+        }
+        let gzip = cms::decrypt(file, key).map_err(|_| {
+            invalid(
+                "Archive decryption failed. Check that the file and key are from the same export",
+            )
+        })?;
+        Self::read_document(&gzip).map_err(|_| {
+            invalid("Invalid account archive contents. Export the account again").into()
+        })
+    }
+
+    fn read_document(gzip: &[u8]) -> Result<AccountArchive> {
+        let mut reader = GzDecoder::new(gzip);
         let mut raw = Vec::new();
         (&mut reader)
             .take((MAX + 1537) as u64)
@@ -94,6 +106,5 @@ impl ArchiveCodec for AccountDocuments {
         tokio::task::spawn_blocking(move || Self::decode(&file, &key))
             .await
             .context("Join account import")?
-            .map_err(|_| invalid("Archive decryption or format validation failed").into())
     }
 }

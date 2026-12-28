@@ -520,7 +520,7 @@ impl Run {
             .await?;
         }
         let member = format!("/users/{}", user.uuid);
-        for login in ["a", "invalid login", "aaaaaaaaaaaaaaaaaaaaa"] {
+        for login in ["a", "    ", "invalid login", "aaaaaaaaaaaaaaaaaaaaa"] {
             Api::expect_error(
                 self.api
                     .request(Method::PATCH, &member, Some(&user.token))
@@ -552,6 +552,12 @@ impl Run {
             changed["login"] == name && changed["language"] == "ru" && changed["time_zone"] == 345,
             "A profile update did not return the saved preferences"
         );
+        let invalid_language = || patch(json!({"language":"unknown"}));
+        let ru = Api::json(invalid_language(), StatusCode::UNPROCESSABLE_ENTITY).await?;
+        ensure!(
+            Api::field(&ru, "detail")?.contains("язык"),
+            "Expected a localized Russian profile error"
+        );
         for (fields, code) in [
             (
                 json!({"language":"RU","time_zone":0}),
@@ -574,7 +580,7 @@ impl Run {
         Api::expect_error(
             self.api
                 .request(Method::PATCH, &member, Some(&other.token))
-                .json(&json!({"language":"en"})),
+                .json(&json!({"login":"","language":"en"})),
             StatusCode::FORBIDDEN,
             "ACCESS_NOT_CREATOR",
         )
@@ -588,6 +594,29 @@ impl Run {
             public.get("language").is_none() && public.get("time_zone").is_none(),
             "Another user could read private preferences"
         );
+        let preserved = Api::json(
+            patch(json!({"login":null,"language":"en","time_zone":-570})),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            preserved["login"] == name
+                && preserved["language"] == "en"
+                && preserved["time_zone"] == -570,
+            "A null login should preserve the current login"
+        );
+        let cleared = Api::json(
+            patch(json!({"login":"","language":"ru","time_zone":345})),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            cleared.get("login") == Some(&Value::Null)
+                && cleared["language"] == "ru"
+                && cleared["time_zone"] == 345
+                && self.api.get(&member, Some(&user.token)).await? == cleared,
+            "An empty login should clear the login and save the other profile fields"
+        );
         let legacy = Api::json(patch(json!({"login":user.login})), StatusCode::OK).await?;
         ensure!(
             legacy["login"] == user.login
@@ -596,6 +625,12 @@ impl Run {
             "A login-only update overwrote preferences"
         );
         Api::json(patch(json!({"language":"en"})), StatusCode::OK).await?;
+        let en = Api::json(invalid_language(), StatusCode::UNPROCESSABLE_ENTITY).await?;
+        ensure!(
+            en["error_code"] == ru["error_code"]
+                && Api::field(&en, "detail")?.contains("Unsupported language"),
+            "Expected the same error in English"
+        );
         Api::json(
             patch(json!({"time_zone":0,"language":null})),
             StatusCode::OK,
@@ -1471,54 +1506,76 @@ impl Run {
         )
         .await?;
         let sync = format!("/repos/{}/sync", repo.uuid);
-        Api::expect(
-            self.api.request(Method::POST, &sync, Some(&user.token)),
-            StatusCode::NO_CONTENT,
-        )
-        .await?;
         let mut notices = Vec::new();
         let mut buffered = Vec::new();
-        tokio::time::timeout(Api::EVENT_TIMEOUT, async {
-            while notices.len() < 2 {
-                let chunk = stream
-                    .chunk()
-                    .await?
-                    .context("Notification stream ended early")?;
-                buffered.extend_from_slice(&chunk);
-                while let Some(newline) = buffered.iter().position(|&byte| byte == b'\n') {
-                    let line = buffered.drain(..=newline).collect::<Vec<_>>();
-                    if let Some(payload) = std::str::from_utf8(&line)?.strip_prefix("data:") {
-                        let row: Value = serde_json::from_str(payload.trim())?;
-                        if row["type"] == "UpdateRepo" {
-                            notices.push(row);
+        for expected in 1..=2 {
+            if expected == 2 {
+                Api::json(
+                    self.api
+                        .request(
+                            Method::PATCH,
+                            &format!("/users/{}", user.uuid),
+                            Some(&user.token),
+                        )
+                        .json(&json!({"language":"ru"})),
+                    StatusCode::OK,
+                )
+                .await?;
+            }
+            Api::expect(
+                self.api.request(Method::POST, &sync, Some(&user.token)),
+                StatusCode::NO_CONTENT,
+            )
+            .await?;
+            tokio::time::timeout(Api::EVENT_TIMEOUT, async {
+                while notices.len() < expected {
+                    let chunk = stream
+                        .chunk()
+                        .await?
+                        .context("Notification stream ended early")?;
+                    buffered.extend_from_slice(&chunk);
+                    while let Some(newline) = buffered.iter().position(|&byte| byte == b'\n') {
+                        let line = buffered.drain(..=newline).collect::<Vec<_>>();
+                        if let Some(payload) = std::str::from_utf8(&line)?.strip_prefix("data:") {
+                            let row: Value = serde_json::from_str(payload.trim())?;
+                            if row["type"] == "UpdateRepo" {
+                                notices.push(row);
+                            }
                         }
                     }
                 }
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .context("Did not receive both repository operation events")??;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("Missing repository synchronization event")??;
+            let notice = notices.last().context("Missing terminal notice")?;
+            ensure!(
+                notices.len() == expected
+                    && notice["user_uuid"] == user.uuid
+                    && !Api::field(notice, "small_text")?.is_empty()
+                    && Api::field(notice, "table_text")?.contains(if expected == 1 {
+                        "Success"
+                    } else {
+                        "Успешно"
+                    }),
+                "Expected one successful SSE report per repository synchronization"
+            );
+            let page = Api::json(list("1"), StatusCode::OK).await?;
+            ensure!(
+                page["count"] == expected as u64
+                    && page["notifications"]
+                        .as_array()
+                        .is_some_and(|rows| rows.len() == 1 && rows[0]["uuid"] == notice["uuid"]),
+                "Expected only the latest synchronization report on the first page"
+            );
+        }
+        let history = Api::json(list("2"), StatusCode::OK).await?;
         ensure!(
-            notices.iter().all(|notice| notice["user_uuid"] == user.uuid
-                && notice["small_text"]
-                    .as_str()
-                    .is_some_and(|text| !text.is_empty())),
-            "SSE published an incorrect activity notice"
+            history["notifications"][1]["table_text"] == notices[0]["table_text"]
+                && history["notifications"][0]["table_text"] == notices[1]["table_text"],
+            "Changing language altered notification history"
         );
         let last = notices.last().context("Missing terminal notice")?;
-        ensure!(
-            Api::field(last, "table_text")?.contains("Success"),
-            "Repository notification has no successful terminal result"
-        );
-        let page = Api::json(list("1"), StatusCode::OK).await?;
-        ensure!(
-            page["count"] == 2
-                && page["notifications"]
-                    .as_array()
-                    .is_some_and(|rows| rows.len() == 1),
-            "Incorrect unread notice pagination"
-        );
         let detail = format!("/notifications/{}", Api::field(last, "uuid")?);
         let read_path = format!("{detail}/read");
         Api::expect_error(

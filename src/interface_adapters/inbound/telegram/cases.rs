@@ -6,10 +6,13 @@ use uuid::Uuid;
 use super::{
     catalog::BotCatalog,
     dispatch::{BotOperations, BotOutcome},
+    transport::BotDisplay,
     units::UnitBotOperations,
     views::{BotFilters, BotList, Decree, View},
 };
-use crate::entities::{identity::Agent, instances::PublicMetrics, shared::error_code::ErrorCode};
+use crate::entities::{
+    identity::Agent, instances::PublicMetrics, language::Language, shared::error_code::ErrorCode,
+};
 use crate::use_cases::{
     dashboards::DashboardStore,
     devices::{
@@ -25,7 +28,6 @@ use crate::use_cases::{
         collection::FederationRuntime,
         management::{FederationScheduler, PeerManagement, PeerScan, SchedulePeerScan},
     },
-    identity::telegram::TelegramSettings,
     instances::monitoring::{InstanceMetricCounts, ReadInstanceMetrics},
     notifications::NotificationInbox,
     operations::api_e2e_launch::{ApiE2eScheduler, ScheduleApiE2eTests},
@@ -56,6 +58,7 @@ pub trait BotJobOperations: Send + Sync {
         agent: &Agent,
         view: View,
         params: &str,
+        lang: Language,
     ) -> impl Future<Output = Result<BotOutcome, ApplicationError>> + Send;
 }
 
@@ -88,9 +91,9 @@ where
         agent: &Agent,
         view: View,
         filters: &BotFilters,
-        settings: &TelegramSettings,
+        display: BotDisplay<'_>,
     ) -> Result<BotList, ApplicationError> {
-        self.catalog.list(agent, view, filters, settings).await
+        self.catalog.list(agent, view, filters, display).await
     }
 
     async fn detail(
@@ -99,14 +102,14 @@ where
         view: View,
         uuid: Uuid,
         page: i64,
-        settings: &TelegramSettings,
+        display: BotDisplay<'_>,
         log: bool,
     ) -> Result<BotOutcome, ApplicationError> {
         if view == View::Unit && !log {
-            self.unit.card(agent, uuid, page, settings).await
+            self.unit.card(agent, uuid, page, display).await
         } else {
             self.catalog
-                .detail(agent, view, uuid, page, settings, log)
+                .detail(agent, view, uuid, page, display, log)
                 .await
         }
     }
@@ -116,6 +119,7 @@ where
         agent: &Agent,
         view: View,
         params: &str,
+        lang: Language,
     ) -> Result<BotOutcome, ApplicationError> {
         if view == View::Unit {
             let (action, uuid) = params
@@ -127,9 +131,9 @@ where
                     format!("Unit '{uuid}' is not a UUID"),
                 )
             })?;
-            self.unit.action(agent, uuid, action).await
+            self.unit.action(agent, uuid, action, lang).await
         } else {
-            self.jobs.action(agent, view, params).await
+            self.jobs.action(agent, view, params, lang).await
         }
     }
 }
@@ -148,6 +152,7 @@ where
         agent: &Agent,
         view: View,
         params: &str,
+        lang: Language,
     ) -> Result<BotOutcome, ApplicationError> {
         let (action, uuid) = params
             .split_once('_')
@@ -156,19 +161,20 @@ where
             return Ok(BotOutcome::Expired);
         };
         let (label, task) = match (view, action) {
-            (View::Control, Decree::IntegrationTests) => {
-                ("Operation scheduled", self.test.execute(agent).await?)
-            }
+            (View::Control, Decree::IntegrationTests) => (
+                lang.text("Operation scheduled", "Операция запланирована"),
+                self.test.execute(agent).await?,
+            ),
             (View::Control, Decree::ScanAll) => (
-                "Operation scheduled",
+                lang.text("Operation scheduled", "Операция запланирована"),
                 self.scan.execute(agent, PeerScan::All).await?.uuid,
             ),
             (View::Control, Decree::UpdateAllRepos) => (
-                "Operation scheduled",
+                lang.text("Operation scheduled", "Операция запланирована"),
                 self.update_repositories.execute(agent).await?,
             ),
             (View::Control, Decree::UpdateAllUnitsFirmware) => (
-                "Operation scheduled",
+                lang.text("Operation scheduled", "Операция запланирована"),
                 self.update_firmware.execute(agent).await?,
             ),
             (View::Repo, Decree::LocalUpdate) => {
@@ -180,7 +186,10 @@ where
                     )
                 })?;
                 (
-                    "Repository update scheduled",
+                    lang.text(
+                        "Repository update scheduled",
+                        "Обновление репозитория запланировано",
+                    ),
                     self.update_repository.execute(agent, uuid).await?,
                 )
             }
@@ -188,12 +197,15 @@ where
                 let uuid = Uuid::try_parse(uuid.context("Telegram peer action has no peer UUID")?)
                     .context("Telegram peer UUID is invalid")?;
                 (
-                    "Peer scan scheduled",
+                    lang.text("Peer scan scheduled", "Опрос инстанса запланирован"),
                     self.scan.execute(agent, PeerScan::One(uuid)).await?.uuid,
                 )
             }
             _ => return Ok(BotOutcome::Expired),
         };
-        Ok(BotOutcome::Answer(format!("{label}. Task {task}")))
+        Ok(BotOutcome::Answer(format!(
+            "{label}. {} {task}",
+            lang.text("Task", "Задача")
+        )))
     }
 }

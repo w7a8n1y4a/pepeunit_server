@@ -16,7 +16,6 @@ use super::{
 
 const SETTINGS: &str = "/notifications/settings";
 const EXPORT: &str = "/account/export";
-const EXPORT_KEY_TITLE: &str = "Account Export Key";
 const IMPORT: &str = "/account/import";
 const STORAGE: &str = "dGVzdC12YWx1ZQ==";
 
@@ -67,6 +66,10 @@ impl Run {
             .as_array()
             .context("Missing account notifications")?;
         ensure!(
+            page["count"] == rows.len() as u64,
+            "Too many account transfer notifications"
+        );
+        ensure!(
             rows.iter()
                 .all(|row| row["user_uuid"] == user.uuid && row["type"] == kind),
             "Account transfer notification returned for a different recipient or operation"
@@ -75,6 +78,7 @@ impl Run {
     }
 
     async fn export_archive(&self, user: &Account, other: &Account) -> Result<Archive> {
+        let previous = self.transfer_notices(user, "ExportAccount").await?;
         let response = Api::expect(
             self.api.request(Method::POST, EXPORT, Some(&user.token)),
             StatusCode::OK,
@@ -112,34 +116,46 @@ impl Run {
         );
         let rows = Api::wait(
             Api::EVENT_TIMEOUT,
-            "Missing private key or successful export notification",
+            "Missing export notification",
             || self.transfer_notices(user, "ExportAccount"),
-            |rows| {
-                rows.iter().any(|row| row["small_text"] == EXPORT_KEY_TITLE)
-                    && rows.iter().any(|row| table(row).contains("Success"))
-            },
+            |rows| rows.len() > previous.len(),
         )
         .await?;
+        ensure!(
+            rows.len() == previous.len() + 1 && previous.iter().all(|old| rows.contains(old)),
+            "Expected one new report per export"
+        );
         let secret = rows
             .iter()
-            .find(|row| row["small_text"] == EXPORT_KEY_TITLE)
-            .context("Missing export key")?;
+            .find(|row| previous.iter().all(|old| old["uuid"] != row["uuid"]))
+            .context("Missing new export report")?;
         let mut lines = table(secret)
             .lines()
             .filter_map(|line| Some(line.strip_prefix('|')?.strip_suffix('|')?.trim()));
-        let title = lines.next();
-        let (label, key) = lines
-            .next()
-            .and_then(|line| line.split_once('|'))
-            .context("Missing export key result row")?;
-        let key = key.trim();
         ensure!(
-            title == Some(EXPORT_KEY_TITLE)
-                && label.trim() == "Result"
-                && lines.next().is_none()
+            secret["small_text"] == "ExportAccount: Success"
+                && lines.next() == Some("Export Account"),
+            "Expected the standard export success notification"
+        );
+        let mut field = |name: &str| {
+            lines
+                .next()
+                .and_then(|line| line.split_once('|'))
+                .filter(|(label, _)| label.trim() == name)
+                .map(|(_, value)| value.trim())
+                .with_context(|| format!("Missing export report field {name}"))
+        };
+        ensure!(field("Status")? == "Success", "Export did not succeed");
+        for time in ["Started", "Finished"] {
+            chrono::NaiveDateTime::parse_from_str(field(time)?, "%Y-%m-%d %H:%M:%S")?;
+        }
+        let key = field("Result")?;
+        ensure!(
+            lines.next().is_none()
                 && key.len() == 64
                 && key.bytes().all(|b| b.is_ascii_hexdigit())
                 && secret["big_text"].is_null()
+                && secret.to_string().matches(key).count() == 1
                 && !secret.to_string().contains(&filename),
             "Expected one complete export key in the private notification's Result row"
         );
@@ -213,7 +229,10 @@ impl Run {
             .find(|row| table(row).contains("Error"))
             .context("Missing import error")?;
         ensure!(
-            table(failure).contains("decryption") && !failure.to_string().contains(&wrong),
+            errors.len() == 1
+                && failure["small_text"] == "ImportAccount: Error"
+                && table(failure).contains("decryption")
+                && !failure.to_string().contains(&wrong),
             "The incorrect-key report did not explain decryption failure safely"
         );
         let mut snapshot = AccountDocuments::decode(&archive.bytes, &archive.key)?;
@@ -253,7 +272,9 @@ impl Run {
             .flat_map(str::split_whitespace)
             .collect();
         ensure!(
-            table(repo_error).contains("Result")
+            notices.len() == 2
+                && repo_error["small_text"] == "ImportAccount: Error"
+                && table(repo_error).contains("Result")
                 && result.contains(&url)
                 && result.contains(&missing)
                 && result.contains("nolongeravailable")
@@ -267,14 +288,6 @@ impl Run {
             "A failed import changed the destination account"
         );
         let source_path = format!("/users/{}", source.uuid);
-        let renamed = self.name('m');
-        Api::json(
-            self.api
-                .request(Method::PATCH, &source_path, Some(&source.token))
-                .json(&json!({"login":renamed})),
-            StatusCode::OK,
-        )
-        .await?;
         let task = archive.submit(&self.api, target, &archive.key).await?;
         ensure!(
             task != failed_task,
@@ -309,7 +322,8 @@ impl Run {
             })
         };
         ensure!(
-            total("Updated repositories") == Some(1)
+            rows.len() == 3
+                && total("Updated repositories") == Some(1)
                 && total("Added repositories") == Some(0)
                 && total("Units") == Some(1)
                 && total("UnitIO").is_some_and(|n| n > 0)
@@ -330,14 +344,19 @@ impl Run {
         )
         .await?;
         let profile = self.api.get(&target_path, Some(&target.token)).await?;
+        let original = self.api.get(&source_path, Some(&source.token)).await?;
         ensure!(
-            profile["login"] == source.login
+            source.key.hash != target.key.hash
+                && profile["login"] == source.login
                 && profile["uuid"] == target.uuid
                 && profile["public_key"] == target.key.public_key
                 && profile["hash_public_key"] == target.key.hash
                 && profile["role"] == "User"
-                && self.api.get(&source_path, Some(&source.token)).await?["login"] == renamed,
-            "Imported profile did not preserve the recipient identity and the source snapshot"
+                && original["login"] == source.login
+                && original["uuid"] == source.uuid
+                && original["public_key"] == source.key.public_key
+                && original["hash_public_key"] == source.key.hash,
+            "Import must copy the login and preserve both accounts' identities"
         );
         let settings = self.api.get(SETTINGS, Some(&target.token)).await?;
         ensure!(
@@ -585,7 +604,12 @@ impl Run {
             )
             .await?;
         }
+        let previous_key = self.export_archive(&source, &target).await?.key;
         let archive = self.export_archive(&source, &target).await?;
+        ensure!(
+            archive.key != previous_key,
+            "Repeated export reused the previous key"
+        );
         self.import_archive(&source, &target, &archive).await?;
         let units = self
             .api

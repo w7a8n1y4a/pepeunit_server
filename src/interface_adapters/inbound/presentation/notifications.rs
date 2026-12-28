@@ -7,6 +7,8 @@ use uuid::Uuid;
 use super::table::MonospaceTable;
 use crate::entities::{
     devices::payload::Payload,
+    instances::monitoring::ResourceMetric,
+    language::Language,
     notifications::{
         ActivityNotice, NotificationKind, NotificationUnit,
         activity::{InstanceDailySummary, ResourceLimitReport, UnitDailySummary},
@@ -21,44 +23,52 @@ pub struct RenderNotification;
 impl NotificationRenderer for RenderNotification {
     fn render(
         &self,
+        lang: Language,
         kind: NotificationKind,
         payload: &Value,
         limit: usize,
     ) -> Result<NotificationText> {
+        let title = lang.notice_name(kind);
         match kind {
             NotificationKind::Activity(ActivityNotice::InstanceDailyState) => {
                 let summary = InstanceDailySummary::deserialize(payload)?;
-                Ok(Self::instance_summary(summary))
+                Ok(Self::instance_summary(summary, lang, title))
             }
             NotificationKind::Activity(ActivityNotice::UnitDailySummary) => {
                 let summary = UnitDailySummary::deserialize(payload)?;
-                Ok(Self::unit_summary(summary))
+                Ok(Self::unit_summary(summary, lang, title))
             }
             NotificationKind::Activity(ActivityNotice::InstanceResourceLimit) => {
                 let report = ResourceLimitReport::deserialize(payload)?;
-                Ok(Self::resource_report(report, limit))
+                Ok(Self::resource_report(report, limit, lang, title))
             }
             NotificationKind::Activity(ActivityNotice::DataPipeAlert) => {
                 let alert = DataPipeAlert::deserialize(payload)?;
-                alert.render(limit)
+                alert.render(limit, lang, title)
             }
             NotificationKind::Activity(ActivityNotice::FederationKeyMismatch) => {
                 let url = payload["url"].as_str().unwrap_or_default();
                 let hash = payload["instance_key_hash"].as_str().unwrap_or_default();
                 Ok(NotificationText {
-                    small: short_line("Federation key mismatch", limit),
+                    small: short_line(lang.text("Federation key mismatch. Verify the fingerprint with the instance owner.", "Ключ инстанса изменился. Сверьте отпечаток с владельцем."), limit),
                     table: MonospaceTable::render(
-                        &[row("URL", url), row("Fingerprint", hash)],
-                        "Federation key mismatch",
+                        &[row("URL", url), row(lang.text("Fingerprint","Отпечаток"), hash)],
+                        title,
                         Self::NO_WIDTHS,
                     ),
                     body: None,
+                    telegram:None,
                 })
             }
             NotificationKind::Activity(ActivityNotice::FederationLink) => {
                 let status = payload["status"]
                     .as_str()
                     .context("Missing federation link status")?;
+                let status = match status {
+                    "Pending" => lang.text("Pending", "Ожидает подписи"),
+                    "Active" => lang.text("Active", "Активна"),
+                    _ => status,
+                };
                 let proposal = payload["proposal_uuid"]
                     .as_str()
                     .context("Missing federation proposal")?;
@@ -66,27 +76,20 @@ impl NotificationRenderer for RenderNotification {
                 Ok(NotificationText {
                     small: short_line(status, limit),
                     table: MonospaceTable::render(
-                        &[row("UnitIO", port), row("Proposal", proposal)],
+                        &[
+                            row("UnitIO", port),
+                            row(lang.text("Proposal", "Предложение"), proposal),
+                        ],
                         status,
                         Self::NO_WIDTHS,
                     ),
                     body: None,
+                    telegram: None,
                 })
             }
             NotificationKind::Activity(ActivityNotice::FirmwareUpdateFailed) => {
                 let failure = FirmwareUpdateFailure::deserialize(payload)?;
-                Ok(failure.render(limit))
-            }
-            NotificationKind::Operation(OperationKind::ExportAccount)
-                if payload.get("key").is_some() =>
-            {
-                const TITLE: &str = "Account Export Key";
-                let key = payload["key"].as_str().context("Missing export key")?;
-                Ok(NotificationText {
-                    small: short_line(TITLE, limit),
-                    table: MonospaceTable::render(&[row("Result", key)], TITLE, Self::NO_WIDTHS),
-                    body: None,
-                })
+                Ok(failure.render(limit, lang, title))
             }
             NotificationKind::Operation(OperationKind::ImportAccount)
                 if payload["status"] == "Success" =>
@@ -97,23 +100,34 @@ impl NotificationRenderer for RenderNotification {
                         .context("Missing import summary")?,
                 )?;
                 let rows = [
-                    ("Added repositories", "repos_added"),
-                    ("Updated repositories", "repos_updated"),
-                    ("Units", "units"),
+                    (
+                        lang.text("Added repositories", "Добавлено репозиториев"),
+                        "repos_added",
+                    ),
+                    (
+                        lang.text("Updated repositories", "Обновлено репозиториев"),
+                        "repos_updated",
+                    ),
+                    (lang.text("Units", "Аппараты"), "units"),
                     ("UnitIO", "unit_ios"),
-                    ("Dashboards", "dashboards"),
-                    ("Internal links", "links"),
+                    (lang.text("Dashboards", "Панели"), "dashboards"),
+                    (lang.text("Internal links", "Внутренние связи"), "links"),
                 ]
                 .map(|(name, key)| row(name, &report[key]));
                 Ok(NotificationText {
-                    small: short_line("Account imported", limit),
-                    table: MonospaceTable::render(&rows, "Import account", Self::NO_WIDTHS),
+                    small: short_line(lang.text("Account imported", "Аккаунт импортирован"), limit),
+                    table: MonospaceTable::render(
+                        &rows,
+                        lang.text("Import account", title),
+                        Self::NO_WIDTHS,
+                    ),
                     body: None,
+                    telegram: None,
                 })
             }
             NotificationKind::Operation(operation) => {
                 let alert = OperationAlert::deserialize(payload)?;
-                Ok(alert.render(operation, limit))
+                Ok(alert.render(operation, limit, lang, title))
             }
         }
     }
@@ -126,82 +140,127 @@ struct FirmwareUpdateFailure {
 }
 
 impl FirmwareUpdateFailure {
-    fn render(self, limit: usize) -> NotificationText {
+    fn render(self, limit: usize, lang: Language, title: &str) -> NotificationText {
         let rows = [
-            row("Unit", &self.unit.name),
-            row("Error", one_line(&self.error)),
+            row(lang.text("Unit", "Аппарат"), &self.unit.name),
+            row(
+                lang.text("Error", "Ошибка"),
+                one_line(&lang.firmware_error(&self.error)),
+            ),
         ];
         NotificationText {
-            small: short_line(&format!("{} firmware update failed", self.unit.name), limit),
-            table: MonospaceTable::render(
-                &rows,
-                "Firmware update failed",
-                RenderNotification::DAILY_WIDTHS,
+            small: short_line(
+                &format!(
+                    "{} {}",
+                    self.unit.name,
+                    lang.text("firmware update failed", "— ошибка обновления прошивки")
+                ),
+                limit,
             ),
+            table: MonospaceTable::render(&rows, title, RenderNotification::DAILY_WIDTHS),
             body: None,
+            telegram: None,
         }
     }
 }
 
 impl RenderNotification {
-    const DAILY_WIDTHS: [Option<usize>; 2] = [Some(8), Some(40)];
+    const DAILY_WIDTHS: [Option<usize>; 2] = [Some(18), Some(48)];
     const NO_WIDTHS: [Option<usize>; 2] = [None, None];
 
-    fn instance_summary(summary: InstanceDailySummary) -> NotificationText {
+    fn instance_summary(
+        summary: InstanceDailySummary,
+        lang: Language,
+        title: &str,
+    ) -> NotificationText {
         let total = summary.errors.iter().map(|entry| entry.count).sum();
-        let mut rows = vec![row("Count", "Message")];
+        let mut rows = vec![row(
+            lang.text("Count", "Количество"),
+            lang.text("Message", "Сообщение"),
+        )];
         rows.extend(summary.errors.into_iter().map(|entry| {
             let message = if entry.message.is_empty() {
                 "-".to_owned()
             } else {
-                entry.message
+                lang.diagnostic(&entry.message)
             };
             row(entry.count, message)
         }));
         NotificationText {
-            small: error_count("Instance", total),
-            table: MonospaceTable::render(&rows, "Instance daily summary", Self::DAILY_WIDTHS),
+            small: error_count(lang, "Instance", "Ошибок инстанса за сутки", total),
+            table: MonospaceTable::render(&rows, title, Self::DAILY_WIDTHS),
             body: None,
+            telegram: None,
         }
     }
 
-    fn unit_summary(summary: UnitDailySummary) -> NotificationText {
+    fn unit_summary(summary: UnitDailySummary, lang: Language, title: &str) -> NotificationText {
         let total = summary.units.iter().map(|entry| entry.error_count).sum();
-        let mut rows = vec![row("Unit name", "Errors")];
+        let mut rows = vec![row(
+            lang.text("Unit name", "Аппарат"),
+            lang.text("Errors", "Ошибки"),
+        )];
         rows.extend(
             summary
                 .units
                 .into_iter()
                 .map(|entry| row(entry.unit_name, entry.error_count)),
         );
-        if rows.len() == 1 {
-            rows.push(row("-", 0));
-        }
         NotificationText {
-            small: error_count("Unit", total),
-            table: MonospaceTable::render(&rows, "Unit daily summary", Self::NO_WIDTHS),
+            small: error_count(lang, "Unit", "Ошибок аппаратов за сутки", total),
+            table: MonospaceTable::render(&rows, title, Self::NO_WIDTHS),
             body: None,
+            telegram: None,
         }
     }
 
-    fn resource_report(report: ResourceLimitReport, limit: usize) -> NotificationText {
-        let mut rows = vec![row("Resource", "Usage")];
-        rows.extend(
-            report
-                .metrics
-                .into_iter()
-                .map(|(metric, percent)| row(metric.as_ref(), format!("{percent:.1}%"))),
-        );
-        let description = rows
-            .iter()
-            .skip(1)
-            .map(|[metric, percent]| format!("{metric} {percent}"))
-            .collect::<Vec<_>>()
-            .join(", ");
+    fn resource_report(
+        report: ResourceLimitReport,
+        limit: usize,
+        lang: Language,
+        title: &str,
+    ) -> NotificationText {
+        let mut rows = vec![row(
+            lang.text("Resource", "Ресурс"),
+            lang.text("Usage", "Использование"),
+        )];
+        let mut alerts = Vec::new();
+        for (metric, percent) in report.metrics {
+            let name = lang.metric_name(metric);
+            let value = match report.limits.get(&metric).copied().filter(|v| *v > 0) {
+                Some(bytes) => {
+                    let rate = metric == ResourceMetric::Network;
+                    let (factor, unit) = if rate {
+                        (1024.0 * 1024.0, lang.text("MiB/s", "МиБ/с"))
+                    } else if bytes < (1 << 30) {
+                        (1024.0 * 1024.0, lang.text("MiB", "МиБ"))
+                    } else {
+                        (1024.0 * 1024.0 * 1024.0, lang.text("GiB", "ГиБ"))
+                    };
+                    let max = bytes as f64 / factor;
+                    let used = percent * max / 100.0;
+                    format!(
+                        "{percent:.1}% ({used:.2} {} {max:.2} {unit})",
+                        lang.text("of", "из")
+                    )
+                }
+                None => format!("{percent:.1}%"),
+            };
+            let value = if lang == Language::Ru {
+                value.replace('.', ",")
+            } else {
+                value
+            };
+            let threshold = lang.text("above the 90% threshold", "превышен порог 90%");
+            alerts.push(format!("{name}: {value} — {threshold}"));
+            rows.push(row(name, value));
+        }
+        let title = format!("{title} — {}", lang.text("above 90%", "выше 90%"));
         NotificationText {
-            small: short_line(&description, limit),
-            table: MonospaceTable::render(&rows, "Instance resource limits", Self::NO_WIDTHS),
+            small: short_line(&alerts.join("; "), limit),
+            table: MonospaceTable::render(&rows, &title, Self::NO_WIDTHS),
             body: None,
+            telegram: Some(alerts.join("\n")),
         }
     }
 }
@@ -249,7 +308,7 @@ impl AlertValue {
 }
 
 impl DataPipeAlert {
-    fn render(&self, limit: usize) -> Result<NotificationText> {
+    fn render(&self, limit: usize, lang: Language, title: &str) -> Result<NotificationText> {
         let name = self
             .unit_name
             .as_deref()
@@ -262,29 +321,26 @@ impl DataPipeAlert {
             .cloned()
             .or_else(|| self.unit_io_uuid.map(|uuid| uuid.to_string()))
             .unwrap_or_else(|| "-".into());
-        let checks = self.checks()?;
+        let checks = self.checks(lang)?;
         let small = short_line(
             &format!("{name}: {} {checks}", self.value.shown(false)),
             limit,
         );
         let rows = [
-            row("Unit", name),
-            row("Topic", topic),
-            row("Value", self.value.raw()),
-            row("Check", checks),
+            row(lang.text("Unit", "Аппарат"), name),
+            row(lang.text("Topic", "Топик"), topic),
+            row(lang.text("Value", "Значение"), self.value.raw()),
+            row(lang.text("Check", "Условие"), checks),
         ];
         Ok(NotificationText {
             small,
-            table: MonospaceTable::render(
-                &rows,
-                "Data pipe alert",
-                RenderNotification::DAILY_WIDTHS,
-            ),
+            table: MonospaceTable::render(&rows, title, RenderNotification::DAILY_WIDTHS),
             body: None,
+            telegram: None,
         })
     }
 
-    fn checks(&self) -> Result<String> {
+    fn checks(&self, lang: Language) -> Result<String> {
         let mut checks = Vec::new();
         let min = || {
             self.threshold_min
@@ -313,13 +369,13 @@ impl DataPipeAlert {
                 .collect::<Vec<_>>()
                 .join(", ");
             let prefix = match mode {
-                ListMode::Allow => "is",
-                ListMode::Deny => "not is",
+                ListMode::Allow => lang.text("is", "в списке"),
+                ListMode::Deny => lang.text("not is", "вне списка"),
             };
             checks.push(format!("{prefix} {values}"));
         }
         if checks.is_empty() {
-            return Ok("any".into());
+            return Ok(lang.text("any", "любое значение").into());
         }
         Ok(checks.join(", "))
     }
@@ -343,65 +399,74 @@ enum DisplayTime {
 impl OperationAlert {
     const WIDTHS: [Option<usize>; 2] = [Some(10), Some(32)];
 
-    fn render(self, operation: OperationKind, limit: usize) -> NotificationText {
-        let name = operation.as_wire();
-        let mut title = String::new();
-        let mut last_lowercase = false;
-        for character in name.chars() {
-            if last_lowercase && character.is_ascii_uppercase() {
-                title.push(' ');
-            }
-            title.push(character);
-            last_lowercase = character.is_ascii_lowercase();
-        }
-        let result = self.result.filter(|result| !result.is_empty());
+    fn render(
+        self,
+        operation: OperationKind,
+        limit: usize,
+        lang: Language,
+        title: &str,
+    ) -> NotificationText {
+        let name = lang.text(operation.as_wire(), title);
+        let status = lang.operation_status(self.status);
+        let result_label = lang.text("Result", "Результат");
         let mut rows = vec![
-            row("Status", self.status.as_wire()),
-            row("Started", DisplayTime::show(self.start_datetime)),
-            row("Finished", DisplayTime::show(self.finish_datetime)),
-        ];
-        if matches!(operation, OperationKind::ImportAccount)
-            && matches!(self.status, OperationStatus::Error)
-            && let Some(detail) = result.as_deref()
-        {
-            rows.extend(detail.lines().map(|line| row("Result", one_line(line))));
-            return NotificationText {
-                small: short_line("ImportAccount: Error", limit),
-                table: MonospaceTable::render(&rows, &title, [Some(10), Some(64)]),
-                body: None,
-            };
-        }
-        let summary = result
-            .as_deref()
-            .and_then(IntegrationTestsStats::parse)
-            .and_then(|stats| stats.short_summary());
-        let brief = summary
-            .as_deref()
-            .or_else(|| result.as_deref().filter(|result| !result.contains('\n')))
-            .map(one_line)
-            .filter(|result| !result.is_empty());
-        let small = short_line(
-            &format!(
-                "{name}: {}",
-                brief.as_deref().unwrap_or_else(|| self.status.as_wire())
+            row(lang.text("Status", "Статус"), status),
+            row(
+                lang.text("Started", "Начало"),
+                DisplayTime::show(self.start_datetime),
             ),
-            limit,
-        );
-        if let Some(line) = result
-            .as_deref()
-            .map(|result| summary.unwrap_or_else(|| IntegrationTestsStats::result_line(result)))
-            .map(|line| one_line(&line))
-            .filter(|line| !line.is_empty())
-        {
-            rows.push(row("Result", line));
+            row(
+                lang.text("Finished", "Окончание"),
+                DisplayTime::show(self.finish_datetime),
+            ),
+        ];
+        let result = self.result.filter(|line| !line.is_empty());
+        let mut widths = Self::WIDTHS;
+        let mut brief = None;
+        let mut telegram = None;
+        let mut body = None;
+        if let Some(result) = result {
+            match (operation, self.status) {
+                (OperationKind::ExportAccount, OperationStatus::Success) => {
+                    rows.push(row(result_label, result));
+                    widths = RenderNotification::NO_WIDTHS;
+                }
+                (OperationKind::ImportAccount | OperationKind::ExportAccount, _) => {
+                    let details = lang.transfer_detail(&result);
+                    if matches!(operation, OperationKind::ExportAccount) {
+                        telegram = Some(format!("{name}: {status}: {details}"));
+                    }
+                    rows.extend(
+                        details
+                            .lines()
+                            .map(|line| row(result_label, one_line(line))),
+                    );
+                    widths = [Some(10), Some(80)];
+                }
+                (OperationKind::IntegrationTests, _) => {
+                    let line = IntegrationTestsStats::result_line(&result);
+                    rows.push(row(result_label, one_line(&line)));
+                    brief = IntegrationTestsStats::parse(&result)
+                        .and_then(|stats| stats.short_summary());
+                    body = Some(result);
+                }
+                _ => {
+                    let line = lang.operation_result(operation, &result);
+                    rows.push(row(result_label, one_line(&line)));
+                    if !line.contains('\n') {
+                        brief = Some(line);
+                    }
+                }
+            }
         }
-        let body = matches!(operation, OperationKind::IntegrationTests)
-            .then_some(result)
-            .flatten();
         NotificationText {
-            small,
-            table: MonospaceTable::render(&rows, &title, Self::WIDTHS),
+            small: short_line(
+                &format!("{name}: {}", brief.as_deref().unwrap_or(status)),
+                limit,
+            ),
+            table: MonospaceTable::render(&rows, title, widths),
             body,
+            telegram,
         }
     }
 }
@@ -422,7 +487,10 @@ fn row(label: impl ToString, value: impl ToString) -> [String; 2] {
     [label.to_string(), value.to_string()]
 }
 
-fn error_count(label: &str, count: i64) -> String {
+fn error_count(lang: Language, label: &str, ru: &str, count: i64) -> String {
+    if lang == Language::Ru {
+        return format!("{ru}: {count}");
+    }
     let noun = if count == 1 { "error" } else { "errors" };
     format!("{label} has {count} {noun}")
 }

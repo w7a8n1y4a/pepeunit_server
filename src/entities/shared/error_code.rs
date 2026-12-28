@@ -13,6 +13,13 @@ macro_rules! error_catalog {
                 [$(($name, Self::$variant as u32)),+].into_iter().collect()
             }
 
+            pub fn from_number(value:u32) -> Option<Self> {
+                match value {
+                    $($code => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
             pub fn number(self) -> u32 {
                 self as u32
             }

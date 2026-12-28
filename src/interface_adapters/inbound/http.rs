@@ -32,7 +32,9 @@ mod upload;
 pub mod users;
 mod validation;
 
+use crate::entities::language::Language;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::sync::{
     Arc,
     atomic::{AtomicI32, Ordering},
@@ -63,6 +65,20 @@ use crate::use_cases::federation::{
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::instances::PublishedSnapshot;
 use crate::use_cases::pagination::PageRequest;
+
+tokio::task_local! {
+    static RESPONSE_LANGUAGE: Cell<Language>;
+}
+
+fn response_language() -> Language {
+    RESPONSE_LANGUAGE.try_with(Cell::get).unwrap_or_default()
+}
+
+pub(crate) async fn localized_response(request: Request, next: axum::middleware::Next) -> Response {
+    RESPONSE_LANGUAGE
+        .scope(Cell::default(), next.run(request))
+        .await
+}
 
 pub(crate) const REQUEST_ID_HEADER: &str = "x-request-id";
 const AUTH_TOKEN_HEADER: &str = "x-auth-token";
@@ -306,7 +322,7 @@ impl<R: PeerStore + AgentAccounts + 'static, T: AgentTokens + 'static> PublicApi
         (
             StatusCode::NOT_FOUND,
             Json(StatusResponse {
-                detail: "Not Found",
+                detail: response_language().text("Not Found", "Не найдено"),
             }),
         )
     }
@@ -317,7 +333,7 @@ async fn get_only() -> impl IntoResponse {
         StatusCode::METHOD_NOT_ALLOWED,
         [(axum::http::header::ALLOW, "GET")],
         Json(StatusResponse {
-            detail: "Method Not Allowed",
+            detail: response_language().text("Method Not Allowed", "Метод не поддерживается"),
         }),
     )
 }
@@ -327,7 +343,7 @@ async fn post_only() -> impl IntoResponse {
         StatusCode::METHOD_NOT_ALLOWED,
         [(axum::http::header::ALLOW, "POST")],
         Json(StatusResponse {
-            detail: "Method Not Allowed",
+            detail: response_language().text("Method Not Allowed", "Метод не поддерживается"),
         }),
     )
 }
@@ -367,12 +383,15 @@ async fn session_token<R: AgentAccounts, T: AgentTokens>(
     verified: Option<&rate_limit::VerifiedToken>,
 ) -> Result<crate::use_cases::identity::Session, ApiError> {
     let at = Utc::now();
-    if let Some(claims) = token.and_then(|token| verified?.verified(token, at)) {
-        return Ok(identity
+    let viewer = if let Some(claims) = token.and_then(|token| verified?.verified(token, at)) {
+        identity
             .execute_verified(claims.map_err(ApiError::Fault)?)
-            .await?);
-    }
-    Ok(identity.execute(token, at).await?)
+            .await?
+    } else {
+        identity.execute(token, at).await?
+    };
+    let _ = RESPONSE_LANGUAGE.try_with(|current| current.set(viewer.language));
+    Ok(viewer)
 }
 
 fn asset_token(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
@@ -456,7 +475,13 @@ impl FaultResponse {
         environment_issue: Option<Box<crate::entities::devices::literal::LiteralIssue>>,
     ) -> Response {
         let error_code = code.number();
-        let detail = format!("{}: {error_code}: {kind}: {message}", status.as_u16());
+        let language = response_language();
+        let kind = language.http_reason(kind);
+        let detail = format!(
+            "{}: {error_code}: {kind}: {}",
+            status.as_u16(),
+            language.fault(code, &message)
+        );
         (
             status,
             axum::Extension(access_log::Failure {
@@ -561,6 +586,7 @@ impl IntoResponse for ApiError {
                 let failure = body.detail.iter().find_map(ValidationIssue::log_failure);
                 for issue in &mut body.detail {
                     issue.redact_credentials();
+                    issue.localize(response_language());
                 }
                 let mut response = (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response();
                 if let Some(failure) = failure {
@@ -571,7 +597,10 @@ impl IntoResponse for ApiError {
             Self::MalformedBody => (
                 StatusCode::BAD_REQUEST,
                 Json(StatusResponse {
-                    detail: "There was an error parsing the body",
+                    detail: response_language().text(
+                        "There was an error parsing the body",
+                        "Не удалось прочитать тело запроса",
+                    ),
                 }),
             )
                 .into_response(),
@@ -595,7 +624,7 @@ impl IntoResponse for ApiError {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     [(REQUEST_ID_HEADER, request_id)],
-                    "Internal Server Error",
+                    response_language().text("Internal Server Error", "Внутренняя ошибка сервера"),
                 )
                     .into_response()
             }

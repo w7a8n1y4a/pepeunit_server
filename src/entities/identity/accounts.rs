@@ -39,7 +39,7 @@ pub struct UserProfile {
 }
 
 impl UserProfile {
-    pub const LANGUAGES: [&str; 2] = ["ru", "en"];
+    pub const LANGUAGES: [&str; 2] = crate::entities::language::Language::CODES;
     pub const TIME_ZONES: [i16; 36] = [
         -660, -600, -570, -540, -480, -420, -360, -300, -240, -210, -180, -120, -60, 0, 60, 120,
         180, 210, 240, 270, 300, 330, 345, 360, 390, 420, 480, 540, 570, 600, 630, 660, 720, 765,

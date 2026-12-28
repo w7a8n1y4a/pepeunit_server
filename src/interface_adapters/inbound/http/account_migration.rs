@@ -1,14 +1,11 @@
 use super::{ApiError, SessionHeaders, session, upload};
 use crate::{
-    entities::{
-        account_migration::AccountArchive, operations::OperationKind, shared::error_code::ErrorCode,
-    },
+    entities::{account_migration::AccountArchive, operations::OperationKind},
     use_cases::{
         account_migration::{
-            Export, FinishTransfer, Import, MigrationStore, ReserveMigration, StartTransfer,
-            TRANSFER_TIMEOUT, invalid, validate_upload,
+            EncryptedArchive, Export, FinishTransfer, Import, MigrationStore, ReserveMigration,
+            StartTransfer, TRANSFER_TIMEOUT, invalid, transfer_failure, validate_upload,
         },
-        errors::ApplicationError,
         identity::{AgentAccounts, AgentTokens, ResolveAgent},
     },
 };
@@ -44,22 +41,6 @@ pub struct AccountMigrationApi<R, T, E, I> {
 #[derive(Serialize)]
 struct ImportStarted {
     task_uuid: Uuid,
-}
-
-fn failure(error: &ApplicationError) -> &str {
-    match error {
-        ApplicationError::Fault(fault) if fault.code == ErrorCode::AccountArchiveInvalid => {
-            &fault.message
-        }
-        ApplicationError::Fault(fault) if fault.code == ErrorCode::AccountArchiveTooLarge => {
-            "Account archive exceeds 10 MiB"
-        }
-        ApplicationError::Fault(fault) if fault.code == ErrorCode::AccountArchiveUnavailable => {
-            "Unable to store a private export notification"
-        }
-        ApplicationError::Fault(_) => "Account data validation failed",
-        ApplicationError::Internal(_) => "Account data conflict or storage error",
-    }
 }
 
 async fn read_upload(mut form: Multipart) -> Result<(Vec<u8>, String), ApiError> {
@@ -113,8 +94,8 @@ impl<
             .with_state(Arc::new(self))
     }
 
-    async fn finish(&self, task: Uuid, failed: Option<&str>) {
-        if self.finish.execute(task, failed).await.is_err() {
+    async fn finish(&self, task: Uuid, outcome: Result<String, String>) {
+        if self.finish.execute(task, outcome).await.is_err() {
             tracing::error!(%task, "Cannot finish account transfer");
         }
     }
@@ -133,45 +114,50 @@ impl<
             .execute(&slot, OperationKind::ExportAccount)
             .await?;
         let filename = format!("pepeunit-{task}.tar.gz.cms");
-        let (sender, receiver) = oneshot::channel::<Option<String>>();
+        let (sender, receiver) = oneshot::channel();
         let watcher = Arc::clone(&api);
         let slot = Arc::new(slot);
         let guard = Arc::clone(&slot);
         api.jobs.spawn(async move {
-            let failed = tokio::select! {
-                _ = watcher.shutdown.cancelled() => Some("Instance shutdown".into()),
+            let outcome = tokio::select! {
+                _ = watcher.shutdown.cancelled() => Err("Instance shutdown".into()),
                 outcome = timeout(TRANSFER_TIMEOUT, receiver) => match outcome {
-                    Ok(Ok(reason)) => reason,
-                    Ok(Err(_)) => Some("Download interrupted".into()),
-                    Err(_) => Some("Download timed out".into()),
+                    Ok(Ok(result)) => result,
+                    Ok(Err(_)) => Err("Download interrupted".into()),
+                    Err(_) => Err("Download timed out".into()),
                 },
             };
-            watcher.finish(task, failed.as_deref()).await;
+            watcher.finish(task, outcome).await;
             drop(guard);
         });
-        let file = match timeout(TRANSFER_TIMEOUT, api.export.execute(&slot)).await {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(error)) => {
-                let _ = sender.send(Some(failure(&error).to_owned()));
-                return Err(error.into());
-            }
-            Err(_) => return Err(ApiError::Fault(invalid("Export timed out"))),
-        };
+        let EncryptedArchive { file, key } =
+            match timeout(TRANSFER_TIMEOUT, api.export.execute(&slot)).await {
+                Ok(Ok(archive)) => archive,
+                Ok(Err(error)) => {
+                    let fault = transfer_failure(error, "Could not create the encrypted archive");
+                    let _ = sender.send(Err(fault.message.to_string()));
+                    return Err(ApiError::Fault(fault));
+                }
+                Err(_) => {
+                    let _ = sender.send(Err("Export timed out".into()));
+                    return Err(ApiError::Fault(invalid("Export timed out")));
+                }
+            };
         let download = futures_util::stream::unfold(
-            (Bytes::from(file), sender),
-            |(mut data, signal)| async move {
+            (Bytes::from(file), sender, key),
+            |(mut data, signal, key)| async move {
                 if data.is_empty() {
-                    let _ = signal.send(None);
+                    let _ = signal.send(Ok(key));
                     return None;
                 }
                 if signal.is_closed() {
                     return Some((
                         Err(std::io::ErrorKind::TimedOut.into()),
-                        (Bytes::new(), signal),
+                        (Bytes::new(), signal, key),
                     ));
                 }
                 let chunk = data.split_to(data.len().min(64 * 1024));
-                Some((Ok::<_, std::io::Error>(chunk), (data, signal)))
+                Some((Ok::<_, std::io::Error>(chunk), (data, signal, key)))
             },
         );
         Ok((
@@ -208,7 +194,7 @@ impl<
             .map_err(|_| ApiError::MalformedBody)?;
         let (file, key) = timeout(TRANSFER_TIMEOUT, read_upload(form))
             .await
-            .map_err(|_| ApiError::MalformedBody)??;
+            .map_err(|_| ApiError::Fault(invalid("Archive upload timed out")))??;
         let task = api
             .start
             .execute(&slot, OperationKind::ImportAccount)
@@ -219,11 +205,11 @@ impl<
                 _ = worker.shutdown.cancelled() => "Instance shutdown".to_owned(),
                 result = timeout(TRANSFER_TIMEOUT, worker.import.execute(&slot, task, file, key)) => match result {
                     Ok(Ok(())) => return,
-                    Ok(Err(error)) => failure(&error).to_owned(),
+                    Ok(Err(error)) => transfer_failure(error, "Could not restore the account data").message.into_owned(),
                     Err(_) => "Account import timed out".to_owned(),
                 }
             };
-            worker.finish(task, Some(&reason)).await;
+            worker.finish(task, Err(reason)).await;
         });
         Ok((
             StatusCode::ACCEPTED,

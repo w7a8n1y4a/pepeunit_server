@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 use super::{accounts::user_not_found, authorization::Authorization};
 use crate::entities::identity::{Agent, UserAgent, UserRole, UserStatus, accounts::UserProfile};
+use crate::entities::language::Language;
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
 
@@ -71,8 +72,6 @@ pub struct VerifyTelegramAccount<R, C> {
     pub codes: C,
 }
 
-pub struct ResolveTelegramAgent<R>(pub R);
-
 pub struct ReadTelegramUpdateSettings<R>(pub R);
 
 impl<R: TelegramRuntime> ReadTelegramUpdateSettings<R> {
@@ -89,21 +88,6 @@ impl<R: TelegramRuntime> ReadTelegramUpdateSettings<R> {
             token: running.token.clone(),
             proxy: running.proxy.clone(),
             ..current
-        }))
-    }
-}
-
-impl<R: TelegramAccounts> ResolveTelegramAgent<R> {
-    pub async fn execute(&self, chat: &str) -> Result<Agent, ApplicationError> {
-        let account = self.0.account_by_chat(chat).await?.ok_or_else(|| {
-            Fault::forbidden(ErrorCode::AccessUserNotFound, "User does not exist")
-        })?;
-        if account.status == UserStatus::Blocked {
-            return Err(Fault::forbidden(ErrorCode::AccessUserBlocked, "User is blocked").into());
-        }
-        Ok(Agent::User(UserAgent {
-            uuid: account.uuid,
-            role: account.role,
         }))
     }
 }
@@ -148,11 +132,37 @@ impl<R: TelegramAccounts, C: TelegramVerificationCodes> VerifyTelegramAccount<R,
     }
 }
 
-#[derive(Clone, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Default)]
 pub struct MenuAccess {
-    pub role: Option<UserRole>,
-    #[serde(default)]
+    pub user: Option<UserAgent>,
     pub blocked: bool,
+    pub language: Language,
+}
+
+impl From<&UserProfile> for MenuAccess {
+    fn from(account: &UserProfile) -> Self {
+        let blocked = account.status != UserStatus::Active;
+        Self {
+            user: (!blocked).then_some(UserAgent {
+                uuid: account.uuid,
+                role: account.role,
+            }),
+            blocked,
+            language: Language::from_code(account.language.as_deref()),
+        }
+    }
+}
+
+impl MenuAccess {
+    pub fn agent(&self) -> Result<Agent, ApplicationError> {
+        if self.blocked {
+            return Err(Fault::forbidden(ErrorCode::AccessUserBlocked, "User is blocked").into());
+        }
+        let user = self.user.ok_or_else(|| {
+            Fault::forbidden(ErrorCode::AccessUserNotFound, "User does not exist")
+        })?;
+        Ok(Agent::User(user))
+    }
 }
 
 pub struct ReadTelegramMenu<R>(pub R);
@@ -163,17 +173,8 @@ impl<R: TelegramAccounts + TelegramRuntime> ReadTelegramMenu<R> {
         if !settings.enabled {
             return Ok(None);
         }
-        let access = match self.0.account_by_chat(chat).await? {
-            Some(account) if account.status == UserStatus::Active => MenuAccess {
-                role: Some(account.role),
-                blocked: false,
-            },
-            Some(_) => MenuAccess {
-                blocked: true,
-                ..MenuAccess::default()
-            },
-            None => MenuAccess::default(),
-        };
+        let account = self.0.account_by_chat(chat).await?;
+        let access = account.as_ref().map(MenuAccess::from).unwrap_or_default();
         Ok(Some((settings, access)))
     }
 }

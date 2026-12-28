@@ -6907,9 +6907,10 @@
                 "ScanPeer",
                 "UpdateAllRepos",
                 "UpdateRepo",
-                "UpdateUnitsFirmware",
                 "UpdateAllUnitsFirmware",
-                "RebootInstance"
+                "RebootInstance",
+                "ExportAccount",
+                "ImportAccount"
               ],
               "title": "Type"
             }
@@ -8422,7 +8423,7 @@
         ],
         "summary": "Export the current account",
         "operationId": "exportAccount",
-        "description": "Downloads an AES-256-GCM encrypted CMS container with a tar.gz archive in this response. The key is delivered separately in a personal notification. Both the encrypted file and the unpacked document are limited to 10 MiB.",
+        "description": "Downloads an AES-256-GCM encrypted CMS container with a tar.gz archive in this response. After the download completes, the Result row of the private ExportAccount success notification contains the key. If Telegram alerts are enabled for the account, its linked chat also receives the key. Both the encrypted file and the unpacked document are limited to 10 MiB.",
         "security": [
           {
             "APIKeyHeader": []
@@ -12165,6 +12166,26 @@
             "$ref": "#/components/schemas/NotificationUnit",
             "description": "Device that originated the notification"
           },
+          "data": {
+            "description": "Language-independent metadata for federation notices only.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "status": { "type": "string", "enum": ["Pending", "Active"] }
+                },
+                "required": ["status"]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "url": { "type": "string" },
+                  "instance_key_hash": { "type": "string" }
+                },
+                "required": ["url", "instance_key_hash"]
+              }
+            ]
+          },
           "small_text": {
             "type": "string",
             "title": "Small Text"
@@ -12323,7 +12344,6 @@
           "ScanPeer",
           "UpdateAllRepos",
           "UpdateRepo",
-          "UpdateUnitsFirmware",
           "UpdateAllUnitsFirmware",
           "RebootInstance",
           "ExportAccount",

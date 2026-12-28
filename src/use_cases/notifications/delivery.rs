@@ -6,16 +6,21 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::entities::{
+    account_migration::AccountArchive,
     identity::UserStatus,
+    language::Language,
     notifications::{
-        NotificationKind, NotificationMessage, NotificationSettings, NotificationUnit,
+        NotificationContext, NotificationKind, NotificationMessage, NotificationSettings,
+        NotificationUnit,
     },
+    operations::{OperationKind, OperationStatus},
 };
 
 pub struct NotificationText {
     pub small: String,
     pub table: String,
     pub body: Option<String>,
+    pub telegram: Option<String>,
 }
 
 pub struct PendingNotification {
@@ -28,6 +33,7 @@ pub struct PendingNotification {
     pub read_at: Option<NaiveDateTime>,
     pub settings: NotificationSettings,
     pub status: UserStatus,
+    pub language: Language,
     pub chat: Option<String>,
 }
 
@@ -66,6 +72,7 @@ pub trait NotificationDeliveries: Send + Sync {
 pub trait NotificationRenderer: Send + Sync {
     fn render(
         &self,
+        language: Language,
         notification: NotificationKind,
         payload: &Value,
         limit: usize,
@@ -80,8 +87,14 @@ pub trait NotificationPublisher: Send + Sync {
     ) -> impl Future<Output = Result<()>> + Send;
 }
 
+pub enum TelegramAlertText {
+    Message(String),
+    Table(String),
+    ExportKey(Language, String),
+}
+
 pub trait TelegramAlerts: Send + Sync {
-    fn enqueue(&self, chat: String, line: String) -> impl Future<Output = ()> + Send;
+    fn enqueue(&self, chat: String, line: TelegramAlertText) -> impl Future<Output = ()> + Send;
 }
 
 pub struct DeliverPendingNotifications<R, N, P, T> {
@@ -123,16 +136,20 @@ impl<
                     .as_ref()
                     .filter(|_| notice.settings.is_telegram_alert_enable)
                 {
-                    let line = match kind {
-                        crate::entities::notifications::NotificationKind::Operation(
-                            crate::entities::operations::OperationKind::ExportAccount,
-                        ) if notice.data.get("key").is_some() => &text.table,
-                        crate::entities::notifications::NotificationKind::Operation(
-                            crate::entities::operations::OperationKind::ImportAccount,
-                        ) => &text.table,
-                        _ => &text.small,
+                    let line = match (kind, notice.data["result"].as_str()) {
+                        (NotificationKind::Operation(OperationKind::ExportAccount), Some(key))
+                            if notice.data["status"] == OperationStatus::Success.as_wire() =>
+                        {
+                            TelegramAlertText::ExportKey(notice.language, key.to_owned())
+                        }
+                        (NotificationKind::Operation(OperationKind::ImportAccount), _) => {
+                            TelegramAlertText::Table(text.table.clone())
+                        }
+                        _ => TelegramAlertText::Message(
+                            text.telegram.as_ref().unwrap_or(&text.small).clone(),
+                        ),
                     };
-                    telegram.push((chat.clone(), line.clone()));
+                    telegram.push((chat.clone(), line));
                 }
             }
             rendered.push((notice.uuid, content.map(|(_, text)| text)));
@@ -158,7 +175,25 @@ impl<
             tracing::warn!(uuid = %notification.uuid, kind = %notification.kind, "Unknown notification type");
             return None;
         };
-        match self.renderer.render(kind, &notification.data, limit) {
+        if matches!(kind, NotificationKind::Operation(_))
+            && notification.data["status"] == OperationStatus::Running.as_wire()
+        {
+            return None;
+        }
+        if matches!(
+            kind,
+            NotificationKind::Operation(OperationKind::ExportAccount)
+        ) && notification.data["status"] == OperationStatus::Success.as_wire()
+            && !notification.data["result"]
+                .as_str()
+                .is_some_and(AccountArchive::valid_key)
+        {
+            return None;
+        }
+        match self
+            .renderer
+            .render(notification.language, kind, &notification.data, limit)
+        {
             Ok(text) => Some((kind, text)),
             Err(error) => {
                 tracing::warn!(uuid = %notification.uuid, kind = kind.as_wire(), %error, "Invalid notification payload");
@@ -174,6 +209,7 @@ impl PendingNotification {
             uuid: self.uuid,
             user_uuid: self.settings.user_uuid,
             kind,
+            data: NotificationContext::from_payload(kind, &self.data),
             unit: self.unit.clone(),
             create_datetime: self.at,
             small_text: text.small.clone(),

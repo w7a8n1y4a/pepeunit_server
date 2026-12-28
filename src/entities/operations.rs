@@ -28,13 +28,12 @@ pub enum OperationKind {
     ScanPeer,
     UpdateAllRepos,
     UpdateRepo,
-    UpdateUnitsFirmware,
     UpdateAllUnitsFirmware,
     RebootInstance,
 }
 
 impl OperationKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 9] = [
         Self::ExportAccount,
         Self::ImportAccount,
         Self::IntegrationTests,
@@ -42,7 +41,6 @@ impl OperationKind {
         Self::ScanPeer,
         Self::UpdateAllRepos,
         Self::UpdateRepo,
-        Self::UpdateUnitsFirmware,
         Self::UpdateAllUnitsFirmware,
         Self::RebootInstance,
     ];
@@ -56,7 +54,6 @@ impl OperationKind {
             Self::ScanPeer => "ScanPeer",
             Self::UpdateAllRepos => "UpdateAllRepos",
             Self::UpdateRepo => "UpdateRepo",
-            Self::UpdateUnitsFirmware => "UpdateUnitsFirmware",
             Self::UpdateAllUnitsFirmware => "UpdateAllUnitsFirmware",
             Self::RebootInstance => "RebootInstance",
         }

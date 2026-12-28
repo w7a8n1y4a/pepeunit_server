@@ -6,17 +6,18 @@ use super::{
     icons::stage_icon,
 };
 use crate::entities::{
-    account_migration::*, devices::topics::Direction, operations::OperationStatus,
-    repositories::GitPlatform,
+    account_migration::*, devices::topics::Direction, repositories::GitPlatform,
+    shared::error_code::ErrorCode,
 };
 use crate::use_cases::{
     account_migration::{
         ExistingRepo, ExportSnapshot, MigrationStore, RestoreLimits, RestorePlan, RestoreRepo,
-        RestoreUnit, invalid, repository_issue, repository_name, too_large,
+        RestoreUnit, dashboard_issue, invalid, repository_issue, repository_name, too_large,
+        unit_issue,
     },
     errors::{ApplicationError, Fault},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use futures_util::TryStreamExt;
@@ -103,13 +104,13 @@ async fn snapshot(
 ) -> Result<ExportSnapshot, ApplicationError> {
     let mut budget = AccountArchive::MAX_BYTES;
     let user=sqlx::query_as::<_,UserRow>(
-        "SELECT u.login,u.language,u.time_zone,i.image_bin,coalesce(n.is_scheduled_alert_enable,true) AS scheduled,
-            coalesce(n.scheduled_notification_time,'16:00') AS schedule,
-            coalesce(n.is_data_pipe_alert_enable,true) AS data_pipe_alert,
-            coalesce(n.is_telegram_alert_enable,true) AS telegram_alert
-         FROM users u JOIN icons i ON u.icon_uuid=i.uuid LEFT JOIN notification_settings n ON n.user_uuid=u.uuid
+        "SELECT u.login,u.language,u.time_zone,i.image_bin,n.is_scheduled_alert_enable AS scheduled,
+            n.scheduled_notification_time AS schedule,n.is_data_pipe_alert_enable AS data_pipe_alert,
+            n.is_telegram_alert_enable AS telegram_alert
+         FROM users u JOIN icons i ON u.icon_uuid=i.uuid JOIN notification_settings n ON n.user_uuid=u.uuid
          WHERE u.uuid=$1 AND u.status='Active'")
-        .bind(creator).fetch_one(&mut *db).await.context("Read account profile")?;
+        .bind(creator).fetch_optional(&mut *db).await.context("Read account profile")?
+        .ok_or_else(|| Fault::invalid(ErrorCode::AccountArchiveUnavailable, "The active profile, image or notification settings are missing"))?;
     let profile = Profile {
         login: user.login,
         language: user.language,
@@ -137,7 +138,7 @@ async fn snapshot(
         while let Some(row) = rows.try_next().await.context("Read account Units")? {
             let tag = row
                 .selected_tag
-                .ok_or_else(|| invalid("A Unit has no selected Git tag"))?;
+                .ok_or_else(|| unit_issue(&row.name, row.uuid, "A Unit has no selected Git tag"))?;
             let versions = tags_by_repo.entry(row.repo_uuid).or_default();
             versions.insert(tag);
             versions.extend(row.current_repository_tag_uuid);
@@ -199,7 +200,16 @@ async fn snapshot(
             tags.push(entry);
         }
         if tags.len() != wanted.len() {
-            return Err(invalid("Missing Unit tag").into());
+            return Err(Fault::invalid(
+                ErrorCode::AccountArchiveInvalid,
+                repository_issue(
+                    &format!("Repository {uuid}"),
+                    None,
+                    None,
+                    "Missing Unit tag",
+                ),
+            )
+            .into());
         }
         repositories.push(ArchiveRepo {
             uuid,
@@ -271,17 +281,6 @@ impl MigrationStore for PostgresStore {
         Ok(result)
     }
 
-    async fn save_export_key(&self, creator: Uuid, key: &str) -> Result<()> {
-        sqlx::query("INSERT INTO notifications(uuid,create_datetime,type,data,user_uuid,is_read,is_processed)
-            SELECT gen_random_uuid(),now() AT TIME ZONE 'UTC','ExportAccount',
-                jsonb_build_object('key',$2::text),$1,false,false
-            FROM notification_settings n JOIN users u ON u.uuid=n.user_uuid
-            WHERE n.user_uuid=$1 AND u.status='Active' RETURNING uuid")
-            .bind(creator).bind(key)
-            .fetch_one(&self.pool).await.context("Deliver export key")?;
-        Ok(())
-    }
-
     async fn restore_limits(&self) -> Result<RestoreLimits> {
         let (state, secret, sources): (i32, i32, i32) = sqlx::query_as(
             "SELECT pu_instance_max_state_size,pu_instance_cipher_max_length,
@@ -341,9 +340,10 @@ impl MigrationStore for PostgresStore {
         .bind(icon.uuid)
         .bind(profile.language)
         .bind(profile.time_zone)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
-        .context("Restore profile")?;
+        .context("Restore profile")?
+        .ok_or_else(|| invalid("The destination account is no longer active"))?;
         sqlx::query("DELETE FROM icons WHERE uuid=$1 AND NOT EXISTS(SELECT 1 FROM users WHERE icon_uuid=$1)
            AND NOT EXISTS(SELECT 1 FROM units WHERE icon_uuid=$1) AND NOT EXISTS(SELECT 1 FROM repo WHERE icon_uuid=$1)
            AND NOT EXISTS(SELECT 1 FROM instance_settings WHERE icon_uuid=$1)")
@@ -375,17 +375,18 @@ impl MigrationStore for PostgresStore {
         let mut dashboards = plan.dashboards;
         RestorePlan::resolve_dashboard_links(&mut dashboards, &ids);
         for dashboard in &dashboards {
-            stage_dashboard(&mut tx, dashboard).await?;
+            stage_dashboard(&mut tx, dashboard).await.map_err(|error| {
+                if matches!(&error, ApplicationError::Fault(fault) if fault.code == ErrorCode::DashboardNameNotUnique) {
+                    dashboard_issue(&dashboard.name, dashboard.uuid, "A dashboard with this name already exists. Rename it in the destination account and retry").into()
+                } else {
+                    error
+                }
+            })?;
         }
         let summary=serde_json::json!({"repos_added":added,"repos_updated":updated,"units":units,"unit_ios":ios,"dashboards":dashboards.len(),"links":plan.links.len()}).to_string();
-        let success = Self::stage_operation_finish(
-            &mut tx,
-            task,
-            OperationStatus::Success,
-            Some(summary),
-            Utc::now().naive_utc(),
-        )
-        .await?;
+        let success =
+            Self::stage_operation_finish(&mut tx, task, Ok(summary), Utc::now().naive_utc())
+                .await?;
         if !success {
             return Err(invalid("Import task was cancelled").into());
         }
@@ -405,7 +406,7 @@ async fn stage_repo(
     let data = repo.data;
     let conflict = |tag: Option<&str>, reason| {
         Fault::invalid(
-            crate::entities::shared::error_code::ErrorCode::AccountArchiveInvalid,
+            ErrorCode::AccountArchiveInvalid,
             repository_issue(&repository_name(&data), tag, None, reason),
         )
     };
@@ -428,10 +429,12 @@ async fn stage_repo(
         sqlx::query_scalar(
             "INSERT INTO repo(uuid,icon_uuid,repository_url,platform,is_public_repository,cipher_credentials_private_repository,creator_uuid,
               branches,create_datetime,last_update_datetime,sync_status,sync_last_datetime,is_have_front_unit_yml,front_unit_yml_search,latest_release)
-             VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$8,'Updated',$8,true,$9,$10) RETURNING uuid")
+             VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$8,'Updated',$8,true,$9,$10)
+             ON CONFLICT(repository_url) DO NOTHING RETURNING uuid")
             .bind(icon.uuid).bind(&data.url).bind(data.platform.as_wire()).bind(data.public).bind(repo.encrypted_credentials)
             .bind(creator).bind(repo.branches).bind(now).bind(repo.search.map(Json)).bind(repo.latest_release.map(Json))
-            .fetch_one(&mut **tx).await.context("Restore repository")?
+            .fetch_optional(&mut **tx).await.context("Restore repository")?
+            .ok_or_else(|| conflict(None, "Repository changed or is syncing. Retry the import"))?
     };
     ids.insert(data.uuid, repo_id);
     for version in repo.tags {
@@ -456,7 +459,7 @@ async fn stage_unit(
     creator: Uuid,
     unit: RestoreUnit,
     ids: &HashMap<Uuid, Uuid>,
-) -> Result<()> {
+) -> Result<(), ApplicationError> {
     let now = Utc::now().naive_utc();
     let u = unit.data;
     let icon = stage_icon(tx, unit.icon, now).await?;
@@ -465,14 +468,23 @@ async fn stage_unit(
         .current_tag
         .map(|old| ids.get(&old).copied().context("Unknown current tag"))
         .transpose()?;
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO units(uuid,icon_uuid,name,repo_uuid,creator_uuid,visibility_level,create_datetime,last_update_datetime,
             is_auto_update_unit,target_branch,target_firmware_asset,target_repository_tag_uuid,current_repository_tag_uuid,
             unit_state_dict,cipher_env_dict,cipher_state_storage)
-         VALUES($1,$2,$3,$4,$5,'Private',$6,$6,$7,$8,$9,$10,$11,$12,$13,$14)")
-        .bind(u.uuid).bind(icon.uuid).bind(u.name).bind(*ids.get(&u.repo).context("Unknown repository")?).bind(creator)
+         VALUES($1,$2,$3,$4,$5,'Private',$6,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+         ON CONFLICT ON CONSTRAINT units_creator_name_key DO NOTHING")
+        .bind(u.uuid).bind(icon.uuid).bind(&u.name).bind(*ids.get(&u.repo).context("Unknown repository")?).bind(creator)
         .bind(now).bind(u.automatic).bind(u.branch).bind(u.asset).bind((!u.automatic).then_some(selected)).bind(current)
         .bind(u.state).bind(u.environment).bind(u.storage).execute(&mut **tx).await.context("Restore Unit")?;
+    if inserted.rows_affected() == 0 {
+        return Err(unit_issue(
+            &u.name,
+            u.uuid,
+            "A Unit with this name already exists. Rename it in the destination account and retry",
+        )
+        .into());
+    }
     let actual: Option<Uuid> = sqlx::query_scalar(concat!(
         "SELECT ",
         selected_unit_tag_uuid!(),
@@ -480,11 +492,11 @@ async fn stage_unit(
     ))
     .bind(u.uuid)
     .fetch_one(&mut **tx)
-    .await?;
-    ensure!(
-        actual == Some(selected),
-        "A newer release changed the selected version"
-    );
+    .await
+    .context("Check selected Unit tag")?;
+    if actual != Some(selected) {
+        return Err(unit_issue(&u.name, u.uuid, "A newer release changed the selected version. Select the tag manually and export again").into());
+    }
     for io in u.unit_ios {
         sqlx::query("INSERT INTO units_io(uuid,type,visibility_level,is_rewritable_input,topic_name,create_datetime,last_update_datetime,state,creator_uuid,unit_uuid)
              VALUES($1,$2,'Private',$3,$4,$5,$5,$6,$7,$8)")

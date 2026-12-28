@@ -6,6 +6,7 @@ use crate::{
         account_migration::ArchiveRepo,
         devices::topics::{Direction, Visibility},
         identity::{Agent, UserAgent, UserRole},
+        language::Language,
         operations::OperationKind,
         repositories::{FirmwareAsset, GitCredentials, RepositoryId},
         shared::error_code::ErrorCode,
@@ -23,8 +24,8 @@ use crate::{
     },
     use_cases::{
         account_migration::{
-            ArchiveGit, Export, ExportAccount, FinishTransfer, Import, ImportAccount,
-            ReserveMigration, StartTransfer,
+            ArchiveGit, EncryptedArchive, Export, ExportAccount, FinishTransfer, Import,
+            ImportAccount, ReserveMigration, StartTransfer,
         },
         dashboards::management::CreateDashboard,
         devices::{
@@ -46,7 +47,7 @@ use crate::{
         },
     },
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::json;
 use uuid::Uuid;
@@ -130,15 +131,17 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     let read = ReadUser(db.store.clone());
     let change = ChangeProfile(db.store.clone());
     let profile = read.execute(&source, owner).await?;
+    let destination = read.execute(&target, recipient).await?;
+    assert_ne!(profile.hash_public_key, destination.hash_public_key);
     assert_eq!((profile.language, profile.time_zone), (None, None));
     change
         .execute(
             &source,
             owner,
             ProfileChanges {
+                login: Some("transfer-user".into()),
                 language: Some("ru".into()),
                 time_zone: Some(-570),
-                ..Default::default()
             },
         )
         .await?;
@@ -250,8 +253,28 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
             },
         )
         .await?;
+    let failed = ExportAccount {
+        store: db.store.clone(),
+        archive: AccountDocuments,
+        cipher: target_cipher.clone(),
+        vault: vault.clone(),
+    }
+    .execute(&export)
+    .await
+    .err()
+    .context("A different storage key must not open the saved environment")?
+    .to_string();
+    assert_eq!(
+        failed,
+        "Unit source — Could not decrypt the saved environment"
+    );
+    assert!(
+        Language::Ru
+            .transfer_detail(&failed)
+            .contains("расшифровать")
+    );
     let task = start.execute(&export, OperationKind::ExportAccount).await?;
-    let file = ExportAccount {
+    let EncryptedArchive { file, key } = ExportAccount {
         store: db.store.clone(),
         archive: AccountDocuments,
         cipher,
@@ -259,23 +282,21 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     }
     .execute(&export)
     .await?;
-    finish.execute(task, None).await?;
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM notifications WHERE type='ExportAccount'")
+            .fetch_one(&db.sql)
+            .await?;
+    assert_eq!(count, 0);
+    finish.execute(task, Ok(key)).await?;
+    finish.execute(task, Err("Duplicate finish".into())).await?;
     drop(export);
-    let key: String = sqlx::query_scalar(
-        "SELECT data->>'key' FROM notifications WHERE user_uuid=$1 AND data ? 'key' AND data - 'key' = '{}'::jsonb",
-    )
-    .bind(owner)
-    .fetch_one(&db.sql)
-    .await?;
-    let delivered: (i64, i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER(WHERE user_uuid=$1 AND data->>'status' IN ('Running','Success')),
-                count(*) FILTER(WHERE data ? 'key'), count(*) FILTER(WHERE user_uuid<>$1)
-           FROM notifications WHERE type='ExportAccount'",
-    )
-    .bind(owner)
-    .fetch_one(&db.sql)
-    .await?;
-    assert_eq!(delivered, (2, 1, 0));
+    let reports: Vec<(Uuid,String,String)> = sqlx::query_as(
+        "SELECT user_uuid, data->>'status',data->>'result' FROM notifications WHERE type='ExportAccount'",
+    ).fetch_all(&db.sql).await?;
+    assert_eq!(reports.len(), 1);
+    let (export_recipient, status, key) = reports.into_iter().next().unwrap();
+    assert_eq!(export_recipient, owner);
+    assert_eq!(status, "Success");
     let mut snapshot = AccountDocuments::decode(&file, &key)?;
     assert_eq!(snapshot.profile.language.as_deref(), Some("ru"));
     assert_eq!(snapshot.profile.time_zone, Some(-570));
@@ -312,6 +333,29 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     };
     let slot = slots.execute(&target)?;
     let import = start.execute(&slot, OperationKind::ImportAccount).await?;
+    let mut foreign = AccountDocuments::decode(&file, &key)?;
+    for io in &mut foreign.units[0].unit_ios {
+        if io.uuid == input {
+            io.uuid = Uuid::new_v4();
+        }
+    }
+    let forged = AccountDocuments::encode(&foreign)?;
+    let error = importer
+        .execute(&slot, import, forged.file, forged.key)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("link input is missing from the archive")
+    );
+    let other_slot = slots.execute(&source)?;
+    let error = importer
+        .execute(&other_slot, import, file.clone(), key.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Invalid import task");
+    drop(other_slot);
     let mut broken = AccountDocuments::decode(&file, &key)?;
     broken.repositories[0].tags[0].name = "retired".into();
     let mut limited = AccountDocuments::decode(&file, &key)?;
@@ -337,6 +381,9 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     assert!(issues[0].contains("tag retired") && issues[0].contains("no longer available"));
     assert!(issues[1].contains("example/limited.git") && issues[1].contains("rate limit"));
     assert!(!issues[1].contains("retired") && !report.contains("sample-token"));
+    let russian = Language::Ru.transfer_detail(&report);
+    assert!(russian.contains("тег retired") && russian.contains("лимит запросов"));
+    assert!(!russian.contains("sample-token"));
     for (field, replacement) in [
         ("/format_version", json!(999)),
         ("/profile/schedule", json!("27:93")),
@@ -357,6 +404,7 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     ] {
         let mut document = serde_json::to_value(&snapshot)?;
         *document.pointer_mut(field).expect("Existing archive field") = replacement;
+        let check_limit = document["units"][0]["environment"] == r#"{"LIMIT":11}"#;
         let invalid = AccountDocuments::encode(&serde_json::from_value(document)?)?;
         let error = importer
             .execute(&slot, import, invalid.file, invalid.key)
@@ -372,6 +420,15 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
             assert!(report.contains(&snapshot.repositories[0].url));
             assert!(report.contains("tag v1, asset missing"));
             assert!(report.contains("Release asset is missing"));
+        }
+        if field == "/units/0/environment" {
+            let report = error.to_string();
+            assert!(report.starts_with("Unit source — "));
+            assert!(!report.contains("bad") && !report.contains("PU_ENCRYPT_KEY"));
+            if check_limit {
+                assert!(report.contains(".env LIMIT: Use a value within"));
+                assert!(!report.contains("11"));
+            }
         }
     }
     let changed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM units WHERE creator_uuid=$1) OR EXISTS(SELECT 1 FROM dashboards WHERE creator_uuid=$1)")
@@ -400,6 +457,11 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
         .await?;
     assert_eq!(status, "Success");
     let restored = read.execute(&target, recipient).await?;
+    let original = read.execute(&source, owner).await?;
+    assert_eq!(restored.login.as_deref(), Some("transfer-user"));
+    assert_eq!(restored.login, original.login);
+    assert_eq!(original.public_key, profile.public_key);
+    assert_eq!(restored.public_key, destination.public_key);
     assert_eq!(restored.language.as_deref(), Some("ru"));
     assert_eq!(restored.time_zone, Some(-570));
     let (new, storage): (Uuid, String) = sqlx::query_as(
@@ -472,8 +534,33 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     .execute(&db.sql)
     .await?;
     let retry = start.execute(&slot, OperationKind::ImportAccount).await?;
-    assert!(importer.execute(&slot, retry, file, key).await.is_err());
-    finish.execute(retry, Some("conflict")).await?;
+    let conflict = importer
+        .execute(&slot, retry, file, key)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(conflict.starts_with("Unit source — ") && conflict.contains("Rename"));
+    assert!(
+        Language::Ru
+            .transfer_detail(&conflict)
+            .contains("Переименуйте")
+    );
+    finish.execute(retry, Err(conflict)).await?;
+    snapshot.units[0].name = "renamed".into();
+    let board = AccountDocuments::encode(&snapshot)?;
+    let duplicate = start.execute(&slot, OperationKind::ImportAccount).await?;
+    let conflict = importer
+        .execute(&slot, duplicate, board.file, board.key)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(conflict.starts_with("Dashboard readings — ") && conflict.contains("Rename"));
+    assert!(
+        Language::Ru
+            .transfer_detail(&conflict)
+            .contains("Дашборд readings")
+    );
+    finish.execute(duplicate, Err(conflict)).await?;
     let (unchanged_icon, schedule, status):(Uuid,String,String)=sqlx::query_as(
         "SELECT u.icon_uuid, n.scheduled_notification_time,t.status FROM users u JOIN notification_settings n ON n.user_uuid=u.uuid
         JOIN operation_tasks t ON t.creator_uuid=u.uuid WHERE t.uuid=$1 AND u.uuid=$2")

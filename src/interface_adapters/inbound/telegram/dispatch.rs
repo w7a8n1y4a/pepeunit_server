@@ -11,16 +11,18 @@ use super::{
         BotCommand, BotIdentity, TelegramCommand, TelegramDispatcher, TelegramTransport,
         TelegramUpdate, TelegramUser,
     },
-    transport::{BotReply, Button, Respond},
+    transport::{BotDisplay, BotReply, Button, Respond},
     views::{BotFilters, BotList, BotState, BotStateKey, Callback, View},
 };
-use crate::entities::{identity::Agent, instances::PublicMetrics, shared::error_code::ErrorCode};
+use crate::entities::{
+    identity::Agent, instances::PublicMetrics, language::Language, shared::error_code::ErrorCode,
+};
 use crate::interface_adapters::inbound::presentation::table::MonospaceTable;
 use crate::use_cases::{
     errors::ApplicationError,
     identity::telegram::{
-        MenuAccess, ReadTelegramMenu, ResolveTelegramAgent, TelegramAccounts, TelegramMode,
-        TelegramRuntime, TelegramSettings, TelegramVerificationCodes, VerifyTelegramAccount,
+        MenuAccess, ReadTelegramMenu, TelegramAccounts, TelegramMode, TelegramRuntime,
+        TelegramSettings, TelegramVerificationCodes, VerifyTelegramAccount,
     },
 };
 
@@ -39,7 +41,7 @@ pub trait BotOperations: Send + Sync {
         agent: &Agent,
         view: View,
         filters: &BotFilters,
-        settings: &TelegramSettings,
+        display: BotDisplay<'_>,
     ) -> impl Future<Output = Result<BotList, ApplicationError>> + Send;
     fn detail(
         &self,
@@ -47,7 +49,7 @@ pub trait BotOperations: Send + Sync {
         view: View,
         selection: Uuid,
         page: i64,
-        settings: &TelegramSettings,
+        display: BotDisplay<'_>,
         log: bool,
     ) -> impl Future<Output = Result<BotOutcome, ApplicationError>> + Send;
     fn action(
@@ -55,6 +57,7 @@ pub trait BotOperations: Send + Sync {
         agent: &Agent,
         view: View,
         params: &str,
+        lang: Language,
     ) -> impl Future<Output = Result<BotOutcome, ApplicationError>> + Send;
 }
 
@@ -114,7 +117,7 @@ impl<'a> CommandMenu<'a> {
     fn new(access: &'a MenuAccess) -> Self {
         Self {
             commands: BotCommand::for_access(access),
-            role: access.role,
+            role: access.user.map(|user| user.role),
             is_blocked: access.blocked,
             access,
         }
@@ -172,30 +175,32 @@ where
         };
         let shard = (event.chat.chat as u64 % Self::CHAT_SHARDS as u64) as usize;
         let _chat = self.chats[shard].lock().await;
-        let output = Respond {
+        let mut output = Respond {
             api: &self.transport,
             settings,
             event,
+            access: MenuAccess::default(),
         };
-        let result = self.handle(&output).await;
+        let result = self.handle(&mut output).await;
         if let Err(error) = &result {
+            let lang = output.access.language;
             let message = match error {
                 ApplicationError::Fault(fault) => match fault.code {
                     ErrorCode::AccessUserNotFound => {
-                        "Link your Telegram account from your Pepeunit profile first."
+                        lang.text("Link your Telegram account from your Pepeunit profile first.", "Сначала привяжите Telegram в профиле Pepeunit.").to_owned()
                     }
-                    ErrorCode::AccessUserBlocked => "Your Pepeunit account is blocked.",
+                    ErrorCode::AccessUserBlocked => lang.text("Your Pepeunit account is blocked.", "Ваш аккаунт Pepeunit заблокирован.").to_owned(),
                     ErrorCode::UserVerificationCodeNotFound => {
-                        "This link has expired. Generate a new Telegram link in Pepeunit."
+                        lang.text("This link has expired. Generate a new Telegram link in Pepeunit.", "Срок действия ссылки истёк. Создайте новую ссылку на Telegram в Pepeunit.").to_owned()
                     }
-                    _ => fault.message.as_ref(),
+                    _ => lang.fault(fault.code, fault.message.as_ref()),
                 },
                 ApplicationError::Internal(error) => {
                     tracing::warn!(%error, update = update.update_id, "Telegram update failed");
-                    "The operation failed. Try again later."
+                    lang.text("The operation failed. Try again later.", "Не удалось выполнить операцию. Попробуйте позже.").to_owned()
                 }
             };
-            if let Err(error) = output.error(message).await {
+            if let Err(error) = output.error(&message).await {
                 tracing::warn!(%error, update = update.update_id, "Cannot answer Telegram update");
             }
         }
@@ -257,13 +262,14 @@ where
     C: TelegramVerificationCodes + Clone,
     O: BotOperations,
 {
-    async fn handle(&self, output: &Respond<'_, T>) -> Result<(), ApplicationError> {
+    async fn handle(&self, output: &mut Respond<'_, T>) -> Result<(), ApplicationError> {
         let Some((_, access)) = ReadTelegramMenu(self.runtime.clone())
             .execute(&output.event.chat.chat.to_string())
             .await?
         else {
             return Ok(());
         };
+        output.access = access;
         let menu = CommandMenu::new(&access);
         self.refresh_menu(output, &menu).await?;
         if let Some(callback) = output.event.callback {
@@ -353,38 +359,45 @@ where
 
     async fn command(
         &self,
-        output: &Respond<'_, T>,
+        output: &mut Respond<'_, T>,
         command: TelegramCommand,
         args: Option<&str>,
         menu: &CommandMenu<'_>,
     ) -> Result<(), ApplicationError> {
         let chat = output.event.chat;
+        let lang = output.access.language;
         match command {
             TelegramCommand::Start if args.is_some() => {
                 self.state.clear_search(chat).await?;
                 let content = if menu.is_blocked {
-                    "Your Pepeunit account is blocked."
+                    lang.text(
+                        "Your Pepeunit account is blocked.",
+                        "Ваш аккаунт Pepeunit заблокирован.",
+                    )
                 } else if menu.role.is_some() {
-                    "Telegram is already linked to this Pepeunit instance."
+                    lang.text(
+                        "Telegram is already linked to this Pepeunit instance.",
+                        "Telegram уже привязан к этому инстансу Pepeunit.",
+                    )
                 } else {
                     let verify = VerifyTelegramAccount {
                         accounts: self.runtime.clone(),
                         codes: self.codes.clone(),
                     };
-                    verify
+                    let profile = verify
                         .execute(
                             &chat.chat.to_string(),
                             args.expect("Telegram verification argument"),
                         )
                         .await?;
-                    if let Some((_, access)) = ReadTelegramMenu(self.runtime.clone())
-                        .execute(&chat.chat.to_string())
-                        .await?
-                    {
-                        self.refresh_menu(output, &CommandMenu::new(&access))
-                            .await?;
-                    }
-                    "Telegram is linked to your Pepeunit account."
+                    let access = MenuAccess::from(&profile);
+                    output.access = access;
+                    self.refresh_menu(output, &CommandMenu::new(&access))
+                        .await?;
+                    access.language.text(
+                        "Telegram is linked to your Pepeunit account.",
+                        "Telegram привязан к вашему аккаунту Pepeunit.",
+                    )
                 };
                 output
                     .reply(
@@ -405,17 +418,35 @@ where
                 self.state.clear_search(chat).await?;
                 let metrics = self.operations.metrics(menu.role.is_none()).await?;
                 let rows = [
-                    ["Type".into(), "Count".into()],
-                    ["User".into(), metrics.user_count.to_string()],
-                    ["Repo".into(), metrics.repo_count.to_string()],
-                    ["Unit".into(), metrics.unit_count.to_string()],
-                    ["UnitIO".into(), metrics.unit_io_count.to_string()],
-                    ["Link".into(), metrics.link_count.to_string()],
+                    [
+                        lang.text("Type", "Тип").into(),
+                        lang.text("Count", "Количество").into(),
+                    ],
+                    [
+                        lang.text("User", "Пользователи").into(),
+                        metrics.user_count.to_string(),
+                    ],
+                    [
+                        lang.text("Repo", "Репозитории").into(),
+                        metrics.repo_count.to_string(),
+                    ],
+                    [
+                        lang.text("Unit", "Аппараты").into(),
+                        metrics.unit_count.to_string(),
+                    ],
+                    [
+                        lang.text("UnitIO", "Входы и выходы").into(),
+                        metrics.unit_io_count.to_string(),
+                    ],
+                    [
+                        lang.text("Link", "Связи").into(),
+                        metrics.link_count.to_string(),
+                    ],
                 ];
                 output
                     .reply(
                         BotReply {
-                            title: "Instance metrics".into(),
+                            title: lang.text("Instance metrics", "Метрики инстанса").into(),
                             body: MonospaceTable::render(&rows, "", [None, None]),
                             ..BotReply::default()
                         },
@@ -435,7 +466,11 @@ where
     }
 
     fn help(&self, menu: &CommandMenu<'_>) -> BotReply {
-        let mut rows = vec![["Command".into(), "Description".into()]];
+        let lang = menu.access.language;
+        let mut rows = vec![[
+            lang.text("Command", "Команда").into(),
+            lang.text("Description", "Описание").into(),
+        ]];
         rows.extend(menu.commands.iter().map(|entry| {
             [
                 format!("/{}", entry.command.as_ref()),
@@ -444,15 +479,27 @@ where
         }));
         let mut body = MonospaceTable::render(&rows, "", [Some(10), Some(38)]);
         if menu.access.blocked {
-            body.push_str("\nYour Pepeunit account is blocked.");
+            body.push_str(lang.text(
+                "\nYour Pepeunit account is blocked.",
+                "\nВаш аккаунт Pepeunit заблокирован.",
+            ));
         } else if menu.role.is_none() {
-            body.push_str("\nOpen your Pepeunit profile to link your Telegram account.");
+            body.push_str(lang.text(
+                "\nOpen your Pepeunit profile to link your Telegram account.",
+                "\nОткройте профиль Pepeunit, чтобы привязать Telegram.",
+            ));
         }
         let links = &self.presentation;
         let keyboard = vec![
             vec![
-                Button::link("Frontend", links.frontend.clone()),
-                Button::link("Documentation", "https://pepeunit.com"),
+                Button::link(
+                    lang.text("Frontend", "Веб-интерфейс"),
+                    links.frontend.clone(),
+                ),
+                Button::link(
+                    lang.text("Documentation", "Документация"),
+                    "https://pepeunit.com",
+                ),
             ],
             vec![Button::link("Swagger", links.swagger.clone())],
         ];
@@ -465,6 +512,7 @@ where
     }
 
     async fn callback(&self, output: &Respond<'_, T>, data: &str) -> Result<(), ApplicationError> {
+        let lang = output.access.language;
         if data == Callback::NOOP {
             return Ok(output.answer(None, false).await?);
         }
@@ -475,19 +523,15 @@ where
         let message = output.event.message.message_id;
         match action {
             Callback::Action => {
-                let agent = ResolveTelegramAgent(self.runtime.clone())
-                    .execute(&chat.chat.to_string())
-                    .await?;
-                let outcome = self.operations.action(&agent, view, args).await?;
+                let agent = output.access.agent()?;
+                let outcome = self.operations.action(&agent, view, args, lang).await?;
                 self.show_outcome(output, view, 1, outcome).await?;
             }
             Callback::Item | Callback::Log => {
                 let Some((uuid, page)) = Callback::item_data(args) else {
                     return Ok(output.expired().await?);
                 };
-                let agent = ResolveTelegramAgent(self.runtime.clone())
-                    .execute(&chat.chat.to_string())
-                    .await?;
+                let agent = output.access.agent()?;
                 let outcome = self
                     .operations
                     .detail(
@@ -495,7 +539,7 @@ where
                         view,
                         uuid,
                         page,
-                        output.settings,
+                        output.display(),
                         matches!(action, Callback::Log),
                     )
                     .await?;
@@ -531,9 +575,11 @@ where
                         let message = output
                             .reply(
                                 BotReply {
-                                    title: "Enter a search query".into(),
+                                    title: lang
+                                        .text("Enter a search query", "Введите запрос для поиска")
+                                        .into(),
                                     keyboard: vec![vec![Button::callback(
-                                        "← Cancel",
+                                        lang.text("← Cancel", "← Отмена"),
                                         Callback::Back.key(view, ""),
                                     )]],
                                     ..BotReply::default()
@@ -601,7 +647,14 @@ where
         output
             .reply(
                 BotReply {
-                    title: "Open the list again to search.".into(),
+                    title: output
+                        .access
+                        .language
+                        .text(
+                            "Open the list again to search.",
+                            "Снова откройте список для поиска.",
+                        )
+                        .into(),
                     ..BotReply::default()
                 },
                 None,
@@ -620,12 +673,10 @@ where
     ) -> Result<(), ApplicationError> {
         let chat = output.event.chat;
         let settings = output.settings;
-        let agent = ResolveTelegramAgent(self.runtime.clone())
-            .execute(&chat.chat.to_string())
-            .await?;
+        let agent = output.access.agent()?;
         let mut page = self
             .operations
-            .list(&agent, view, &filters, settings)
+            .list(&agent, view, &filters, output.display())
             .await?;
         if view == View::Control {
             self.state.clear_search(chat).await?;
@@ -638,10 +689,10 @@ where
             filters.page = total;
             page = self
                 .operations
-                .list(&agent, view, &filters, settings)
+                .list(&agent, view, &filters, output.display())
                 .await?;
         }
-        page.decorate(view, &filters, total);
+        page.decorate(view, &filters, total, output.access.language);
         let message = output.reply(page.reply, edit, false).await?;
         self.save_filters(output, view, message, &filters).await?;
         self.state.clear_search(chat).await?;

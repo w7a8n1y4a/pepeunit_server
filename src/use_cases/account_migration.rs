@@ -26,11 +26,11 @@ use crate::entities::{
     },
     identity::{Agent, UserRole, icons::IconContent},
     instances::http_limits::HttpLimits,
-    operations::{OperationKind, OperationStatus},
+    operations::OperationKind,
     repositories::{FirmwareAsset, RepositoryAddress, RepositoryReleaseSummary},
-    shared::error_code::ErrorCode,
+    shared::{error_code::ErrorCode, name::NamePolicy},
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::Utc;
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -160,7 +160,6 @@ pub trait MigrationStore: OperationJournal {
         &self,
         creator: Uuid,
     ) -> impl Future<Output = Result<ExportSnapshot, ApplicationError>> + Send;
-    fn save_export_key(&self, creator: Uuid, key: &str) -> impl Future<Output = Result<()>> + Send;
     fn restore_limits(&self) -> impl Future<Output = Result<RestoreLimits>> + Send;
     fn existing_repo(&self, url: &str)
     -> impl Future<Output = Result<Option<ExistingRepo>>> + Send;
@@ -189,28 +188,24 @@ impl<R: OperationJournal> StartTransfer<R> {
         slot: &MigrationSlot,
         operation: OperationKind,
     ) -> Result<Uuid, ApplicationError> {
-        Ok(self
-            .0
+        self.0
             .start_operation(slot.creator, operation, Utc::now().naive_utc())
-            .await?)
+            .await
+            .map_err(|_| {
+                Fault::invalid(
+                    ErrorCode::AccountArchiveUnavailable,
+                    "Could not start the account transfer. Try again",
+                )
+                .into()
+            })
     }
 }
 
 pub struct FinishTransfer<R>(pub R);
 impl<R: OperationJournal> FinishTransfer<R> {
-    pub async fn execute(&self, task: Uuid, failure: Option<&str>) -> Result<()> {
-        let status = if failure.is_some() {
-            OperationStatus::Error
-        } else {
-            OperationStatus::Success
-        };
+    pub async fn execute(&self, task: Uuid, outcome: Result<String, String>) -> Result<()> {
         self.0
-            .finish_operation(
-                task,
-                status,
-                failure.map(str::to_owned),
-                Utc::now().naive_utc(),
-            )
+            .finish_operation(task, outcome, Utc::now().naive_utc())
             .await
     }
 }
@@ -219,7 +214,7 @@ pub trait Export: Send + Sync {
     fn execute(
         &self,
         slot: &MigrationSlot,
-    ) -> impl Future<Output = Result<Vec<u8>, ApplicationError>> + Send;
+    ) -> impl Future<Output = Result<EncryptedArchive, ApplicationError>> + Send;
 }
 
 pub struct ExportAccount<R, A, C, V> {
@@ -248,26 +243,40 @@ fn clear_runtime(settings: &mut Map<String, Value>) {
 impl<R: MigrationStore, A: ArchiveCodec, C: UnitStateCipher, V: RepositoryCredentialVault> Export
     for ExportAccount<R, A, C, V>
 {
-    async fn execute(&self, slot: &MigrationSlot) -> Result<Vec<u8>, ApplicationError> {
+    async fn execute(&self, slot: &MigrationSlot) -> Result<EncryptedArchive, ApplicationError> {
         let ExportSnapshot {
             mut archive,
             encrypted_credentials,
-        } = self.store.snapshot_account(slot.creator).await?;
+        } = self
+            .store
+            .snapshot_account(slot.creator)
+            .await
+            .map_err(|error| {
+                transfer_failure(error, "Could not read the account data for export")
+            })?;
         for repo in &mut archive.repositories {
             if !repo.public {
+                let issue = |reason| invalid_at(&repository_name(repo), reason);
                 let credentials = self
                     .vault
-                    .open(encrypted_credentials.get(&repo.uuid).map(String::as_str))?
+                    .open(encrypted_credentials.get(&repo.uuid).map(String::as_str))
+                    .map_err(|_| {
+                        issue("Cannot open saved Git credentials. Update them before exporting")
+                    })?
                     .for_user(slot.creator)
-                    .ok_or_else(|| invalid("Private repository credentials are missing"))?;
+                    .ok_or_else(|| issue("Private repository credentials are missing"))?;
                 repo.credentials = Some(credentials.credentials);
             }
         }
         for unit in &mut archive.units {
+            let issue = |reason| unit_issue(&unit.name, unit.uuid, reason);
             if let Some(cipher) = unit.environment.take() {
-                let mut env: Map<String, Value> =
-                    serde_json::from_str(&self.cipher.decrypt(&cipher)?)
-                        .context("Invalid stored environment")?;
+                let clear = self
+                    .cipher
+                    .decrypt(&cipher)
+                    .map_err(|_| issue("Could not decrypt the saved environment"))?;
+                let mut env: Map<String, Value> = serde_json::from_str(&clear)
+                    .map_err(|_| issue("Invalid stored environment"))?;
                 clear_runtime(&mut env);
                 unit.environment = Some(Value::Object(env).to_string());
             }
@@ -275,20 +284,13 @@ impl<R: MigrationStore, A: ArchiveCodec, C: UnitStateCipher, V: RepositoryCreden
                 .storage
                 .as_deref()
                 .map(|text| self.cipher.decrypt(text))
-                .transpose()?;
+                .transpose()
+                .map_err(|_| issue("Could not decrypt the saved storage"))?;
         }
         archive.detach_external_sources();
-        let EncryptedArchive { file, key } = self.archive.pack(archive).await?;
-        self.store
-            .save_export_key(slot.creator, &key)
-            .await
-            .map_err(|_| {
-                Fault::invalid(
-                    ErrorCode::AccountArchiveUnavailable,
-                    "Unable to store a private export notification",
-                )
-            })?;
-        Ok(file)
+        self.archive.pack(archive).await.map_err(|error| {
+            transfer_failure(error, "Could not create the encrypted archive").into()
+        })
     }
 }
 
@@ -317,9 +319,12 @@ pub fn validate_upload(file: &[u8], key: &str) -> Result<(), Fault> {
     if file.len() > AccountArchive::MAX_BYTES {
         return Err(too_large());
     }
-    if file.is_empty() || key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if file.is_empty() {
+        return Err(invalid("Select a non-empty account archive"));
+    }
+    if !AccountArchive::valid_key(key) {
         return Err(invalid(
-            "Supply an encrypted account file and its 64-digit hexadecimal key",
+            "Enter the 64 hexadecimal characters from the export notification",
         ));
     }
     Ok(())
@@ -333,6 +338,51 @@ pub fn too_large() -> Fault {
 }
 pub fn invalid(message: &'static str) -> Fault {
     Fault::invalid(ErrorCode::AccountArchiveInvalid, message)
+}
+
+pub(crate) fn transfer_failure(error: ApplicationError, fallback: &'static str) -> Fault {
+    match error {
+        ApplicationError::Fault(fault)
+            if matches!(
+                fault.code,
+                ErrorCode::AccountArchiveInvalid
+                    | ErrorCode::AccountArchiveTooLarge
+                    | ErrorCode::AccountArchiveUnavailable
+            ) =>
+        {
+            fault
+        }
+        _ => Fault::invalid(ErrorCode::AccountArchiveUnavailable, fallback),
+    }
+}
+
+fn invalid_at(location: &str, reason: &str) -> Fault {
+    Fault::invalid(
+        ErrorCode::AccountArchiveInvalid,
+        format!("{location} — {reason}"),
+    )
+}
+
+pub(crate) fn unit_issue(name: &str, id: Uuid, reason: &str) -> Fault {
+    let label = if NamePolicy::allows(name) {
+        name.to_owned()
+    } else {
+        id.to_string()
+    };
+    invalid_at(&format!("Unit {label}"), reason)
+}
+
+pub(crate) fn dashboard_issue(name: &str, id: Uuid, reason: &str) -> Fault {
+    let label = if Dashboard::permitted_name(name)
+        && !name.contains(['|', '@', '?', '\\'])
+        && !name.contains("://")
+        && !AccountArchive::valid_key(name)
+    {
+        name.to_owned()
+    } else {
+        id.to_string()
+    };
+    invalid_at(&format!("Dashboard {label}"), reason)
 }
 
 pub(crate) fn repository_name(repo: &ArchiveRepo) -> String {
@@ -358,6 +408,7 @@ pub(crate) fn repository_issue(
         if let Some(value) = value
             && !value.is_empty()
             && value.len() <= 128
+            && !AccountArchive::valid_key(value)
             && !value.contains(char::is_control)
             && !value.contains(['|', '?', '#', '@', ':'])
         {

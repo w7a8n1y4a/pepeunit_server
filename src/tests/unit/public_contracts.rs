@@ -8,6 +8,7 @@ use crate::entities::devices::{
 };
 
 use crate::entities::instances::monitoring::TrafficPeriod;
+use crate::entities::language::Language;
 use crate::entities::operations::integration_tests::IntegrationTestsStats;
 use crate::entities::{
     identity::{Agent, AgentType, UserAgent, UserRole, UserStatus, accounts::UserProfile},
@@ -73,7 +74,10 @@ async fn readme_uses_compact_tables_and_command_names() -> Result<()> {
 contract_version: v1
 search: {type: actor, name: test-readme, platforms: [linux], description: Table fixture.}
 docs:
+  video: {link: https://example.com/demo, preview: https://example.com/preview.png}
   schema: {link: https://example.com/wiring.png}
+  images: {Custom view: https://example.com/side.png}
+  models: {Motor: https://example.com/motor.stl}
   algorithm: Run the **algorithm**.
   installation: Follow the installation guide.
 env:
@@ -106,8 +110,11 @@ output:
     let documentation = Arc::new(UnitManifestRepository::new()?)
         .read_documentation(manifest.to_vec())
         .await??;
-    let readme = ManifestReadme::render(documentation);
+    let readme = ManifestReadme::render(&documentation, Language::En);
     for part in [
+        "Parameter | Implementation",
+        "## Video\n\n[![Video](https://example.com/preview.png)](https://example.com/demo)",
+        "## Models\n\n1. [Motor](https://example.com/motor.stl)",
         "## Schema",
         "https://example.com/wiring.png",
         "## Work algorithm\n\nRun the **algorithm**.",
@@ -126,13 +133,40 @@ output:
     ] {
         assert!(readme.contains(part), "Missing {part} in README: {readme}");
     }
+    let russian = ManifestReadme::render(&documentation, Language::Ru);
+    for part in [
+        "# test-readme\n\nTable fixture.",
+        "Параметр | Значение\n-- | --\nТип | actor\nПлатформы | linux\nВерсия контракта | v1",
+        "## Видео\n\n[![Видео](https://example.com/preview.png)](https://example.com/demo)",
+        "## Схема",
+        "## Custom view",
+        "## Модели\n\n1. [Motor](https://example.com/motor.stl)",
+        "## Алгоритм работы\n\nRun the **algorithm**.",
+        "## Установка\n\nFollow the installation guide.",
+        "## Переменные окружения\n\n| Имя | Тип | По умолчанию | Описание |",
+        "## Входы\n\n| Топик | Тип | QoS | Описание |",
+        "### Команды\n\n- `motor` · `Stop motor`",
+        "## Выходы\n\n| Топик | Тип | QoS | Описание |",
+    ] {
+        assert!(russian.contains(part), "Missing {part} in Russian README");
+    }
+    let data_rows = |text: &str| {
+        text.lines()
+            .filter(|line| line.starts_with("| `"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(data_rows(&readme), data_rows(&russian));
     for absent in [
         "```json",
         "private_default",
         "nested_private_default",
         "firmware_wire_value",
     ] {
-        assert!(!readme.contains(absent), "Unexpected {absent} in README");
+        assert!(
+            !readme.contains(absent) && !russian.contains(absent),
+            "Unexpected {absent} in README"
+        );
     }
     Ok(())
 }
@@ -175,11 +209,13 @@ impl AgentAccounts for AgentDirectory {
     async fn user_status(&self, id: Uuid) -> Result<Option<AccountStatus>> {
         Ok(if id == self.active_user {
             Some(AccountStatus {
+                language: Default::default(),
                 role: UserRole::Admin,
                 status: UserStatus::Active,
             })
         } else if id == self.blocked_user {
             Some(AccountStatus {
+                language: Default::default(),
                 role: UserRole::User,
                 status: UserStatus::Blocked,
             })

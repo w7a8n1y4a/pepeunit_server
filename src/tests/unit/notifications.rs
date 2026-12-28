@@ -1,38 +1,40 @@
+use crate::entities::language::Language;
 use anyhow::Result;
 use serde_json::json;
 
 use crate::{
     entities::{notifications::NotificationKind, operations::OperationKind},
-    interface_adapters::inbound::presentation::{
-        notifications::RenderNotification, table::MonospaceTable,
-    },
-    use_cases::notifications::delivery::NotificationRenderer,
+    interface_adapters::inbound::presentation::notifications::RenderNotification,
+    use_cases::notifications::delivery::{NotificationRenderer, TelegramAlertText},
 };
 
 const EXPORT: NotificationKind = NotificationKind::Operation(OperationKind::ExportAccount);
 
 fn account_export_key_is_one_complete_result_without_a_body() -> Result<()> {
     let key = "0123456789abcdef".repeat(4);
-    let title = "Account Export Key";
-    let expected = MonospaceTable::render(&[["Result".into(), key.clone()]], title, [None, None]);
-    for payload in [
-        json!({"key": key}),
-        json!({"key": key, "filename": "pepeunit-legacy.tar.gz.cms"}),
-    ] {
-        let text = RenderNotification.render(EXPORT, &payload, 128)?;
-        assert_eq!(text.small, title);
-        assert_eq!(text.table, expected);
-        assert!(text.body.is_none());
-    }
-    Ok(())
-}
-
-fn account_export_completion_keeps_the_operation_status() -> Result<()> {
-    let text = RenderNotification.render(EXPORT, &json!({"status": "Success"}), 128)?;
+    let payload = json!({
+        "status": "Success", "result": key,
+        "start_datetime": "2026-12-01T10:00:00", "finish_datetime": "2026-12-01T10:01:00"
+    });
+    let text = RenderNotification.render(Language::En, EXPORT, &payload, 96)?;
     assert_eq!(text.small, "ExportAccount: Success");
+    assert!(text.table.contains("Export Account"));
     assert!(text.table.contains("Status"));
     assert!(text.table.contains("Success"));
+    assert!(text.table.contains("2026-12-01 10:00:00"));
+    assert!(text.table.contains("2026-12-01 10:01:00"));
+    assert_eq!(text.table.matches(&key).count(), 1);
+    assert!(
+        text.table
+            .lines()
+            .any(|line| line.contains("Result") && line.contains(&key))
+    );
     assert!(text.body.is_none());
+    assert_eq!(
+        TelegramAlertText::ExportKey(Language::En, key.clone()).render(8),
+        format!("ExportAccount: Success: Key: <code>{key}</code>")
+    );
+    assert_eq!(TelegramAlertText::Message("normal".into()).render(3), "no…");
     Ok(())
 }
 
@@ -44,7 +46,12 @@ fn import_error_keeps_each_repository_and_reason_in_its_own_result() -> Result<(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let text = RenderNotification.render(kind, &json!({"status":"Error","result":details}), 128)?;
+    let text = RenderNotification.render(
+        Language::En,
+        kind,
+        &json!({"status":"Error","result":details}),
+        128,
+    )?;
     assert_eq!(text.small, "ImportAccount: Error");
     assert!(text.table.contains("Error"));
     assert_eq!(text.table.matches("| Result").count(), 12);
@@ -68,7 +75,14 @@ fn telegram_alerts_command_is_available_to_every_active_account() -> Result<()> 
         (Some(UserRole::Admin), false),
         (Some(UserRole::Owner), false),
     ] {
-        let commands = BotCommand::for_access(&MenuAccess { role, blocked });
+        let commands = BotCommand::for_access(&MenuAccess {
+            user: role.map(|role| crate::entities::identity::UserAgent {
+                uuid: uuid::Uuid::nil(),
+                role,
+            }),
+            blocked,
+            language: Default::default(),
+        });
         assert_eq!(
             commands
                 .iter()
@@ -79,9 +93,52 @@ fn telegram_alerts_command_is_available_to_every_active_account() -> Result<()> 
     Ok(())
 }
 
+fn notices_use_the_recipient_language_and_preserve_machine_output() -> Result<()> {
+    use crate::entities::notifications::ActivityNotice;
+    assert_eq!(Language::from_code(None), Language::En);
+    assert_eq!(Language::from_code(Some("other")), Language::En);
+    let resources = json!({"metrics":{"CPU":97.5,"PostgreSQL":92.5,"ClickHouse":96.0,"Network speed":95.0},
+        "limits":{"PostgreSQL":10737418240_u64,"ClickHouse":2147483648_u64,"Network speed":104857600_u64}});
+    let kind = NotificationKind::Activity(ActivityNotice::InstanceResourceLimit);
+    let text = RenderNotification.render(Language::Ru, kind, &resources, 70)?;
+    assert!(text.small.contains("CPU: 97,5%") && text.small.contains("порог 90%"));
+    let chat = text.telegram.unwrap();
+    assert!(chat.contains("PostgreSQL: 92,5% (9,25 из 10,00 ГиБ)"));
+    assert!(chat.contains("ClickHouse: 96,0% (1,92 из 2,00 ГиБ)"));
+    assert!(chat.contains("95,00 из 100,00 МиБ/с"));
+    let english = RenderNotification.render(Language::En, kind, &resources, 80)?;
+    assert!(english.table.contains("9.25 of 10.00 GiB"));
+    let legacy =
+        RenderNotification.render(Language::En, kind, &json!({"metrics":{"RAM":92.25}}), 80)?;
+    assert!(legacy.small.contains("above the 90% threshold"));
+    let key = "a4".repeat(32);
+    let text = RenderNotification.render(
+        Language::Ru,
+        EXPORT,
+        &json!({"status":"Success","result":key}),
+        96,
+    )?;
+    assert_eq!(text.small, "Экспорт аккаунта: Успешно");
+    assert!(
+        text.table
+            .lines()
+            .any(|line| line.contains("Результат") && line.contains(&key))
+    );
+    let tests = "Test input <a>\nPASS case";
+    let log = RenderNotification.render(
+        Language::Ru,
+        NotificationKind::Operation(OperationKind::IntegrationTests),
+        &json!({"status":"Success","result":tests}),
+        96,
+    )?;
+    assert_eq!(log.body.as_deref(), Some(tests));
+    assert!(log.table.contains("Успешно"));
+    Ok(())
+}
+
 unit_cases! {
+    sync notices_use_the_recipient_language_and_preserve_machine_output,
     sync telegram_alerts_command_is_available_to_every_active_account,
     sync account_export_key_is_one_complete_result_without_a_body,
-    sync account_export_completion_keeps_the_operation_status,
     sync import_error_keeps_each_repository_and_reason_in_its_own_result,
 }

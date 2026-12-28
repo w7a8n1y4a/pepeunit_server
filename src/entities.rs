@@ -4,6 +4,7 @@ pub mod devices;
 pub mod federation;
 pub mod identity;
 pub mod instances;
+pub mod language;
 pub mod notifications;
 pub mod operations;
 pub mod repositories;

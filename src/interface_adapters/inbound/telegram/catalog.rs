@@ -7,15 +7,17 @@ use uuid::Uuid;
 
 use super::{
     dispatch::{BotDocument, BotOutcome, BotPresentation, DocumentContent},
-    transport::{BotReply, Button},
+    transport::{BotDisplay, BotReply, Button},
     views::{BotFilters, BotList, Callback, Decree, RepoType, View},
 };
 use crate::entities::{
     devices::topics::{Direction, Visibility},
-    federation::{CollectionStatus, PeerTrust},
+    federation::PeerTrust,
     identity::{Agent, UserRole},
     instances::CurrentInstance,
+    language::Language,
     notifications::NotificationKind,
+    operations::OperationKind,
     repositories::{CredentialStatus, RepositoryAddress},
     telemetry::logs::LogLevel,
 };
@@ -34,7 +36,7 @@ use crate::use_cases::{
         collection::FederationRuntime,
         management::{PeerManagement, ReadPeer, ReadPeerScanAccess},
     },
-    identity::{authorization::Authorization, telegram::TelegramSettings},
+    identity::authorization::Authorization,
     notifications::{
         ListNotifications, MarkNotificationRead, NotificationFilter, NotificationInbox,
     },
@@ -75,8 +77,12 @@ where
         agent: &Agent,
         view: View,
         filters: &BotFilters,
-        settings: &TelegramSettings,
+        display: BotDisplay<'_>,
     ) -> Result<BotList, ApplicationError> {
+        let BotDisplay {
+            settings,
+            language: lang,
+        } = display;
         let size = settings.items_per_page;
         let requested = filters.requested(size);
         let search = filters.search_string.clone().unwrap_or_default();
@@ -94,14 +100,25 @@ where
         };
         match view {
             View::Repo => {
-                let mut keyboard = vec![filters.search_buttons(view, Some("My repos"))];
+                let mut keyboard = vec![filters.search_buttons(
+                    view,
+                    Some(lang.text("My repos", "Мои репозитории")),
+                    lang,
+                )];
                 keyboard.extend(filters.choices(
                     view,
                     RepoType::ALL.iter().map(AsRef::as_ref),
                     &filters.repository_types,
+                    lang,
                 ));
                 if filters.repository_types.is_empty() {
-                    return Ok(list("Repositories", 0, false, keyboard, String::new()));
+                    return Ok(list(
+                        lang.text("Repositories", "Репозитории"),
+                        0,
+                        false,
+                        keyboard,
+                        String::new(),
+                    ));
                 }
                 let result = ListRepositoryRows::execute(
                     &self.store,
@@ -131,7 +148,7 @@ where
                     )
                 }));
                 Ok(list(
-                    "Repositories",
+                    lang.text("Repositories", "Репозитории"),
                     result.total_count,
                     has_items,
                     keyboard,
@@ -164,11 +181,16 @@ where
                         size,
                     )
                     .await?;
-                let mut keyboard = vec![filters.search_buttons(view, Some("My units"))];
+                let mut keyboard = vec![filters.search_buttons(
+                    view,
+                    Some(lang.text("My units", "Мои аппараты")),
+                    lang,
+                )];
                 keyboard.extend(filters.choices(
                     view,
                     Visibility::ALL.map(Visibility::as_wire),
                     &filters.visibility_levels,
+                    lang,
                 ));
                 let has_items = !result.items.is_empty();
                 keyboard.extend(result.items.into_iter().map(|row| {
@@ -177,13 +199,13 @@ where
                         format!(
                             "{} · {}",
                             header(&unit.name),
-                            unit.visibility_level.as_wire()
+                            lang.visibility(unit.visibility_level)
                         ),
                         unit.uuid,
                     )
                 }));
                 Ok(list(
-                    "Units",
+                    lang.text("Units", "Аппараты"),
                     result.total_count,
                     has_items,
                     keyboard,
@@ -215,21 +237,30 @@ where
                         size,
                     )
                     .await?;
-                let mut keyboard = vec![filters.search_buttons(view, None)];
+                let mut keyboard = vec![filters.search_buttons(view, None, lang)];
                 keyboard.extend(filters.choices(
                     view,
                     [Direction::Output.as_wire(), Direction::Input.as_wire()],
                     &filters.unit_types,
+                    lang,
                 ));
                 let has_items = !result.items.is_empty();
                 keyboard.extend(result.items.into_iter().map(|io| {
                     item(
-                        format!("{} · {}", header(&io.topic_name), io.direction.as_wire()),
+                        format!(
+                            "{} · {}",
+                            header(&io.topic_name),
+                            lang.direction(io.direction)
+                        ),
                         io.uuid,
                     )
                 }));
                 Ok(list(
-                    format!("Unit IO · {}", header(&unit.name)),
+                    format!(
+                        "{} · {}",
+                        lang.text("Unit IO", "Входы и выходы"),
+                        header(&unit.name)
+                    ),
                     result.total_count,
                     has_items,
                     keyboard,
@@ -259,6 +290,7 @@ where
                     view,
                     LogLevel::ALL.map(LogLevel::as_wire),
                     &filters.log_levels,
+                    lang,
                 );
                 let body = result
                     .items
@@ -270,13 +302,17 @@ where
                         format!(
                             "{} {} {excerpt}",
                             log.at.format("%Y-%m-%d %H:%M:%S"),
-                            log.level.as_wire()
+                            lang.log_level(log.level)
                         )
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
                 Ok(list(
-                    format!("Unit logs · {}", header(&unit.name)),
+                    format!(
+                        "{} · {}",
+                        lang.text("Unit logs", "Журнал аппарата"),
+                        header(&unit.name)
+                    ),
                     result.total_count,
                     !result.items.is_empty(),
                     keyboard,
@@ -295,7 +331,7 @@ where
                         size,
                     )
                     .await?;
-                let mut keyboard = vec![filters.search_buttons(view, None)];
+                let mut keyboard = vec![filters.search_buttons(view, None, lang)];
                 let has_items = !result.items.is_empty();
                 keyboard.extend(result.items.into_iter().map(|entry| {
                     let dashboard = entry.dashboard;
@@ -305,7 +341,7 @@ where
                     )]
                 }));
                 Ok(list(
-                    "Dashboards",
+                    lang.text("Dashboards", "Панели"),
                     result.total_count,
                     has_items,
                     keyboard,
@@ -324,7 +360,7 @@ where
                         item(
                             format!(
                                 "{} · {}",
-                                peer.trust_status.as_wire(),
+                                lang.peer_trust(peer.trust_status),
                                 header(Self::origin_name(&peer.url))
                             ),
                             peer.uuid,
@@ -332,7 +368,7 @@ where
                     })
                     .collect();
                 Ok(list(
-                    "Peers",
+                    lang.text("Peers", "Инстансы"),
                     result.total_count,
                     !result.items.is_empty(),
                     keyboard,
@@ -355,12 +391,13 @@ where
                     view,
                     NotificationKind::wire_names(),
                     &filters.notification_types,
+                    lang,
                 );
                 let has_items = !result.items.is_empty();
                 keyboard.extend(result.items.into_iter().map(|notice| {
                     let state = if notice.is_read { "" } else { "• " };
                     let label = if notice.small_text.is_empty() {
-                        notice.kind.as_wire()
+                        lang.notice_name(notice.kind)
                     } else {
                         &notice.small_text
                     };
@@ -370,25 +407,25 @@ where
                     )
                 }));
                 Ok(list(
-                    "Alerts",
+                    lang.text("Alerts", "Уведомления"),
                     result.total_count,
                     has_items,
                     keyboard,
                     String::new(),
                 ))
             }
-            View::Control => self.control(agent).await,
+            View::Control => self.control(agent, lang).await,
         }
     }
 
-    async fn control(&self, agent: &Agent) -> Result<BotList, ApplicationError> {
+    async fn control(&self, agent: &Agent, lang: Language) -> Result<BotList, ApplicationError> {
         let user = Authorization(agent).user(UserRole::Admin)?;
         let view = View::Control;
         let mut buttons = Vec::new();
         if user.role == UserRole::Owner {
             buttons.push(vec![Decree::IntegrationTests.button(
                 view,
-                "Run API E2E tests",
+                lang.text("Run API E2E tests", "Запустить тесты API E2E"),
                 None,
             )]);
         }
@@ -396,20 +433,27 @@ where
             .execute(agent)
             .await?
         {
-            buttons.push(vec![Decree::ScanAll.button(view, "Scan all peers", None)]);
+            buttons.push(vec![Decree::ScanAll.button(
+                view,
+                lang.text("Scan all peers", "Опросить все инстансы"),
+                None,
+            )]);
         }
         buttons.push(vec![Decree::UpdateAllRepos.button(
             view,
-            "Update all repositories",
+            lang.text("Update all repositories", "Обновить все репозитории"),
             None,
         )]);
         buttons.push(vec![Decree::UpdateAllUnitsFirmware.button(
             view,
-            "Update all unit firmware",
+            lang.text(
+                "Update all unit firmware",
+                "Обновить прошивки всех аппаратов",
+            ),
             None,
         )]);
         Ok(list(
-            "Instance administration",
+            lang.text("Instance administration", "Управление инстансом"),
             0,
             false,
             buttons,
@@ -423,9 +467,13 @@ where
         view: View,
         uuid: Uuid,
         page: i64,
-        settings: &TelegramSettings,
+        display: BotDisplay<'_>,
         log: bool,
     ) -> Result<BotOutcome, ApplicationError> {
+        let BotDisplay {
+            settings,
+            language: lang,
+        } = display;
         if log && view != View::Notification {
             return Ok(BotOutcome::Expired);
         }
@@ -446,24 +494,30 @@ where
                     .await?
                 };
                 let mut rows = vec![
-                    row("Platform", repository.platform.as_wire()),
                     row(
-                        "Sync status",
-                        repository
-                            .sync_status
-                            .map_or("-", |status| status.as_wire()),
+                        lang.text("Platform", "Платформа"),
+                        repository.platform.as_wire(),
                     ),
                     row(
-                        "Sync last time",
+                        lang.text("Sync status", "Синхронизация"),
+                        repository
+                            .sync_status
+                            .map_or("-", |status| lang.repo_status(status)),
+                    ),
+                    row(
+                        lang.text("Sync last time", "Время синхр."),
                         display_time(repository.sync_last_datetime),
                     ),
                     row(
-                        "Sync error",
-                        repository.sync_error.as_deref().unwrap_or("-"),
+                        lang.text("Sync error", "Ошибка синхр."),
+                        lang.diagnostic(repository.sync_error.as_deref().unwrap_or("-")),
                     ),
                 ];
                 if let Some(credential) = &credentials {
-                    rows.push(row("Credentials", credential.status.as_ref()));
+                    rows.push(row(
+                        lang.text("Credentials", "Учётные данные"),
+                        lang.credentials(credential.status),
+                    ));
                 }
                 let mut keyboard = Vec::new();
                 if repository.is_public_repository
@@ -472,11 +526,15 @@ where
                 {
                     keyboard.push(vec![Decree::LocalUpdate.button(
                         view,
-                        "↻ Update local repository",
+                        lang.text(
+                            "↻ Update local repository",
+                            "↻ Обновить локальный репозиторий",
+                        ),
                         Some(uuid),
                     )]);
                 }
                 keyboard.push(detail_buttons(
+                    lang,
                     view,
                     uuid,
                     page,
@@ -484,39 +542,46 @@ where
                 ));
                 Ok(detail(
                     Self::repo_name(&repository.repository_url),
-                    rows_table(&rows, "Repository"),
+                    rows_table(&rows, lang.text("Repository", "Репозиторий")),
                     keyboard,
                     None,
                 ))
             }
             View::UnitIo => {
                 let io = ReadUnitIo(self.store.clone()).summary(agent, uuid).await?;
-                let mut rows = vec![row("Type", io.direction.as_wire())];
+                let mut rows = vec![row(lang.text("Type", "Тип"), lang.direction(io.direction))];
                 let owner = matches!(agent,Agent::User(user) if user.uuid==io.creator_uuid);
                 if owner {
                     rows.push(row(
-                        "Last update",
+                        lang.text("Last update", "Обновление"),
                         display_time(Some(io.last_update_datetime)),
                     ));
                 }
                 if owner && io.direction == Direction::Input {
-                    rows.push(row("Rewritable", display_bool(io.is_rewritable_input)));
+                    rows.push(row(
+                        lang.text("Rewritable", "Перезапись"),
+                        display_bool(lang, io.is_rewritable_input),
+                    ));
                 }
                 if owner
                     && let Some(error) = io.last_message_error.filter(|message| !message.is_empty())
                 {
-                    rows.push(row("Last error", error));
+                    rows.push(row(
+                        lang.text("Last error", "Посл. ошибка"),
+                        lang.diagnostic(&error),
+                    ));
                 }
-                let mut body = rows_table(&rows, "Unit IO");
+                let mut body = rows_table(&rows, lang.text("Unit IO", "Входы и выходы"));
                 if owner && let Some(state) = io.state {
                     let state = serde_json::from_str::<Value>(&state)
                         .ok()
                         .and_then(|value| serde_json::to_string_pretty(&value).ok())
                         .unwrap_or(state);
-                    body.push_str("\nState\n");
+                    body.push_str(lang.text("\nState\n", "\nСостояние\n"));
                     body.push_str(&state);
                 }
                 let keyboard = vec![detail_buttons(
+                    lang,
                     view,
                     uuid,
                     page,
@@ -532,34 +597,37 @@ where
             View::Peer => {
                 let peer = ReadPeer(self.store.clone()).execute(agent, uuid).await?;
                 let mut rows = vec![
-                    row("Trust", peer.trust_status.as_wire()),
                     row(
-                        "Collection",
-                        peer.last_collection_status
-                            .map_or("-", CollectionStatus::as_wire),
+                        lang.text("Trust", "Доверие"),
+                        lang.peer_trust(peer.trust_status),
                     ),
                     row(
-                        "Last ping (ms)",
+                        lang.text("Collection", "Опрос"),
+                        peer.last_collection_status
+                            .map_or("-", |value| lang.collection_status(value)),
+                    ),
+                    row(
+                        lang.text("Last ping (ms)", "Отклик (мс)"),
                         peer.last_ping
                             .map_or("-".into(), |ping| format!("{:.0}", ping.round_ties_even())),
                     ),
                     row(
-                        "Last success",
+                        lang.text("Last success", "Успешный опрос"),
                         display_time(peer.last_success_datetime.map(|at| at.naive_utc())),
                     ),
                 ];
                 if let Some(error) = peer.last_collection_error.filter(|error| !error.is_empty()) {
-                    rows.push(row("Error", error));
+                    rows.push(row(lang.text("Error", "Ошибка"), lang.diagnostic(&error)));
                 }
                 if let Some(state) = peer.state.and_then(|state| {
                     serde_json::from_value::<CurrentInstance>(Value::Object(state)).ok()
                 }) {
                     rows.extend([
-                        row("Version", state.version),
-                        row("Units", state.metrics.unit_count),
+                        row(lang.text("Version", "Версия"), state.version),
+                        row(lang.text("Units", "Аппараты"), state.metrics.unit_count),
                     ]);
                     if !state.contacts.email.is_empty() {
-                        rows.push(row("Email", state.contacts.email));
+                        rows.push(row(lang.text("Email", "Эл. почта"), state.contacts.email));
                     }
                     if !state.contacts.telegram.is_empty() {
                         rows.push(row("Telegram", state.contacts.telegram));
@@ -570,17 +638,21 @@ where
                     .execute(agent)
                     .await?
                 {
-                    keyboard.push(vec![Decree::Scan.button(view, "↻ Scan peer", Some(uuid))]);
+                    keyboard.push(vec![Decree::Scan.button(
+                        view,
+                        lang.text("↻ Scan peer", "↻ Опросить инстанс"),
+                        Some(uuid),
+                    )]);
                 }
-                keyboard.push(detail_buttons(view, uuid, page, None));
+                keyboard.push(detail_buttons(lang, view, uuid, page, None));
                 Ok(detail(
                     Self::origin_name(&peer.url),
-                    rows_table(&rows, "Peer"),
+                    rows_table(&rows, lang.text("Peer", "Инстанс")),
                     keyboard,
                     None,
                 ))
             }
-            View::Notification => self.alert(agent, uuid, page, settings, log).await,
+            View::Notification => self.alert(agent, uuid, page, display, log).await,
             _ => Ok(BotOutcome::Expired),
         }
     }
@@ -590,9 +662,13 @@ where
         agent: &Agent,
         uuid: Uuid,
         page: i64,
-        settings: &TelegramSettings,
+        display: BotDisplay<'_>,
         log: bool,
     ) -> Result<BotOutcome, ApplicationError> {
+        let BotDisplay {
+            settings,
+            language: lang,
+        } = display;
         let notice = MarkNotificationRead(self.store.clone())
             .execute(agent, uuid)
             .await?;
@@ -600,10 +676,18 @@ where
         if log {
             let Some(body) = notice.big_text.filter(|log| !log.is_empty()) else {
                 return Ok(BotOutcome::Answer(
-                    "This alert has no additional log.".into(),
+                    lang.text(
+                        "This alert has no additional log.",
+                        "У этого уведомления нет дополнительного журнала.",
+                    )
+                    .into(),
                 ));
             };
-            let title = format!("Alert log · {}", notice.kind.as_wire());
+            let title = format!(
+                "{} · {}",
+                lang.text("Alert log", "Журнал уведомления"),
+                lang.notice_name(notice.kind)
+            );
             let max_body = BotReply::body_budget(&title);
             if body.encode_utf16().count() > max_body.min(settings.alert_text_limit) {
                 return Ok(BotOutcome::Document(BotDocument {
@@ -614,7 +698,7 @@ where
             }
             let keyboard = vec![vec![Callback::Item.item_button(
                 view,
-                "← Back to alert",
+                lang.text("← Back to alert", "← К уведомлению"),
                 uuid,
                 page,
             )]];
@@ -622,20 +706,30 @@ where
         }
         let mut keyboard = Vec::new();
         if notice.big_text.as_ref().is_some_and(|log| !log.is_empty()) {
-            keyboard.push(vec![
-                Callback::Log.item_button(view, "Full log", uuid, page),
-            ]);
+            keyboard.push(vec![Callback::Log.item_button(
+                view,
+                lang.text("Full log", "Полный журнал"),
+                uuid,
+                page,
+            )]);
         }
         keyboard.push(vec![Button::callback(
-            "← Back",
+            lang.text("← Back", "← Назад"),
             Callback::Back.key(view, ""),
         )]);
         Ok(BotOutcome::Detail {
             reply: BotReply {
-                title: format!("Alert · {}", notice.kind.as_wire()),
+                title: format!(
+                    "{} · {}",
+                    lang.text("Alert", "Уведомление"),
+                    lang.notice_name(notice.kind)
+                ),
                 body: notice.table_text,
                 keyboard,
-                body_limit: Some(settings.alert_text_limit),
+                body_limit: match notice.kind {
+                    NotificationKind::Operation(OperationKind::ExportAccount) => None,
+                    _ => Some(settings.alert_text_limit),
+                },
             },
             parent: None,
         })
@@ -682,17 +776,18 @@ pub(super) fn detail(
 }
 
 pub(super) fn detail_buttons(
+    lang: Language,
     view: View,
     uuid: Uuid,
     page: i64,
     url: Option<String>,
 ) -> Vec<Button> {
     let mut buttons = vec![
-        Button::callback("← Back", Callback::Back.key(view, "")),
-        Callback::Item.item_button(view, "↻ Refresh", uuid, page),
+        Button::callback(lang.text("← Back", "← Назад"), Callback::Back.key(view, "")),
+        Callback::Item.item_button(view, lang.text("↻ Refresh", "↻ Обновить"), uuid, page),
     ];
     if let Some(url) = url {
-        buttons.push(Button::link("Browser", url));
+        buttons.push(Button::link(lang.text("Browser", "В браузере"), url));
     }
     buttons
 }
@@ -727,18 +822,26 @@ pub(super) fn display_time(time: Option<NaiveDateTime>) -> String {
     )
 }
 
-pub(super) fn display_bytes(mut bytes: f64) -> String {
-    for unit in ["B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"] {
+pub(super) fn display_bytes(lang: Language, mut bytes: f64) -> String {
+    let units = match lang {
+        Language::En => ["B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"],
+        Language::Ru => ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ", "ЭБ", "ЗБ", "ЙБ"],
+    };
+    for unit in units {
         if bytes < 1000.0 {
             return format!("{bytes:.2} {unit}");
         }
         bytes /= 1024.0;
     }
-    format!("{bytes:.2} YB")
+    format!("{bytes:.2} {}", lang.text("YB", "ЙБ"))
 }
 
-pub(super) fn display_bool(value: bool) -> &'static str {
-    if value { "True" } else { "False" }
+pub(super) fn display_bool(lang: Language, value: bool) -> &'static str {
+    if value {
+        lang.text("True", "Да")
+    } else {
+        lang.text("False", "Нет")
+    }
 }
 
 pub(super) fn rows_table(rows: &[[String; 2]], title: &str) -> String {

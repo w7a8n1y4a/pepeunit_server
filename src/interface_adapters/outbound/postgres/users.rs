@@ -193,10 +193,15 @@ impl UserProfiles for PostgresStore {
         uuid: Uuid,
         changes: ProfileChanges,
     ) -> Result<Option<UserProfile>> {
-        let mut query = QueryBuilder::new("UPDATE users SET login = COALESCE(");
+        let mut query = QueryBuilder::new("UPDATE users SET ");
+        if let Some(login) = changes.login {
+            query
+                .push("login = ")
+                .push_bind((!login.is_empty()).then_some(login))
+                .push(", ");
+        }
         query
-            .push_bind(changes.login)
-            .push(", login), language = COALESCE(")
+            .push("language = COALESCE(")
             .push_bind(changes.language)
             .push(", language), time_zone = COALESCE(")
             .push_bind(changes.time_zone)

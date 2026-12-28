@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::entities::identity::{Agent, AgentType, UserAgent, UserRole, UserStatus};
+use crate::entities::language::Language;
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
 
@@ -23,11 +24,13 @@ pub struct AgentClaims {
 }
 
 pub struct Session {
+    pub language: Language,
     pub agent: Agent,
     pub expires_at: Option<i64>,
 }
 
 pub struct AccountStatus {
+    pub language: Language,
     pub role: UserRole,
     pub status: UserStatus,
 }
@@ -62,6 +65,7 @@ impl<T: AgentTokens, A: AgentAccounts> ResolveAgent<T, A> {
     ) -> Result<Session, ApplicationError> {
         let Some(token) = token.filter(|token| !token.is_empty()) else {
             return Ok(Session {
+                language: Language::default(),
                 agent: Agent::Bot,
                 expires_at: None,
             });
@@ -74,11 +78,15 @@ impl<T: AgentTokens, A: AgentAccounts> ResolveAgent<T, A> {
         claims: AgentClaims,
     ) -> Result<Session, ApplicationError> {
         let expires_at = claims.expires_at;
-        let agent = self.resolve(claims).await?;
-        Ok(Session { agent, expires_at })
+        let (agent, language) = self.resolve(claims).await?;
+        Ok(Session {
+            agent,
+            expires_at,
+            language,
+        })
     }
 
-    async fn resolve(&self, claims: AgentClaims) -> Result<Agent, ApplicationError> {
+    async fn resolve(&self, claims: AgentClaims) -> Result<(Agent, Language), ApplicationError> {
         match claims.kind {
             AgentType::User => {
                 let uuid = claims.uuid.ok_or_else(Self::user_missing)?;
@@ -91,10 +99,13 @@ impl<T: AgentTokens, A: AgentAccounts> ResolveAgent<T, A> {
                         )
                         .into())
                     }
-                    Some(account) => Ok(Agent::User(UserAgent {
-                        uuid,
-                        role: account.role,
-                    })),
+                    Some(account) => Ok((
+                        Agent::User(UserAgent {
+                            uuid,
+                            role: account.role,
+                        }),
+                        account.language,
+                    )),
                 }
             }
             AgentType::Unit => {
@@ -102,12 +113,12 @@ impl<T: AgentTokens, A: AgentAccounts> ResolveAgent<T, A> {
                 if !self.accounts.unit_exists(uuid).await? {
                     return Err(Self::unit_missing().into());
                 }
-                Ok(Agent::Unit(uuid))
+                Ok((Agent::Unit(uuid), Language::default()))
             }
             AgentType::Backend => claims
                 .domain
                 .filter(|domain| !domain.is_empty())
-                .map(Agent::Backend)
+                .map(|domain| (Agent::Backend(domain), Language::default()))
                 .ok_or_else(|| Self::invalid_type().into()),
             _ => Err(Self::invalid_type().into()),
         }

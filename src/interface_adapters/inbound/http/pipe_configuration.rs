@@ -86,9 +86,11 @@ where
             return Err(ApiError::Request(ValidationResponse { detail }));
         }
         let yaml = upload::data_file(form).await?;
-        Ok(Json(
-            api.preview.execute(&identity.agent, uuid, yaml).await?,
-        ))
+        let mut issues = api.preview.execute(&identity.agent, uuid, yaml).await?;
+        for issue in &mut issues {
+            issue.message = identity.language.fault(issue.code, &issue.message);
+        }
+        Ok(Json(issues))
     }
 
     async fn save(

@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, header, redirect::Policy};
+use reqwest::{Client, Method, Response, StatusCode, header, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -37,8 +37,9 @@ pub struct EmqxProvisioning<'a> {
 
 pub(crate) struct Management<'a> {
     client: Client,
-    origin: &'a str,
-    bearer: String,
+    management: &'a EmqxManagement,
+    bearer: Option<String>,
+    requests: usize,
 }
 
 #[derive(Deserialize)]
@@ -102,20 +103,26 @@ impl EmqxProvisioning<'_> {
     const READINESS_DELAY: Duration = Duration::from_secs(1);
 
     pub async fn execute(&self) -> Result<()> {
+        let started = Instant::now();
+        self.configure(started).await.inspect_err(|error| {
+            tracing::error!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error = %format_args!("{error:#}"),
+                "EMQX configuration failed"
+            );
+        })
+    }
+
+    async fn configure(&self, started: Instant) -> Result<()> {
         let client = Client::builder()
             .redirect(Policy::none())
             .connect_timeout(self.timeouts.connect)
             .read_timeout(self.timeouts.request)
             .build()
             .context("Configure EMQX API client")?;
-        self.wait_ready(&client).await?;
-        let management = &self.environment.management;
-        let bearer = management.login(&client).await?;
-        let api = Management {
-            client,
-            origin: &management.origin,
-            bearer,
-        };
+        let mut api = self.environment.management.client(client);
+        Self::wait_ready(&mut api).await?;
+        api.login().await?;
         api.install_authenticator(self.authenticator()).await?;
         api.required(
             Method::PUT,
@@ -147,12 +154,7 @@ impl EmqxProvisioning<'_> {
             AuthorizationSource::Http,
             AuthorizationSource::Redis,
         ] {
-            api.optional(
-                Method::DELETE,
-                &format!("/authorization/sources/{}", source.as_wire()),
-                None,
-            )
-            .await?;
+            api.remove_source(source).await?;
         }
         api.source(AuthorizationSource::Redis, serde_json::to_value(redis)?)
             .await?;
@@ -170,50 +172,53 @@ impl EmqxProvisioning<'_> {
             Some(&self.global_settings()),
         )
         .await?;
-        api.configure("/mqtt/retainer", json!({"enable": false}))
-            .await?;
+        let path = "/mqtt/retainer";
+        let status = api
+            .request(Method::PUT, path, Some(&json!({"enable": false})))
+            .await?
+            .status();
+        ensure!(
+            !status.is_server_error(),
+            "PUT /api/v5{path} returned {status}"
+        );
+
+        let requests = api.requests;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if status.is_success() {
+            tracing::info!(
+                requests,
+                elapsed_ms,
+                "EMQX configuration completed successfully"
+            );
+        } else {
+            tracing::warn!(
+                requests,
+                elapsed_ms,
+                "EMQX configuration completed with warnings: PUT /api/v5{path} returned {status}"
+            );
+        }
         Ok(())
     }
 
-    async fn wait_ready(&self, client: &Client) -> Result<()> {
-        let path = "/api/v5/status";
-        let url = format!("{}{path}", self.environment.management.origin);
-        for _ in 0..Self::READINESS_ATTEMPTS {
-            if Self::send(&Method::GET, path, client.get(&url))
-                .await
-                .is_ok_and(|response| {
-                    response.status().as_u16() < 400
-                        || matches!(
-                            response.status(),
-                            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-                        )
-                })
-            {
+    async fn wait_ready(api: &mut Management<'_>) -> Result<()> {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let response = api.request(Method::GET, "/status", None).await;
+            if response.as_ref().is_ok_and(|response| {
+                response.status().as_u16() < 400
+                    || matches!(
+                        response.status(),
+                        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                    )
+            }) {
                 return Ok(());
+            }
+            if attempts == Self::READINESS_ATTEMPTS {
+                bail!("GET /api/v5/status returned {}", response?.status());
             }
             tokio::time::sleep(Self::READINESS_DELAY).await;
         }
-        bail!("EMQX management API is unavailable")
-    }
-
-    async fn send(
-        method: &Method,
-        path: &str,
-        request: RequestBuilder,
-    ) -> reqwest::Result<Response> {
-        tracing::info!(%method, %path, "Sending EMQX management request");
-        let started = Instant::now();
-        let result = request.send().await.map_err(reqwest::Error::without_url);
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        match &result {
-            Ok(response) => {
-                tracing::info!(%method, %path, status = response.status().as_u16(), elapsed_ms, "EMQX management response");
-            }
-            Err(error) => {
-                tracing::warn!(%method, %path, elapsed_ms, %error, "EMQX management request failed");
-            }
-        }
-        result
     }
 
     fn callback(&self, action: &str, body: Value) -> Value {
@@ -342,23 +347,13 @@ impl EmqxProvisioning<'_> {
 impl EmqxManagement {
     const METRICS_TIMEOUT: Duration = Duration::from_secs(5);
 
-    async fn login(&self, client: &Client) -> Result<String> {
-        let path = "/api/v5/login";
-        let request = client
-            .post(format!("{}{path}", self.origin))
-            .header(reqwest::header::ACCEPT, "*/*")
-            .json(&json!({"username": self.username, "password": self.password}));
-        let result: Login = EmqxProvisioning::send(&Method::POST, path, request)
-            .await
-            .context("Log in to EMQX")?
-            .error_for_status()
-            .map_err(reqwest::Error::without_url)
-            .context("Authenticate EMQX management user")?
-            .json()
-            .await
-            .map_err(reqwest::Error::without_url)
-            .context("Read EMQX management token")?;
-        Ok(result.token)
+    fn client(&self, client: Client) -> Management<'_> {
+        Management {
+            client,
+            management: self,
+            bearer: None,
+            requests: 0,
+        }
     }
 
     pub(crate) async fn observe(&self) -> Result<Management<'_>> {
@@ -366,56 +361,72 @@ impl EmqxManagement {
             .redirect(Policy::none())
             .timeout(Self::METRICS_TIMEOUT)
             .build()?;
-        let bearer = self.login(&client).await?;
-        Ok(Management {
-            client,
-            origin: &self.origin,
-            bearer,
-        })
+        let mut api = self.client(client);
+        api.login().await?;
+        Ok(api)
     }
 }
 
 impl Management<'_> {
-    async fn install_authenticator(&self, body: Value) -> Result<()> {
-        const PATH: &str = "/api/v5/authentication";
+    async fn login(&mut self) -> Result<()> {
+        let result: Login = self
+            .required(
+                Method::POST,
+                "/login",
+                Some(&json!({
+                    "username": self.management.username,
+                    "password": self.management.password,
+                })),
+            )
+            .await?
+            .json()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("Read EMQX management token from POST /api/v5/login")?;
+        self.bearer = Some(result.token);
+        Ok(())
+    }
+
+    async fn install_authenticator(&mut self, body: Value) -> Result<()> {
         const AUTHENTICATOR_ID: &str = "password_based:http";
-        let chain: Vec<Authenticator> = EmqxProvisioning::send(
-            &Method::GET,
-            PATH,
-            self.client
-                .get(format!("{}{PATH}", self.origin))
-                .bearer_auth(&self.bearer),
-        )
-        .await
-        .context("Read EMQX authentication chain")?
-        .error_for_status()
-        .map_err(reqwest::Error::without_url)?
-        .json()
-        .await
-        .map_err(reqwest::Error::without_url)?;
+        let chain: Vec<Authenticator> = self
+            .required(Method::GET, "/authentication", None)
+            .await?
+            .json()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("Read EMQX authentication chain from GET /api/v5/authentication")?;
         ensure!(
             chain
                 .iter()
                 .all(|authenticator| authenticator.id == AUTHENTICATOR_ID),
-            "EMQX has an unsupported global authenticator"
+            "GET /api/v5/authentication returned an unsupported global authenticator"
         );
         if chain.is_empty() {
             self.required(Method::POST, "/authentication", Some(&body))
-                .await
+                .await?;
         } else {
             self.required(
                 Method::PUT,
                 "/authentication/password_based%3Ahttp",
                 Some(&body),
             )
-            .await
+            .await?;
         }
+        Ok(())
     }
 
     pub(crate) async fn counters(&self) -> Result<BrokerCounters> {
         self.client
-            .get(format!("{}/api/v5/metrics?aggregate=true", self.origin))
-            .bearer_auth(&self.bearer)
+            .get(format!(
+                "{}/api/v5/metrics?aggregate=true",
+                self.management.origin
+            ))
+            .bearer_auth(
+                self.bearer
+                    .as_deref()
+                    .context("Missing EMQX management token")?,
+            )
             .send()
             .await
             .and_then(Response::error_for_status)
@@ -427,63 +438,63 @@ impl Management<'_> {
             .context("Decode EMQX broker counters")
     }
 
-    async fn source(&self, kind: AuthorizationSource, mut body: Value) -> Result<()> {
-        tracing::info!(
-            source = kind.as_wire(),
-            "Installing EMQX authorization source"
-        );
+    async fn source(&mut self, kind: AuthorizationSource, mut body: Value) -> Result<()> {
         body["type"] = kind.as_wire().into();
         self.required(Method::POST, "/authorization/sources", Some(&body))
             .await
-    }
-
-    async fn required(&self, method: Method, path: &str, body: Option<&Value>) -> Result<()> {
-        let status = self.request(method, path, body).await?;
-        ensure!(status.is_success(), "EMQX API {path} returned {status}");
+            .with_context(|| format!("Install EMQX {} authorization source", kind.as_wire()))?;
         Ok(())
     }
 
-    async fn optional(&self, method: Method, path: &str, body: Option<&Value>) -> Result<()> {
-        let status = self.request(method, path, body).await?;
+    async fn required(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Response> {
+        let response = self.request(method.clone(), path, body).await?;
+        let status = response.status();
+        ensure!(
+            status.is_success(),
+            "{method} /api/v5{path} returned {status}"
+        );
+        Ok(response)
+    }
+
+    async fn remove_source(&mut self, source: AuthorizationSource) -> Result<()> {
+        let path = format!("/authorization/sources/{}", source.as_wire());
+        let status = self.request(Method::DELETE, &path, None).await?.status();
         ensure!(
             status.is_success() || status == StatusCode::NOT_FOUND,
-            "EMQX API {path} returned {status}"
-        );
-        Ok(())
-    }
-
-    async fn configure(&self, path: &str, body: Value) -> Result<()> {
-        let status = self.request(Method::PUT, path, Some(&body)).await?;
-        if status.is_client_error() {
-            tracing::warn!(%path, status = status.as_u16(), "EMQX rejected broker settings");
-        }
-        ensure!(
-            !status.is_server_error(),
-            "EMQX API {path} returned {status}"
+            "DELETE /api/v5{path} returned {status}"
         );
         Ok(())
     }
 
     async fn request(
-        &self,
+        &mut self,
         method: Method,
         path: &str,
         body: Option<&Value>,
-    ) -> Result<StatusCode> {
-        let path = format!("/api/v5{path}");
-        let mut request = self
-            .client
-            .request(method.clone(), format!("{}{path}", self.origin))
-            .bearer_auth(&self.bearer)
-            .header(reqwest::header::ACCEPT, "*/*")
-            .header(reqwest::header::CONTENT_TYPE, "application/json");
+    ) -> Result<Response> {
+        let mut request = self.client.request(
+            method.clone(),
+            format!("{}/api/v5{path}", self.management.origin),
+        );
+        if let Some(bearer) = &self.bearer {
+            request = request.bearer_auth(bearer);
+        }
         if let Some(body) = body {
             request = request.json(body);
+        } else if method == Method::DELETE {
+            request = request.header(header::CONTENT_TYPE, "application/json");
         }
-        Ok(EmqxProvisioning::send(&method, &path, request)
+        self.requests += 1;
+        request
+            .send()
             .await
-            .with_context(|| format!("Call EMQX API {path}"))?
-            .status())
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("{method} /api/v5{path}"))
     }
 }
 

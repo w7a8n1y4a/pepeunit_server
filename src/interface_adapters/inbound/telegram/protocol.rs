@@ -93,22 +93,59 @@ pub struct BotCommand {
 impl BotCommand {
     pub fn for_access(access: &MenuAccess) -> Vec<Self> {
         use TelegramCommand as Command;
+        let lang = access.language;
         let mut entries = vec![
-            (Command::Start, "Start or link your Pepeunit account"),
-            (Command::Help, "Show available commands"),
-            (Command::Info, "Instance metrics"),
+            (
+                Command::Start,
+                lang.text(
+                    "Start or link your Pepeunit account",
+                    "Начать или привязать аккаунт Pepeunit",
+                ),
+            ),
+            (
+                Command::Help,
+                lang.text("Show available commands", "Показать доступные команды"),
+            ),
+            (
+                Command::Info,
+                lang.text("Instance metrics", "Метрики инстанса"),
+            ),
         ];
-        if access.role.is_some() {
+        if access.user.is_some() {
             entries.extend([
-                (Command::Repo, "Browse repositories"),
-                (Command::Unit, "Browse units, topics and logs"),
-                (Command::Peers, "Browse known peers"),
-                (Command::Dashboard, "Browse your dashboards"),
-                (Command::Alerts, "Alerts and operation results"),
+                (
+                    Command::Repo,
+                    lang.text("Browse repositories", "Список репозиториев"),
+                ),
+                (
+                    Command::Unit,
+                    lang.text(
+                        "Browse units, topics and logs",
+                        "Аппараты, топики и журналы",
+                    ),
+                ),
+                (
+                    Command::Peers,
+                    lang.text("Browse known peers", "Известные инстансы"),
+                ),
+                (
+                    Command::Dashboard,
+                    lang.text("Browse your dashboards", "Мои панели"),
+                ),
+                (
+                    Command::Alerts,
+                    lang.text(
+                        "Alerts and operation results",
+                        "Уведомления и результаты операций",
+                    ),
+                ),
             ]);
         }
-        if access.role.is_some_and(|role| role >= UserRole::Admin) {
-            entries.push((Command::Control, "Instance administration"));
+        if access.user.is_some_and(|user| user.role >= UserRole::Admin) {
+            entries.push((
+                Command::Control,
+                lang.text("Instance administration", "Управление инстансом"),
+            ));
         }
         entries
             .into_iter()

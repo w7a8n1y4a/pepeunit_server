@@ -114,7 +114,9 @@ impl Federation {
                     tokio::time::timeout(Duration::from_secs(5), sync).await,
                     Ok(Ok(()))
                 ) {
-                    tracing::debug!("NTP sample unavailable");
+                    tracing::error!(
+                        "Federation time synchronization failed: NTP sample unavailable"
+                    );
                 }
             }
         }

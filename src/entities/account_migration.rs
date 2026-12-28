@@ -21,6 +21,11 @@ pub struct AccountArchive {
 impl AccountArchive {
     pub const VERSION: u32 = 1;
     pub const MAX_BYTES: usize = 10 * 1024 * 1024;
+
+    pub fn valid_key(key: &str) -> bool {
+        key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+
     pub fn detach_external_sources(&mut self) {
         let owned: HashSet<Uuid> = self
             .units

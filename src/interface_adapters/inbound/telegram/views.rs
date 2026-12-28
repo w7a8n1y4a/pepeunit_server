@@ -8,6 +8,7 @@ use super::protocol::{BotChat, TelegramCommand};
 use super::transport::{BotReply, Button};
 use crate::entities::{
     devices::topics::{Direction, Visibility},
+    language::Language,
     notifications::NotificationKind,
     telemetry::logs::LogLevel,
 };
@@ -238,14 +239,14 @@ impl BotFilters {
         true
     }
 
-    pub fn search_buttons(&self, view: View, owned: Option<&str>) -> Vec<Button> {
+    pub fn search_buttons(&self, view: View, owned: Option<&str>, lang: Language) -> Vec<Button> {
         let mut buttons = vec![Button::callback(
-            "🔍 Search",
+            lang.text("🔍 Search", "🔍 Поиск"),
             Callback::Search.key(view, ""),
         )];
         if self.search_string.is_some() {
             buttons.push(Button::callback(
-                "Clear search",
+                lang.text("Clear search", "Очистить поиск"),
                 Callback::ClearSearch.key(view, ""),
             ));
         }
@@ -263,20 +264,35 @@ impl BotFilters {
         view: View,
         choices: impl IntoIterator<Item = &'a str>,
         selected: &[String],
+        lang: Language,
     ) -> Vec<Vec<Button>> {
         let mut buttons = choices.into_iter().map(|choice| {
             let selected = selected.iter().any(|name| name == choice);
+            let label = match view {
+                View::Unit | View::Repo => {
+                    Visibility::from_wire(choice).map(|value| lang.visibility(value))
+                }
+                View::UnitIo => Direction::from_wire(choice).map(|value| lang.direction(value)),
+                View::UnitLog => LogLevel::from_wire(choice).map(|value| lang.log_level(value)),
+                View::Notification => {
+                    NotificationKind::from_wire(choice).map(|value| lang.notice_name(value))
+                }
+                _ => None,
+            }
+            .unwrap_or(choice);
             Button::callback(
-                format!("{} {choice}", Self::indicator(selected)),
+                format!("{} {label}", Self::indicator(selected)),
                 Callback::Toggle.key(view, choice),
             )
         });
+        let per_row = match view {
+            View::Notification => 1,
+            View::UnitLog => 2,
+            _ => Self::FILTER_BUTTONS_PER_ROW,
+        };
         let mut rows = Vec::new();
         loop {
-            let row: Vec<_> = buttons
-                .by_ref()
-                .take(Self::FILTER_BUTTONS_PER_ROW)
-                .collect();
+            let row: Vec<_> = buttons.by_ref().take(per_row).collect();
             if row.is_empty() {
                 return rows;
             }
@@ -296,15 +312,16 @@ pub struct BotList {
 }
 
 impl BotList {
-    pub fn decorate(&mut self, view: View, filters: &BotFilters, total_pages: i64) {
+    pub fn decorate(&mut self, view: View, filters: &BotFilters, total_pages: i64, lang: Language) {
         if let Some(search) = &filters.search_string {
             self.reply.title.push_str(" · ");
             self.reply.title.push_str(search);
         }
         if !self.has_items {
-            self.reply
-                .keyboard
-                .push(vec![Button::callback("No results", Callback::NOOP)]);
+            self.reply.keyboard.push(vec![Button::callback(
+                lang.text("No results", "Ничего не найдено"),
+                Callback::NOOP,
+            )]);
         }
         if total_pages > 1 {
             let page = filters.page;
@@ -324,7 +341,7 @@ impl BotList {
         if let Some(unit) = filters.unit_uuid {
             self.reply.keyboard.push(vec![Callback::Item.item_button(
                 View::Unit,
-                "← Back to unit",
+                lang.text("← Back to unit", "← К аппарату"),
                 unit,
                 1,
             )]);

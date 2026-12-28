@@ -8,6 +8,28 @@ use tokio::sync::{Mutex, RwLock};
 use tokio_util::task::TaskTracker;
 
 use crate::entities::identity::accounts::UserProfile;
+use crate::interface_adapters::inbound::telegram::transport::BotReply;
+use crate::use_cases::notifications::delivery::TelegramAlertText;
+
+impl TelegramAlertText {
+    pub(crate) fn render(&self, limit: usize) -> String {
+        match self {
+            Self::Message(text) => BotReply::escape(&BotReply::shorten(text, limit)),
+            Self::Table(table) => format!(
+                "<pre>{}</pre>",
+                BotReply::escape(&BotReply::shorten(table, limit))
+            ),
+            Self::ExportKey(lang, key) => format!(
+                "{} <code>{}</code>",
+                lang.text(
+                    "ExportAccount: Success: Key:",
+                    "Экспорт аккаунта: Успешно: Ключ:"
+                ),
+                BotReply::escape(key)
+            ),
+        }
+    }
+}
 use crate::interface_adapters::inbound::telegram::dispatch::{
     BotDocument, BotDocuments, DocumentContent,
 };
@@ -168,7 +190,7 @@ impl<R: InstanceHttpRuntime> TelegramApi<R> {
             .call(
                 settings,
                 "sendMessage",
-                &json!({"chat_id": chat, "text": text}),
+                &json!({"chat_id": chat, "text": text, "parse_mode":"HTML"}),
             )
             .await?;
         Ok(())

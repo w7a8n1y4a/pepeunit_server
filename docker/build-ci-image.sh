@@ -110,6 +110,7 @@ fi
             printf "%s\n" "$source_id" > "$CARGO_TARGET_DIR/source-id"
         fi
         install -p "$binary" /out/pepeunit
+        strip --strip-debug /out/pepeunit
     '
 
 refresh=$(date -u +%F)

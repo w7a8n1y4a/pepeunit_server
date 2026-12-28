@@ -1,4 +1,5 @@
 use super::PostgresStore;
+use crate::use_cases::federation::management::PeerCandidate;
 use crate::use_cases::federation::protocol::{Command, Search, Timing};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -81,12 +82,31 @@ impl PostgresStore {
         hash: &str,
         relays: &[String],
     ) -> Result<bool> {
-        let added=sqlx::query("INSERT INTO peers(uuid,url,trust_status,instance_key_hash,relay_instance_key_hashes,consecutive_success_count,create_datetime)
-           SELECT gen_random_uuid(),$1,'New',$2,$3,0,now() AT TIME ZONE 'UTC'
-           WHERE (SELECT count(*) FROM peers WHERE trust_status IN ('New','Pending'))<1024 AND EXISTS(SELECT 1 FROM instance_settings WHERE pu_ff_federation_enable) ON CONFLICT DO NOTHING")
-           .bind(url).bind(hash).bind(relays).execute(&self.pool).await?;
-        Ok(added.rows_affected() == 1)
+        let peer = PeerCandidate {
+            url: url.to_owned(),
+            hash,
+            relays: relays.iter().map(String::as_str).collect(),
+        };
+        Ok(self.add_candidates(&[peer]).await? == 1)
     }
+
+    pub(crate) async fn add_candidates(&self, peers: &[PeerCandidate<'_>]) -> Result<u64> {
+        if peers.is_empty() {
+            return Ok(0);
+        }
+        let result = sqlx::query(
+            "INSERT INTO peers(uuid, url, trust_status, instance_key_hash, relay_instance_key_hashes, consecutive_success_count, create_datetime)
+             SELECT gen_random_uuid(), c.url, 'New', c.hash, c.relays, 0, now() AT TIME ZONE 'UTC'
+             FROM jsonb_to_recordset($1) AS c(url text, hash text, relays text[])
+             WHERE EXISTS (SELECT 1 FROM instance_settings WHERE pu_ff_federation_enable)
+               AND NOT EXISTS (SELECT 1 FROM peers p WHERE p.instance_key_hash = c.hash)
+               AND (c.url = '' OR NOT EXISTS (SELECT 1 FROM peers p WHERE p.url = c.url AND p.url <> ''))
+             LIMIT (SELECT greatest(0, 1024 - count(*)) FROM peers WHERE trust_status IN ('New','Pending'))
+             ON CONFLICT DO NOTHING"
+        ).bind(Json(peers)).execute(&self.pool).await?;
+        Ok(result.rows_affected())
+    }
+
     pub(crate) async fn verified_endpoint(
         &self,
         peer: &EndpointPeer,
@@ -196,36 +216,52 @@ impl PostgresStore {
             .bind(hash).bind(Json(card)).bind(ping).bind(v).bind(d).execute(&self.pool).await?.rows_affected()>0)
     }
     pub(crate) async fn expire_peers(&self) -> Result<Vec<String>> {
-        let ids: Vec<(Uuid, Option<String>)> = sqlx::query_as("SELECT uuid, instance_key_hash FROM peers WHERE trust_status<>'Blocked' AND
-              COALESCE(CASE WHEN trust_status='Trust' THEN last_success_datetime END,create_datetime)<= (now() AT TIME ZONE 'UTC')-interval '72 hours'")
-            .fetch_all(&self.pool).await?;
-        let mut removed = Vec::new();
-        for (id, hash) in ids {
-            if self.remove_federated_peer(id, true).await?
-                && let Some(hash) = hash
-            {
-                removed.push(hash);
-            }
-        }
-        Ok(removed)
+        Ok(self
+            .delete_peers(None)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
     }
-    pub(crate) async fn remove_federated_peer(&self, id: Uuid, expired: bool) -> Result<bool> {
-        let mut tx = self.pool.begin().await?;
-        let removed:Option<(Option<String>,)>=sqlx::query_as("DELETE FROM peers WHERE uuid=$1 AND (NOT $2 OR
-             (trust_status<>'Blocked' AND COALESCE(CASE WHEN trust_status='Trust' THEN last_success_datetime END,create_datetime)
-               <=(now() AT TIME ZONE 'UTC')-interval '72 hours')) RETURNING instance_key_hash")
-            .bind(id).bind(expired).fetch_optional(&mut *tx).await?;
-        if let Some((Some(hash),)) = &removed {
-            sqlx::query("WITH touched AS (
-                 UPDATE peers SET relay_instance_key_hashes=array_remove(relay_instance_key_hashes,$1)
-                 WHERE $1=ANY(relay_instance_key_hashes) RETURNING instance_key_hash,relay_instance_key_hashes)
-                UPDATE links SET status='Deleted' WHERE status IN ('Pending','Active')
-                AND (remote_instance_key_hash=$1 OR remote_instance_key_hash IN
-                (SELECT instance_key_hash FROM touched t WHERE NOT EXISTS (SELECT 1 FROM peers p WHERE p.trust_status='Trust' AND p.instance_key_hash=ANY(t.relay_instance_key_hashes))))")
-            .bind(hash).execute(&mut *tx).await?;
-        }
-        tx.commit().await?;
-        Ok(removed.is_some())
+
+    pub(super) async fn delete_peers(
+        &self,
+        requested: Option<Uuid>,
+    ) -> Result<Vec<Option<String>>> {
+        sqlx::query_scalar(
+            "WITH removed AS (
+                DELETE FROM peers WHERE uuid = $1 OR (
+                    $1 IS NULL AND trust_status <> 'Blocked' AND
+                    COALESCE(CASE WHEN trust_status = 'Trust' THEN last_success_datetime END, create_datetime)
+                        <= (now() AT TIME ZONE 'UTC') - interval '72 hours'
+                ) RETURNING uuid, instance_key_hash
+            ), lost AS (
+                SELECT instance_key_hash AS hash FROM removed WHERE instance_key_hash IS NOT NULL
+            ), touched AS (
+                UPDATE peers p SET relay_instance_key_hashes = ARRAY(
+                    SELECT relay FROM unnest(p.relay_instance_key_hashes) WITH ORDINALITY AS r(relay, pos)
+                    WHERE relay NOT IN (SELECT hash FROM lost) ORDER BY pos
+                )
+                WHERE EXISTS (SELECT 1 FROM lost)
+                  AND p.relay_instance_key_hashes && ARRAY(SELECT hash FROM lost)
+                  AND p.uuid NOT IN (SELECT uuid FROM removed)
+                RETURNING instance_key_hash, relay_instance_key_hashes
+            ), unreachable AS (
+                SELECT hash FROM lost UNION ALL
+                SELECT instance_key_hash FROM touched t WHERE NOT EXISTS (
+                    SELECT 1 FROM peers p WHERE p.trust_status = 'Trust'
+                    AND p.instance_key_hash = ANY(t.relay_instance_key_hashes)
+                )
+            ), closed AS (
+                UPDATE links SET status = 'Deleted' WHERE status IN ('Pending','Active')
+                  AND remote_instance_key_hash IN (SELECT hash FROM unreachable)
+            )
+            SELECT instance_key_hash FROM removed"
+        )
+        .bind(requested)
+        .fetch_all(&self.pool)
+        .await
+        .context("Remove peers and close unreachable links")
     }
 
     const LOCAL_COUNTERS: &'static str = "SELECT

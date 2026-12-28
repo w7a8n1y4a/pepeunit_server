@@ -54,6 +54,70 @@ fn profile_preferences_match_the_public_schema() -> Result<()> {
     Ok(())
 }
 
+fn openapi_operations_have_unique_ids_valid_references_and_active_tags() -> Result<()> {
+    use serde_json::Value;
+    use std::collections::BTreeSet;
+
+    fn references(schema: &Value, node: &Value) {
+        if let Some(target) = node["$ref"].as_str() {
+            assert!(
+                target
+                    .strip_prefix('#')
+                    .and_then(|path| schema.pointer(path))
+                    .is_some(),
+                "{target}"
+            );
+        }
+        match node {
+            Value::Array(values) => values.iter().for_each(|child| references(schema, child)),
+            Value::Object(entries) => entries.values().for_each(|child| references(schema, child)),
+            _ => {}
+        }
+    }
+
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../interface_adapters/inbound/http/openapi-v1.json"
+    ))?;
+    references(&schema, &schema);
+    let mut tags = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    for (path, operations) in schema["paths"].as_object().unwrap() {
+        for (verb, operation) in operations.as_object().unwrap() {
+            let id = operation["operationId"]
+                .as_str()
+                .context("Missing operation ID")?;
+            assert!(ids.insert(id), "{id}");
+            if !matches!(
+                (verb.as_str(), path.as_str()),
+                ("get", "/api/v1/metrics")
+                    | (
+                        "post",
+                        "/api/v1/auth/challenge" | "/api/v1/auth/token" | "/api/v1/users"
+                    )
+            ) {
+                assert!(
+                    operation["security"]
+                        .as_array()
+                        .is_some_and(|requirements| !requirements.is_empty()),
+                    "{id}"
+                );
+            }
+            for tag in operation["tags"].as_array().unwrap() {
+                tags.insert(tag.as_str().unwrap());
+            }
+        }
+    }
+    let declared = schema["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tag| tag["name"].as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(tags, declared);
+    assert!(!tags.contains("Permissions"));
+    Ok(())
+}
+
 fn instance_openapi_requires_an_account_and_includes_the_icon() -> Result<()> {
     let schema: serde_json::Value = serde_json::from_str(include_str!(
         "../../interface_adapters/inbound/http/openapi-v1.json"
@@ -63,12 +127,19 @@ fn instance_openapi_requires_an_account_and_includes_the_icon() -> Result<()> {
     for path in [
         "/api/v1/instance",
         "/api/v1/error-codes",
+        "/api/v1/icons",
         "/api/v1/icons/{uuid}",
     ] {
         let read = &paths[path]["get"];
         assert_eq!(read["security"], json!([{"APIKeyHeader": []}]), "{path}");
         assert!(read["responses"]["403"].is_object(), "{path}");
     }
+    let batch = &paths["/api/v1/icons"]["get"];
+    let query = &batch["parameters"][0];
+    assert_eq!(query["name"], "uuids");
+    assert_eq!(query["explode"], true);
+    assert_eq!(query["schema"]["minItems"], 1);
+    assert_eq!(query["schema"]["maxItems"], 50);
     let instance = &schema["components"]["schemas"]["CurrentInstanceSchemaV1"];
     let fields = &instance["properties"];
     let required = instance["required"]
@@ -92,6 +163,56 @@ fn instance_openapi_requires_an_account_and_includes_the_icon() -> Result<()> {
     assert_eq!(fields["image_bin"]["type"], "string");
     assert_eq!(fields["image_bin"]["contentEncoding"], "base64");
     assert_eq!(fields["image_bin"]["contentMediaType"], "image/png");
+    Ok(())
+}
+
+async fn icon_batches_fetch_only_cache_misses_in_one_call() -> Result<()> {
+    use crate::entities::identity::icons::IconContent;
+    use crate::interface_adapters::inbound::http::icons::IconCache;
+    use crate::use_cases::identity::icons::{IconStore, ReadIcon, ReadIcons};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    #[derive(Clone, Default)]
+    struct Store(Arc<Mutex<Vec<Vec<Uuid>>>>);
+    impl IconStore for Store {
+        async fn icon_contents(&self, uuids: &[Uuid]) -> Result<Vec<(Uuid, IconContent)>> {
+            self.0.lock().unwrap().push(uuids.to_vec());
+            Ok(uuids
+                .iter()
+                .map(|&uuid| {
+                    (
+                        uuid,
+                        IconContent {
+                            png: uuid.as_bytes().to_vec(),
+                            image_hash: uuid.simple().to_string(),
+                        },
+                    )
+                })
+                .collect())
+        }
+    }
+
+    let cache = IconCache::new();
+    let store = Store::default();
+    let one = ReadIcon(store.clone());
+    let many = ReadIcons(store.clone());
+    let [first, second, third] = [1, 2, 3].map(Uuid::from_u128);
+    cache.read(&one, first).await?;
+    for _ in 0..2 {
+        let response = cache.batch(&many, [first, second, third].into()).await?;
+        let value = serde_json::to_value(response)?;
+        for uuid in [first, second, third] {
+            assert_eq!(
+                value["icons"][uuid.to_string()],
+                STANDARD.encode(uuid.as_bytes())
+            );
+        }
+    }
+    let (etag, png) = cache.read(&one, second).await?;
+    assert_eq!(etag.to_str()?, format!("\"{}\"", second.simple()));
+    assert_eq!(png.as_ref(), second.as_bytes());
+    assert!(many.execute(&[first; 51]).await.is_err());
+    assert_eq!(*store.0.lock().unwrap(), [vec![first], vec![second, third]]);
     Ok(())
 }
 
@@ -878,7 +999,9 @@ fn backend_tokens_preserve_claims_and_reject_another_signing_key() -> Result<()>
 
 unit_cases! {
     sync profile_preferences_match_the_public_schema,
+    sync openapi_operations_have_unique_ids_valid_references_and_active_tags,
     sync instance_openapi_requires_an_account_and_includes_the_icon,
+    async icon_batches_fetch_only_cache_misses_in_one_call,
     sync tagged_manifest_preserves_markdown_documentation,
     async readme_uses_compact_tables_and_command_names,
     sync aborted_api_e2e_runs_count_only_executed_scenarios_in_pass_rate,

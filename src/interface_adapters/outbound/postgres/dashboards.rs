@@ -2,12 +2,14 @@ use anyhow::{Context, Result};
 use chrono::{NaiveDateTime, Utc};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use sqlx::{AssertSqlSafe, PgConnection, Postgres, QueryBuilder};
+use sqlx::{
+    AssertSqlSafe, FromRow, PgConnection, PgExecutor, Postgres, QueryBuilder, Row, types::Json,
+};
 use uuid::Uuid;
 
 use super::{
     PostgresStore,
-    listing::{append_page, search_patterns, sort_direction},
+    listing::{append_page, counted_page, search_patterns, sort_direction},
 };
 use crate::entities::{
     dashboards::{
@@ -205,22 +207,22 @@ impl TileSettings {
 }
 
 #[derive(sqlx::FromRow)]
+struct DashboardDetailsRow {
+    #[sqlx(flatten)]
+    dashboard: DashboardRow,
+    panels: Json<Vec<PanelRow>>,
+}
+
+#[derive(Deserialize)]
 struct PanelRow {
     uuid: Uuid,
     kind: String,
     title: String,
+    sources: Vec<PanelSourceRow>,
 }
 
-#[derive(sqlx::FromRow)]
-struct PreviewPanelRow {
-    dashboard_uuid: Uuid,
-    uuid: Uuid,
-    kind: String,
-}
-
-#[derive(sqlx::FromRow)]
+#[derive(Deserialize)]
 struct PanelSourceRow {
-    panel_uuid: Uuid,
     unit_io_uuid: Uuid,
     last_only: bool,
 }
@@ -241,10 +243,7 @@ impl DashboardStore for PostgresStore {
     }
 
     async fn find_dashboard(&self, uuid: Uuid) -> Result<Option<Dashboard>> {
-        let mut transaction = self.read_snapshot().await?;
-        let result = read_dashboard(&mut transaction, uuid).await?;
-        transaction.commit().await?;
-        Ok(result)
+        Ok(read_dashboards(&self.pool, &[uuid]).await?.pop())
     }
 
     async fn list_dashboards(
@@ -254,69 +253,58 @@ impl DashboardStore for PostgresStore {
         page: Page,
     ) -> Result<Paged<DashboardSummary>> {
         let patterns = search_patterns(&filter.search);
-        let mut transaction = self.read_snapshot().await?;
-        let mut count = QueryBuilder::new("SELECT count(*) FROM dashboards");
-        DashboardRow::filter_list(&mut count, creator, &patterns);
-        let total_count = count
-            .build_query_scalar()
-            .fetch_one(&mut *transaction)
-            .await?;
-
-        let mut query = QueryBuilder::new("SELECT ");
-        query.push(DashboardRow::COLUMNS).push(" FROM dashboards");
+        let order = sort_direction(filter.order);
+        let mut query =
+            QueryBuilder::new("WITH matching AS (SELECT uuid, create_datetime FROM dashboards");
         DashboardRow::filter_list(&mut query, creator, &patterns);
         query
-            .push(" ORDER BY create_datetime ")
-            .push(sort_direction(filter.order))
+            .push("), selected AS (SELECT uuid FROM matching ORDER BY create_datetime ")
+            .push(order)
             .push(", uuid");
         append_page(&mut query, page);
-        let items = query
-            .build_query_as::<DashboardRow>()
-            .fetch_all(&mut *transaction)
+        query
+            .push(
+                "), previews AS (
+                    SELECT dashboard_uuid, json_agg(json_build_array(uuid, type) ORDER BY create_datetime, uuid) AS panels
+                    FROM dashboard_panels WHERE dashboard_uuid IN (SELECT uuid FROM selected)
+                    GROUP BY dashboard_uuid
+                 )
+                 SELECT totals.total_count, page.*, COALESCE(previews.panels, '[]'::json) AS preview
+                 FROM (SELECT count(*) AS total_count FROM matching) AS totals
+                 LEFT JOIN (SELECT ",
+            )
+            .push(DashboardRow::COLUMNS)
+            .push(
+                " FROM dashboards WHERE uuid IN (SELECT uuid FROM selected)) AS page ON TRUE
+                 LEFT JOIN previews ON previews.dashboard_uuid = page.uuid
+                 ORDER BY page.create_datetime ",
+            )
+            .push(order)
+            .push(", page.uuid");
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
             .await
             .context("List dashboards")?;
-        let mut panels = IndexMap::<Uuid, IndexMap<Uuid, PanelType>>::new();
-        if !items.is_empty() {
-            let uuids: Vec<_> = items.iter().map(|row| row.uuid).collect();
-            let rows = sqlx::query_as::<_, PreviewPanelRow>(
-                "SELECT dashboard_uuid, uuid, type AS kind FROM dashboard_panels
-                 WHERE dashboard_uuid = ANY($1) ORDER BY dashboard_uuid, create_datetime, uuid",
-            )
-            .bind(uuids)
-            .fetch_all(&mut *transaction)
-            .await
-            .context("Read dashboard previews")?;
-            for row in rows {
-                if let Ok(kind) = row.kind.parse() {
-                    panels
-                        .entry(row.dashboard_uuid)
-                        .or_default()
-                        .insert(row.uuid, kind);
-                }
-            }
-        }
-        transaction.commit().await?;
-        Ok(Paged {
-            total_count,
-            items: items
+        counted_page(rows, |row| {
+            let (dashboard, saved) = DashboardRow::from_row(row)?.into_dashboard()?;
+            let Json(panels): Json<Vec<(Uuid, String)>> = row.try_get("preview")?;
+            let kinds = panels
                 .into_iter()
-                .map(|row| {
-                    let (dashboard, saved) = row.into_dashboard()?;
-                    let kinds = panels.swap_remove(&dashboard.uuid).unwrap_or_default();
-                    let preview = order_panel_settings(kinds, saved)
-                        .into_iter()
-                        .map(|(kind, settings)| DashboardPreviewTile {
-                            kind,
-                            x: settings.x,
-                            y: settings.y,
-                            w: settings.w,
-                            h: settings.h,
-                            colors: settings.colors,
-                        })
-                        .collect();
-                    Ok(DashboardSummary { dashboard, preview })
+                .filter_map(|(id, kind)| Some((id, kind.parse::<PanelType>().ok()?)))
+                .collect();
+            let preview = order_panel_settings(kinds, saved)
+                .into_iter()
+                .map(|(kind, settings)| DashboardPreviewTile {
+                    kind,
+                    x: settings.x,
+                    y: settings.y,
+                    w: settings.w,
+                    h: settings.h,
+                    colors: settings.colors,
                 })
-                .collect::<Result<_>>()?,
+                .collect();
+            Ok(DashboardSummary { dashboard, preview })
         })
     }
 
@@ -486,15 +474,9 @@ fn order_panel_settings<T>(
     ordered
 }
 
-fn tile_from_rows(
-    panel: PanelRow,
-    kind: PanelType,
-    settings: TileSettings,
-    by_panel: &mut IndexMap<Uuid, Vec<PanelSourceRow>>,
-) -> DashboardTile {
-    let mut bindings: IndexMap<_, _> = by_panel
-        .shift_remove(&panel.uuid)
-        .unwrap_or_default()
+fn tile_from_rows(panel: PanelRow, kind: PanelType, settings: TileSettings) -> DashboardTile {
+    let mut bindings: IndexMap<_, _> = panel
+        .sources
         .into_iter()
         .map(|binding| (binding.unit_io_uuid, binding))
         .collect();
@@ -584,57 +566,53 @@ pub(super) async fn stage_dashboard(
     Ok(())
 }
 
-pub(super) async fn read_dashboard(
-    connection: &mut PgConnection,
-    uuid: Uuid,
-) -> Result<Option<Dashboard>> {
-    let row: Option<DashboardRow> = sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT {} FROM dashboards WHERE uuid = $1",
+pub(super) async fn read_dashboards<'e>(
+    executor: impl PgExecutor<'e>,
+    uuids: &[Uuid],
+) -> Result<Vec<Dashboard>> {
+    let rows = sqlx::query_as::<_, DashboardDetailsRow>(AssertSqlSafe(format!(
+        "WITH tiles AS (
+            SELECT p.dashboard_uuid, p.uuid, p.type AS kind, p.title, p.create_datetime,
+                   COALESCE(json_agg(json_build_object('unit_io_uuid', s.unit_io_uuid, 'last_only', s.is_last_data)
+                                      ORDER BY s.create_datetime, s.uuid)
+                            FILTER (WHERE s.unit_io_uuid IS NOT NULL), '[]'::json) AS sources
+            FROM dashboard_panels p
+            LEFT JOIN mtm_panels_unit_ios s ON s.dashboard_panels_uuid = p.uuid
+            WHERE p.dashboard_uuid = ANY($1)
+            GROUP BY p.uuid
+         ), boards AS (
+            SELECT dashboard_uuid,
+                   json_agg(json_build_object('uuid', uuid, 'kind', kind, 'title', title, 'sources', sources)
+                            ORDER BY create_datetime, uuid) AS panels
+            FROM tiles GROUP BY dashboard_uuid
+         )
+         SELECT d.*, COALESCE(boards.panels, '[]'::json) AS panels
+         FROM (SELECT {} FROM dashboards WHERE uuid = ANY($1)) d
+         LEFT JOIN boards ON boards.dashboard_uuid = d.uuid
+         ORDER BY d.uuid",
         DashboardRow::COLUMNS
     )))
-    .bind(uuid)
-    .fetch_optional(&mut *connection)
+    .bind(uuids)
+    .fetch_all(executor)
     .await
-    .context("Read dashboard")?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let (mut dashboard, saved) = row.into_dashboard()?;
-    let panels = sqlx::query_as::<_, PanelRow>(
-        "SELECT uuid, type AS kind, title FROM dashboard_panels
-             WHERE dashboard_uuid = $1 ORDER BY create_datetime, uuid",
-    )
-    .bind(uuid)
-    .fetch_all(&mut *connection)
-    .await
-    .context("Read dashboard tiles")?;
-    let rows = sqlx::query_as::<_, PanelSourceRow>(
-        "SELECT assignments.dashboard_panels_uuid AS panel_uuid, assignments.unit_io_uuid,
-                    assignments.is_last_data AS last_only
-             FROM mtm_panels_unit_ios AS assignments
-             JOIN dashboard_panels AS panels ON panels.uuid = assignments.dashboard_panels_uuid
-             WHERE panels.dashboard_uuid = $1 AND assignments.unit_io_uuid IS NOT NULL
-             ORDER BY assignments.create_datetime, assignments.uuid",
-    )
-    .bind(uuid)
-    .fetch_all(&mut *connection)
-    .await
-    .context("Read dashboard sources")?;
-
-    let mut by_panel: IndexMap<Uuid, Vec<PanelSourceRow>> = IndexMap::new();
-    for row in rows {
-        by_panel.entry(row.panel_uuid).or_default().push(row);
-    }
-    let panels = panels
-        .into_iter()
-        .filter_map(|panel| {
-            let kind = panel.kind.parse::<PanelType>().ok()?;
-            Some((panel.uuid, (panel, kind)))
+    .context("Read dashboards with tiles and sources")?;
+    rows.into_iter()
+        .map(|row| {
+            let (mut dashboard, saved) = row.dashboard.into_dashboard()?;
+            let panels = row
+                .panels
+                .0
+                .into_iter()
+                .filter_map(|panel| {
+                    let kind = panel.kind.parse::<PanelType>().ok()?;
+                    Some((panel.uuid, (panel, kind)))
+                })
+                .collect();
+            dashboard.tiles = order_panel_settings(panels, saved)
+                .into_iter()
+                .map(|((panel, kind), settings)| tile_from_rows(panel, kind, settings))
+                .collect();
+            Ok(dashboard)
         })
-        .collect();
-    dashboard.tiles = order_panel_settings(panels, saved)
-        .into_iter()
-        .map(|((panel, kind), settings)| tile_from_rows(panel, kind, settings, &mut by_panel))
-        .collect();
-    Ok(Some(dashboard))
+        .collect()
 }

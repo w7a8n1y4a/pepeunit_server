@@ -21,13 +21,34 @@ use crate::entities::repositories::{
 use crate::use_cases::pagination::{Page, Paged};
 use crate::use_cases::repositories::mutation::{
     GitHostingRuntime, GitHostingSettings, NewRepository, RepositoryMutations,
-    RepositorySyncUpdate, SyncClaim,
+    RepositorySyncUpdate, SyncClaim, SyncedTag,
 };
 use crate::use_cases::repositories::{
     CatalogRow, GitRuntime, PendingRepositoryRemoval, RepositoryBranchRead, RepositoryCatalog,
     RepositoryFilter, RepositoryRemovals, RepositoryTags, TagFilter,
 };
 use crate::use_cases::telemetry::configuration::TagManifestKey;
+
+pub(super) const TAG_BATCH_SIZE: usize = 100;
+
+pub(super) fn insert_tags<'a>(
+    repo: Uuid,
+    tags: impl IntoIterator<Item = (&'a [u8], &'a [String], &'a SyncedTag)>,
+) -> QueryBuilder<Postgres> {
+    let mut insert = QueryBuilder::new(
+        "INSERT INTO repository_tags
+         (repo_uuid, tag_name, available_branches, unit_yml_file, release_publish_datetime, assets) ",
+    );
+    insert.push_values(tags, |mut row, (manifest, branches, tag)| {
+        row.push_bind(repo)
+            .push_bind(&tag.tag_name)
+            .push_bind(branches)
+            .push_bind(manifest)
+            .push_bind(tag.release_publish_datetime)
+            .push_bind(tag.assets.as_ref().map(Json));
+    });
+    insert
+}
 
 impl RepositoryMutations for PostgresStore {
     async fn url_is_used(&self, url: &str) -> Result<bool> {
@@ -192,7 +213,7 @@ impl RepositoryMutations for PostgresStore {
                     group
                         .tags
                         .iter()
-                        .map(move |tag| (manifest, &group.available_branches, tag))
+                        .map(move |tag| (manifest, group.available_branches.as_slice(), tag))
                 })
                 .collect();
             let has_units: bool = sqlx::query_scalar(
@@ -239,19 +260,8 @@ impl RepositoryMutations for PostgresStore {
             .await?;
             reload = has_units && removed.rows_affected() > 0;
             let mut replaced_manifests = Vec::new();
-            for tags in tags.chunks(100) {
-                let mut insert = QueryBuilder::new(
-                    "INSERT INTO repository_tags
-                     (repo_uuid, tag_name, available_branches, unit_yml_file, release_publish_datetime, assets) ",
-                );
-                insert.push_values(tags, |mut row, (manifest, branches, tag)| {
-                    row.push_bind(uuid)
-                        .push_bind(&tag.tag_name)
-                        .push_bind(branches)
-                        .push_bind(manifest)
-                        .push_bind(tag.release_publish_datetime)
-                        .push_bind(tag.assets.as_ref().map(Json));
-                });
+            for tags in tags.chunks(TAG_BATCH_SIZE) {
+                let mut insert = insert_tags(uuid, tags.iter().copied());
                 insert.push(
                     " ON CONFLICT (repo_uuid, tag_name) DO UPDATE
                       SET available_branches = excluded.available_branches,

@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use crate::entities::instances::{
     CurrentInstance, FeatureFlags, InstanceState, IntegrationTestsStatus, OperationStatus,
-    OperationType, PublicContacts, PublicMetrics, PublicRepository, PublicSettings,
-    PublishedOperation, RuntimePublicSettings, SchemaVersion,
+    PublicContacts, PublicMetrics, PublicRepository, PublicSettings, PublishedOperation,
+    RuntimePublicSettings, SchemaVersion,
 };
 use crate::entities::operations::integration_tests::IntegrationTestsStats;
 
@@ -80,6 +80,12 @@ pub trait InstanceHttpRuntime: Send + Sync {
     fn http_timeouts(&self) -> impl Future<Output = Result<HttpTimeouts>> + Send;
 }
 
+#[derive(Default)]
+pub struct PublishedOperations {
+    pub tests: Option<PublishedOperation>,
+    pub reboot: Option<PublishedOperation>,
+}
+
 pub trait PublicationStore: Send + Sync {
     fn instance_settings(&self) -> impl Future<Output = Result<PublicationSettings>> + Send;
     fn public_repositories(&self) -> impl Future<Output = Result<Vec<PublicRepository>>> + Send;
@@ -88,10 +94,7 @@ pub trait PublicationStore: Send + Sync {
         &self,
         local_address: &str,
     ) -> impl Future<Output = Result<BTreeMap<String, i64>>> + Send;
-    fn latest_operation(
-        &self,
-        kind: OperationType,
-    ) -> impl Future<Output = Result<Option<PublishedOperation>>> + Send;
+    fn latest_operations(&self) -> impl Future<Output = Result<PublishedOperations>> + Send;
 }
 
 pub struct PublishedSnapshot {
@@ -120,10 +123,12 @@ impl<R: PublicationStore> PublishInstance<R> {
     }
 
     pub async fn execute(&mut self) -> Result<PublishedSnapshot> {
-        let repositories = self.repository.public_repositories().await?;
         let metrics = self.metrics().await?;
-        let state = self.state().await?;
-        let data = self.repository.instance_settings().await?;
+        let (repositories, state, data) = tokio::try_join!(
+            self.repository.public_repositories(),
+            self.state(),
+            self.repository.instance_settings(),
+        )?;
         let descriptor = &self.descriptor;
         let instance = CurrentInstance {
             schema_version: SchemaVersion::V1,
@@ -181,14 +186,7 @@ impl<R: PublicationStore> PublishInstance<R> {
 
     async fn state(&self) -> Result<InstanceState> {
         let instance_datetime = Utc::now();
-        let tests = self
-            .repository
-            .latest_operation(OperationType::ApiE2e)
-            .await?;
-        let reboot = self
-            .repository
-            .latest_operation(OperationType::Reboot)
-            .await?;
+        let PublishedOperations { tests, reboot } = self.repository.latest_operations().await?;
         let percentage = tests
             .as_ref()
             .and_then(|operation| IntegrationTestsStats::parse(operation.result.as_deref()?))

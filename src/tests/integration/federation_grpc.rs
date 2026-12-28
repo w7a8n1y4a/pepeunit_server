@@ -8,8 +8,8 @@ use crate::{
         federation::{
             Configuration, Federation, Identity, wire::federation_client::FederationClient,
         },
-        inbound::http::PublishedView,
         outbound::{documents::unit_manifest::UnitManifestRepository, postgres::EndpointPeer},
+        publication::PublishedView,
     },
     use_cases::{
         errors::ApplicationError,
@@ -20,11 +20,10 @@ use crate::{
     },
 };
 use anyhow::{Context, Result};
-use arc_swap::ArcSwap;
 use serde_json::json;
 use std::sync::{
     Arc,
-    atomic::{AtomicI32, AtomicUsize, Ordering},
+    atomic::{AtomicUsize, Ordering},
 };
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
@@ -70,10 +69,7 @@ impl TestNode {
         )
         .execute()
         .await?;
-        let published = Arc::new(PublishedView {
-            snapshot: Arc::new(ArcSwap::from_pointee(snapshot)),
-            page_limit: AtomicI32::new(50),
-        });
+        let published = Arc::new(PublishedView::new(snapshot, 50)?);
         let shutdown = CancellationToken::new();
         let config = Configuration {
             store: db.store.clone(),
@@ -509,6 +505,70 @@ async fn local_instances_exchange_through_two_gateways_with_neighbor_trust() -> 
     assert_eq!(d.peer(&a).await?.trust_status, "Pending");
     Ok(())
 }
+async fn peer_batches_keep_trust_and_clean_up_only_expired_routes() -> Result<()> {
+    use crate::use_cases::federation::management::PeerCandidate;
+    let db = TestDatabase::new().await?;
+    sqlx::query("UPDATE instance_settings SET pu_ff_federation_enable=true")
+        .execute(&db.sql)
+        .await?;
+    let (a, b, c, blocked) = (
+        "a".repeat(64),
+        "b".repeat(64),
+        "c".repeat(64),
+        "d".repeat(64),
+    );
+    let group = [
+        PeerCandidate {
+            url: "https://first.example".into(),
+            hash: &a,
+            relays: vec![],
+        },
+        PeerCandidate {
+            url: "https://second.example".into(),
+            hash: &b,
+            relays: vec![],
+        },
+        PeerCandidate {
+            url: String::new(),
+            hash: &c,
+            relays: vec![&a, &b],
+        },
+        PeerCandidate {
+            url: String::new(),
+            hash: &blocked,
+            relays: vec![&b],
+        },
+    ];
+    assert_eq!(db.store.add_candidates(&group).await?, 4);
+    assert_eq!(db.store.add_candidates(&group).await?, 0);
+    sqlx::query(
+        "UPDATE peers SET create_datetime=now()-interval '4 days',
+        trust_status=CASE WHEN instance_key_hash=$1 THEN 'Blocked' ELSE trust_status END
+        WHERE instance_key_hash<>$2",
+    )
+    .bind(&blocked)
+    .bind(&c)
+    .execute(&db.sql)
+    .await?;
+    let mut expired = db.store.expire_peers().await?;
+    expired.sort();
+    assert_eq!(expired, vec![a, b]);
+    assert!(db.store.expire_peers().await?.is_empty());
+    assert!(
+        db.store
+            .endpoint(&c)
+            .await?
+            .unwrap()
+            .relay_instance_key_hashes
+            .is_empty()
+    );
+    assert_eq!(
+        db.store.endpoint(&blocked).await?.unwrap().trust_status,
+        "Blocked"
+    );
+    Ok(())
+}
+
 async fn federation_summary_counts_the_current_instance_once() -> Result<()> {
     let node = TestNode::new(None).await?;
     let before = node.node.summary(false).await?;
@@ -527,6 +587,7 @@ async fn federation_summary_counts_the_current_instance_once() -> Result<()> {
     Ok(())
 }
 cases! {
+    async peer_batches_keep_trust_and_clean_up_only_expired_routes,
     async federation_summary_counts_the_current_instance_once,
     async local_instances_exchange_through_two_gateways_with_neighbor_trust,
     async grpc_exchanges_cards_lists_and_signed_search_across_a_gateway,

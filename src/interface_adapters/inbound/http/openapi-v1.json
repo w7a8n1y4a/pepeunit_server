@@ -16,6 +16,10 @@
       "name": "Peers"
     },
     {
+      "name": "Federation",
+      "description": "Query trusted instances through the local server. Servers communicate via gRPC."
+    },
+    {
       "name": "Authentication"
     },
     {
@@ -49,9 +53,6 @@
       "name": "DataPipe"
     },
     {
-      "name": "Permissions"
-    },
-    {
       "name": "Dashboards"
     },
     {
@@ -64,7 +65,7 @@
       "name": "Maintenance"
     },
     {
-      "name": "Documentation"
+      "name": "Telegram"
     }
   ],
   "paths": {
@@ -116,7 +117,7 @@
             }
           },
           "403": {
-            "description": "Requires an account JWT for User, Admin, or Owner."
+            "$ref": "#/components/responses/AccountRequired"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -501,14 +502,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -542,20 +536,7 @@
         ],
         "parameters": [
           {
-            "name": "window",
-            "in": "query",
-            "schema": {
-              "type": "string",
-              "enum": [
-                "5m",
-                "20m",
-                "1h",
-                "6h",
-                "24h",
-                "7d"
-              ],
-              "default": "6h"
-            }
+            "$ref": "#/components/parameters/Window"
           },
           {
             "name": "group",
@@ -585,14 +566,7 @@
             "description": "The caller lacks the required role"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -617,20 +591,7 @@
         ],
         "parameters": [
           {
-            "name": "window",
-            "in": "query",
-            "schema": {
-              "type": "string",
-              "enum": [
-                "5m",
-                "20m",
-                "1h",
-                "6h",
-                "24h",
-                "7d"
-              ],
-              "default": "6h"
-            }
+            "$ref": "#/components/parameters/Window"
           },
           {
             "name": "source",
@@ -714,14 +675,7 @@
             "description": "The caller lacks the required role"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -935,14 +889,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -1071,7 +1018,7 @@
             }
           },
           "403": {
-            "description": "Requires an account JWT for User, Admin, or Owner."
+            "$ref": "#/components/responses/AccountRequired"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -1101,55 +1048,13 @@
         ],
         "parameters": [
           {
-            "name": "trust_status",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": [
-                "New",
-                "Pending",
-                "Trust",
-                "Blocked"
-              ],
-              "title": "Trust Status"
-            }
+            "$ref": "#/components/parameters/TrustStatus"
           },
           {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Offset"
-            }
+            "$ref": "#/components/parameters/Offset"
           },
           {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Limit"
-            }
+            "$ref": "#/components/parameters/Limit"
           }
         ],
         "responses": {
@@ -1164,14 +1069,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -1215,14 +1113,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -1250,14 +1141,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -1282,14 +1166,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -1315,14 +1192,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -1330,14 +1200,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -1365,55 +1228,13 @@
         ],
         "parameters": [
           {
-            "name": "trust_status",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": [
-                "New",
-                "Pending",
-                "Trust",
-                "Blocked"
-              ],
-              "title": "Trust Status"
-            }
+            "$ref": "#/components/parameters/TrustStatus"
           },
           {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Offset"
-            }
+            "$ref": "#/components/parameters/Offset"
           },
           {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Limit"
-            }
+            "$ref": "#/components/parameters/Limit"
           }
         ],
         "responses": {
@@ -1428,14 +1249,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -1461,55 +1275,13 @@
         ],
         "parameters": [
           {
-            "name": "trust_status",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": [
-                "New",
-                "Pending",
-                "Trust",
-                "Blocked"
-              ],
-              "title": "Trust Status"
-            }
+            "$ref": "#/components/parameters/TrustStatus"
           },
           {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Offset"
-            }
+            "$ref": "#/components/parameters/Offset"
           },
           {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Limit"
-            }
+            "$ref": "#/components/parameters/Limit"
           }
         ],
         "responses": {
@@ -1524,14 +1296,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -1552,14 +1317,7 @@
         "operationId": "scanPeers",
         "parameters": [
           {
-            "name": "wait",
-            "in": "query",
-            "description": "Wait up to 15 seconds for the scan to finish. Read the resulting peer status from GET /peers.",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": false
-            }
+            "$ref": "#/components/parameters/Wait"
           }
         ],
         "responses": {
@@ -1570,14 +1328,7 @@
             "description": "Scan scheduled, or finished when wait=true. A finished scan can report a failed exchange."
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -1610,24 +1361,10 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           },
           {
-            "name": "wait",
-            "in": "query",
-            "description": "Wait up to 15 seconds for the scan to finish. Read the resulting peer status from GET /peers.",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": false
-            }
+            "$ref": "#/components/parameters/Wait"
           }
         ],
         "responses": {
@@ -1638,14 +1375,7 @@
             "description": "Scan scheduled, or finished when wait=true. A finished scan can report a failed exchange."
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -1688,14 +1418,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -1740,14 +1463,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -1809,41 +1525,10 @@
         ],
         "parameters": [
           {
-            "name": "uuids",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "format": "uuid"
-                  }
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": [],
-              "title": "Uuids"
-            }
+            "$ref": "#/components/parameters/Uuids"
           },
           {
-            "name": "search_string",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Search String"
-            }
+            "$ref": "#/components/parameters/SearchString"
           },
           {
             "name": "role",
@@ -1893,47 +1578,13 @@
             }
           },
           {
-            "name": "order_by_create_date",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/OrderByDate"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": "desc",
-              "title": "Order By Create Date"
-            }
+            "$ref": "#/components/parameters/OrderByCreateDate"
           },
           {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Offset"
-            }
+            "$ref": "#/components/parameters/Offset"
           },
           {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Limit"
-            }
+            "$ref": "#/components/parameters/Limit"
           }
         ],
         "responses": {
@@ -1948,14 +1599,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -1984,24 +1628,10 @@
         },
         "responses": {
           "201": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UserRead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/UserRead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -2031,36 +1661,15 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UserRead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/UserRead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -2094,24 +1703,10 @@
         },
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UserRead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/UserRead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -2125,13 +1720,7 @@
         },
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ]
       }
@@ -2150,36 +1739,15 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UserRead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/UserRead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -2209,36 +1777,15 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UserRead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/UserRead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -2270,14 +1817,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -2285,14 +1825,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -2322,14 +1855,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -2337,14 +1863,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -2387,14 +1906,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -2411,6 +1923,78 @@
             "APIKeyHeader": []
           }
         ]
+      },
+      "get": {
+        "tags": [
+          "Icons"
+        ],
+        "summary": "Download up to 50 icons by UUID",
+        "operationId": "getIcons",
+        "description": "Repeat the uuids query parameter. Each existing UUID appears once, with its PNG encoded as Base64. Missing icons are omitted.",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "uuids",
+            "in": "query",
+            "required": true,
+            "style": "form",
+            "explode": true,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "minItems": 1,
+              "maxItems": 50
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PNG images keyed by UUID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "icons"
+                  ],
+                  "properties": {
+                    "icons": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string",
+                        "contentEncoding": "base64",
+                        "contentMediaType": "image/png"
+                      },
+                      "propertyNames": {
+                        "format": "uuid"
+                      },
+                      "maxProperties": 50
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/AccountRequired"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        }
       }
     },
     "/api/v1/icons/{uuid}": {
@@ -2427,14 +2011,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -2450,17 +2027,10 @@
             }
           },
           "403": {
-            "description": "Requires an account JWT for User, Admin, or Owner."
+            "$ref": "#/components/responses/AccountRequired"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -2485,58 +2055,13 @@
         ],
         "parameters": [
           {
-            "name": "uuids",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "format": "uuid"
-                  }
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": [],
-              "title": "Uuids"
-            }
+            "$ref": "#/components/parameters/Uuids"
           },
           {
-            "name": "creator_uuid",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "format": "uuid"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Creator Uuid"
-            }
+            "$ref": "#/components/parameters/CreatorUuid"
           },
           {
-            "name": "search_string",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Search String"
-            }
+            "$ref": "#/components/parameters/SearchString"
           },
           {
             "name": "is_public_repository",
@@ -2571,38 +2096,10 @@
             }
           },
           {
-            "name": "order_by_create_date",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/OrderByDate"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": "desc",
-              "title": "Order By Create Date"
-            }
+            "$ref": "#/components/parameters/OrderByCreateDate"
           },
           {
-            "name": "order_by_last_update",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/OrderByDate"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": "desc",
-              "title": "Order By Last Update"
-            }
+            "$ref": "#/components/parameters/OrderByLastUpdate"
           },
           {
             "name": "order_by_repository_url",
@@ -2630,30 +2127,10 @@
             }
           },
           {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Offset"
-            }
+            "$ref": "#/components/parameters/Offset"
           },
           {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Limit"
-            }
+            "$ref": "#/components/parameters/Limit"
           }
         ],
         "responses": {
@@ -2668,14 +2145,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -2719,14 +2189,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -2754,14 +2217,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -2776,14 +2232,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -2807,14 +2256,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -2822,14 +2264,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -2855,14 +2290,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -2904,14 +2332,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -2933,14 +2354,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -2964,14 +2378,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -2989,14 +2396,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -3052,14 +2452,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -3067,14 +2460,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -3102,14 +2488,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           },
           {
             "name": "repo_branch",
@@ -3130,20 +2509,7 @@
             }
           },
           {
-            "name": "search_string",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Search String"
-            }
+            "$ref": "#/components/parameters/SearchString"
           },
           {
             "name": "offset",
@@ -3187,14 +2553,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -3219,13 +2578,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           },
           {
             "name": "repo_branch",
@@ -3260,14 +2613,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -3310,14 +2656,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -3366,14 +2705,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -3416,42 +2748,10 @@
             }
           },
           {
-            "name": "uuids",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "format": "uuid"
-                  }
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": [],
-              "title": "Uuids"
-            }
+            "$ref": "#/components/parameters/Uuids"
           },
           {
-            "name": "creator_uuid",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "format": "uuid"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Creator Uuid"
-            }
+            "$ref": "#/components/parameters/CreatorUuid"
           },
           {
             "name": "repo_uuid",
@@ -3471,20 +2771,7 @@
             }
           },
           {
-            "name": "search_string",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Search String"
-            }
+            "$ref": "#/components/parameters/SearchString"
           },
           {
             "name": "is_auto_update_unit",
@@ -3538,38 +2825,10 @@
             }
           },
           {
-            "name": "order_by_create_date",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/OrderByDate"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": "desc",
-              "title": "Order By Create Date"
-            }
+            "$ref": "#/components/parameters/OrderByCreateDate"
           },
           {
-            "name": "order_by_last_update",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/OrderByDate"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": "desc",
-              "title": "Order By Last Update"
-            }
+            "$ref": "#/components/parameters/OrderByLastUpdate"
           },
           {
             "name": "unit_io_input_uuid",
@@ -3633,30 +2892,10 @@
             }
           },
           {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Offset"
-            }
+            "$ref": "#/components/parameters/Offset"
           },
           {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Limit"
-            }
+            "$ref": "#/components/parameters/Limit"
           },
           {
             "name": "dashboard_shared",
@@ -3681,14 +2920,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -3722,24 +2954,10 @@
         },
         "responses": {
           "201": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UnitRead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/UnitRead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -3874,36 +3092,15 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UnitRead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/UnitRead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -3927,14 +3124,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -3949,24 +3139,10 @@
         },
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UnitRead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/UnitRead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -3992,14 +3168,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -4007,14 +3176,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -4042,14 +3204,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -4077,14 +3232,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -4109,14 +3257,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -4179,14 +3320,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -4194,14 +3328,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -4229,14 +3356,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -4251,14 +3371,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -4284,13 +3397,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -4341,14 +3448,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -4363,14 +3463,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -4395,14 +3488,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -4417,14 +3503,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -4447,14 +3526,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -4472,14 +3544,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -4507,14 +3572,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -4529,14 +3587,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -4561,13 +3612,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           },
           {
             "name": "repository_tag_uuid",
@@ -4638,14 +3683,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -4660,14 +3698,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -4693,14 +3724,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -4725,14 +3749,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -4760,14 +3777,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           },
           {
             "name": "latest",
@@ -4785,14 +3795,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -4888,47 +3891,13 @@
             }
           },
           {
-            "name": "order_by_create_date",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/OrderByDate"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": "desc",
-              "title": "Order By Create Date"
-            }
+            "$ref": "#/components/parameters/OrderByCreateDate"
           },
           {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Offset"
-            }
+            "$ref": "#/components/parameters/Offset"
           },
           {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Limit"
-            }
+            "$ref": "#/components/parameters/Limit"
           }
         ],
         "responses": {
@@ -4943,14 +3912,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -4975,14 +3937,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -4997,14 +3952,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -5029,25 +3977,7 @@
         ],
         "parameters": [
           {
-            "name": "uuids",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "format": "uuid"
-                  }
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": [],
-              "title": "Uuids"
-            }
+            "$ref": "#/components/parameters/Uuids"
           },
           {
             "name": "unit_uuid",
@@ -5067,20 +3997,7 @@
             }
           },
           {
-            "name": "search_string",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Search String"
-            }
+            "$ref": "#/components/parameters/SearchString"
           },
           {
             "name": "type",
@@ -5106,21 +4023,7 @@
             }
           },
           {
-            "name": "order_by_create_date",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/OrderByDate"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": "desc",
-              "title": "Order By Create Date"
-            }
+            "$ref": "#/components/parameters/OrderByCreateDate"
           },
           {
             "name": "output_uuid",
@@ -5140,30 +4043,10 @@
             }
           },
           {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Offset"
-            }
+            "$ref": "#/components/parameters/Offset"
           },
           {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Limit"
-            }
+            "$ref": "#/components/parameters/Limit"
           },
           {
             "name": "dashboard_source",
@@ -5188,14 +4071,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -5221,36 +4097,15 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UnitIORead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/UnitIORead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -5274,14 +4129,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -5296,24 +4144,10 @@
         },
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UnitIORead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/UnitIORead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -5342,14 +4176,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -5390,14 +4217,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -5422,14 +4242,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -5447,14 +4260,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -5480,14 +4286,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -5505,14 +4304,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -5540,14 +4332,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -5565,14 +4350,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -5601,14 +4379,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -5623,24 +4394,10 @@
         },
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UnitIORead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/UnitIORead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -5665,32 +4422,13 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           },
           {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 0
-            }
+            "$ref": "#/components/parameters/NonNegativeOffset"
           },
           {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 0
-            }
+            "$ref": "#/components/parameters/NonNegativeLimit"
           }
         ],
         "responses": {
@@ -5705,14 +4443,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -5735,14 +4466,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -5757,24 +4481,10 @@
         },
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/InputSignal"
-                }
-              }
-            }
+            "$ref": "#/components/responses/InputSignal"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -5802,45 +4512,18 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           },
           {
-            "name": "signal_uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
+            "$ref": "#/components/parameters/SignalUuid"
           }
         ],
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/InputSignal"
-                }
-              }
-            }
+            "$ref": "#/components/responses/InputSignal"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -5863,23 +4546,10 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           },
           {
-            "name": "signal_uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
+            "$ref": "#/components/parameters/SignalUuid"
           }
         ],
         "requestBody": {
@@ -5894,24 +4564,10 @@
         },
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/InputSignal"
-                }
-              }
-            }
+            "$ref": "#/components/responses/InputSignal"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -5937,23 +4593,10 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           },
           {
-            "name": "signal_uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
+            "$ref": "#/components/parameters/SignalUuid"
           }
         ],
         "responses": {
@@ -5961,14 +4604,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -6011,14 +4647,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -6066,14 +4695,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -6130,14 +4752,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -6166,14 +4781,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -6191,14 +4799,7 @@
             "$ref": "#/components/responses/DataPipeDisabled"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -6270,14 +4871,7 @@
             "$ref": "#/components/responses/DataPipeDisabled"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -6306,14 +4900,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -6331,14 +4918,7 @@
             "$ref": "#/components/responses/DataPipeDisabled"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -6361,14 +4941,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -6389,14 +4962,7 @@
             "$ref": "#/components/responses/DataPipeDisabled"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -6424,14 +4990,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           },
           {
             "name": "type",
@@ -6442,20 +5001,7 @@
             }
           },
           {
-            "name": "search_string",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Search String"
-            }
+            "$ref": "#/components/parameters/SearchString"
           },
           {
             "name": "aggregation_type",
@@ -6583,47 +5129,13 @@
             }
           },
           {
-            "name": "order_by_create_date",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/OrderByDate"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": "desc",
-              "title": "Order By Create Date"
-            }
+            "$ref": "#/components/parameters/OrderByCreateDate"
           },
           {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Offset"
-            }
+            "$ref": "#/components/parameters/Offset"
           },
           {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Limit"
-            }
+            "$ref": "#/components/parameters/Limit"
           }
         ],
         "responses": {
@@ -6641,14 +5153,7 @@
             "$ref": "#/components/responses/DataPipeDisabled"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -6671,14 +5176,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -6689,14 +5187,7 @@
             "$ref": "#/components/responses/DataPipeDisabled"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -6724,14 +5215,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -6750,14 +5234,7 @@
             "$ref": "#/components/responses/DataPipeDisabled"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -6780,14 +5257,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -6808,14 +5278,7 @@
             "$ref": "#/components/responses/DataPipeDisabled"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -6896,30 +5359,10 @@
             }
           },
           {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Offset"
-            }
+            "$ref": "#/components/parameters/Offset"
           },
           {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Limit"
-            }
+            "$ref": "#/components/parameters/Limit"
           }
         ],
         "responses": {
@@ -6934,14 +5377,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -6966,14 +5402,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -6988,14 +5417,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -7055,14 +5477,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -7077,14 +5492,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -7187,14 +5595,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -7252,14 +5653,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -7344,14 +5738,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -7379,14 +5766,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           },
           {
             "name": "hash_public_key",
@@ -7403,14 +5783,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -7439,13 +5812,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -7463,14 +5830,7 @@
             "$ref": "#/components/responses/DataPipeDisabled"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -7495,63 +5855,16 @@
         ],
         "parameters": [
           {
-            "name": "search_string",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Search String"
-            }
+            "$ref": "#/components/parameters/SearchString"
           },
           {
-            "name": "order_by_create_date",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/OrderByDate"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": "desc",
-              "title": "Order By Create Date"
-            }
+            "$ref": "#/components/parameters/OrderByCreateDate"
           },
           {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Offset"
-            }
+            "$ref": "#/components/parameters/Offset"
           },
           {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Limit"
-            }
+            "$ref": "#/components/parameters/Limit"
           }
         ],
         "responses": {
@@ -7566,14 +5879,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -7601,24 +5907,10 @@
         },
         "responses": {
           "201": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DashboardRead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/DashboardRead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -7657,24 +5949,10 @@
         },
         "responses": {
           "201": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DashboardRead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/DashboardRead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -7707,36 +5985,15 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DashboardRead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/DashboardRead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -7759,14 +6016,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -7774,14 +6024,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -7803,14 +6046,7 @@
         "operationId": "updateDashboard",
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "security": [
@@ -7830,27 +6066,13 @@
         },
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DashboardRead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/DashboardRead"
           },
           "409": {
             "description": "Dashboard revision changed"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -7876,13 +6098,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           },
           {
             "name": "control",
@@ -7933,13 +6149,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -8013,32 +6223,13 @@
         "operationId": "getDashboardData",
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           },
           {
-            "name": "from",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "description": "Unix time in milliseconds"
-            }
+            "$ref": "#/components/parameters/From"
           },
           {
-            "name": "to",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "description": "Unix time in milliseconds"
-            }
+            "$ref": "#/components/parameters/To"
           }
         ],
         "security": [
@@ -8061,14 +6252,7 @@
             "$ref": "#/components/responses/DataPipeDisabled"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -8087,32 +6271,13 @@
         "operationId": "previewDashboardData",
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           },
           {
-            "name": "from",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "description": "Unix time in milliseconds"
-            }
+            "$ref": "#/components/parameters/From"
           },
           {
-            "name": "to",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "description": "Unix time in milliseconds"
-            }
+            "$ref": "#/components/parameters/To"
           }
         ],
         "security": [
@@ -8135,14 +6300,7 @@
             "$ref": "#/components/responses/DataPipeDisabled"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -8179,13 +6337,7 @@
         "operationId": "startMqttRoutingMeasurements",
         "parameters": [
           {
-            "name": "run",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
+            "$ref": "#/components/parameters/Run"
           }
         ],
         "responses": {
@@ -8220,13 +6372,7 @@
         "operationId": "readMqttRoutingMeasurements",
         "parameters": [
           {
-            "name": "run",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
+            "$ref": "#/components/parameters/Run"
           }
         ],
         "responses": {
@@ -8275,13 +6421,7 @@
         "operationId": "removeMqttRoutingMeasurements",
         "parameters": [
           {
-            "name": "run",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
+            "$ref": "#/components/parameters/Run"
           }
         ],
         "responses": {
@@ -8306,94 +6446,6 @@
             "APIKeyHeader": []
           }
         ]
-      }
-    },
-    "/api/v1/openapi.json": {
-      "get": {
-        "tags": [
-          "Documentation"
-        ],
-        "summary": "Read the OpenAPI document",
-        "operationId": "readOpenApi",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          }
-        },
-        "security": []
-      }
-    },
-    "/docs": {
-      "get": {
-        "tags": [
-          "Documentation"
-        ],
-        "summary": "Open Swagger UI",
-        "operationId": "readSwagger",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "text/html": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          }
-        },
-        "security": []
-      }
-    },
-    "/redoc": {
-      "get": {
-        "tags": [
-          "Documentation"
-        ],
-        "summary": "Open ReDoc",
-        "operationId": "readRedoc",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "text/html": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          }
-        },
-        "security": []
-      }
-    },
-    "/docs/oauth2-redirect": {
-      "get": {
-        "tags": [
-          "Documentation"
-        ],
-        "summary": "Open the Swagger OAuth callback",
-        "operationId": "swaggerOauthRedirect",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "text/html": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          }
-        },
-        "security": []
       }
     },
     "/api/v1/account/export": {
@@ -8546,14 +6598,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -8601,14 +6646,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "responses": {
@@ -8655,14 +6693,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -8718,22 +6749,10 @@
             }
           },
           {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 0
-            }
+            "$ref": "#/components/parameters/NonNegativeLimit"
           },
           {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 0
-            }
+            "$ref": "#/components/parameters/NonNegativeOffset"
           }
         ]
       },
@@ -8750,24 +6769,10 @@
         ],
         "responses": {
           "201": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ConnectionRead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ConnectionRead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -8815,14 +6820,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -8860,24 +6858,10 @@
         ],
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ConnectionRead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ConnectionRead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -8901,13 +6885,7 @@
         },
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ]
       }
@@ -8926,24 +6904,10 @@
         ],
         "responses": {
           "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ConnectionRead"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ConnectionRead"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -8957,13 +6921,7 @@
         },
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ]
       }
@@ -8985,14 +6943,7 @@
             "description": "Successful Response"
           },
           "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ValidationError"
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -9006,13 +6957,7 @@
         },
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ]
       }
@@ -9044,7 +6989,7 @@
         }
       }
     },
-    "/api/v1/peers/{uuid}/search-users": {
+    "/api/v1/federation/{uuid}/search-users": {
       "post": {
         "tags": [
           "Federation"
@@ -9058,14 +7003,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -9158,7 +7096,7 @@
         }
       }
     },
-    "/api/v1/peers/{uuid}/search-units": {
+    "/api/v1/federation/{uuid}/search-units": {
       "post": {
         "tags": [
           "Federation"
@@ -9172,14 +7110,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -9285,7 +7216,7 @@
         }
       }
     },
-    "/api/v1/peers/{uuid}/list-unit-io": {
+    "/api/v1/federation/{uuid}/list-unit-io": {
       "post": {
         "tags": [
           "Federation"
@@ -9299,14 +7230,7 @@
         ],
         "parameters": [
           {
-            "name": "uuid",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Uuid"
-            }
+            "$ref": "#/components/parameters/Uuid"
           }
         ],
         "requestBody": {
@@ -9376,6 +7300,54 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/bot": {
+      "post": {
+        "tags": [
+          "Telegram"
+        ],
+        "summary": "Receive a Telegram update",
+        "operationId": "telegramWebhook",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Update"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
+          },
+          "403": {
+            "description": "Missing or invalid Telegram webhook secret."
+          },
+          "404": {
+            "description": "Telegram bot is disabled or is not configured."
+          }
+        },
+        "description": "Available when the Telegram bot is configured at server startup. Use the configured webhook secret.",
+        "security": [
+          {
+            "TelegramWebhookSecret": []
+          }
+        ]
       }
     }
   },
@@ -12143,17 +10115,32 @@
               {
                 "type": "object",
                 "properties": {
-                  "status": { "type": "string", "enum": ["Pending", "Active"] }
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "Pending",
+                      "Active"
+                    ]
+                  }
                 },
-                "required": ["status"]
+                "required": [
+                  "status"
+                ]
               },
               {
                 "type": "object",
                 "properties": {
-                  "url": { "type": "string" },
-                  "instance_key_hash": { "type": "string" }
+                  "url": {
+                    "type": "string"
+                  },
+                  "instance_key_hash": {
+                    "type": "string"
+                  }
                 },
-                "required": ["url", "instance_key_hash"]
+                "required": [
+                  "url",
+                  "instance_key_hash"
+                ]
               }
             ]
           },
@@ -12684,50 +10671,6 @@
           "peers"
         ],
         "title": "PeersPage"
-      },
-      "PermissionEntities": {
-        "type": "string",
-        "enum": [
-          "User",
-          "Unit",
-          "UnitIO"
-        ],
-        "title": "PermissionEntities",
-        "description": "Types of entities to which accesses are assigned"
-      },
-      "PermissionRead": {
-        "properties": {
-          "uuid": {
-            "type": "string",
-            "format": "uuid",
-            "title": "Uuid"
-          },
-          "agent_uuid": {
-            "type": "string",
-            "format": "uuid",
-            "title": "Agent Uuid"
-          },
-          "agent_type": {
-            "$ref": "#/components/schemas/PermissionEntities"
-          },
-          "resource_uuid": {
-            "type": "string",
-            "format": "uuid",
-            "title": "Resource Uuid"
-          },
-          "resource_type": {
-            "$ref": "#/components/schemas/PermissionEntities"
-          }
-        },
-        "type": "object",
-        "required": [
-          "uuid",
-          "agent_uuid",
-          "agent_type",
-          "resource_uuid",
-          "resource_type"
-        ],
-        "title": "PermissionRead"
       },
       "PipeDataResult": {
         "properties": {
@@ -14057,15 +12000,51 @@
       },
       "UserLanguage": {
         "type": "string",
-        "enum": ["ru", "en"],
+        "enum": [
+          "ru",
+          "en"
+        ],
         "description": "Preferred interface language."
       },
       "UserTimeZone": {
         "type": "integer",
         "enum": [
-          -660, -600, -570, -540, -480, -420, -360, -300, -240, -210, -180, -120, -60,
-          0, 60, 120, 180, 210, 240, 270, 300, 330, 345, 360, 390, 420, 480, 540, 570,
-          600, 630, 660, 720, 765, 780, 840
+          -660,
+          -600,
+          -570,
+          -540,
+          -480,
+          -420,
+          -360,
+          -300,
+          -240,
+          -210,
+          -180,
+          -120,
+          -60,
+          0,
+          60,
+          120,
+          180,
+          210,
+          240,
+          270,
+          300,
+          330,
+          345,
+          360,
+          390,
+          420,
+          480,
+          540,
+          570,
+          600,
+          630,
+          660,
+          720,
+          765,
+          780,
+          840
         ],
         "description": "Fixed UTC offset in minutes."
       },
@@ -14153,14 +12132,22 @@
         "properties": {
           "language": {
             "anyOf": [
-              {"$ref": "#/components/schemas/UserLanguage"},
-              {"type": "null"}
+              {
+                "$ref": "#/components/schemas/UserLanguage"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "time_zone": {
             "anyOf": [
-              {"$ref": "#/components/schemas/UserTimeZone"},
-              {"type": "null"}
+              {
+                "$ref": "#/components/schemas/UserTimeZone"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "login": {
@@ -15137,16 +13124,28 @@
             ],
             "properties": {
               "output_unit_name": {
-                "type": ["string", "null"]
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "input_unit_name": {
-                "type": ["string", "null"]
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "output_topic_name": {
-                "type": ["string", "null"]
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "input_topic_name": {
-                "type": ["string", "null"]
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             }
           }
@@ -15255,6 +13254,153 @@
           "internal_link_count",
           "external_link_count"
         ]
+      },
+      "Update": {
+        "type": "object",
+        "required": [
+          "update_id"
+        ],
+        "properties": {
+          "update_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Message"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "callback_query": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CallbackQuery"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": true,
+        "description": "Telegram webhook fields read by Pepeunit. Additional Telegram Bot API fields are accepted and ignored."
+      },
+      "Message": {
+        "type": "object",
+        "required": [
+          "message_id",
+          "chat"
+        ],
+        "properties": {
+          "message_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "chat": {
+            "$ref": "#/components/schemas/Chat"
+          },
+          "from": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/User"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "CallbackQuery": {
+        "type": "object",
+        "required": [
+          "id",
+          "from"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Message"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "from": {
+            "$ref": "#/components/schemas/User"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "User": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "username": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "Chat": {
+        "type": "object",
+        "required": [
+          "id",
+          "type"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
       }
     },
     "securitySchemes": {
@@ -15382,6 +13528,310 @@
               }
             }
           }
+        }
+      },
+      "AccountRequired": {
+        "description": "Requires an account JWT for User, Admin, or Owner."
+      },
+      "ValidationError": {
+        "description": "Validation Error",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/HTTPValidationError"
+            }
+          }
+        }
+      },
+      "UserRead": {
+        "description": "Successful Response",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/UserRead"
+            }
+          }
+        }
+      },
+      "UnitRead": {
+        "description": "Successful Response",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/UnitRead"
+            }
+          }
+        }
+      },
+      "UnitIORead": {
+        "description": "Successful Response",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/UnitIORead"
+            }
+          }
+        }
+      },
+      "InputSignal": {
+        "description": "Successful Response",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InputSignal"
+            }
+          }
+        }
+      },
+      "DashboardRead": {
+        "description": "Successful Response",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DashboardRead"
+            }
+          }
+        }
+      },
+      "ConnectionRead": {
+        "description": "Successful Response",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ConnectionRead"
+            }
+          }
+        }
+      }
+    },
+    "parameters": {
+      "Window": {
+        "name": "window",
+        "in": "query",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "5m",
+            "20m",
+            "1h",
+            "6h",
+            "24h",
+            "7d"
+          ],
+          "default": "6h"
+        }
+      },
+      "TrustStatus": {
+        "name": "trust_status",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": [
+            "New",
+            "Pending",
+            "Trust",
+            "Blocked"
+          ],
+          "title": "Trust Status"
+        }
+      },
+      "Offset": {
+        "name": "offset",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "default": 0,
+          "title": "Offset"
+        }
+      },
+      "Limit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Limit"
+        }
+      },
+      "Uuid": {
+        "name": "uuid",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "format": "uuid",
+          "title": "Uuid"
+        }
+      },
+      "Wait": {
+        "name": "wait",
+        "in": "query",
+        "description": "Wait up to 15 seconds for the scan to finish. Read the resulting peer status from GET /peers.",
+        "required": false,
+        "schema": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "Uuids": {
+        "name": "uuids",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "format": "uuid"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": [],
+          "title": "Uuids"
+        }
+      },
+      "SearchString": {
+        "name": "search_string",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Search String"
+        }
+      },
+      "OrderByCreateDate": {
+        "name": "order_by_create_date",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/OrderByDate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "desc",
+          "title": "Order By Create Date"
+        }
+      },
+      "CreatorUuid": {
+        "name": "creator_uuid",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Creator Uuid"
+        }
+      },
+      "OrderByLastUpdate": {
+        "name": "order_by_last_update",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/OrderByDate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "desc",
+          "title": "Order By Last Update"
+        }
+      },
+      "NonNegativeOffset": {
+        "name": "offset",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "NonNegativeLimit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "SignalUuid": {
+        "name": "signal_uuid",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "From": {
+        "name": "from",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "description": "Unix time in milliseconds"
+        }
+      },
+      "To": {
+        "name": "to",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "description": "Unix time in milliseconds"
+        }
+      },
+      "Run": {
+        "name": "run",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "format": "uuid"
         }
       }
     }

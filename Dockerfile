@@ -29,6 +29,7 @@ COPY migrations/ ./migrations/
 RUN cargo build --locked --release --bin pepeunit \
       --config profile.release.package.pepeunit.codegen-units=256 \
  && install -D target/release/pepeunit /out/pepeunit \
+ && strip --strip-debug /out/pepeunit \
  && rm -rf target
 
 FROM runtime-base

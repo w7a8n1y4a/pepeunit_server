@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value};
-use sqlx::{AssertSqlSafe, Postgres, QueryBuilder, Transaction, types::Json};
+use sqlx::{AssertSqlSafe, Postgres, QueryBuilder, types::Json};
 use uuid::Uuid;
 
 use super::{PostgresStore, listing::append_page};
@@ -9,7 +9,7 @@ use crate::entities::federation::{CollectionStatus, Peer, PeerTrust};
 use crate::use_cases::federation::{
     PeerStore,
     collection::{FederationRuntime, FederationSettings, PeerCollections},
-    management::PeerManagement,
+    management::{PeerManagement, RemovedPeer},
 };
 use crate::use_cases::pagination::{Page, Paged};
 
@@ -43,21 +43,6 @@ impl PeerRow {
             .push(" WHERE trust_status = ANY(")
             .push_bind(trust)
             .push("::text[])");
-    }
-
-    async fn locked(
-        transaction: &mut Transaction<'_, Postgres>,
-        uuid: Uuid,
-    ) -> Result<Option<Peer>> {
-        sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
-            "SELECT {} FROM peers WHERE uuid = $1 FOR UPDATE",
-            Self::COLUMNS
-        )))
-        .bind(uuid)
-        .fetch_optional(&mut **transaction)
-        .await?
-        .map(Peer::try_from)
-        .transpose()
     }
 }
 
@@ -180,34 +165,30 @@ impl PeerManagement for PostgresStore {
         key: Option<&str>,
         reason: Option<&str>,
     ) -> Result<Option<Peer>> {
-        let mut tx = self.pool.begin().await?;
-        let Some(mut peer) = PeerRow::locked(&mut tx, uuid).await? else {
-            return Ok(None);
-        };
-        if peer.instance_key_hash.as_deref() != key
-            || (trust == PeerTrust::Trust && peer.trust_status != PeerTrust::Pending)
-        {
-            return Ok(None);
-        }
-        peer.trust_status = trust;
-        peer.block_reason = reason
-            .filter(|_| trust == PeerTrust::Blocking)
-            .map(str::to_owned);
-        sqlx::query(
+        sqlx::query_as::<_, PeerRow>(AssertSqlSafe(format!(
             "UPDATE peers SET trust_status=$2, block_reason=$3, next_poll_datetime=NULL,
-              next_publication_datetime=NULL WHERE uuid=$1",
-        )
+              next_publication_datetime=NULL WHERE uuid=$1
+              AND instance_key_hash IS NOT DISTINCT FROM $4
+              AND ($2 <> 'Trust' OR trust_status='Pending')
+              RETURNING {}",
+            PeerRow::COLUMNS
+        )))
         .bind(uuid)
         .bind(trust.as_wire())
-        .bind(&peer.block_reason)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(Some(peer))
+        .bind(reason.filter(|_| trust == PeerTrust::Blocking))
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(Peer::try_from)
+        .transpose()
     }
 
-    async fn remove_peer(&self, uuid: Uuid) -> Result<bool> {
-        self.remove_federated_peer(uuid, false).await
+    async fn remove_peer(&self, uuid: Uuid) -> Result<Option<RemovedPeer>> {
+        Ok(self
+            .delete_peers(Some(uuid))
+            .await?
+            .pop()
+            .map(|instance_key_hash| RemovedPeer { instance_key_hash }))
     }
 }
 

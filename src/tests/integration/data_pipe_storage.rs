@@ -632,6 +632,20 @@ async fn unit_logs_project_retained_batches_before_filtering_and_pagination() ->
     assert_eq!(page.items[0].at, device_time);
     assert_eq!(page.items[0].text, "first\nline");
     assert_eq!(page.items[0].expires_at, Some(expires_at));
+    for (level, offset, limit, total) in
+        [("Error", 0, 0, 2), ("Warning", 6, 3, 6), ("Debug", 0, 1, 0)]
+    {
+        let empty = store
+            .list(
+                topic(LogSamples::TimeWindow),
+                vec![level.into()],
+                SortOrder::Ascending,
+                Page { offset, limit },
+            )
+            .await?;
+        assert_eq!(empty.total_count, total);
+        assert!(empty.items.is_empty());
+    }
     let export = store.all_logs(topic(LogSamples::TimeWindow), 10).await?;
     assert_eq!(export.len(), 10);
     assert!(export.iter().all(|log| log.unit_uuid == unit_uuid));
@@ -656,16 +670,28 @@ async fn unit_logs_project_retained_batches_before_filtering_and_pagination() ->
     );
     assert!(export.iter().any(|log| log.uuid == page.items[0].uuid));
 
-    store
-        .insert_records(
-            Uuid::new_v4(),
-            &[Record {
-                unit_io_uuid,
-                point: point(now),
-                max_count: 2,
-            }],
-        )
+    let another_io = Uuid::new_v4();
+    let another_unit = Uuid::new_v4();
+    let records = [unit_io_uuid, another_io].map(|unit_io_uuid| Record {
+        unit_io_uuid,
+        point: point(now),
+        max_count: 2,
+    });
+    store.insert_records(Uuid::new_v4(), &records).await?;
+    let mixed = [
+        topic(LogSamples::TimeWindow),
+        LogTopic {
+            unit_uuid: another_unit,
+            unit_io_uuid: another_io,
+            samples: LogSamples::NRecords,
+        },
+    ];
+    let counts = store
+        .unit_error_counts(&mixed, now - TimeDelta::days(1), now)
         .await?;
+    assert_eq!(counts.len(), 2);
+    assert_eq!(counts.get(&unit_uuid), Some(&2));
+    assert_eq!(counts.get(&another_unit), Some(&1));
     for (samples, expected_count) in [
         (LogSamples::TimeWindow, 2),
         (LogSamples::NRecords, 1),

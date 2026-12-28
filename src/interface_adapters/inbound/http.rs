@@ -35,13 +35,9 @@ mod validation;
 use crate::entities::language::Language;
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::sync::{
-    Arc, LazyLock,
-    atomic::{AtomicI32, Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 use std::{convert::Infallible, ops::Deref};
 
-use arc_swap::ArcSwap;
 use axum::{
     Json, Router,
     extract::{FromRequestParts, RawQuery, Request, State},
@@ -49,6 +45,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use bytes::Bytes;
 use chrono::Utc;
 use serde::Serialize;
 use uuid::Uuid;
@@ -58,12 +55,12 @@ use crate::entities::federation::{Peer, PeerTrust};
 use crate::entities::instances::PublicRepository;
 use crate::entities::shared::error_code::ErrorCode;
 use crate::interface_adapters::federation::Federation;
+pub use crate::interface_adapters::publication::PublishedView;
 use crate::use_cases::errors::{ApplicationError, Fault, FaultKind};
 use crate::use_cases::federation::{
     PeerStore, ReadPeerAddresses, ReadPeers, ReadPublicRepositories,
 };
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
-use crate::use_cases::instances::PublishedSnapshot;
 use crate::use_cases::pagination::PageRequest;
 
 tokio::task_local! {
@@ -120,9 +117,15 @@ async fn account_access<R: AgentAccounts, T: AgentTokens>(
 
 pub const API_V1_PATH: &str = "/api/v1";
 
-pub struct PublishedView {
-    pub snapshot: Arc<ArcSwap<PublishedSnapshot>>,
-    pub page_limit: AtomicI32,
+fn published_json(body: Bytes) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, PRIVATE_NO_STORE),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 pub struct PublicApi<R, T> {
@@ -251,10 +254,8 @@ impl<R: PeerStore + AgentAccounts + 'static, T: AgentTokens + 'static> PublicApi
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
     ) -> Result<Response, ApiError> {
-        static CODES: LazyLock<std::collections::BTreeMap<&str, u32>> =
-            LazyLock::new(ErrorCode::catalog);
         account_access(&api.identity, &headers).await?;
-        Ok(private_json(&*CODES))
+        Ok(published_json(api.published.error_codes.clone()))
     }
 
     async fn instance(
@@ -263,7 +264,7 @@ impl<R: PeerStore + AgentAccounts + 'static, T: AgentTokens + 'static> PublicApi
     ) -> Result<Response, ApiError> {
         account_access(&api.identity, &headers).await?;
         let snapshot = api.published.snapshot.load();
-        Ok(private_json(&snapshot.instance))
+        Ok(published_json(snapshot.instance_json.clone()))
     }
 
     async fn peers(

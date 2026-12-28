@@ -11,11 +11,11 @@ pub mod wire {
 
 use crate::entities::instances::PublicRepository;
 use crate::interface_adapters::{
-    inbound::http::PublishedView,
     outbound::{
         documents::unit_manifest::UnitManifestRepository,
         postgres::{EndpointPeer, PostgresStore},
     },
+    publication::PublishedView,
 };
 use crate::use_cases::federation::{
     collection::DiscoveredRepositories,
@@ -77,9 +77,9 @@ struct Network {
     received: Mutex<HashMap<(String, Uuid), Instant>>,
     deferred: Mutex<HashMap<Uuid, i64>>,
     peer_updates: Mutex<sync::PeerUpdates>,
-    pulls: Mutex<HashSet<(String, String)>>,
+    pulls: Mutex<HashSet<(String, Command)>>,
     challenges: Mutex<HashMap<Vec<u8>, handshake::Challenge>>,
-    snapshots: Mutex<HashMap<(String, String), commands::Snapshot>>,
+    snapshots: Mutex<HashMap<(String, Command), commands::Snapshot>>,
     requests: Arc<Semaphore>,
     admission: Arc<Semaphore>,
     budgets: Mutex<HashMap<String, Budget>>,

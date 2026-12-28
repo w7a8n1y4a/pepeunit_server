@@ -27,7 +27,7 @@ use crate::{
             ArchiveGit, EncryptedArchive, Export, ExportAccount, FinishTransfer, Import,
             ImportAccount, ReserveMigration, StartTransfer,
         },
-        dashboards::management::CreateDashboard,
+        dashboards::{DashboardStore, DashboardUpdate, management::CreateDashboard},
         devices::{
             environment::{
                 ClearEnvironmentOverride, FirmwareEnvironment, ReadUnitEnvironment,
@@ -113,6 +113,122 @@ impl ArchiveGit for FixtureGit {
         assert_eq!(asset.url, "https://example.test/updated.zip");
         Ok(())
     }
+}
+
+async fn account_export_keeps_units_tags_and_dashboard_sources_separate() -> Result<()> {
+    let db = TestDatabase::new().await?;
+    let owner = db.register(&TestDatabase::key()?).await?.uuid;
+    let other = db.register(&TestDatabase::key()?).await?.uuid;
+    let actor = Agent::User(UserAgent {
+        uuid: owner,
+        role: UserRole::User,
+    });
+    let first = db.local_repo(owner).await?;
+    sqlx::query(
+        "UPDATE repo SET repository_url = 'https://github.com/example/first.git' WHERE uuid = $1",
+    )
+    .bind(first)
+    .execute(&db.sql)
+    .await?;
+    let second = db.local_repo(owner).await?;
+    let one = db
+        .local_unit(owner, first, "first", Visibility::Private)
+        .await?;
+    let empty = db
+        .local_unit(owner, first, "empty", Visibility::Private)
+        .await?;
+    let two = db
+        .local_unit(owner, second, "second", Visibility::Private)
+        .await?;
+    db.local_unit(other, second, "another user", Visibility::Private)
+        .await?;
+    db.repository_tag(first, "unused", MANIFEST, &[]).await?;
+    let input = db
+        .local_io(one, "command", Direction::Input, Visibility::Private, 1)
+        .await?;
+    let output = db
+        .local_io(two, "reading", Direction::Output, Visibility::Private, 2)
+        .await?;
+    sqlx::query(
+        "INSERT INTO unit_input_signals (uuid, input_uuid, user_uuid, name, payload)
+         VALUES (gen_random_uuid(), $1, $2, 'mine', '7'), (gen_random_uuid(), $1, $3, 'foreign', '9')",
+    ).bind(input).bind(owner).bind(other).execute(&db.sql).await?;
+    let board = CreateDashboard(db.store.clone())
+        .execute(&actor, "Readings".into())
+        .await?;
+    db.store.update_dashboard(board.uuid, owner, DashboardUpdate {
+        name: board.name,
+        revision: board.revision,
+        time_range_seconds: board.time_range_seconds,
+        refresh_seconds: board.refresh_seconds,
+        tiles: vec![serde_json::from_value(json!({
+            "uuid": Uuid::new_v4(), "title": "Chart", "type": "timeseries",
+            "x": -8, "y": 1, "w": 6, "h": 4,
+            "sources": [{"unit_io_uuid": output, "last_only": true, "field_path": "temperature"}],
+        }))?],
+    }).await?;
+    sqlx::query(
+        "INSERT INTO dashboards (uuid, name, create_datetime, creator_uuid)
+         SELECT gen_random_uuid(), 'board-' || n, now(), $1 FROM generate_series(1, 32) n",
+    )
+    .bind(owner)
+    .execute(&db.sql)
+    .await?;
+    let slot = ReserveMigration::default().execute(&actor)?;
+    let export = ExportAccount {
+        store: db.store,
+        archive: AccountDocuments,
+        cipher: None::<AesGcmTextCipher>,
+        vault: EncryptedRepositoryVault::new(None),
+    }
+    .execute(&slot)
+    .await?;
+    let archive = AccountDocuments::decode(&export.file, &export.key)?;
+    assert_eq!(archive.repositories.len(), 2);
+    assert_eq!(archive.units.len(), 3);
+    for unit in &archive.units {
+        let repo = archive
+            .repositories
+            .iter()
+            .find(|repo| repo.uuid == unit.repo)
+            .context("Unit repository")?;
+        assert_eq!(repo.tags.len(), 1);
+        assert_eq!(repo.tags[0].uuid, unit.selected_tag);
+        match unit.uuid {
+            id if id == empty => assert!(unit.unit_ios.is_empty()),
+            id if id == one => {
+                assert_eq!(unit.unit_ios.len(), 1);
+                assert_eq!(unit.unit_ios[0].uuid, input);
+                assert_eq!(unit.unit_ios[0].signals.len(), 1);
+                assert_eq!(unit.unit_ios[0].signals[0].name, "mine");
+            }
+            id => {
+                assert_eq!(id, two);
+                assert_eq!(unit.unit_ios.len(), 1);
+                assert_eq!(unit.unit_ios[0].uuid, output);
+                assert!(unit.unit_ios[0].signals.is_empty());
+            }
+        }
+    }
+    assert_eq!(archive.dashboards.len(), 33);
+    assert!(
+        archive
+            .dashboards
+            .windows(2)
+            .all(|pair| pair[0].uuid < pair[1].uuid)
+    );
+    for item in archive.dashboards {
+        if item.uuid == board.uuid {
+            assert_eq!(item.tiles.len(), 1);
+            let source = &item.tiles[0].sources[0];
+            assert_eq!(source.unit_io_uuid, output);
+            assert!(source.last_only);
+            assert_eq!(source.field_path.as_deref(), Some("temperature"));
+        } else {
+            assert!(item.tiles.is_empty());
+        }
+    }
+    Ok(())
 }
 
 async fn account_migration_restores_private_settings_links_and_a_one_time_environment() -> Result<()>
@@ -645,5 +761,6 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
 }
 
 cases! {
+    async account_export_keeps_units_tags_and_dashboard_sources_separate,
     async account_migration_restores_private_settings_links_and_a_one_time_environment,
 }

@@ -144,6 +144,18 @@ impl Language {
         {
             return Some(format!("Размер unit.yml превышает {bytes} байт"));
         }
+        if let Some(bytes) = message
+            .strip_prefix("Query should have at most ")
+            .and_then(|s| s.strip_suffix(" bytes"))
+        {
+            return Some(format!("Строка запроса не должна превышать {bytes} байт"));
+        }
+        if let Some(limit) = message
+            .strip_prefix("List should have at most ")
+            .and_then(|s| s.strip_suffix(" items"))
+        {
+            return Some(format!("В списке должно быть не больше {limit} элементов"));
+        }
         if let Some((field, reason)) = message.split_once(": ")
             && let Some(detail) = self.translate_detail_without_prefix(reason)
         {

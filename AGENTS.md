@@ -15,6 +15,10 @@ Do not add new blocks to `README.md`.
   outbound adapters and database rows separate from entities.
 - Put configuration, process startup and shutdown, scheduling, and dependency
   assembly in `src/frameworks/`.
+- Wire the HTTP and gRPC services in `src/frameworks/http.rs` and the REST
+  modules in `src/frameworks/http/routes.rs`. Keep mutable runtime state
+  separate from published data. `PublishInstance` prepares the snapshot and
+  `src/interface_adapters/publication.rs` prepares reusable response bytes.
 
 ## Rust code
 
@@ -37,7 +41,7 @@ Do not add new blocks to `README.md`.
 - Trace the closest operation through its controller, ports, and adapters
   before adding a method. Reuse the port and adapter for the same data.
   Extend shared rules in place and update their consumers together.
-- Route application operations from REST, MQTT, Telegram, and background jobs
+- Route application operations from REST, gRPC, MQTT, Telegram and background jobs
   through use cases, including reads. Apply existing checks for permissions,
   ownership, and visibility there. Adapters may serve protocol metadata and
   snapshots prepared by a use case. See `ChangeFirmware` for firmware changes.
@@ -68,6 +72,40 @@ Do not add new blocks to `README.md`.
   `ErrorCode`. HTTP adapters translate faults to public responses. Keep error
   numbers stable and check the [catalog](src/entities/shared/error_code.rs)
   before allocating a number in the entity's range.
+- Keep user-facing responses and notifications in Russian and English using
+  the account language and the dictionaries in `src/entities/language/`.
+  Preserve machine-readable codes and keys. Use English by default. Keep
+  credentials, key material and raw upstream errors out of public details.
+- Document REST in `src/interface_adapters/inbound/http/openapi-v1.json`.
+  Swagger UI at `/docs` reads `/api/v1/openapi.json`. The API root has no
+  version handler. ReDoc and the OAuth redirect page have been removed.
+- Resolve the active account and check the role before serving protected
+  responses, including cache hits. In 1.7, `GET /instance`, `/error-codes`,
+  `/icons` and `/icons/{uuid}` require a User, Admin or Owner JWT in
+  `x-auth-token`. Keep private reads uncached by shared HTTP intermediaries.
+- Share the internal icon cache between single and batch reads. Count the
+  1–50 repeated `uuids` parameters before deduplication, fetch all misses
+  in one PostgreSQL query and omit missing icons. Single reads return PNG.
+  The batch response maps UUIDs to Base64 PNGs under `icons`.
+- Enforce account roles, device identity and ownership at each operation.
+  In 1.7 other users see Unit and UnitIO summaries. Keep sensitive data
+  and creator actions restricted. The former `/permissions` API is gone.
+
+## Federation
+
+- Users call REST on their selected instance. The three POST operations
+  `search-users`, `search-units` and `list-unit-io` live under
+  `/api/v1/federation/{uuid}/`. Keep their `/peers/{uuid}/` compatibility
+  aliases on the same handlers with identical authentication and validation.
+- The server-to-server contract lives in
+  `src/interface_adapters/federation/federation.proto`. Use the gRPC service
+  `pepeunit.federation.v1.Federation` over HTTP/2. An instance with a public
+  address calls `OpenGlobalInstance`. One without an address uses
+  `OpenLocalInstance` and signs the returned challenge in a second call.
+- `Exchange` is the bidirectional stream between trusted peers. Keep the
+  signed, short-lived, single-use Exchange JWT separate from account tokens.
+  Preserve signature checks, peer trust, request bounds and cancellation.
+  Provision the persistent instance key explicitly with `make federation-key`.
 
 ## Storage and DataPipe
 
@@ -94,6 +132,9 @@ Do not add new blocks to `README.md`.
   instance-wide cases on `--isolated-instance` and run them on a disposable
   instance. Support launch by the instance Owner and scope backend operations
   to the run and its cleanup.
+- Place scenarios in the corresponding subject module in `src/tests/api_e2e/`.
+  Keep dispatch and shared run state in `mod.rs`. Check authenticated REST
+  behavior in `instance.rs` and `peers.rs`, and gRPC in `federation.rs`.
 - Before running any API E2E scenarios, clear test data from previous runs
   through the Owner cleanup operation, even when
   `PU_TEST_API_E2E_CLEAR_DATA_AFTER_RUN` is false. Require cleanup to succeed

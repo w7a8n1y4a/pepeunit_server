@@ -180,12 +180,11 @@ impl<T: AgentTokens + 'static> Limiter<T> {
             path,
             "/account/import"
                 | "/units/{uuid}/env/override"
-                | "/icons"
                 | "/manifests/validate"
                 | "/manifests/readme"
                 | "/units/{uuid}/env"
         ) || match path {
-            "/data-pipes/{uuid}/samples/csv" => *request.method() == Method::POST,
+            "/icons" | "/data-pipes/{uuid}/samples/csv" => *request.method() == Method::POST,
             "/units/{uuid}/storage" => *request.method() == Method::PUT,
             _ => false,
         };
@@ -408,6 +407,7 @@ impl Group {
             "/bot" => Self::Telegram,
             "/notifications/stream" => Self::Stream,
             FIRMWARE_ASSET_PATH => Self::Firmware,
+            "/icons" if *method == Method::GET => Self::Download,
             "/data-pipes/{uuid}/samples/csv" if *method == Method::POST => Self::Heavy,
             "/data-pipes/{uuid}/samples/csv" | "/unit-logs/{uuid}/export" => Self::Download,
             "/units/{uuid}/storage" | "/data-pipes/{uuid}/config" if *method == Method::PUT => {

@@ -110,7 +110,7 @@ use crate::use_cases::{
     identity::{
         ResolveAgent,
         accounts::{ChangeProfile, ListUsers, ReadUser},
-        icons::{ReadIcon, UploadIcon},
+        icons::{ReadIcon, ReadIcons, UploadIcon},
         login::{AuthenticateUser, IssueLoginChallenge},
         registration::{ChangeAccountAccess, RegisterUser},
         telegram::OfferTelegramVerification,
@@ -322,6 +322,7 @@ impl HttpRoutes<'_> {
             .merge(
                 IconsApi {
                     read: ReadIcon(self.postgres.clone()),
+                    batch: ReadIcons(self.postgres.clone()),
                     publication_requested: self.publication_requested.clone(),
                     upload: UploadIcon {
                         identity: self.identity(),

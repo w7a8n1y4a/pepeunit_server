@@ -11,7 +11,10 @@ use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
 
 pub trait IconStore: Send + Sync {
-    fn icon_content(&self, uuid: Uuid) -> impl Future<Output = Result<Option<IconContent>>> + Send;
+    fn icon_contents(
+        &self,
+        uuids: &[Uuid],
+    ) -> impl Future<Output = Result<Vec<(Uuid, IconContent)>>> + Send;
 }
 
 pub trait IconImages: Send + Sync {
@@ -37,6 +40,7 @@ pub trait LockedIconTarget: Send {
 }
 
 pub struct ReadIcon<R>(pub R);
+pub struct ReadIcons<R>(pub R);
 
 pub struct UploadIcon<R, T, I> {
     pub identity: ResolveAgent<T, R>,
@@ -47,9 +51,32 @@ pub struct UploadIcon<R, T, I> {
 impl<R: IconStore> ReadIcon<R> {
     pub async fn execute(&self, uuid: Uuid) -> Result<IconContent, ApplicationError> {
         self.0
-            .icon_content(uuid)
+            .icon_contents(&[uuid])
             .await?
+            .pop()
+            .map(|(_, icon)| icon)
             .ok_or_else(|| Fault::invalid(ErrorCode::IconNotFound, "Icon does not exist").into())
+    }
+}
+
+impl<R: IconStore> ReadIcons<R> {
+    pub const MAX_COUNT: usize = 50;
+
+    pub async fn execute(
+        &self,
+        uuids: &[Uuid],
+    ) -> Result<Vec<(Uuid, IconContent)>, ApplicationError> {
+        if uuids.len() > Self::MAX_COUNT {
+            return Err(Fault::invalid(
+                ErrorCode::PaginationLimitTooLarge,
+                format!("limit must be <= {}", Self::MAX_COUNT),
+            )
+            .into());
+        }
+        if uuids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self.0.icon_contents(uuids).await?)
     }
 }
 

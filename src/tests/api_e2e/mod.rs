@@ -18,17 +18,26 @@ use crate::frameworks::settings::ApiE2eEnvironment;
 use crate::interface_adapters::inbound::http::API_V1_PATH;
 
 mod account_migration;
-mod cases;
+mod accounts;
 pub(crate) mod client;
+mod data_pipe;
 mod device_client;
 mod devices;
 mod federation;
+mod firmware;
+mod instance;
+mod links;
 mod mqtt;
 #[path = "../load/mqtt.rs"]
 pub(super) mod mqtt_load;
+mod notifications;
+mod peers;
+mod permissions;
+mod repositories;
 #[path = "../load/rest.rs"]
 mod rest_load;
 mod telemetry;
+mod units;
 
 pub(crate) use mqtt_load::MqttLoad;
 pub(crate) use rest_load::RestLoad;

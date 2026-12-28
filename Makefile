@@ -54,6 +54,7 @@ build:
 		--config "profile.release.package.pepeunit.incremental=$(LOCAL_RELEASE_INCREMENTAL)" \
 		--config "profile.release.package.pepeunit.codegen-units=$(LOCAL_RELEASE_CODEGEN_UNITS)"
 	install -D "$(CARGO_TARGET_DIR)/release/pepeunit" "$(BINARY)"
+	strip --strip-debug "$(BINARY)"
 
 federation-key: build
 	$(BINARY) federation-key

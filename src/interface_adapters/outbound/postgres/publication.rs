@@ -18,7 +18,7 @@ use crate::use_cases::instances::monitoring::InstanceMetricCounts;
 use crate::use_cases::instances::public_dashboard::{
     ActivePeerMetrics, DashboardFederationStore, DashboardVersionHistory, DeviceHour, VersionDay,
 };
-use crate::use_cases::instances::{PublicationSettings, PublicationStore};
+use crate::use_cases::instances::{PublicationSettings, PublicationStore, PublishedOperations};
 
 #[derive(sqlx::FromRow)]
 struct PublicationRow {
@@ -35,6 +35,7 @@ struct PublicationRow {
 
 #[derive(sqlx::FromRow)]
 struct OperationRow {
+    task_type: String,
     create_datetime: NaiveDateTime,
     start_datetime: Option<NaiveDateTime>,
     finish_datetime: Option<NaiveDateTime>,
@@ -65,21 +66,27 @@ impl From<MetricsRow> for PublicMetrics {
 
 impl InstanceMetricCounts for PostgresStore {
     async fn total_metrics(&self) -> Result<PublicMetrics> {
+        self.instance_metrics(false).await
+    }
+}
+
+impl PostgresStore {
+    async fn instance_metrics(&self, public_only: bool) -> Result<PublicMetrics> {
         let row: MetricsRow = sqlx::query_as(
             "SELECT (SELECT count(*) FROM users) AS user_count,
-                    (SELECT count(*) FROM repo) AS repo_count,
+                    (SELECT count(*) FROM repo WHERE NOT $1 OR is_public_repository IS TRUE) AS repo_count,
                     (SELECT count(*) FROM units) AS unit_count,
                     (SELECT count(*) FROM units_io) AS unit_io_count,
-                    (SELECT count(*) FROM links WHERE status IS DISTINCT FROM 'Deleted') AS link_count",
+                    (SELECT count(*) FROM links WHERE status IS DISTINCT FROM 'Deleted'
+                     AND (NOT $1 OR status IS NULL OR status = 'Active')) AS link_count",
         )
+        .bind(public_only)
         .fetch_one(&self.pool)
         .await
         .context("Read instance resource counts")?;
         Ok(row.into())
     }
-}
 
-impl PostgresStore {
     pub async fn public_pagination_limit(&self) -> Result<i32> {
         sqlx::query_scalar(
             "SELECT pu_instance_max_pagination_size FROM instance_settings WHERE uuid = $1",
@@ -297,18 +304,7 @@ impl PublicationStore for PostgresStore {
     }
 
     async fn public_metrics(&self) -> Result<PublicMetrics> {
-        let row: MetricsRow = sqlx::query_as(
-            "SELECT
-                (SELECT count(*) FROM users) AS user_count,
-                (SELECT count(*) FROM repo WHERE is_public_repository IS TRUE) AS repo_count,
-                (SELECT count(*) FROM units) AS unit_count,
-                (SELECT count(*) FROM units_io) AS unit_io_count,
-                (SELECT count(*) FROM links WHERE status IS NULL OR status='Active') AS link_count",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .context("Read public instance metrics")?;
-        Ok(row.into())
+        self.instance_metrics(true).await
     }
 
     async fn active_peer_version_counts(
@@ -331,33 +327,41 @@ impl PublicationStore for PostgresStore {
         Ok(counts.into_iter().collect())
     }
 
-    async fn latest_operation(&self, kind: OperationType) -> Result<Option<PublishedOperation>> {
+    async fn latest_operations(&self) -> Result<PublishedOperations> {
         let statuses = [
             OperationStatus::Running,
             OperationStatus::Success,
             OperationStatus::Error,
         ]
         .map(OperationStatus::as_wire);
-        let row: Option<OperationRow> = sqlx::query_as(
-            "SELECT create_datetime, start_datetime, finish_datetime, status, result
-             FROM operation_tasks WHERE task_type = $1 AND status = ANY($2::text[])
-             ORDER BY start_datetime DESC NULLS LAST, create_datetime DESC LIMIT 1",
+        let rows: Vec<OperationRow> = sqlx::query_as(
+            "SELECT DISTINCT ON (task_type) task_type, create_datetime, start_datetime,
+                    finish_datetime, status, result
+             FROM operation_tasks WHERE task_type IN ($1, $2) AND status = ANY($3::text[])
+             ORDER BY task_type, start_datetime DESC NULLS LAST, create_datetime DESC",
         )
-        .bind(kind.as_wire())
+        .bind(OperationType::ApiE2e.as_wire())
+        .bind(OperationType::Reboot.as_wire())
         .bind(&statuses[..])
-        .fetch_optional(&self.pool)
+        .fetch_all(&self.pool)
         .await
-        .context("Read latest instance operation")?;
-        row.map(|row| {
-            Ok(PublishedOperation {
+        .context("Read latest instance operations")?;
+        let mut operations = PublishedOperations::default();
+        for row in rows {
+            let operation = PublishedOperation {
                 created_at: row.create_datetime.and_utc(),
                 started_at: row.start_datetime.map(|time| time.and_utc()),
                 finished_at: row.finish_datetime.map(|time| time.and_utc()),
                 status: OperationStatus::parse(&row.status)
                     .context("Unknown instance operation status")?,
                 result: row.result,
-            })
-        })
-        .transpose()
+            };
+            if row.task_type == OperationType::ApiE2e.as_wire() {
+                operations.tests = Some(operation);
+            } else {
+                operations.reboot = Some(operation);
+            }
+        }
+        Ok(operations)
     }
 }

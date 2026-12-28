@@ -29,7 +29,7 @@ impl LogTable {
         }
     }
 
-    fn entries(self) -> String {
+    fn entries(self, topic_arg: usize) -> String {
         const DEVICE_DATE: &str = "^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})?$";
         let minimum = LogOutput::MIN_DEVICE_TIMESTAMP * 1000;
         let (table, expiration, retained) = match self {
@@ -51,7 +51,7 @@ impl LogTable {
                              addSeconds(create_datetime, toInt64(position) - 1)) AS at
              FROM {table}
              ARRAY JOIN JSONExtractArrayRaw(state) AS entry, arrayEnumerate(JSONExtractArrayRaw(state)) AS position
-             PREWHERE unit_io_uuid IN $1{retained}"
+             PREWHERE unit_io_uuid IN ${topic_arg}{retained}"
         )
     }
 }
@@ -63,6 +63,7 @@ struct StoredLog {
     text: String,
     at: DateTime<Utc>,
     expires: Option<DateTime<Utc>>,
+    total_count: u64,
 }
 
 #[derive(Row)]
@@ -140,27 +141,16 @@ impl ClickHouseStore {
             SortOrder::Ascending => "ASC",
             SortOrder::Descending => "DESC",
         };
-        let entries = table.entries();
+        let entries = table.entries(1);
         let topic_id = Value::Tuple(vec![Value::Uuid(topic.unit_io_uuid)]);
         let (count, rows) = self
             .connection
             .request(Self::RESOURCE_TIMEOUT, move |client| async move {
-                let count = if counted {
-                    let query = format!("SELECT count() AS count FROM ({entries}) WHERE has($2, level)");
-                    let total: LogCount = client
-                        .query_one(QueryBuilder::new(&query).arg(topic_id.clone()).arg(levels.clone()))
-                        .await?;
-                    if page.limit == 0 || page.offset as u64 >= total.count {
-                        return Ok((total.count, Vec::new()));
-                    }
-                    Some(total.count)
-                } else {
-                    None
-                };
+                let total = if counted { "count() OVER ()" } else { "toUInt64(0)" };
                 let query = format!(
                     "SELECT reinterpretAsUUID(sipHash128(unit_io_uuid, received, batch_key, position,
                                 ifNull(expires, toDateTime(0)), occurrence)) AS uuid,
-                            level, text, at, expires
+                            level, text, at, expires, {total} AS total_count
                      FROM (
                          SELECT *, row_number() OVER (PARTITION BY received, batch_key, expires, position) AS occurrence
                          FROM ({entries}) WHERE has($2, level)
@@ -169,16 +159,28 @@ impl ClickHouseStore {
                               expires {direction}, occurrence {direction}, position {direction}
                      LIMIT $3 OFFSET $4"
                 );
-                let rows = client
-                    .query_collect::<StoredLog>(
+                let rows = if page.limit == 0 {
+                    Vec::new()
+                } else {
+                    client.query_collect::<StoredLog>(
                         QueryBuilder::new(&query)
-                            .arg(topic_id)
-                            .arg(levels)
+                            .arg(topic_id.clone())
+                            .arg(levels.clone())
                             .arg(page.limit)
                             .arg(page.offset),
-                    )
-                    .await?;
-                Ok((count.unwrap_or(rows.len() as u64), rows))
+                    ).await?
+                };
+                let count = match (counted, rows.first()) {
+                    (false, _) => rows.len() as u64,
+                    (true, Some(row)) => row.total_count,
+                    (true, None) if page.offset == 0 && page.limit > 0 => 0,
+                    (true, None) => {
+                        let query = format!("SELECT count() AS count FROM ({entries}) WHERE has($2, level)");
+                        let total: LogCount = client.query_one(QueryBuilder::new(&query).arg(topic_id).arg(levels)).await?;
+                        total.count
+                    }
+                };
+                Ok((count, rows))
             })
             .await
             .context("Read Unit logs from DataPipe")?;
@@ -223,41 +225,51 @@ impl UnitErrorLogs for ClickHouseStore {
                 counts.insert(topic.unit_uuid, count as i64);
             }
         }
+        let mut units = HashMap::new();
+        let mut queries = Vec::new();
+        let mut groups = Vec::new();
         for table in [LogTable::TimeWindow, LogTable::NRecords] {
-            let units: HashMap<_, _> = topics
+            let mut ids = Vec::new();
+            for topic in topics
                 .iter()
                 .filter(|topic| LogTable::for_topic(topic) == Some(table))
-                .map(|topic| (topic.unit_io_uuid, topic.unit_uuid))
-                .collect();
-            if units.is_empty() {
+            {
+                units.insert(topic.unit_io_uuid, topic.unit_uuid);
+                ids.push(Value::Uuid(topic.unit_io_uuid));
+            }
+            if ids.is_empty() {
                 continue;
             }
-            let ids = Value::Tuple(units.keys().copied().map(Value::Uuid).collect());
-            let query = format!(
+            queries.push(format!(
                 "SELECT unit_io_uuid, count() AS count FROM ({})
-                 WHERE has($2, level) AND at >= fromUnixTimestamp64Milli($3) AND at < fromUnixTimestamp64Milli($4)
+                 WHERE has($1, level) AND at >= fromUnixTimestamp64Milli($2) AND at < fromUnixTimestamp64Milli($3)
                  GROUP BY unit_io_uuid",
-                table.entries()
-            );
-            let rows = self
-                .connection
-                .request(Self::RESOURCE_TIMEOUT, |client| async move {
-                    client
-                        .query_collect::<TopicErrorCount>(
-                            QueryBuilder::new(&query)
-                                .arg(ids)
-                                .arg(levels.map(str::to_owned).to_vec())
-                                .arg(since.timestamp_millis())
-                                .arg(until.timestamp_millis()),
-                        )
-                        .await
-                })
-                .await
-                .context("Count recent Unit errors from DataPipe")?;
-            for row in rows {
-                let count = row.count.try_into().context("Unit log count exceeds i64")?;
-                counts.insert(units[&row.unit_io_uuid], count);
-            }
+                table.entries(4 + groups.len())
+            ));
+            groups.push(Value::Tuple(ids));
+        }
+        if queries.is_empty() {
+            return Ok(counts);
+        }
+        let query = queries.join(" UNION ALL ");
+        let rows = self
+            .connection
+            .request(Self::RESOURCE_TIMEOUT, |client| async move {
+                client
+                    .query_collect::<TopicErrorCount>(
+                        QueryBuilder::new(&query)
+                            .arg(levels.map(str::to_owned).to_vec())
+                            .arg(since.timestamp_millis())
+                            .arg(until.timestamp_millis())
+                            .args(groups),
+                    )
+                    .await
+            })
+            .await
+            .context("Count recent Unit errors from DataPipe")?;
+        for row in rows {
+            let count = row.count.try_into().context("Unit log count exceeds i64")?;
+            counts.insert(units[&row.unit_io_uuid], count);
         }
         Ok(counts)
     }

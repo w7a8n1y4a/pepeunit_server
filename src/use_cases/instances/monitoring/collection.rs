@@ -73,8 +73,8 @@ where
         let Some(usage) = self.monitor.measure(at, &limits.network_interfaces).await? else {
             return Ok(());
         };
-        let postgres_bytes = self.store.database_size().await?;
-        let clickhouse_bytes = self.history.database_size().await?;
+        let (postgres_bytes, clickhouse_bytes) =
+            tokio::try_join!(self.store.database_size(), self.history.database_size())?;
         let sample = InstanceResourceSample {
             create_datetime: at,
             cpu_percent: usage.cpu_percent,

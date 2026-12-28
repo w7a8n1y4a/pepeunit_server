@@ -1,11 +1,11 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use anyhow::{Context, Result};
 use sqlx::{Postgres, QueryBuilder, Transaction, types::Json};
 use uuid::Uuid;
 
 use super::{PostgresStore, unit_management::TopicPipeDefaults};
-use crate::entities::devices::{firmware::BackendCommand, topics::Direction};
+use crate::entities::devices::{firmware::BackendCommand, manifest::Manifest, topics::Direction};
 use crate::entities::instances::monitoring::TrafficLimits;
 use crate::entities::instances::settings::{InstanceSettings, parse_network_interfaces};
 use crate::entities::telemetry::logs::LogOutput;
@@ -138,7 +138,25 @@ struct MissingPipe {
     tag_uuid: Option<Uuid>,
 }
 
+impl MissingPipe {
+    fn default_pipe(&self, manifest: Option<&Manifest>) -> Result<DefaultPipe> {
+        let direction =
+            Direction::from_wire(&self.direction).context("Invalid UnitIO direction")?;
+        let reserved = match direction {
+            Direction::Input => BackendCommand::ALL
+                .into_iter()
+                .any(|command| command.topic() == self.topic_name),
+            Direction::Output => matches!(self.topic_name.as_str(), "state" | LogOutput::TOPIC),
+        };
+        let declaration = manifest
+            .and_then(|manifest| manifest.topics(direction).get(&self.topic_name))
+            .map(Arc::as_ref);
+        Ok(DefaultPipe::for_topic(direction, reserved, declaration))
+    }
+}
+
 async fn fill_missing_pipes(transaction: &mut Transaction<'_, Postgres>) -> Result<()> {
+    const TAG_BATCH_SIZE: usize = 32;
     let rows: Vec<MissingPipe> = sqlx::query_as(concat!(
         "SELECT io.uuid, io.type AS direction, io.topic_name, ",
         selected_unit_tag_uuid!(),
@@ -159,45 +177,43 @@ async fn fill_missing_pipes(transaction: &mut Transaction<'_, Postgres>) -> Resu
     let defaults = TopicPipeDefaults::encode()?;
     let mut uuids = Vec::with_capacity(rows.len());
     let mut configs = Vec::with_capacity(rows.len());
-    for group in rows.chunk_by(|first, second| first.tag_uuid == second.tag_uuid) {
-        let manifest = match group[0].tag_uuid {
-            Some(uuid) => {
-                let bytes: Option<Vec<u8>> =
-                    sqlx::query_scalar("SELECT unit_yml_file FROM repository_tags WHERE uuid = $1")
-                        .bind(uuid)
-                        .fetch_optional(&mut **transaction)
-                        .await
-                        .context("Read the selected Unit manifest for default DataPipes")?;
+    let groups = rows
+        .chunk_by(|a, b| a.tag_uuid == b.tag_uuid)
+        .collect::<Vec<_>>();
+    for batch in groups.chunks(TAG_BATCH_SIZE) {
+        let tags: Vec<_> = batch.iter().filter_map(|group| group[0].tag_uuid).collect();
+        let mut files = HashMap::<Uuid, Vec<u8>>::new();
+        if !tags.is_empty() {
+            let selected = sqlx::query_as::<_, (Uuid, Vec<u8>)>(
+                "SELECT uuid, unit_yml_file FROM repository_tags WHERE uuid = ANY($1)",
+            )
+            .bind(tags)
+            .fetch_all(&mut **transaction)
+            .await
+            .context("Read selected Unit manifests for default DataPipes")?;
+            files.extend(selected);
+        }
+        for &group in batch {
+            let manifest = if let Some(uuid) = group[0].tag_uuid
+                && let Some(bytes) = files.remove(&uuid)
+            {
                 let reader = manifests.clone();
-                tokio::task::spawn_blocking(move || {
-                    bytes.and_then(|bytes| match reader.read_tagged(&bytes) {
-                        Ok(manifest) => Some(manifest),
-                        Err(error) => {
-                            tracing::warn!(%uuid, %error, "Cannot infer default DataPipe types");
-                            None
-                        }
-                    })
+                tokio::task::spawn_blocking(move || match reader.read_tagged(&bytes) {
+                    Ok(manifest) => Some(manifest),
+                    Err(error) => {
+                        tracing::warn!(%uuid, %error, "Cannot infer default DataPipe types");
+                        None
+                    }
                 })
                 .await
                 .context("Join the Unit manifest reader")?
-            }
-            None => None,
-        };
-        for row in group {
-            let direction =
-                Direction::from_wire(&row.direction).context("Invalid UnitIO direction")?;
-            let reserved = match direction {
-                Direction::Input => BackendCommand::ALL
-                    .into_iter()
-                    .any(|command| command.topic() == row.topic_name),
-                Direction::Output => matches!(row.topic_name.as_str(), "state" | LogOutput::TOPIC),
+            } else {
+                None
             };
-            let declaration = manifest
-                .as_ref()
-                .and_then(|manifest| manifest.topics(direction).get(&row.topic_name))
-                .map(Arc::as_ref);
-            uuids.push(row.uuid);
-            configs.push(defaults.get(DefaultPipe::for_topic(direction, reserved, declaration))?);
+            for row in group {
+                uuids.push(row.uuid);
+                configs.push(defaults.get(row.default_pipe(manifest.as_ref())?)?);
+            }
         }
     }
     sqlx::query(

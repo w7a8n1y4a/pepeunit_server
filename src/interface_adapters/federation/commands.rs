@@ -1,11 +1,14 @@
 use super::*;
 use crate::{
     entities::{devices::topics::Direction, repositories::RepositoryAddress},
-    use_cases::federation::protocol::{Page, Search, fingerprint_valid, public_address},
+    use_cases::federation::{
+        management::PeerCandidate,
+        protocol::{Page, Search, public_address},
+    },
 };
 use chrono::{DateTime, Utc};
 
-struct Traversal<'a>(&'a Network, (String, String));
+struct Traversal<'a>(&'a Network, (String, Command));
 impl Drop for Traversal<'_> {
     fn drop(&mut self) {
         self.0.pulls.lock().unwrap().remove(&self.1);
@@ -192,7 +195,7 @@ impl Federation {
     }
 
     pub(super) async fn pull_page(&self, who: &str, cmd: Command, request: Page) -> Result<Value> {
-        let key = (who.to_owned(), cmd.name().to_owned());
+        let key = (who.to_owned(), cmd);
         let previous = self.0.snapshots.lock().unwrap().remove(&key);
         let rows = if request.offset == 0 {
             self.store().federation_list(cmd, who, None, None).await?
@@ -222,7 +225,7 @@ impl Federation {
         Ok(body)
     }
     pub(super) async fn pull(&self, who: &str, cmd: Command) -> Result<()> {
-        let key = (who.to_owned(), cmd.name().to_owned());
+        let key = (who.to_owned(), cmd);
         if !self.0.pulls.lock().unwrap().insert(key.clone()) {
             return Ok(());
         }
@@ -231,7 +234,11 @@ impl Federation {
         let mut total = None;
         loop {
             let body = self
-                .request(who, cmd.name(), json!({"limit":50,"offset":offset}))
+                .request(
+                    who,
+                    cmd.name(),
+                    json!({"limit":Page::MAX_LIMIT,"offset":offset}),
+                )
                 .await?;
             let (next, count) = self.ingest(cmd, body, Some((offset, total))).await?;
             if next == count {
@@ -254,7 +261,14 @@ impl Federation {
         let mut offset = 0;
         while offset < rows.len() {
             self.trusted(who).await?;
-            let (body, next) = page(cmd, &rows, Page { limit: 50, offset })?;
+            let (body, next) = page(
+                cmd,
+                &rows,
+                Page {
+                    limit: Page::MAX_LIMIT,
+                    offset,
+                },
+            )?;
             if offset > 0 {
                 self.recheck_page(who, cmd, &rows[offset..next]).await?;
             }
@@ -288,35 +302,20 @@ impl Federation {
         let next = page.validate(count, items.len())?;
         if let Some((offset, total)) = expect {
             ensure!(
-                page.limit == 50 && page.offset == offset && total.is_none_or(|n| n == count),
+                page.limit == Page::MAX_LIMIT
+                    && page.offset == offset
+                    && total.is_none_or(|n| n == count),
                 "InvalidResponse"
             );
         }
         if cmd == Command::ListPeers {
-            for item in items {
-                let Some(hash) = item["instance_key_hash"]
-                    .as_str()
-                    .filter(|s| fingerprint_valid(s) && *s != self.own())
-                else {
-                    continue;
-                };
-                if let Some(url) = item["url"].as_str() {
-                    let Ok(url) = public_address(url) else {
-                        continue;
-                    };
-                    if self.0.config.url.as_deref() != Some(&url) {
-                        self.store().add_candidate(&url, hash, &[]).await?;
-                    }
-                } else if let Ok(relays) =
-                    serde_json::from_value::<Vec<String>>(item["relay_instance_key_hashes"].clone())
-                    && (1..=16).contains(&relays.len())
-                    && relays
-                        .iter()
-                        .all(|v| fingerprint_valid(v) && v != hash && v != self.own())
-                {
-                    self.store().add_candidate("", hash, &relays).await?;
-                }
-            }
+            let candidates: Vec<_> = items
+                .iter()
+                .filter_map(|item| {
+                    PeerCandidate::from_announcement(item, self.own(), self.own_address())
+                })
+                .collect();
+            self.store().add_candidates(&candidates).await?;
         } else {
             for item in items {
                 let Some(url) = item["repository_url"]

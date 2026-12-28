@@ -1,108 +1,47 @@
-use std::sync::Arc;
-
 use anyhow::{Context, Result};
 use axum::{
     Router,
     body::Bytes,
     extract::State,
     http::header,
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse},
     routing::get,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::API_V1_PATH;
 
-pub struct ApiDocumentation {
-    schema: Bytes,
-    swagger: Bytes,
-    redoc: Bytes,
-}
+pub struct ApiDocumentation;
 
 impl ApiDocumentation {
     pub const SWAGGER_PATH: &str = "/docs";
     const SCHEMA: &str = include_str!("openapi-v1.json");
-    const BOT_SCHEMA: &str = include_str!("openapi-telegram.json");
     const SWAGGER: &str = include_str!("docs/swagger.html");
-    const REDOC: &str = include_str!("docs/redoc.html");
-    const OAUTH_REDIRECT: &str = include_str!("docs/oauth2-redirect.html");
-    const OPENAPI_PLACEHOLDER: &str = "__PEPEUNIT_OPENAPI__";
+    const CACHE: &str = "public, max-age=60";
 
     pub fn router() -> Result<Router> {
         let url = format!("{API_V1_PATH}/openapi.json");
-        let docs = Arc::new(Self {
-            schema: Self::schema()?,
-            swagger: Self::SWAGGER
-                .replace(Self::OPENAPI_PLACEHOLDER, &url)
-                .into(),
-            redoc: Self::REDOC.replace(Self::OPENAPI_PLACEHOLDER, &url).into(),
-        });
-        Ok(Router::new()
-            .route(&url, get(Self::openapi))
-            .route(Self::SWAGGER_PATH, get(Self::swagger))
-            .route("/redoc", get(Self::redoc))
-            .route("/docs/oauth2-redirect", get(Self::oauth_redirect))
-            .with_state(docs))
-    }
-
-    fn schema() -> Result<Bytes> {
         let mut schema: Value =
             serde_json::from_str(Self::SCHEMA).context("Read embedded OpenAPI schema")?;
-        let mut telegram: Map<String, Value> = serde_json::from_str(Self::BOT_SCHEMA)
-            .context("Read embedded Telegram OpenAPI schema")?;
-        Self::merge_schema(&mut schema["paths"], telegram.remove("paths"))?;
-        Self::merge_schema(
-            &mut schema["components"]["schemas"],
-            telegram.remove("schemas"),
-        )?;
-        schema["tags"]
-            .as_array_mut()
-            .context("OpenAPI has no tags")?
-            .push(serde_json::json!({"name": "Telegram"}));
         schema["info"]["version"] = env!("CARGO_PKG_VERSION").into();
-        Ok(serde_json::to_vec(&schema)?.into())
+        let data = Bytes::from(serde_json::to_vec(&schema)?);
+        let html = Bytes::from(Self::SWAGGER.replace("__PEPEUNIT_OPENAPI__", &url));
+        Ok(Router::new()
+            .route(&url, get(Self::openapi).with_state(data))
+            .route(Self::SWAGGER_PATH, get(Self::swagger).with_state(html)))
     }
 
-    fn merge_schema(target: &mut Value, entries: Option<Value>) -> Result<()> {
-        let Some(Value::Object(entries)) = entries else {
-            anyhow::bail!("Invalid embedded Telegram OpenAPI schema");
-        };
-        target
-            .as_object_mut()
-            .context("Invalid embedded OpenAPI schema")?
-            .extend(entries);
-        Ok(())
-    }
-
-    async fn openapi(State(docs): State<Arc<Self>>) -> Response {
+    async fn openapi(State(schema): State<Bytes>) -> impl IntoResponse {
         (
             [
                 (header::CONTENT_TYPE, "application/json"),
-                (header::CACHE_CONTROL, "public, max-age=60"),
+                (header::CACHE_CONTROL, Self::CACHE),
             ],
-            docs.schema.clone(),
-        )
-            .into_response()
-    }
-
-    async fn swagger(State(docs): State<Arc<Self>>) -> impl IntoResponse {
-        (
-            [(header::CACHE_CONTROL, "public, max-age=60")],
-            Html(docs.swagger.clone()),
+            schema,
         )
     }
 
-    async fn redoc(State(docs): State<Arc<Self>>) -> impl IntoResponse {
-        (
-            [(header::CACHE_CONTROL, "public, max-age=60")],
-            Html(docs.redoc.clone()),
-        )
-    }
-
-    async fn oauth_redirect() -> impl IntoResponse {
-        (
-            [(header::CACHE_CONTROL, "public, max-age=60")],
-            Html(Self::OAUTH_REDIRECT),
-        )
+    async fn swagger(State(html): State<Bytes>) -> impl IntoResponse {
+        ([(header::CACHE_CONTROL, Self::CACHE)], Html(html))
     }
 }

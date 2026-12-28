@@ -28,7 +28,7 @@ use crate::use_cases::{
     identity::{AgentAccounts, AgentTokens, ResolveAgent},
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
     http::StatusCode,
@@ -51,20 +51,22 @@ where
     S: FederationScheduler + 'static,
 {
     pub fn router(self, prefix: &str) -> Router {
-        Router::new()
+        let mut router = Router::new();
+        for (resource, command) in [
+            ("search-users", Command::SearchUsers),
+            ("search-units", Command::SearchUnits),
+            ("list-unit-io", Command::ListUnitIO),
+        ] {
+            let handler = post(Self::search).layer(Extension(command));
+            for group in ["federation", "peers"] {
+                router = router.route(
+                    &format!("{prefix}/{group}/{{uuid}}/{resource}"),
+                    handler.clone(),
+                );
+            }
+        }
+        router
             .route(&format!("{prefix}/federation/summary"), get(Self::summary))
-            .route(
-                &format!("{prefix}/peers/{{uuid}}/search-users"),
-                post(Self::users),
-            )
-            .route(
-                &format!("{prefix}/peers/{{uuid}}/search-units"),
-                post(Self::units),
-            )
-            .route(
-                &format!("{prefix}/peers/{{uuid}}/list-unit-io"),
-                post(Self::ios),
-            )
             .route(
                 &format!("{prefix}/peers/{{uuid}}/scan"),
                 post(Self::scan_one),
@@ -92,13 +94,13 @@ where
         ))
     }
     async fn search(
-        &self,
+        State(api): State<Arc<Self>>,
         headers: SessionHeaders,
-        uuid: String,
-        cmd: Command,
+        Path(uuid): Path<String>,
+        Extension(cmd): Extension<Command>,
         body: Bytes,
     ) -> Result<Json<Value>, ApiError> {
-        let identity = session(&self.identity, &headers).await?;
+        let identity = session(&api.identity, &headers).await?;
         Authorization(&identity.agent)
             .user(UserRole::User)
             .map_err(ApplicationError::from)?;
@@ -106,7 +108,7 @@ where
         let fields = ValidationIssue::body(&headers, &body)?;
         let body =
             Value::Object(ValidationIssue::object(fields).map_err(ValidationIssue::into_request)?);
-        self.network
+        api.network
             .search(id, cmd, body)
             .await
             .map(Json)
@@ -128,30 +130,6 @@ where
                 ApplicationError::from(Fault::peer_invalid(ErrorCode::PeerCollectionFailed, public))
                     .into()
             })
-    }
-    async fn users(
-        State(api): State<Arc<Self>>,
-        headers: SessionHeaders,
-        Path(uuid): Path<String>,
-        body: Bytes,
-    ) -> Result<Json<Value>, ApiError> {
-        api.search(headers, uuid, Command::SearchUsers, body).await
-    }
-    async fn units(
-        State(api): State<Arc<Self>>,
-        headers: SessionHeaders,
-        Path(uuid): Path<String>,
-        body: Bytes,
-    ) -> Result<Json<Value>, ApiError> {
-        api.search(headers, uuid, Command::SearchUnits, body).await
-    }
-    async fn ios(
-        State(api): State<Arc<Self>>,
-        headers: SessionHeaders,
-        Path(uuid): Path<String>,
-        body: Bytes,
-    ) -> Result<Json<Value>, ApiError> {
-        api.search(headers, uuid, Command::ListUnitIO, body).await
     }
     async fn register(
         State(api): State<Arc<Self>>,
@@ -231,12 +209,8 @@ where
     ) -> Result<StatusCode, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        Authorization(&identity.agent)
-            .user(UserRole::Owner)
-            .map_err(ApplicationError::from)?;
-        let peer = api.remove.0.find_peer(uuid).await?;
-        api.remove.execute(&identity.agent, uuid).await?;
-        if let Some(hash) = peer.and_then(|p| p.instance_key_hash) {
+        let removed = api.remove.execute(&identity.agent, uuid).await?;
+        if let Some(hash) = removed.instance_key_hash {
             api.network.disconnect(&hash);
         }
         Ok(StatusCode::NO_CONTENT)

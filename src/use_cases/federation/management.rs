@@ -18,6 +18,59 @@ use crate::use_cases::{
 
 use super::collection::{FederationRuntime, FederationSettings};
 
+#[derive(serde::Serialize)]
+pub struct PeerCandidate<'a> {
+    pub url: String,
+    pub hash: &'a str,
+    pub relays: Vec<&'a str>,
+}
+
+impl<'a> PeerCandidate<'a> {
+    const MAX_RELAYS: usize = 16;
+
+    pub fn from_announcement(
+        item: &'a serde_json::Value,
+        own_key: &str,
+        own_url: Option<&str>,
+    ) -> Option<Self> {
+        use super::protocol::{fingerprint_valid, public_address};
+
+        let hash = item["instance_key_hash"].as_str()?;
+        if !fingerprint_valid(hash) || hash == own_key {
+            return None;
+        }
+        if let Some(address) = item["url"].as_str() {
+            let url = public_address(address).ok()?;
+            return (own_url != Some(url.as_str())).then_some(Self {
+                url,
+                hash,
+                relays: Vec::new(),
+            });
+        }
+        let relays = item["relay_instance_key_hashes"].as_array()?;
+        if !(1..=Self::MAX_RELAYS).contains(&relays.len()) {
+            return None;
+        }
+        let relays = relays
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|relay| *relay != hash && *relay != own_key && fingerprint_valid(relay))
+            })
+            .collect::<Option<_>>()?;
+        Some(Self {
+            url: String::new(),
+            hash,
+            relays,
+        })
+    }
+}
+
+pub struct RemovedPeer {
+    pub instance_key_hash: Option<String>,
+}
+
 pub trait PeerManagement: Send + Sync {
     fn find_peer(&self, uuid: Uuid) -> impl Future<Output = Result<Option<Peer>>> + Send;
     fn insert_peer(&self, peer: &Peer) -> impl Future<Output = Result<bool>> + Send;
@@ -28,7 +81,7 @@ pub trait PeerManagement: Send + Sync {
         key: Option<&str>,
         reason: Option<&str>,
     ) -> impl Future<Output = Result<Option<Peer>>> + Send;
-    fn remove_peer(&self, uuid: Uuid) -> impl Future<Output = Result<bool>> + Send;
+    fn remove_peer(&self, uuid: Uuid) -> impl Future<Output = Result<Option<RemovedPeer>>> + Send;
 }
 
 #[derive(Clone, Copy)]
@@ -159,14 +212,13 @@ impl<R: PeerManagement> ChangePeerTrust<R> {
 }
 
 impl<R: PeerManagement> RemovePeer<R> {
-    pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<(), ApplicationError> {
+    pub async fn execute(
+        &self,
+        agent: &Agent,
+        uuid: Uuid,
+    ) -> Result<RemovedPeer, ApplicationError> {
         Authorization(agent).user(UserRole::Owner)?;
-        self.0
-            .remove_peer(uuid)
-            .await?
-            .then_some(())
-            .ok_or_else(missing_peer)?;
-        Ok(())
+        Ok(self.0.remove_peer(uuid).await?.ok_or_else(missing_peer)?)
     }
 }
 

@@ -2,8 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use super::{
     PostgresStore,
-    dashboards::{read_dashboard, stage_dashboard},
+    dashboards::{read_dashboards, stage_dashboard},
     icons::stage_icon,
+    repositories::{TAG_BATCH_SIZE, insert_tags},
 };
 use crate::entities::{
     account_migration::*, devices::topics::Direction, repositories::GitPlatform,
@@ -52,6 +53,7 @@ struct DeviceRow {
 }
 #[derive(sqlx::FromRow)]
 struct PinRow {
+    unit_uuid: Uuid,
     uuid: Uuid,
     direction: String,
     topic_name: String,
@@ -60,19 +62,41 @@ struct PinRow {
     signals: Json<Vec<ArchiveSignal>>,
 }
 
+#[derive(sqlx::FromRow)]
+struct SourceRepository {
+    uuid: Uuid,
+    platform: String,
+    repository_url: String,
+    is_public_repository: bool,
+    cipher_credentials_private_repository: Option<String>,
+    tags: Json<Vec<ArchiveTag>>,
+}
+
 async fn read_io(
     db: &mut PgConnection,
-    unit: Uuid,
+    units: &mut [ArchiveUnit],
     creator: Uuid,
     budget: &mut usize,
-) -> Result<Vec<ArchiveIo>, ApplicationError> {
-    let mut rows=sqlx::query_as::<_,PinRow>(
-        "SELECT io.uuid,io.type AS direction,io.topic_name,io.is_rewritable_input,io.state,
-         COALESCE((SELECT jsonb_agg(jsonb_build_object('name',s.name,'payload',s.payload) ORDER BY s.uuid)
-                   FROM unit_input_signals s WHERE s.input_uuid=io.uuid AND s.user_uuid=$2),'[]'::jsonb) AS signals
-         FROM units_io io WHERE io.unit_uuid=$1 AND io.creator_uuid=$2 ORDER BY io.uuid")
-        .bind(unit).bind(creator).fetch(&mut *db);
-    let mut result = Vec::new();
+) -> Result<(), ApplicationError> {
+    if units.is_empty() {
+        return Ok(());
+    }
+    let mut pins: HashMap<_, _> = units
+        .iter_mut()
+        .map(|unit| (unit.uuid, &mut unit.unit_ios))
+        .collect();
+    let ids = pins.keys().copied().collect::<Vec<_>>();
+    let mut rows = sqlx::query_as::<_, PinRow>(
+        "SELECT io.unit_uuid, io.uuid, io.type AS direction, io.topic_name, io.is_rewritable_input, io.state,
+                COALESCE(jsonb_agg(jsonb_build_object('name', s.name, 'payload', s.payload) ORDER BY s.uuid)
+                         FILTER (WHERE s.uuid IS NOT NULL), '[]'::jsonb) AS signals
+         FROM units_io io LEFT JOIN unit_input_signals s ON s.input_uuid = io.uuid AND s.user_uuid = $2
+         WHERE io.unit_uuid = ANY($1) AND io.creator_uuid = $2
+         GROUP BY io.uuid ORDER BY io.unit_uuid, io.uuid",
+    )
+    .bind(ids)
+    .bind(creator)
+    .fetch(&mut *db);
     while let Some(row) = rows.try_next().await.context("Read UnitIO snapshot")? {
         let io = ArchiveIo {
             uuid: row.uuid,
@@ -88,9 +112,11 @@ async fn read_io(
                 .context("Measure UnitIO data")?
                 .len(),
         )?;
-        result.push(io);
+        pins.get_mut(&row.unit_uuid)
+            .context("Missing Unit for UnitIO")?
+            .push(io);
     }
-    Ok(result)
+    Ok(())
 }
 
 fn reserve(budget: &mut usize, amount: usize) -> Result<(), Fault> {
@@ -168,57 +194,67 @@ async fn snapshot(
             units.push(unit);
         }
     }
-    for unit in &mut units {
-        unit.unit_ios = read_io(db, unit.uuid, creator, &mut budget).await?;
-    }
-    let mut repositories = Vec::new();
+    read_io(db, &mut units, creator, &mut budget).await?;
+    let mut repositories = Vec::with_capacity(tags_by_repo.len());
     let mut encrypted_credentials = HashMap::new();
-    for (uuid, versions) in tags_by_repo {
-        let (platform,url,public,cipher):(String,String,bool,Option<String>)=sqlx::query_as(
-            "SELECT platform,repository_url,is_public_repository,cipher_credentials_private_repository FROM repo WHERE uuid=$1")
-            .bind(uuid).fetch_one(&mut *db).await.context("Read source repository")?;
-        if let Some(cipher) = cipher {
-            encrypted_credentials.insert(uuid, cipher);
-        }
-        let mut tags = Vec::new();
-        let wanted = versions.into_iter().collect::<Vec<_>>();
-        let mut rows = sqlx::query_as::<_, (Uuid, String)>(
-            "SELECT uuid, tag_name
-             FROM repository_tags WHERE repo_uuid=$1 AND uuid=ANY($2) ORDER BY tag_name",
+    if !tags_by_repo.is_empty() {
+        let (repo_ids, tag_ids): (Vec<_>, Vec<_>) = tags_by_repo
+            .iter()
+            .flat_map(|(&repo, tags)| tags.iter().map(move |&tag| (repo, tag)))
+            .unzip();
+        let mut rows = sqlx::query_as::<_, SourceRepository>(
+            "SELECT r.uuid, r.platform, r.repository_url, r.is_public_repository,
+                    r.cipher_credentials_private_repository,
+                    COALESCE(json_agg(json_build_object('uuid', t.uuid, 'name', t.tag_name) ORDER BY t.tag_name)
+                             FILTER (WHERE t.uuid IS NOT NULL), '[]'::json) AS tags
+             FROM unnest($1::uuid[], $2::uuid[]) AS wanted(repo_uuid, tag_uuid)
+             JOIN repo r ON r.uuid = wanted.repo_uuid
+             LEFT JOIN repository_tags t ON t.uuid = wanted.tag_uuid AND t.repo_uuid = r.uuid
+             GROUP BY r.uuid ORDER BY r.uuid",
         )
-        .bind(uuid)
-        .bind(&wanted)
+        .bind(repo_ids)
+        .bind(tag_ids)
         .fetch(&mut *db);
-        while let Some((uuid, name)) = rows.try_next().await.context("Read repository tags")? {
-            let entry = ArchiveTag { uuid, name };
-            reserve(
-                &mut budget,
-                serde_json::to_vec(&entry)
-                    .context("Measure tag data")?
-                    .len(),
-            )?;
-            tags.push(entry);
+        while let Some(row) = rows
+            .try_next()
+            .await
+            .context("Read source repositories and tags")?
+        {
+            let uuid = row.uuid;
+            let tags = row.tags.0;
+            if tags.len() != tags_by_repo[&uuid].len() {
+                return Err(Fault::invalid(
+                    ErrorCode::AccountArchiveInvalid,
+                    repository_issue(
+                        &format!("Repository {uuid}"),
+                        None,
+                        None,
+                        "Missing Unit tag",
+                    ),
+                )
+                .into());
+            }
+            for tag in &tags {
+                reserve(
+                    &mut budget,
+                    serde_json::to_vec(tag).context("Measure tag data")?.len(),
+                )?;
+            }
+            if let Some(cipher) = row.cipher_credentials_private_repository {
+                encrypted_credentials.insert(uuid, cipher);
+            }
+            repositories.push(ArchiveRepo {
+                uuid,
+                platform: GitPlatform::from_wire(&row.platform).context("Invalid Git platform")?,
+                url: row.repository_url,
+                public: row.is_public_repository,
+                credentials: None,
+                tags,
+            });
         }
-        if tags.len() != wanted.len() {
-            return Err(Fault::invalid(
-                ErrorCode::AccountArchiveInvalid,
-                repository_issue(
-                    &format!("Repository {uuid}"),
-                    None,
-                    None,
-                    "Missing Unit tag",
-                ),
-            )
-            .into());
+        if repositories.len() != tags_by_repo.len() {
+            return Err(anyhow::anyhow!("Missing source repository").into());
         }
-        repositories.push(ArchiveRepo {
-            uuid,
-            platform: GitPlatform::from_wire(&platform).context("Invalid Git platform")?,
-            url,
-            public,
-            credentials: None,
-            tags,
-        });
     }
     let mut links = Vec::new();
     {
@@ -243,22 +279,28 @@ async fn snapshot(
     .fetch_all(&mut *db)
     .await
     .context("List dashboards")?;
-    for id in ids {
-        let d = read_dashboard(db, id).await?.context("Missing dashboard")?;
-        let board = ArchiveBoard {
-            uuid: d.uuid,
-            name: d.name,
-            time_range_seconds: d.time_range_seconds,
-            refresh_seconds: d.refresh_seconds,
-            tiles: d.tiles,
-        };
-        reserve(
-            &mut budget,
-            serde_json::to_vec(&board)
-                .context("Measure dashboard")?
-                .len(),
-        )?;
-        dashboards.push(board);
+    const DASHBOARD_BATCH_SIZE: usize = 32;
+    for batch in ids.chunks(DASHBOARD_BATCH_SIZE) {
+        let boards = read_dashboards(&mut *db, batch).await?;
+        if boards.len() != batch.len() {
+            return Err(anyhow::anyhow!("Missing dashboard").into());
+        }
+        for d in boards {
+            let board = ArchiveBoard {
+                uuid: d.uuid,
+                name: d.name,
+                time_range_seconds: d.time_range_seconds,
+                refresh_seconds: d.refresh_seconds,
+                tiles: d.tiles,
+            };
+            reserve(
+                &mut budget,
+                serde_json::to_vec(&board)
+                    .context("Measure dashboard")?
+                    .len(),
+            )?;
+            dashboards.push(board);
+        }
     }
     Ok(ExportSnapshot {
         archive: AccountArchive {
@@ -365,12 +407,24 @@ impl MigrationStore for PostgresStore {
         }
         let units = plan.units.len();
         let ios: usize = plan.units.iter().map(|u| u.data.unit_ios.len()).sum();
+        let mut pins = Vec::with_capacity(units);
         for unit in plan.units {
-            stage_unit(&mut tx, creator, unit, &ids).await?;
+            pins.push(stage_unit(&mut tx, creator, unit, &ids).await?);
         }
-        for link in &plan.links {
-            sqlx::query("INSERT INTO links(uuid,output_uuid,input_uuid,creator_uuid) VALUES(gen_random_uuid(),$1,$2,$3)")
-                .bind(link.output).bind(link.input).bind(creator).execute(&mut *tx).await.context("Restore internal link")?;
+        if ios > 0 {
+            stage_pins(&mut tx, creator, &pins).await?;
+        }
+        if !plan.links.is_empty() {
+            sqlx::query(
+                "INSERT INTO links(uuid, output_uuid, input_uuid, creator_uuid)
+                 SELECT gen_random_uuid(), output, input, $2
+                 FROM jsonb_to_recordset($1) AS link(output uuid, input uuid)",
+            )
+            .bind(Json(&plan.links))
+            .bind(creator)
+            .execute(&mut *tx)
+            .await
+            .context("Restore internal links")?;
         }
         let mut dashboards = plan.dashboards;
         RestorePlan::resolve_dashboard_links(&mut dashboards, &ids);
@@ -437,21 +491,49 @@ async fn stage_repo(
             .ok_or_else(|| conflict(None, "Repository changed or is syncing. Retry the import"))?
     };
     ids.insert(data.uuid, repo_id);
-    for version in repo.tags {
-        let tag = version.tag;
-        let uuid:Uuid=sqlx::query_scalar(
-            "INSERT INTO repository_tags(uuid,repo_uuid,tag_name,available_branches,unit_yml_file,release_publish_datetime,assets)
-             VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6)
-             ON CONFLICT(repo_uuid,tag_name) DO UPDATE SET available_branches=excluded.available_branches,
-                release_publish_datetime=excluded.release_publish_datetime,assets=excluded.assets
-             WHERE repository_tags.unit_yml_file=excluded.unit_yml_file RETURNING uuid")
-            .bind(repo_id).bind(&tag.tag_name).bind(version.branches.as_ref()).bind(version.manifest.as_slice())
-            .bind(tag.release_publish_datetime).bind(tag.assets.map(Json))
-            .fetch_optional(&mut **tx).await.context("Restore repository tag")?
-            .ok_or_else(|| conflict(Some(&tag.tag_name), "unit.yml differs from the tag stored on this instance"))?;
-        ids.insert(version.uuid, uuid);
+    for tags in repo.tags.chunks(TAG_BATCH_SIZE) {
+        let mut insert = insert_tags(
+            repo_id,
+            tags.iter().map(|version| {
+                (
+                    version.manifest.as_slice(),
+                    version.branches.as_ref(),
+                    &version.tag,
+                )
+            }),
+        );
+        insert.push(
+            " ON CONFLICT (repo_uuid, tag_name) DO UPDATE
+              SET available_branches = excluded.available_branches,
+                  release_publish_datetime = excluded.release_publish_datetime, assets = excluded.assets
+              WHERE repository_tags.unit_yml_file = excluded.unit_yml_file
+              RETURNING tag_name, uuid",
+        );
+        let restored: HashMap<String, Uuid> = insert
+            .build_query_as()
+            .fetch_all(&mut **tx)
+            .await
+            .context("Restore repository tags")?
+            .into_iter()
+            .collect();
+        for version in tags {
+            let name = &version.tag.tag_name;
+            let uuid = restored.get(name).ok_or_else(|| {
+                conflict(
+                    Some(name),
+                    "unit.yml differs from the tag stored on this instance",
+                )
+            })?;
+            ids.insert(version.uuid, *uuid);
+        }
     }
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct UnitPins {
+    unit_uuid: Uuid,
+    pins: Vec<ArchiveIo>,
 }
 
 async fn stage_unit(
@@ -459,7 +541,7 @@ async fn stage_unit(
     creator: Uuid,
     unit: RestoreUnit,
     ids: &HashMap<Uuid, Uuid>,
-) -> Result<(), ApplicationError> {
+) -> Result<UnitPins, ApplicationError> {
     let now = Utc::now().naive_utc();
     let u = unit.data;
     let icon = stage_icon(tx, unit.icon, now).await?;
@@ -468,44 +550,61 @@ async fn stage_unit(
         .current_tag
         .map(|old| ids.get(&old).copied().context("Unknown current tag"))
         .transpose()?;
-    let inserted = sqlx::query(
-        "INSERT INTO units(uuid,icon_uuid,name,repo_uuid,creator_uuid,visibility_level,create_datetime,last_update_datetime,
+    let actual: Option<Option<Uuid>> = sqlx::query_scalar(concat!(
+        "INSERT INTO units AS unit(uuid,icon_uuid,name,repo_uuid,creator_uuid,visibility_level,create_datetime,last_update_datetime,
             is_auto_update_unit,target_branch,target_firmware_asset,target_repository_tag_uuid,current_repository_tag_uuid,
             unit_state_dict,cipher_env_dict,cipher_state_storage)
          VALUES($1,$2,$3,$4,$5,'Private',$6,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-         ON CONFLICT ON CONSTRAINT units_creator_name_key DO NOTHING")
+         ON CONFLICT ON CONSTRAINT units_creator_name_key DO NOTHING RETURNING ",
+        selected_unit_tag_uuid!(),
+    ))
         .bind(u.uuid).bind(icon.uuid).bind(&u.name).bind(*ids.get(&u.repo).context("Unknown repository")?).bind(creator)
         .bind(now).bind(u.automatic).bind(u.branch).bind(u.asset).bind((!u.automatic).then_some(selected)).bind(current)
-        .bind(u.state).bind(u.environment).bind(u.storage).execute(&mut **tx).await.context("Restore Unit")?;
-    if inserted.rows_affected() == 0 {
+        .bind(u.state).bind(u.environment).bind(u.storage).fetch_optional(&mut **tx).await.context("Restore Unit")?;
+    let Some(actual) = actual else {
         return Err(unit_issue(
             &u.name,
             u.uuid,
             "A Unit with this name already exists. Rename it in the destination account and retry",
         )
         .into());
-    }
-    let actual: Option<Uuid> = sqlx::query_scalar(concat!(
-        "SELECT ",
-        selected_unit_tag_uuid!(),
-        " FROM units unit WHERE unit.uuid=$1"
-    ))
-    .bind(u.uuid)
-    .fetch_one(&mut **tx)
-    .await
-    .context("Check selected Unit tag")?;
+    };
     if actual != Some(selected) {
         return Err(unit_issue(&u.name, u.uuid, "A newer release changed the selected version. Select the tag manually and export again").into());
     }
-    for io in u.unit_ios {
-        sqlx::query("INSERT INTO units_io(uuid,type,visibility_level,is_rewritable_input,topic_name,create_datetime,last_update_datetime,state,creator_uuid,unit_uuid)
-             VALUES($1,$2,'Private',$3,$4,$5,$5,$6,$7,$8)")
-            .bind(io.uuid).bind(io.direction.as_wire()).bind(io.rewritable).bind(io.topic).bind(now).bind(io.value)
-            .bind(creator).bind(u.uuid).execute(&mut **tx).await.context("Restore UnitIO")?;
-        for signal in io.signals {
-            sqlx::query("INSERT INTO unit_input_signals(uuid,input_uuid,user_uuid,name,payload) VALUES(gen_random_uuid(),$1,$2,$3,$4)")
-                .bind(io.uuid).bind(creator).bind(signal.name).bind(signal.payload).execute(&mut **tx).await.context("Restore input signal")?;
-        }
-    }
+    Ok(UnitPins {
+        unit_uuid: u.uuid,
+        pins: u.unit_ios,
+    })
+}
+
+async fn stage_pins(
+    tx: &mut Transaction<'_, Postgres>,
+    creator: Uuid,
+    units: &[UnitPins],
+) -> Result<()> {
+    sqlx::query(
+        "WITH pins AS (
+            SELECT u.unit_uuid, p.*
+            FROM jsonb_to_recordset($1) AS u(unit_uuid uuid, pins jsonb)
+            CROSS JOIN LATERAL jsonb_to_recordset(u.pins)
+                AS p(uuid uuid, direction text, rewritable boolean, topic text, value text, signals jsonb)
+         ), inserted AS (
+            INSERT INTO units_io(uuid, type, visibility_level, is_rewritable_input, topic_name,
+                create_datetime, last_update_datetime, state, creator_uuid, unit_uuid)
+            SELECT uuid, direction, 'Private', rewritable, topic, $2, $2, value, $3, unit_uuid FROM pins
+            RETURNING uuid
+         )
+         INSERT INTO unit_input_signals(uuid, input_uuid, user_uuid, name, payload)
+         SELECT gen_random_uuid(), p.uuid, $3, signal.name, signal.payload
+         FROM pins p JOIN inserted USING (uuid)
+         CROSS JOIN LATERAL jsonb_to_recordset(p.signals) AS signal(name text, payload text)",
+    )
+    .bind(Json(units))
+    .bind(Utc::now().naive_utc())
+    .bind(creator)
+    .execute(&mut **tx)
+    .await
+    .context("Restore UnitIOs and their input signals")?;
     Ok(())
 }

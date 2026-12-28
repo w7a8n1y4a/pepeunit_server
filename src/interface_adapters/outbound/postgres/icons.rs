@@ -15,14 +15,20 @@ pub struct IconReplacement {
 }
 
 impl IconStore for PostgresStore {
-    async fn icon_content(&self, uuid: Uuid) -> Result<Option<IconContent>> {
-        let row: Option<(Vec<u8>, String)> =
-            sqlx::query_as("SELECT image_bin, image_hash FROM icons WHERE uuid = $1")
-                .bind(uuid)
-                .fetch_optional(&self.pool)
-                .await
-                .context("Read icon content")?;
-        Ok(row.map(|(png, image_hash)| IconContent { png, image_hash }))
+    async fn icon_contents(&self, uuids: &[Uuid]) -> Result<Vec<(Uuid, IconContent)>> {
+        let rows: Vec<(Uuid, Vec<u8>, String)> = sqlx::query_as(
+            "SELECT uuid, image_bin, image_hash FROM icons
+             WHERE uuid = ANY($1) AND octet_length(image_bin) <= $2",
+        )
+        .bind(uuids)
+        .bind(i32::try_from(IconContent::MAX_BYTES)?)
+        .fetch_all(&self.pool)
+        .await
+        .context("Read icon content")?;
+        Ok(rows
+            .into_iter()
+            .map(|(uuid, png, image_hash)| (uuid, IconContent { png, image_hash }))
+            .collect())
     }
 }
 

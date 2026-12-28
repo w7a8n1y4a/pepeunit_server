@@ -133,9 +133,11 @@ impl<R: InstanceResourceHistory> ReadInstanceResources<R> {
 impl<P: DatabaseSize + ResourceQuotasStore, C: DatabaseSize> ReadInstanceStorage<P, C> {
     pub async fn execute(&self, agent: &Agent) -> Result<InstanceStorageUsage, ApplicationError> {
         Authorization(agent).user(UserRole::Owner)?;
-        let limits = self.postgres.resource_quotas().await?;
-        let postgres_bytes = self.postgres.database_size().await?;
-        let clickhouse_bytes = self.clickhouse.database_size().await?;
+        let (limits, postgres_bytes, clickhouse_bytes) = tokio::try_join!(
+            self.postgres.resource_quotas(),
+            self.postgres.database_size(),
+            self.clickhouse.database_size(),
+        )?;
         Ok(InstanceStorageUsage {
             postgres: DatabaseStorageUsage {
                 used_bytes: postgres_bytes,

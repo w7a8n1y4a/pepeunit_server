@@ -15,11 +15,8 @@ pub(super) struct PeerUpdates(HashMap<String, PeerRoute>);
 impl PeerUpdates {
     const WINDOW: Duration = Duration::from_secs(72 * 3600);
 
-    fn observe(&mut self, peers: &[EndpointPeer], now: Instant) {
-        let mut trusted = HashSet::new();
-        for peer in peers.iter().filter(|peer| peer.trusted()) {
-            let Ok(hash) = peer.hash() else { continue };
-            trusted.insert(hash);
+    fn observe(&mut self, trusted: &HashMap<&str, &EndpointPeer>, now: Instant) {
+        for (&hash, peer) in trusted {
             if self.0.get(hash).is_some_and(|route| {
                 route.url == peer.url && route.relays == peer.relay_instance_key_hashes
             }) {
@@ -34,7 +31,7 @@ impl PeerUpdates {
                 },
             );
         }
-        self.0.retain(|hash, _| trusted.contains(hash.as_str()));
+        self.0.retain(|hash, _| trusted.contains_key(hash.as_str()));
     }
 
     pub(super) fn recent(&self, now: Instant) -> Vec<String> {
@@ -187,28 +184,31 @@ impl Federation {
             self.disconnect(&hash);
         }
         let peers = self.store().endpoints().await?;
-        self.0.deferred.lock().unwrap().retain(|id, _| {
-            peers
-                .iter()
-                .any(|peer| peer.uuid == *id && peer.trusted() && !peer.fresh)
-        });
-        let active = self
+        let enabled = self.timing().enabled;
+        let mut trusted = HashMap::new();
+        let mut pending = HashSet::new();
+        for peer in peers.iter().filter(|peer| peer.trusted()) {
+            trusted.insert(peer.hash()?, peer);
+            if !peer.fresh {
+                pending.insert(peer.uuid);
+            }
+        }
+        self.0
+            .deferred
+            .lock()
+            .unwrap()
+            .retain(|id, _| pending.contains(id));
+        let disconnect = self
             .0
             .sessions
             .lock()
             .unwrap()
             .keys()
+            .filter(|who| !enabled || !trusted.contains_key(who.as_str()))
             .cloned()
             .collect::<Vec<_>>();
-        let enabled = self.timing().enabled;
-        for who in active {
-            if !enabled
-                || !peers
-                    .iter()
-                    .any(|p| p.trusted() && p.hash().ok() == Some(&who))
-            {
-                self.disconnect(&who);
-            }
+        for who in disconnect {
+            self.disconnect(&who);
         }
         if !enabled {
             return Ok(());
@@ -217,7 +217,7 @@ impl Federation {
             .peer_updates
             .lock()
             .unwrap()
-            .observe(&peers, Instant::now());
+            .observe(&trusted, Instant::now());
         stream::iter(peers)
             .for_each_concurrent(8, |peer| async move {
                 let first_pull = peer.trusted()

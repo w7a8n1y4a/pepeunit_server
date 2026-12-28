@@ -1,37 +1,120 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use axum::{
     Extension, Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Multipart, Path, State, multipart::MultipartRejection},
+    extract::{DefaultBodyLimit, Multipart, Path, RawQuery, State, multipart::MultipartRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use moka::{policy::EvictionPolicy, sync::Cache};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::validation::utc_timestamp;
 use super::{
-    ApiError, PRIVATE_NO_STORE, SessionHeaders, ValidationIssue, ValidationResponse,
-    account_access, get_only, request_token, upload,
+    ApiError, PRIVATE_NO_STORE, Query, SessionHeaders, ValidationIssue, ValidationResponse,
+    account_access, get_only, private_json, request_token, upload,
 };
 use crate::entities::identity::icons::{IconContent, IconMetadata, IconTarget, IconTargetKind};
+use crate::use_cases::errors::ApplicationError;
 use crate::use_cases::identity::icons::{
-    IconImages, IconReplacements, IconStore, ReadIcon, UploadIcon,
+    IconImages, IconReplacements, IconStore, ReadIcon, ReadIcons, UploadIcon,
 };
 use crate::use_cases::identity::{AgentAccounts, AgentTokens};
 
 pub struct IconsApi<R, T, I> {
     pub read: ReadIcon<R>,
+    pub batch: ReadIcons<R>,
     pub upload: UploadIcon<R, T, I>,
     pub publication_requested: Arc<Notify>,
 }
 
-type IconCache = Cache<Uuid, (HeaderValue, Bytes)>;
+#[derive(Clone)]
+pub(crate) struct IconCache(Cache<Uuid, Arc<CachedIcon>>);
+
+struct CachedIcon {
+    etag: HeaderValue,
+    png: Bytes,
+    encoded: OnceLock<String>,
+}
+
+impl Serialize for CachedIcon {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.encoded.get_or_init(|| STANDARD.encode(&self.png)))
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct IconBatchResponse {
+    icons: BTreeMap<Uuid, Arc<CachedIcon>>,
+}
+
+impl IconCache {
+    const CAPACITY: u64 = 50;
+    const TTL: Duration = Duration::from_secs(5);
+
+    pub(crate) fn new() -> Self {
+        Self(
+            Cache::builder()
+                .max_capacity(Self::CAPACITY)
+                .time_to_live(Self::TTL)
+                .eviction_policy(EvictionPolicy::lru())
+                .build(),
+        )
+    }
+
+    fn store(&self, uuid: Uuid, icon: IconContent) -> anyhow::Result<Arc<CachedIcon>> {
+        let entry = Arc::new(CachedIcon {
+            etag: HeaderValue::from_str(&format!("\"{}\"", icon.image_hash))?,
+            png: Bytes::from(icon.png),
+            encoded: OnceLock::new(),
+        });
+        self.0.insert(uuid, entry.clone());
+        Ok(entry)
+    }
+
+    pub(crate) async fn read<R: IconStore>(
+        &self,
+        read: &ReadIcon<R>,
+        uuid: Uuid,
+    ) -> Result<(HeaderValue, Bytes), ApplicationError> {
+        let icon = if let Some(icon) = self.0.get(&uuid) {
+            icon
+        } else {
+            self.store(uuid, read.execute(uuid).await?)?
+        };
+        Ok((icon.etag.clone(), icon.png.clone()))
+    }
+
+    pub(crate) async fn batch<R: IconStore>(
+        &self,
+        read: &ReadIcons<R>,
+        uuids: BTreeSet<Uuid>,
+    ) -> Result<IconBatchResponse, ApplicationError> {
+        let mut icons = BTreeMap::new();
+        let mut missing = Vec::new();
+        for uuid in uuids {
+            if let Some(icon) = self.0.get(&uuid) {
+                icons.insert(uuid, icon);
+            } else {
+                missing.push(uuid);
+            }
+        }
+        for (uuid, icon) in read.execute(&missing).await? {
+            icons.insert(uuid, self.store(uuid, icon)?);
+        }
+        Ok(IconBatchResponse { icons })
+    }
+}
 
 #[derive(Serialize)]
 struct IconResponse {
@@ -58,22 +141,20 @@ where
     T: AgentTokens + 'static,
     I: IconImages + 'static,
 {
-    const CACHE_CAPACITY: u64 = 50;
-    const CACHE_TTL: Duration = Duration::from_secs(5);
+    const MAX_QUERY_BYTES: usize = 8 * 1024;
+    const UUIDS: &str = "uuids";
 
     pub fn router(self, prefix: &str) -> Router {
-        let cache = IconCache::builder()
-            .max_capacity(Self::CACHE_CAPACITY)
-            .time_to_live(Self::CACHE_TTL)
-            .eviction_policy(EvictionPolicy::lru())
-            .build();
         Router::new()
-            .route(&format!("{prefix}/icons"), post(Self::upload))
+            .route(
+                &format!("{prefix}/icons"),
+                get(Self::batch).head(get_only).post(Self::upload),
+            )
             .route(
                 &format!("{prefix}/icons/{{uuid}}"),
                 get(Self::read).head(get_only),
             )
-            .layer(Extension(cache))
+            .layer(Extension(IconCache::new()))
             .layer(DefaultBodyLimit::disable())
             .with_state(Arc::new(self))
     }
@@ -86,16 +167,7 @@ where
     ) -> Result<Response, ApiError> {
         account_access(&api.upload.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        let (etag, png) = if let Some(icon) = cache.get(&uuid) {
-            icon
-        } else {
-            let icon = api.read.execute(uuid).await?;
-            let etag = HeaderValue::from_str(&format!("\"{}\"", icon.image_hash))
-                .map_err(anyhow::Error::from)?;
-            let content = (etag, Bytes::from(icon.png));
-            cache.insert(uuid, content.clone());
-            content
-        };
+        let (etag, png) = cache.read(&api.read, uuid).await?;
         Ok((
             [
                 (header::CONTENT_TYPE, HeaderValue::from_static("image/png")),
@@ -110,6 +182,52 @@ where
             .into_response())
     }
 
+    async fn batch(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Extension(cache): Extension<IconCache>,
+        RawQuery(raw): RawQuery,
+    ) -> Result<Response, ApiError> {
+        account_access(&api.upload.identity, &headers).await?;
+        let location = ["query", Self::UUIDS];
+        if raw
+            .as_ref()
+            .is_some_and(|query| query.len() > Self::MAX_QUERY_BYTES)
+        {
+            return Err(ValidationIssue::new(
+                "string_too_long",
+                location,
+                format!("Query should have at most {} bytes", Self::MAX_QUERY_BYTES),
+                Value::Null,
+            )
+            .into_request());
+        }
+        let query = Query::new(raw.as_deref());
+        let count = query.all(Self::UUIDS).count();
+        if count == 0 {
+            return Err(ValidationIssue::missing(location, Value::Null).into_request());
+        }
+        if count > ReadIcons::<R>::MAX_COUNT {
+            return Err(ValidationIssue::new(
+                "too_long",
+                location,
+                format!(
+                    "List should have at most {} items",
+                    ReadIcons::<R>::MAX_COUNT
+                ),
+                Value::from(count),
+            )
+            .into_request());
+        }
+        let mut detail = Vec::new();
+        let uuids = query.uuids(Self::UUIDS, &mut detail);
+        if !detail.is_empty() {
+            return Err(ApiError::Request(ValidationResponse { detail }));
+        }
+        let batch = cache.batch(&api.batch, uuids.into_iter().collect()).await?;
+        Ok(private_json(batch))
+    }
+
     async fn upload(
         State(api): State<Arc<Self>>,
         Extension(cache): Extension<IconCache>,
@@ -122,7 +240,7 @@ where
             .upload
             .execute(request_token(&headers)?, target, file)
             .await?;
-        cache.invalidate_all();
+        cache.0.invalidate_all();
         if instance {
             api.publication_requested.notify_one();
         }

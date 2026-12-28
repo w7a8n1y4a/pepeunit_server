@@ -3,15 +3,11 @@ mod routes;
 use std::{
     net::SocketAddr,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicI32, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
-use arc_swap::ArcSwap;
 use chrono::Utc;
 use tokio::{net::TcpListener, sync::Notify};
 use tokio_util::sync::CancellationToken;
@@ -179,10 +175,7 @@ impl HttpServer {
             .pu_mqtt_keepalive
             .try_into()
             .context("Invalid MQTT keepalive")?;
-        let published = Arc::new(PublishedView {
-            snapshot: Arc::new(ArcSwap::from_pointee(first)),
-            page_limit: AtomicI32::new(maximum),
-        });
+        let published = Arc::new(PublishedView::new(first, maximum)?);
         let pending = RedisChallenges::new(&self.redis_dsn)?;
         let resources = ClickHouseStore::new(&self.clickhouse_dsn)?;
         let samples = ClickHouseStore::new(&self.clickhouse_dsn)?;
@@ -612,9 +605,8 @@ impl HttpServer {
                         _ = publication_requested.notified() => {}
                     }
                 } => {
-                    match publisher.execute().await {
-                        Ok(snapshot) => published.snapshot.store(Arc::new(snapshot)),
-                        Err(error) => tracing::error!(%error, "Cannot refresh instance publication"),
+                    if let Err(error) = publisher.execute().await.and_then(|snapshot| published.replace(snapshot)) {
+                        tracing::error!(%error, "Cannot refresh instance publication");
                     }
                 }
                 _ = limits.tick() => {

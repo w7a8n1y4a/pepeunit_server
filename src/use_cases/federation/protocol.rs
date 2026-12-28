@@ -5,7 +5,18 @@ use std::time::Duration;
 use url::{Host, Url};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Serialize,
+    PartialEq,
+    Eq,
+    Hash,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
 pub enum Command {
     GetInstance,
     ListPeers,
@@ -19,20 +30,10 @@ pub enum Command {
 
 impl Command {
     pub fn parse(name: &str) -> Result<Self> {
-        serde_json::from_value(Value::String(name.into()))
-            .map_err(|_| anyhow::anyhow!("InvalidRequest"))
+        name.parse().map_err(|_| anyhow::anyhow!("InvalidRequest"))
     }
     pub fn name(self) -> &'static str {
-        match self {
-            Self::GetInstance => "GetInstance",
-            Self::ListPeers => "ListPeers",
-            Self::ListRepositories => "ListRepositories",
-            Self::SearchUsers => "SearchUsers",
-            Self::SearchUnits => "SearchUnits",
-            Self::ListUnitIO => "ListUnitIO",
-            Self::NegotiateUnitIOLink => "NegotiateUnitIOLink",
-            Self::VerifyPeer => "VerifyPeer",
-        }
+        self.into()
     }
     pub fn list_field(self) -> Option<&'static str> {
         match self {
@@ -165,7 +166,7 @@ impl Search {
         let filters: Self =
             serde_json::from_value(value).map_err(|_| anyhow::anyhow!("InvalidRequest"))?;
         ensure!(
-            (1..=50).contains(&filters.limit)
+            (1..=Page::MAX_LIMIT as i64).contains(&filters.limit)
                 && filters.offset >= 0
                 && filters
                     .search_string
@@ -173,7 +174,9 @@ impl Search {
                     .is_none_or(|s| s.len() <= 256)
                 && [&filters.uuids, &filters.unit_io_uuids]
                     .iter()
-                    .all(|ids| ids.as_ref().is_none_or(|ids| (1..=50).contains(&ids.len()))),
+                    .all(|ids| ids
+                        .as_ref()
+                        .is_none_or(|ids| (1..=Page::MAX_LIMIT).contains(&ids.len()))),
             "InvalidRequest"
         );
         match command {
@@ -208,10 +211,14 @@ pub struct Page {
     pub offset: usize,
 }
 impl Page {
+    pub const MAX_LIMIT: usize = 50;
     pub fn from_request(value: Value) -> Result<Self> {
         let page: Self =
             serde_json::from_value(value).map_err(|_| anyhow::anyhow!("InvalidRequest"))?;
-        ensure!((1..=50).contains(&page.limit), "InvalidRequest");
+        ensure!(
+            (1..=Self::MAX_LIMIT).contains(&page.limit),
+            "InvalidRequest"
+        );
         Ok(page)
     }
     pub fn validate(self, count: usize, length: usize) -> Result<usize> {
@@ -220,7 +227,7 @@ impl Page {
             .checked_add(length)
             .ok_or_else(|| anyhow::anyhow!("InvalidResponse"))?;
         ensure!(
-            (1..=50).contains(&self.limit)
+            (1..=Self::MAX_LIMIT).contains(&self.limit)
                 && length <= self.limit
                 && next <= count
                 && (length > 0 || count == 0),

@@ -87,11 +87,16 @@ where
     ) -> Result<Response, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        let dotenv = headers
+        let accept = headers
             .get(header::ACCEPT)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.split(',').any(|item| item.trim() == "text/plain"));
-        if dotenv || matches!(identity.agent, Agent::Unit(_)) {
+            .unwrap_or_default();
+        let accepts = |media: &str| {
+            accept
+                .split(',')
+                .any(|item| item.trim().eq_ignore_ascii_case(media))
+        };
+        if accepts("text/plain") || matches!(identity.agent, Agent::Unit(_)) {
             let environment = api.read.download(&identity.agent, uuid).await?;
             return Ok((
                 [
@@ -103,6 +108,16 @@ where
                 .into_response());
         }
         let environment = api.read.execute(&identity.agent, uuid).await?;
+        if accepts("text/x-dotenv") {
+            return Ok((
+                [
+                    (header::CACHE_CONTROL, PRIVATE_NO_STORE),
+                    (header::CONTENT_TYPE, "text/x-dotenv; charset=utf-8"),
+                ],
+                environment.to_string(),
+            )
+                .into_response());
+        }
         Ok(private_json(environment.0))
     }
 
@@ -171,11 +186,20 @@ where
         Path(uuid): Path<String>,
         bytes: Bytes,
     ) -> Result<StatusCode, ApiError> {
-        let value = ValidationIssue::body(&headers, &bytes)?;
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        let [settings] = ValidationIssue::strings(value, ["env_json_string"], Vec::new())?;
-        api.save.execute(&identity.agent, uuid, &settings).await?;
+        let text = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/plain"));
+        if text {
+            api.save.execute_text(&identity.agent, uuid, &bytes).await?;
+        } else {
+            let value = ValidationIssue::body(&headers, &bytes)?;
+            let [settings] = ValidationIssue::strings(value, ["env_json_string"], Vec::new())?;
+            api.save.execute(&identity.agent, uuid, &settings).await?;
+        }
         Ok(StatusCode::NO_CONTENT)
     }
 

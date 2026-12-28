@@ -325,6 +325,24 @@ impl Run {
                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
                 .body(replacement.clone())
         };
+        let other_version = std::str::from_utf8(&replacement)?
+            .lines()
+            .map(|line| {
+                if line.starts_with("PU_TAG_VERSION=") {
+                    "PU_TAG_VERSION=wrong-override-version"
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let wrong_version = || {
+            self.api
+                .request(Method::POST, &path, Some(&source.token))
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(other_version.clone())
+        };
         Api::expect_error(
             self.api
                 .request(Method::POST, &path, Some(&source.token))
@@ -333,6 +351,17 @@ impl Run {
             "UNIT_ENV_OVERRIDE_INVALID",
         )
         .await?;
+        Api::expect_error(
+            wrong_version(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "UNIT_ENV_OVERRIDE_INVALID",
+        )
+        .await?;
+        ensure!(
+            self.api.get(&unit, Some(&source.token)).await?["has_env_override"] == false
+                && self.environment_file(&env, old.token()?).await? == normal,
+            "Rejected version created a one-time environment or changed the installation file"
+        );
         Api::expect_error(
             upload(&target.token),
             StatusCode::FORBIDDEN,
@@ -366,6 +395,12 @@ impl Run {
             "Cancelled override reached the device"
         );
         Api::expect(upload(&source.token), StatusCode::NO_CONTENT).await?;
+        Api::expect_error(
+            wrong_version(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "UNIT_ENV_OVERRIDE_INVALID",
+        )
+        .await?;
         ensure!(
             self.environment_file(&env, &source.token).await? == normal,
             "Creator download consumed the pending environment"

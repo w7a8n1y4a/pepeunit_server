@@ -285,6 +285,12 @@ output:
     assert_eq!(env.0["PU_TAG_VERSION"], initial);
     save.execute(&agent, unit, r#"{"LIMIT":7}"#).await?;
     let before = database.store.unit(unit).await?.context("Test Unit")?;
+    for text in ["LIMIT=8\nLIMIT=1", "LIMIT=11"] {
+        let invalid = save.execute_text(&agent, unit, text.as_bytes()).await;
+        assert!(
+            matches!(invalid, Err(ApplicationError::Fault(error)) if error.code == ErrorCode::GitRepoEnvJsonInvalid)
+        );
+    }
     let invalid = save.execute(&agent, unit, r#"{"LIMIT":11}"#).await;
     assert!(
         matches!(invalid, Err(ApplicationError::Fault(error)) if error.code == ErrorCode::GitRepoEnvJsonInvalid)

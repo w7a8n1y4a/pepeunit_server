@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
-use reqwest::{Method, StatusCode};
+use reqwest::{Method, StatusCode, header};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -325,6 +325,83 @@ impl Run {
         ensure!(
             self.api.get(&env_path, Some(&user.token)).await?["TEST_PROFILE"] == profile,
             "The unit environment did not round-trip"
+        );
+        let editor = |token: &str| {
+            self.api
+                .request(Method::GET, &env_path, Some(token))
+                .header(header::ACCEPT, "text/x-dotenv")
+        };
+        let edit = |token: &str| {
+            self.api
+                .request(Method::PATCH, &env_path, Some(token))
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        };
+        for request in [editor(&other.token), edit(&other.token).body("bad")] {
+            Api::expect_error(request, StatusCode::FORBIDDEN, "ACCESS_NOT_CREATOR").await?;
+        }
+        let response = Api::expect(editor(&user.token), StatusCode::OK).await?;
+        ensure!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|v| v == "text/x-dotenv; charset=utf-8")
+                && response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .is_some_and(|v| v == "private, no-store")
+                && !response.headers().contains_key(header::CONTENT_DISPOSITION),
+            "The .env template must be private editable text"
+        );
+        let draft = response.text().await?;
+        ensure!(
+            draft
+                .lines()
+                .any(|line| line.starts_with("TEST_PROFILE='{")),
+            "The .env template omitted the nested profile"
+        );
+        Api::expect(edit(&user.token).body(draft), StatusCode::NO_CONTENT).await?;
+        let invalid =
+            "TEST_PROFILE='{\"label\":\"test\",\"limits\":[3,4]}'\nPU_SECRET_KEY=\"unfinished";
+        let error: Value = Api::expect(
+            edit(&user.token).body(invalid),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await?
+        .json()
+        .await?;
+        ensure!(
+            error["error_code"] == 385_118
+                && error["environment_issue"]["reason"] == "syntax"
+                && error["environment_issue"]["line"] == 2
+                && error["environment_issue"]["path"] == json!(["PU_SECRET_KEY"])
+                && !error.to_string().contains("unfinished"),
+            "The .env parser must report the line without exposing a credential"
+        );
+        let invalid = "PU_MIN_LOG_LEVEL=Debug\nTEST_PROFILE={\"label\":\"test\",\"limits\":[3,4],\"unknown_one\":42}";
+        let error: Value = Api::expect(
+            edit(&user.token).body(invalid),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await?
+        .json()
+        .await?;
+        let after = self.api.get(&env_path, Some(&user.token)).await?;
+        ensure!(
+            error["environment_issue"]
+                == json!({"path":["TEST_PROFILE","unknown_one"],"reason":"unknown"})
+                && after["TEST_PROFILE"] == profile
+                && after["PU_MIN_LOG_LEVEL"] == original["PU_MIN_LOG_LEVEL"],
+            "Invalid .env edits changed settings or lost the validation path"
+        );
+        Api::expect(
+            edit(&user.token).body("# draft\r\n\r\nPU_MIN_LOG_LEVEL = Debug\r\n"),
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        let after = self.api.get(&env_path, Some(&user.token)).await?;
+        ensure!(
+            after["PU_MIN_LOG_LEVEL"] == "Debug" && after["TEST_PROFILE"] == profile,
+            "The .env patch did not preserve omitted settings"
         );
         Api::expect(
             self.api.request(Method::DELETE, &path, Some(&user.token)),

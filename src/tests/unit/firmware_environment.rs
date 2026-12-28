@@ -25,6 +25,8 @@ env:
   OPTIONAL_CHOICE: {type: string, max_length: 6, enum: [first, second], optional: true}
   LIMIT: {type: int, min: 0, max: 10, default: 3, examples: {"Upper limit": 10}}
   MODE: {type: string, max_length: 32, nullable: true, default: normal}
+  ENABLED: {type: bool, optional: true, enum: [true, false]}
+  CHANNELS: {type: array, optional: true, max_items: 3, items: {type: int, min: 0, max: 10}}
   PROFILE:
     type: object
     extra: false
@@ -104,6 +106,103 @@ fn firmware_environment_editor_placeholders_round_trip_without_becoming_settings
         })
     );
     settings.validate(&manifest)?;
+    Ok(())
+}
+
+fn dotenv_editor_preserves_manifest_types_and_round_trips_templates() -> Result<()> {
+    let manifest = environment_manifest()?;
+    let draft = DeviceEnvironment::defaults(&manifest).for_editor(&manifest);
+    let template = draft.to_string();
+    assert!(template.contains("PUC_WIFI_SSID=\n"));
+    assert!(template.contains("REQUIRED_COUNT=null\n"));
+    assert_eq!(
+        DeviceEnvironment::editor_edits(&manifest, template.as_bytes())?,
+        draft.0
+    );
+    let edits = DeviceEnvironment::editor_edits(
+        &manifest,
+        concat!(
+            "  # Ignore this line\r\n\r\n",
+            " PUC_WIFI_PASS = 1234  \r\n",
+            "PUC_WIFI_SSID=Lab WiFi=West #2\r\n",
+            "MODE=\"  Hold \\\"this\\\"=1  \"\n",
+            "ENABLED=true\nCHANNELS=[1, 2]\n",
+            "PUC_TLS_CA=null\nREQUIRED_COUNT=3\n",
+            "PROFILE='{\"pin\":1234,\"limits\":[3,4]}'\n"
+        )
+        .as_bytes(),
+    )?;
+    assert_eq!(edits["PUC_WIFI_PASS"], "1234");
+    assert_eq!(edits["PUC_WIFI_SSID"], "Lab WiFi=West #2");
+    assert_eq!(edits["MODE"], "  Hold \"this\"=1  ");
+    assert_eq!(edits["ENABLED"], true);
+    assert_eq!(edits["CHANNELS"], json!([1, 2]));
+    assert_eq!(edits["PUC_TLS_CA"], Value::Null);
+    assert_eq!(edits["REQUIRED_COUNT"], 3);
+    assert_eq!(edits["PROFILE"]["limits"], json!([3, 4]));
+    let mut env = DeviceEnvironment::defaults(&manifest);
+    env.apply_edits(&manifest, edits)?;
+    let edits = DeviceEnvironment::editor_edits(
+        &manifest,
+        b"MODE=\"null\"\nPUC_WIFI_PASS=false\nPUC_WIFI_SSID=00123\n",
+    )?;
+    assert_eq!(edits["MODE"], "null");
+    assert_eq!(edits["PUC_WIFI_PASS"], "false");
+    assert_eq!(edits["PUC_WIFI_SSID"], "00123");
+    let escaped = DeviceEnvironment(
+        json!({"PROFILE":{"text":"a'\"\\\nβ"}})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    assert_eq!(
+        DeviceEnvironment::editor_edits(&manifest, escaped.to_string().as_bytes())?,
+        escaped.0
+    );
+    Ok(())
+}
+
+fn dotenv_editor_rejects_bad_lines_without_revealing_secrets() -> Result<()> {
+    let manifest = environment_manifest()?;
+    for empty in ["", "  \t\r\n", " # no assignments\n\n# ignored"] {
+        let error = DeviceEnvironment::editor_edits(&manifest, empty.as_bytes()).unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error.into_issue())?,
+            json!({"path":[],"reason":"syntax","line":1,"column":1})
+        );
+    }
+    for bad in [
+        "broken",
+        "1KEY=broken",
+        "BAD NAME=broken",
+        "PUC_WIFI_PASS=\"broken",
+        "PUC_WIFI_PASS=\"broken\"trailing",
+        "PUC_WIFI_PASS=broken\"",
+        "PUC_WIFI_PASS=broken\0",
+        "PROFILE='{\"pin\":1234}",
+        "PROFILE='{\"pin\":broken}'",
+        "PROFILE='{\"text\":\"broken\\n\"}'",
+        "PROFILE={broken}",
+        "CHANNELS=[1,]",
+        "LIMIT=4",
+    ] {
+        let text = format!("# first\nLIMIT=3\n{bad}\n");
+        let error = DeviceEnvironment::editor_edits(&manifest, text.as_bytes()).unwrap_err();
+        let issue = serde_json::to_value(error.into_issue())?;
+        assert_eq!(issue["reason"], "syntax");
+        assert_eq!(issue["line"], 3);
+        assert!(!issue.to_string().contains("broken"));
+    }
+    let error = DeviceEnvironment::editor_edits(&manifest, b"PUC_WIFI_PASS=\xff").unwrap_err();
+    assert_eq!(serde_json::to_value(error.into_issue())?["line"], 1);
+    let error = DeviceEnvironment::editor_edits(&manifest, b"UNKNOWN_KEY=broken").unwrap_err();
+    assert_eq!(
+        serde_json::to_value(error.into_issue())?,
+        json!({"reason":"unknown","path":["UNKNOWN_KEY"]})
+    );
+    let file = "PU_DOMAIN=example.test\nPU_AUTH_TOKEN=example\nPUC_WIFI_PASS=secret password\n";
+    assert!(DeviceEnvironment::editor_edits(&manifest, file.as_bytes()).is_ok());
+    assert!(DeviceEnvironment::from_file(file).is_none());
     Ok(())
 }
 
@@ -293,6 +392,8 @@ fn assert_size(definition: Value, witness: Value) -> Result<()> {
 }
 
 unit_cases! {
+    sync dotenv_editor_preserves_manifest_types_and_round_trips_templates,
+    sync dotenv_editor_rejects_bad_lines_without_revealing_secrets,
     sync firmware_environment_editor_includes_every_declared_setting,
     sync firmware_environment_editor_placeholders_round_trip_without_becoming_settings,
     sync firmware_environment_reports_specific_paths_and_limits,

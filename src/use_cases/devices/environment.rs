@@ -82,6 +82,11 @@ pub struct MeasureUnitEnvironment<R, W, M, C, T>(pub Arc<UnitEnvironments<R, W, 
 pub struct SaveUnitEnvironment<R, W, M, C, T>(pub Arc<UnitEnvironments<R, W, M, C, T>>);
 pub struct ResetUnitEnvironment<R>(pub R);
 
+enum EnvironmentEdits<'a> {
+    Json(&'a str),
+    Dotenv(&'a [u8]),
+}
+
 pub trait EnvironmentSchemaDocuments: Send + Sync {
     fn read_environment_schema(
         &self,
@@ -259,7 +264,11 @@ where
             JsonLiteralError::Syntax { line, column } => Fault::environment_invalid(
                 FaultKind::JsonInvalid,
                 ErrorCode::GitRepoEnvJsonInvalid,
-                LiteralError::new(LiteralProblem::Syntax { line, column }),
+                LiteralError::new(LiteralProblem::Syntax {
+                    line,
+                    column,
+                    format: "JSON",
+                }),
             ),
             JsonLiteralError::InvalidValue => {
                 Self::invalid_value(LiteralError::new(LiteralProblem::InvalidValue))
@@ -401,13 +410,38 @@ where
         uuid: Uuid,
         settings: &str,
     ) -> Result<(), ApplicationError> {
+        self.save(agent, uuid, EnvironmentEdits::Json(settings))
+            .await
+    }
+
+    pub async fn execute_text(
+        &self,
+        agent: &Agent,
+        uuid: Uuid,
+        text: &[u8],
+    ) -> Result<(), ApplicationError> {
+        self.save(agent, uuid, EnvironmentEdits::Dotenv(text)).await
+    }
+
+    async fn save(
+        &self,
+        agent: &Agent,
+        uuid: Uuid,
+        settings: EnvironmentEdits<'_>,
+    ) -> Result<(), ApplicationError> {
         loop {
             let SelectedUnit {
                 unit,
                 version,
                 manifest,
             } = self.0.select_unit(agent, uuid, &[AgentType::User]).await?;
-            let edits = UnitEnvironments::<R, W, M, C, T>::settings_json(settings, false)?;
+            let edits = match settings {
+                EnvironmentEdits::Json(text) => {
+                    UnitEnvironments::<R, W, M, C, T>::settings_json(text, false)?
+                }
+                EnvironmentEdits::Dotenv(text) => DeviceEnvironment::editor_edits(&manifest, text)
+                    .map_err(UnitEnvironments::<R, W, M, C, T>::invalid_value)?,
+            };
             let environment = self
                 .0
                 .assemble(&unit, &manifest, &version.tag_name, edits)
@@ -460,7 +494,7 @@ impl<
         let invalid = || {
             Fault::unit_invalid(
                 ErrorCode::UnitEnvOverrideInvalid,
-                "Expected a complete target .env file matching the Unit manifest",
+                "Expected a complete target .env file matching the selected Git tag and Unit manifest",
             )
         };
         let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
@@ -474,8 +508,13 @@ impl<
         let env = DeviceEnvironment::from_file(text).ok_or_else(invalid)?;
         if env
             .0
-            .keys()
-            .any(|key| !selected.manifest.environment().contains_key(key))
+            .get(Variable::TagVersion.name())
+            .and_then(Value::as_str)
+            != Some(selected.version.tag_name.as_str())
+            || env
+                .0
+                .keys()
+                .any(|key| !selected.manifest.environment().contains_key(key))
             || UnitEnvironments::<R, W, M, C, T>::validate(&env, &selected.manifest).is_err()
         {
             return Err(invalid().into());

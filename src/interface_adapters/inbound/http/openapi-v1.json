@@ -4047,9 +4047,16 @@
                   "additionalProperties": true
                 }
               },
+              "text/x-dotenv": {
+                "schema": {
+                  "type": "string",
+                  "description": "Editable .env template with placeholders for unset values."
+                }
+              },
               "text/plain": {
                 "schema": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "Complete validated .env installation file."
                 }
               }
             }
@@ -4071,7 +4078,7 @@
             "$ref": "#/components/responses/CapacityReached"
           }
         },
-        "description": "Returns JSON for the Unit creator. Use Accept: text/plain to download the .env file. Unit tokens receive .env text. Requires the unit creator or the unit itself. Both response formats are marked private, no-store. A request from the matching Unit consumes any pending one-time .env file. A creator download always returns the regular file and leaves the pending override intact."
+        "description": "The Unit creator receives JSON by default. Request text/x-dotenv for the editable template or text/plain to download the complete .env file. Only a request from the matching Unit consumes a pending one-time file. Unit tokens always receive installation text. All responses are private, no-store."
       },
       "patch": {
         "tags": [
@@ -4079,6 +4086,7 @@
         ],
         "summary": "Update the Unit environment",
         "operationId": "updateUnitEnv",
+        "description": "The Unit creator may submit JSON or UTF-8 .env edits. Provide at least one .env assignment with one KEY=value per line. Blank lines and lines starting with # are ignored. Spaces and tabs around names and values are trimmed. Use JSON double quotes for significant outer spaces and embedded quotes. Numeric and boolean text stays literal for string fields. Bare null sets a nullable field to null. Use JSON objects and arrays directly or in single quotes with backslashes and apostrophes escaped. Omitted fields keep their values. A duplicate key, syntax error or invalid setting rejects the entire update. The environment_issue response identifies the field or the one-based line and column.",
         "security": [
           {
             "APIKeyHeader": []
@@ -4102,6 +4110,11 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/EnvJsonString"
+              }
+            },
+            "text/plain": {
+              "schema": {
+                "type": "string"
               }
             }
           }
@@ -8509,7 +8522,7 @@
         ],
         "summary": "Stage a one-time Unit environment",
         "operationId": "saveUnitEnvironmentOverride",
-        "description": "Save the full .env downloaded from the target instance. Send the EnvUpdate command separately to request a download. Only the matching Unit can consume this file.",
+        "description": "Save the full .env downloaded from the target instance for the same selected Git tag. PU_TAG_VERSION must match exactly. Send the EnvUpdate command separately to request a download. Only the matching Unit can consume this file.",
         "security": [
           {
             "APIKeyHeader": []

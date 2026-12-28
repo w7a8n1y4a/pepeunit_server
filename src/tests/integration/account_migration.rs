@@ -493,6 +493,13 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     upload
         .execute(&source, unit, replacement.clone().into_bytes())
         .await?;
+    let wrong_version = replacement.replace("PU_TAG_VERSION=v1\n", "PU_TAG_VERSION=v2\n");
+    let rejected = upload
+        .execute(&source, unit, wrong_version.into_bytes())
+        .await;
+    assert!(
+        matches!(rejected, Err(ApplicationError::Fault(error)) if error.code == ErrorCode::UnitEnvOverrideInvalid)
+    );
     assert_ne!(download.download(&source, unit).await?, replacement);
     assert!(download.download(&Agent::Unit(new), unit).await.is_err());
     let (first, second) = tokio::try_join!(

@@ -68,6 +68,8 @@ pub enum LiteralProblem {
     Syntax {
         line: usize,
         column: usize,
+        #[serde(skip)]
+        format: &'static str,
     },
     InvalidValue,
 }
@@ -166,8 +168,12 @@ impl fmt::Display for LiteralIssue {
                 "Required Unit settings are missing: {}",
                 fields.join(", ")
             ),
-            Problem::Syntax { line, column } => {
-                write!(f, "Invalid JSON at line {line}, column {column}")
+            Problem::Syntax {
+                line,
+                column,
+                format,
+            } => {
+                write!(f, "Invalid {format} at line {line}, column {column}")
             }
             Problem::InvalidValue => f.write_str("Expected finite UTF-8 JSON values"),
         }

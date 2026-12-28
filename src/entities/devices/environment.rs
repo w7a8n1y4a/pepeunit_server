@@ -5,7 +5,7 @@ use std::fmt::{self, Write};
 use serde_json::{Map, Value};
 
 use super::{
-    literal::{LiteralError, LiteralProblem, ManifestLiteral},
+    literal::{JsonLiteralError, LiteralError, LiteralProblem, ManifestLiteral},
     manifest::Manifest,
     payload::{Field, FieldKind},
 };
@@ -175,20 +175,101 @@ impl fmt::Display for DeviceEnvironment {
 }
 
 impl DeviceEnvironment {
+    pub fn editor_edits(
+        manifest: &Manifest,
+        bytes: &[u8],
+    ) -> Result<Map<String, Value>, LiteralError> {
+        let invalid = |line, column| {
+            LiteralError::new(LiteralProblem::Syntax {
+                line,
+                column,
+                format: ".env",
+            })
+        };
+        let mut edits = Map::new();
+        for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+            let syntax = |column| invalid(index + 1, column);
+            let line =
+                std::str::from_utf8(line).map_err(|error| syntax(error.valid_up_to() + 1))?;
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if let Some(position) = line
+                .bytes()
+                .position(|byte| byte.is_ascii_control() && byte != b'\t')
+            {
+                return Err(syntax(position + 1));
+            }
+            let assignment = line.trim_start_matches([' ', '\t']);
+            if assignment.is_empty() || assignment.starts_with('#') {
+                continue;
+            }
+            let column = line.len() - assignment.len() + 1;
+            let (name, raw) = assignment.split_once('=').ok_or_else(|| syntax(column))?;
+            let name = name.trim_end_matches([' ', '\t']);
+            if !name.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return Err(syntax(column));
+            }
+            if edits.contains_key(name) {
+                return Err(syntax(column).at(name));
+            }
+            let field = manifest
+                .environment()
+                .get(name)
+                .ok_or_else(|| LiteralError::new(LiteralProblem::Unknown).at(name))?;
+            let raw = raw.trim_start_matches([' ', '\t']);
+            let value = Self::parse_value(raw.trim_end_matches([' ', '\t']), Some(field))
+                .ok_or_else(|| syntax(line.len() - raw.len() + 1).at(name))?;
+            edits.insert(name.to_owned(), value);
+        }
+        if edits.is_empty() {
+            return Err(invalid(1, 1));
+        }
+        Ok(edits)
+    }
+
+    fn parse_value(raw: &str, field: Option<&Field>) -> Option<Value> {
+        if let Some(quoted) = raw.strip_prefix('\'') {
+            let mut decoded = String::new();
+            let mut chars = quoted.strip_suffix('\'')?.chars();
+            while let Some(c) = chars.next() {
+                decoded.push(match c {
+                    '\\' => match chars.next()? {
+                        escaped @ ('\\' | '\'') => escaped,
+                        _ => return None,
+                    },
+                    '\'' => return None,
+                    _ => c,
+                });
+            }
+            let value = ManifestLiteral::parse_json(&decoded).ok()?;
+            return (value.is_array() || value.is_object()).then_some(value);
+        }
+        if raw.starts_with(['"', '[', '{']) {
+            return ManifestLiteral::parse_json(raw).ok();
+        }
+        if raw.contains(['"', '\'']) {
+            return None;
+        }
+        if field.is_some_and(|field| {
+            field.kind == FieldKind::String && !(field.nullable && raw == "null")
+        }) {
+            return Some(Value::String(raw.into()));
+        }
+        match ManifestLiteral::parse_json(raw) {
+            Ok(value) => Some(value),
+            Err(JsonLiteralError::Syntax { .. }) => Some(Value::String(raw.into())),
+            Err(JsonLiteralError::InvalidValue) => None,
+        }
+    }
+
     pub fn from_file(text: &str) -> Option<Self> {
         let mut values = Map::new();
         for line in text.lines() {
             let (name, raw) = line.split_once('=')?;
-            let value = if let Some(quoted) = raw.strip_prefix('\'') {
-                let mut decoded = String::new();
-                let mut chars = quoted.strip_suffix('\'')?.chars();
-                while let Some(c) = chars.next() {
-                    decoded.push(if c == '\\' { chars.next()? } else { c });
-                }
-                ManifestLiteral::parse_json(&decoded).ok()?
-            } else {
-                ManifestLiteral::parse_json(raw).unwrap_or_else(|_| Value::String(raw.into()))
-            };
+            let value = Self::parse_value(raw, None)?;
             if name.is_empty()
                 || Self::value(&value) != raw
                 || values.insert(name.into(), value).is_some()

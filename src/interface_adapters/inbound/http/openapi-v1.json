@@ -8621,6 +8621,7 @@
         ],
         "operationId": "listConnections",
         "summary": "List connections for the signed-in user",
+        "description": "Returns only connections involving the signed-in user. Visibility and all filters apply before counting and pagination. Local connections without a contract are active. Deleted connections are excluded.",
         "security": [
           {
             "APIKeyHeader": []
@@ -8689,6 +8690,15 @@
             "schema": {
               "type": "string",
               "format": "uuid"
+            }
+          },
+          {
+            "name": "search_string",
+            "in": "query",
+            "required": false,
+            "description": "Case-insensitive substring of either locally available Unit name. Blank input leaves the list unfiltered.",
+            "schema": {
+              "type": "string"
             }
           },
           {
@@ -15104,6 +15114,37 @@
         },
         "description": "Local connections with one owner have only the required fields. Signed connections include the local direction, proposal, status and output proof. Active contracts include both proofs."
       },
+      "ConnectionListItem": {
+        "description": "Current local Unit and topic names are separate from the signed payload. Unavailable names on remote endpoints are null.",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ConnectionRead"
+          },
+          {
+            "type": "object",
+            "required": [
+              "output_unit_name",
+              "input_unit_name",
+              "output_topic_name",
+              "input_topic_name"
+            ],
+            "properties": {
+              "output_unit_name": {
+                "type": ["string", "null"]
+              },
+              "input_unit_name": {
+                "type": ["string", "null"]
+              },
+              "output_topic_name": {
+                "type": ["string", "null"]
+              },
+              "input_topic_name": {
+                "type": ["string", "null"]
+              }
+            }
+          }
+        ]
+      },
       "ConnectionPage": {
         "type": "object",
         "required": [
@@ -15117,7 +15158,7 @@
           "links": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ConnectionRead"
+              "$ref": "#/components/schemas/ConnectionListItem"
             }
           }
         }

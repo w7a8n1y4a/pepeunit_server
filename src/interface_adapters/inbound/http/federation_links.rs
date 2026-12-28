@@ -170,6 +170,7 @@ impl FederatedLinksApi {
                 _ => None,
             },
             unit_io_uuid: query.uuid("unit_io_uuid", &mut detail),
+            search_string: query.one("search_string").map(str::to_owned),
         };
         let page = query.page(&mut detail);
         if !detail.is_empty() {

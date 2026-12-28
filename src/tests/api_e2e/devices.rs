@@ -561,12 +561,8 @@ impl Run {
         Api::expect(self.api.request(Method::POST,"/permissions",Some(&user.token))
             .json(&json!({"resource_type":"UnitIO","resource_uuid":output.uuid,"agent_type":"User","agent_uuid":other.uuid})),
             StatusCode::NOT_FOUND).await?;
-        let target = Device::configure(
-            &self.api,
-            &other.token,
-            &self.unit(&other, &repo, "Private").await?,
-        )
-        .await?;
+        let target_row = self.unit(&other, &repo, "Private").await?;
+        let target = Device::configure(&self.api, &other.token, &target_row).await?;
         let input = target.topic("input", "binary_input")?;
         let output = device.topic("output", "binary_output")?;
         Api::expect_error(
@@ -617,6 +613,7 @@ impl Run {
                     ("unit_io_uuid", input.uuid.as_str()),
                     ("status", "Pending"),
                     ("type", "Internal"),
+                    ("search_string", Api::field(&row, "name")?),
                 ]),
             StatusCode::OK,
         )
@@ -626,11 +623,32 @@ impl Run {
             pending["count"] == 1
                 && received["uuid"] == uuid
                 && received["direction"] == "Input"
+                && received["output_unit_name"] == row["name"]
+                && received["input_unit_name"] == target_row["name"]
+                && received["output_topic_name"] == "binary_output"
+                && received["input_topic_name"] == "binary_input"
                 && received["payload"] == payload
                 && received["output_signature"] == proof
                 && received["output_public_key"] == user.key.public_key,
             "Invalid received proposal"
         );
+        let search = |token: &str, name: &str| {
+            self.api.request(Method::GET, links, Some(token)).query(&[
+                ("search_string", name),
+                ("unit_io_uuid", input.uuid.as_str()),
+            ])
+        };
+        let needle = Api::field(&target_row, "name")?.to_uppercase();
+        for request in [
+            search(&self.owner, &needle),
+            search(&user.token, "no-such-unit"),
+        ] {
+            let result = Api::json(request, StatusCode::OK).await?;
+            ensure!(
+                result == json!({"count":0,"links":[]}),
+                "Link search exposed an unrelated connection"
+            );
+        }
         let accept = |signature: &str| {
             self.api
                 .request(
@@ -652,6 +670,17 @@ impl Run {
             result["status"] == "Active" && result["input_signature"] == signature,
             "Missing acceptance proof"
         );
+        let active = Api::json(
+            search(&user.token, &needle).query(&[("status", "Active")]),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            active["count"] == 1
+                && active["links"][0]["uuid"] == uuid
+                && active["links"][0]["input_unit_name"] == target_row["name"],
+            "The output owner could not find a connection by its input Unit name"
+        );
         let from = UnitConnection::connect(&device.environment).await?;
         let mut to = UnitConnection::connect(&target.environment).await?;
         to.subscribe(&input).await?;
@@ -671,6 +700,11 @@ impl Run {
         )
         .await?;
         Api::expect_error(propose(), StatusCode::UNPROCESSABLE_ENTITY, "LINK_EXISTS").await?;
+        let deleted = Api::json(search(&user.token, &needle), StatusCode::OK).await?;
+        ensure!(
+            deleted == json!({"count":0,"links":[]}),
+            "Link search returned a deleted connection"
+        );
         Ok(())
     }
 
@@ -1488,6 +1522,26 @@ impl Run {
         )
         .await?;
         Api::json(create(&pair), StatusCode::CREATED).await?;
+        let page = Api::json(
+            self.api
+                .request(Method::GET, "/federation/links", Some(&user.token))
+                .query(&[
+                    ("search_string", Api::field(&private, "name")?),
+                    ("status", "Active"),
+                    ("type", "Internal"),
+                ]),
+            StatusCode::OK,
+        )
+        .await?;
+        let local = &page["links"][0];
+        ensure!(
+            page["count"] == 1
+                && local["output_unit_name"] == public["name"]
+                && local["input_unit_name"] == private["name"]
+                && local["output_topic_name"] == "variable_counter"
+                && local["input_topic_name"] == "bounded_counter",
+            "Local links must expose both Unit names and topic names"
+        );
         Api::expect_error(
             create(&pair),
             StatusCode::UNPROCESSABLE_ENTITY,

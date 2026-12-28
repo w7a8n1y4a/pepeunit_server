@@ -39,6 +39,17 @@ pub struct LinkFilter {
     pub external: Option<bool>,
     pub status: Option<LinkStatus>,
     pub unit_io_uuid: Option<Uuid>,
+    pub search_string: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct LinkListItem {
+    #[serde(flatten)]
+    pub link: LinkCard,
+    pub output_unit_name: Option<String>,
+    pub input_unit_name: Option<String>,
+    pub output_topic_name: Option<String>,
+    pub input_topic_name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -98,7 +109,7 @@ pub trait LinkStore: Send + Sync {
         user: Uuid,
         filter: LinkFilter,
         page: Page,
-    ) -> impl Future<Output = Result<Paged<LinkCard>>> + Send;
+    ) -> impl Future<Output = Result<Paged<LinkListItem>>> + Send;
     fn owned(
         &self,
         user: Uuid,
@@ -250,7 +261,7 @@ where
         agent: &Agent,
         filter: LinkFilter,
         page: Page,
-    ) -> Result<Paged<LinkCard>, ApplicationError> {
+    ) -> Result<Paged<LinkListItem>, ApplicationError> {
         let user = Authorization(agent).user(UserRole::User)?;
         Ok(self.store.list_links(user.uuid, filter, page).await?)
     }

@@ -10,7 +10,7 @@ use crate::entities::{
     notifications::ActivityNotice,
 };
 use crate::use_cases::{
-    federation::links::{LinkCard, LinkFilter, LinkStore},
+    federation::links::{LinkCard, LinkFilter, LinkListItem, LinkStore},
     pagination::{Page, Paged},
 };
 
@@ -95,20 +95,32 @@ struct ListedLink {
     link: StoredLink,
     output_unit: Option<Uuid>,
     input_unit: Option<Uuid>,
+    output_unit_name: Option<String>,
+    input_unit_name: Option<String>,
+    output_topic_name: Option<String>,
+    input_topic_name: Option<String>,
 }
 
 impl ListedLink {
-    fn card(self, user: Uuid) -> Result<LinkCard> {
-        if self.link.proposal_uuid.is_some() {
-            return Ok(self.link.signed(Some(user))?.into());
-        }
-        Ok(LinkCard::Internal {
-            kind: "Internal",
-            uuid: self.link.uuid,
-            output_uuid: self.link.output_uuid.context("Missing Output")?,
-            input_uuid: self.link.input_uuid.context("Missing Input")?,
-            output_unit_uuid: self.output_unit.context("Missing Output Unit")?,
-            input_unit_uuid: self.input_unit.context("Missing Input Unit")?,
+    fn card(self, user: Uuid) -> Result<LinkListItem> {
+        let link = if self.link.proposal_uuid.is_some() {
+            self.link.signed(Some(user))?.into()
+        } else {
+            LinkCard::Internal {
+                kind: "Internal",
+                uuid: self.link.uuid,
+                output_uuid: self.link.output_uuid.context("Missing Output")?,
+                input_uuid: self.link.input_uuid.context("Missing Input")?,
+                output_unit_uuid: self.output_unit.context("Missing Output Unit")?,
+                input_unit_uuid: self.input_unit.context("Missing Input Unit")?,
+            }
+        };
+        Ok(LinkListItem {
+            link,
+            output_unit_name: self.output_unit_name,
+            input_unit_name: self.input_unit_name,
+            output_topic_name: self.output_topic_name,
+            input_topic_name: self.input_topic_name,
         })
     }
 }
@@ -117,11 +129,15 @@ macro_rules! list_filter {
     ()=>{ " FROM links l
            LEFT JOIN units_io outgoing ON outgoing.uuid=l.output_uuid
            LEFT JOIN units_io incoming ON incoming.uuid=l.input_uuid
+           LEFT JOIN units source ON source.uuid=outgoing.unit_uuid
+           LEFT JOIN units target ON target.uuid=incoming.unit_uuid
            WHERE (l.creator_uuid=$1 OR (l.remote_instance_key_hash IS NULL AND incoming.creator_uuid=$1))
              AND l.status IS DISTINCT FROM 'Deleted'
              AND ($2::boolean IS NULL OR (l.remote_instance_key_hash IS NOT NULL)=$2)
              AND ($3::text IS NULL OR COALESCE(l.status,'Active')=$3)
-             AND ($4::uuid IS NULL OR $4 IN (l.input_uuid,l.output_uuid,l.remote_unit_io_uuid))" };
+             AND ($4::uuid IS NULL OR $4 IN (l.input_uuid,l.output_uuid,l.remote_unit_io_uuid))
+             AND ($5::text IS NULL OR strpos(lower(source.name),lower($5))>0
+                                   OR strpos(lower(target.name),lower($5))>0)" };
 }
 
 async fn notify(tx: &mut Transaction<'_, Postgres>, link: &SignedLink) -> Result<()> {
@@ -186,24 +202,33 @@ impl LinkStore for PostgresStore {
         user: Uuid,
         filter: LinkFilter,
         page: Page,
-    ) -> Result<Paged<LinkCard>> {
+    ) -> Result<Paged<LinkListItem>> {
+        let search = filter
+            .search_string
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let mut tx = self.read_snapshot().await?;
         let total_count = sqlx::query_scalar(concat!("SELECT count(*)", list_filter!()))
             .bind(user)
             .bind(filter.external)
             .bind(filter.status.map(LinkStatus::name))
             .bind(filter.unit_io_uuid)
+            .bind(search)
             .fetch_one(&mut *tx)
             .await?;
         let rows: Vec<ListedLink> = sqlx::query_as(concat!(
-            "SELECT l.*, outgoing.unit_uuid AS output_unit, incoming.unit_uuid AS input_unit",
+            "SELECT l.*, outgoing.unit_uuid AS output_unit, incoming.unit_uuid AS input_unit,
+                    source.name AS output_unit_name, target.name AS input_unit_name,
+                    outgoing.topic_name AS output_topic_name, incoming.topic_name AS input_topic_name",
             list_filter!(),
-            " ORDER BY (l.status='Pending') DESC NULLS LAST, l.uuid LIMIT $5 OFFSET $6"
+            " ORDER BY (l.status='Pending') DESC NULLS LAST, l.uuid LIMIT $6 OFFSET $7"
         ))
         .bind(user)
         .bind(filter.external)
         .bind(filter.status.map(LinkStatus::name))
         .bind(filter.unit_io_uuid)
+        .bind(search)
         .bind(page.limit)
         .bind(page.offset)
         .fetch_all(&mut *tx)

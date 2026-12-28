@@ -452,6 +452,7 @@ async fn signed_links(internal: bool) -> Result<()> {
                 external: Some(!internal),
                 status: Some(LinkStatus::Pending),
                 unit_io_uuid: Some(input_id),
+                search_string: Some(" AMp ".into()),
             },
             Page {
                 offset: 0,
@@ -463,6 +464,30 @@ async fn signed_links(internal: bool) -> Result<()> {
     let card = serde_json::to_value(&page.items[0])?;
     assert_eq!(card["direction"], "Input");
     assert_eq!(card["payload"], payload);
+    assert_eq!(card["input_unit_name"], "lamp");
+    assert_eq!(card["input_topic_name"], "power");
+    assert_eq!(
+        card["output_unit_name"].as_str(),
+        internal.then_some("sensor")
+    );
+    assert_eq!(
+        card["output_topic_name"].as_str(),
+        internal.then_some("signal")
+    );
+    let matching = source
+        .list(
+            &author,
+            LinkFilter {
+                search_string: Some("lamp".into()),
+                ..Default::default()
+            },
+            Page {
+                limit: 1,
+                offset: 0,
+            },
+        )
+        .await?;
+    assert_eq!(matching.total_count, i64::from(internal));
     let uuid = serde_json::from_value(card["uuid"].clone())?;
     let accept = |signature| Action::Accept { uuid, signature };
     assert!(
@@ -1231,6 +1256,7 @@ async fn federation_known_owner_key_is_omitted_and_retried_only_once_per_side() 
                 external: Some(true),
                 status: Some(LinkStatus::Active),
                 unit_io_uuid: Some(f.output_uuid),
+                search_string: Some("SenS".into()),
             },
             Page {
                 limit: 1,
@@ -1240,6 +1266,11 @@ async fn federation_known_owner_key_is_omitted_and_retried_only_once_per_side() 
         .await?;
     assert_eq!(listed.total_count, 2);
     assert_eq!(listed.items.len(), 1);
+    let card = serde_json::to_value(&listed.items[0])?;
+    assert_eq!(card["output_unit_name"], "sensor");
+    assert_eq!(card["output_topic_name"], "signal");
+    assert_eq!(card.get("input_unit_name"), Some(&Value::Null));
+    assert_eq!(card.get("input_topic_name"), Some(&Value::Null));
     Ok(())
 }
 
@@ -1554,6 +1585,70 @@ async fn federation_outbound_retries_once_then_records_ack_timeout_and_backpress
     Ok(())
 }
 
+async fn link_search_filters_visible_unit_names_before_pagination() -> Result<()> {
+    let db = TestDatabase::new().await?;
+    let creator = db.register(&TestDatabase::key()?).await?.uuid;
+    let author = Agent::User(UserAgent {
+        uuid: creator,
+        role: UserRole::User,
+    });
+    let repo = db.local_repo(creator).await?;
+    let hub = db
+        .local_unit(creator, repo, "hub-one", Visibility::Private)
+        .await?;
+    let output = db
+        .local_io(hub, "signal", Direction::Output, Visibility::Private, 0)
+        .await?;
+    for name in ["lamp_a", "lamp_b", "lampX"] {
+        let unit = db
+            .local_unit(creator, repo, name, Visibility::Private)
+            .await?;
+        let input = db
+            .local_io(unit, "power", Direction::Input, Visibility::Private, 0)
+            .await?;
+        db.local_link(creator, output, input).await?;
+    }
+    let links = service(&db, &"a".repeat(64))?;
+    let search = |s: &str| LinkFilter {
+        search_string: Some(s.into()),
+        external: Some(false),
+        status: Some(LinkStatus::Active),
+        ..Default::default()
+    };
+    let page = |offset| Page { offset, limit: 1 };
+    let mut names = Vec::new();
+    for offset in 0..=2 {
+        let result = links.list(&author, search("LaMp_"), page(offset)).await?;
+        assert_eq!(result.total_count, 2);
+        assert_eq!(result.items.len(), usize::from(offset < 2));
+        for item in result.items {
+            assert_eq!(item.output_unit_name.as_deref(), Some("hub-one"));
+            assert_eq!(item.output_topic_name.as_deref(), Some("signal"));
+            assert_eq!(item.input_topic_name.as_deref(), Some("power"));
+            names.push(item.input_unit_name.unwrap());
+        }
+    }
+    names.sort();
+    assert_eq!(names, ["lamp_a", "lamp_b"]);
+    for (text, count) in [("hub", 3), ("   ", 3), ("power", 0), ("%", 0)] {
+        assert_eq!(
+            links
+                .list(&author, search(text), page(0))
+                .await?
+                .total_count,
+            count
+        );
+    }
+    let outsider = Agent::User(UserAgent {
+        uuid: Uuid::new_v4(),
+        role: UserRole::Owner,
+    });
+    let result = links.list(&outsider, search("hub"), page(0)).await?;
+    assert_eq!(result.total_count, 0);
+    assert!(result.items.is_empty());
+    Ok(())
+}
+
 async fn local_links_between_users_require_both_signatures_without_network() -> Result<()> {
     signed_links(true).await
 }
@@ -1562,6 +1657,7 @@ async fn federation_link_negotiation_and_qos1_delivery_are_idempotent() -> Resul
 }
 
 cases! {
+    async link_search_filters_visible_unit_names_before_pagination,
     async federation_proposals_validate_owners_endpoints_signatures_and_compatibility,
     async federation_offer_timeout_preserves_pending_until_rejected_or_deleted,
     async federation_known_owner_key_is_omitted_and_retried_only_once_per_side,

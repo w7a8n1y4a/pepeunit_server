@@ -273,7 +273,7 @@ async fn grpc_exchanges_cards_lists_and_signed_search_across_a_gateway() -> Resu
             .is_none()
     );
     assert!(a.node.request(c_hash, "GetInstance", card).await.is_err());
-    assert_eq!(c.node.summary(true).await?["user_count"], 1);
+    assert_eq!(c.node.summary(true).await?["user_count"], 2);
     let response = a
         .node
         .request(c_hash, "SearchUsers", json!({"limit":10,"offset":0}))
@@ -332,10 +332,47 @@ async fn grpc_exchanges_cards_lists_and_signed_search_across_a_gateway() -> Resu
         json!([{"name":"power","uuid":input,"type":"Input"}])
     );
     super::federation_links::across_gateway(&a.db, &a.node, &c.db, &c.node, repo).await?;
+    let output =
+        c.db.local_io(unit, "meter", Direction::Output, Visibility::Private, 2)
+            .await?;
+    c.db.local_link(owner.uuid, output, input).await?;
+    for source in [&a.node, &gateway.node] {
+        let reply = source
+            .request(c_hash, "GetInstance", source.card().await?)
+            .await?;
+        assert_eq!(
+            reply["instance"]["feature_flags"]["pu_ff_federation_enable"],
+            true
+        );
+        assert_eq!(
+            reply["state"],
+            json!({
+                "user_count":2, "unit_count":11, "unit_io_count":3, "repo_count":51,
+                "internal_link_count":1, "external_link_count":1, "trust_peer_count":2
+            })
+        );
+    }
     let p = c.peer(&a).await?;
+    c.db.store
+        .collection_failed(p.uuid, "RequestTimeout")
+        .await?;
+    let summary = c.node.summary(false).await?;
+    assert_eq!(summary["user_count"], 5);
+    assert_eq!(summary["unit_count"], 12);
+    assert_eq!(summary["unit_io_count"], 4);
+    assert_eq!(summary["repo_count"], 51);
+    assert_eq!(summary["internal_link_count"], 1);
+    assert_eq!(summary["external_link_count"], 1);
     c.db.store
         .update_peer_trust(p.uuid, PeerTrust::Blocking, Some(a_hash), Some("Other"))
         .await?;
+    for moderator in [false, true] {
+        let summary = c.node.summary(moderator).await?;
+        assert_eq!(summary["blocked_count"], u64::from(moderator));
+        assert_eq!(summary["user_count"], 3);
+        assert_eq!(summary["unit_count"], 11);
+        assert_eq!(summary["unit_io_count"], 3);
+    }
     assert!(c.node.path(a_hash, None).await.is_err());
     assert!(
         a.node
@@ -366,8 +403,8 @@ async fn scheduler_pulls_once_publishes_to_the_direct_neighbor_and_stops_when_di
             if !global.peer(&local).await?.needs_schedule
                 && !local.peer(&global).await?.needs_schedule
                 && local.imports.load(Ordering::Relaxed) == 1
-                && global.node.summary(true).await?["user_count"] == 1
-                && local.node.summary(true).await?["user_count"] == 1
+                && global.node.summary(true).await?["user_count"] == 2
+                && local.node.summary(true).await?["user_count"] == 2
             {
                 break Ok::<(), anyhow::Error>(());
             }
@@ -407,6 +444,9 @@ async fn scheduler_pulls_once_publishes_to_the_direct_neighbor_and_stops_when_di
     })
     .await??;
     assert_eq!(local.imports.load(Ordering::Relaxed), 2);
+    assert_eq!(global.node.summary(true).await?["repo_count"], 2);
+    assert_eq!(local.node.summary(true).await?["repo_count"], 0);
+    assert_eq!(local.node.summary(true).await?["user_count"], 2);
     sqlx::query("UPDATE instance_settings SET pu_ff_federation_enable=false")
         .execute(&global.db.sql)
         .await?;
@@ -471,7 +511,25 @@ async fn local_instances_exchange_through_two_gateways_with_neighbor_trust() -> 
     assert_eq!(d.peer(&a).await?.trust_status, "Pending");
     Ok(())
 }
+async fn federation_summary_counts_the_current_instance_once() -> Result<()> {
+    let node = TestNode::new(None).await?;
+    let before = node.node.summary(false).await?;
+    assert_eq!(before["user_count"], 1);
+    let own = node.node.fingerprint();
+    sqlx::query("INSERT INTO peers(uuid,url,trust_status,instance_key_hash,consecutive_success_count,create_datetime)
+              VALUES(gen_random_uuid(),'','Trust',$1,0,now())")
+        .bind(own).execute(&node.db.sql).await?;
+    assert!(
+        node.db
+            .store
+            .set_card(own, node.node.card().await?, None)
+            .await?
+    );
+    assert_eq!(node.node.summary(false).await?, before);
+    Ok(())
+}
 cases! {
+    async federation_summary_counts_the_current_instance_once,
     async local_instances_exchange_through_two_gateways_with_neighbor_trust,
     async grpc_exchanges_cards_lists_and_signed_search_across_a_gateway,
     async scheduler_pulls_once_publishes_to_the_direct_neighbor_and_stops_when_disabled,

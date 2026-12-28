@@ -192,7 +192,7 @@ impl Local {
         })
     }
 
-    async fn exchange_card(&mut self, local: &Value) -> Result<()> {
+    async fn exchange_card(&mut self, local: &Value) -> Result<Value> {
         let request_id = Uuid::new_v4().to_string();
         let route = vec![self.key.hash.clone(), self.gateway.clone()];
         let document = json!({
@@ -239,7 +239,7 @@ impl Local {
                     && response["instance"]["supported_protocol_versions"] == json!(["V1"]),
                 "Unexpected gateway instance card"
             );
-            return Ok(());
+            return Ok(response);
         }
     }
 }
@@ -283,7 +283,14 @@ impl Run {
                 Client::connect(format!("http://{}", ApiE2eEnvironment::ISOLATED_GATEWAY)).await?;
             let mut local = Local::connect(self, &mut client).await?;
             let sent = card();
-            local.exchange_card(&sent).await?;
+            let gateway = local.exchange_card(&sent).await?;
+            ensure!(
+                gateway["instance"]["feature_flags"] == self.instance["feature_flags"]
+                    && gateway["state"]["user_count"]
+                        .as_u64()
+                        .is_some_and(|count| count > 0),
+                "Missing local gateway flags or users"
+            );
             let peer = self.local_peer(&local.key.hash).await?;
             ensure!(
                 peer["trust_status"] == "Trust"
@@ -300,6 +307,23 @@ impl Run {
                 |peer| peer["trust_status"] == "Trust" && peer["connected"] == false,
             )
             .await?;
+            let summary = self
+                .api
+                .get("/federation/summary", Some(&self.owner))
+                .await?;
+            for key in ["user_count", "unit_count", "unit_io_count"] {
+                let local_count = gateway["state"][key]
+                    .as_u64()
+                    .context("Missing gateway count")?;
+                let remote_count = sent["state"][key].as_u64().context("Missing peer count")?;
+                ensure!(
+                    summary[key] == local_count + remote_count,
+                    "Invalid federation {key}"
+                );
+            }
+            for key in ["repo_count", "internal_link_count", "external_link_count"] {
+                ensure!(summary[key] == gateway["state"][key], "Invalid local {key}");
+            }
             Ok(())
         })
         .await

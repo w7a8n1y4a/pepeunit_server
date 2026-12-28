@@ -228,27 +228,60 @@ impl PostgresStore {
         Ok(removed.is_some())
     }
 
+    const LOCAL_COUNTERS: &'static str = "SELECT
+        (SELECT count(*) FROM users) AS user_count,
+        (SELECT count(*) FROM repo) AS repo_count,
+        (SELECT count(*) FROM units) AS unit_count,
+        (SELECT count(*) FROM units_io) AS unit_io_count,
+        count(*) FILTER (WHERE remote_instance_key_hash IS NULL AND (status IS NULL OR status='Active')) AS internal_link_count,
+        count(*) FILTER (WHERE remote_instance_key_hash IS NOT NULL AND status='Active') AS external_link_count
+        FROM links";
+
     pub(crate) async fn local_counters(&self) -> Result<Value> {
-        Ok(sqlx::query_scalar::<_,Json<Value>>("SELECT jsonb_build_object(
-            'user_count',(SELECT count(*) FROM users),'repo_count',(SELECT count(*) FROM repo),'unit_count',(SELECT count(*) FROM units),
-            'unit_io_count',(SELECT count(*) FROM units_io),'trust_peer_count',(SELECT count(*) FROM peers WHERE trust_status='Trust'),
-            'internal_link_count',count(*) FILTER(WHERE remote_instance_key_hash IS NULL AND (status IS NULL OR status='Active')),
-            'external_link_count',count(*) FILTER(WHERE remote_instance_key_hash IS NOT NULL AND status='Active')) FROM links")
-        .fetch_one(&self.pool).await?.0)
+        let sql = format!(
+            "SELECT to_jsonb(counters) || jsonb_build_object('trust_peer_count',
+                (SELECT count(*) FROM peers WHERE trust_status='Trust'))
+             FROM ({}) counters",
+            Self::LOCAL_COUNTERS
+        );
+        Ok(sqlx::query_scalar::<_, Json<Value>>(AssertSqlSafe(sql))
+            .fetch_one(&self.pool)
+            .await?
+            .0)
     }
-    pub(crate) async fn federated_totals(&self, moderator: bool) -> Result<Value> {
-        Ok(sqlx::query_scalar::<_,Json<Value>>("WITH known AS (SELECT trust_status,CASE WHEN trust_status='Trust' THEN state->'state' END AS counts
-             FROM peers WHERE $1 OR trust_status<>'Blocked')
-             SELECT jsonb_build_object('total_count',count(*),'trust_count',count(*) FILTER(WHERE trust_status='Trust'),
-             'new_count',count(*) FILTER(WHERE trust_status='New'),'pending_count',count(*) FILTER(WHERE trust_status='Pending'),
-             'blocked_count',count(*) FILTER(WHERE trust_status='Blocked'),
-             'user_count',COALESCE(SUM((counts->>'user_count')::bigint),0),
-             'repo_count',COALESCE(SUM((counts->>'repo_count')::bigint),0),
-             'unit_count',COALESCE(SUM((counts->>'unit_count')::bigint),0),
-             'unit_io_count',COALESCE(SUM((counts->>'unit_io_count')::bigint),0),
-             'internal_link_count',COALESCE(SUM((counts->>'internal_link_count')::bigint),0),
-             'external_link_count',COALESCE(SUM((counts->>'external_link_count')::bigint),0)) FROM known")
-            .bind(moderator).fetch_one(&self.pool).await?.0)
+
+    pub(crate) async fn federated_totals(&self, moderator: bool, own: &str) -> Result<Value> {
+        let sql = format!(
+            "WITH known AS (
+                SELECT trust_status, CASE WHEN trust_status='Trust' THEN state->'state' END AS counts
+                FROM peers WHERE ($1 OR trust_status<>'Blocked') AND instance_key_hash IS DISTINCT FROM $2
+             ), remote AS (
+                SELECT count(*) AS total_count,
+                    count(*) FILTER (WHERE trust_status='Trust') AS trust_count,
+                    count(*) FILTER (WHERE trust_status='New') AS new_count,
+                    count(*) FILTER (WHERE trust_status='Pending') AS pending_count,
+                    count(*) FILTER (WHERE trust_status='Blocked') AS blocked_count,
+                    coalesce(sum((counts->>'user_count')::bigint),0) AS user_count,
+                    coalesce(sum((counts->>'unit_count')::bigint),0) AS unit_count,
+                    coalesce(sum((counts->>'unit_io_count')::bigint),0) AS unit_io_count
+                FROM known
+             )
+             SELECT to_jsonb(summary) FROM (
+                SELECT r.total_count,r.trust_count,r.new_count,r.pending_count,r.blocked_count,
+                    l.user_count + r.user_count AS user_count,
+                    l.unit_count + r.unit_count AS unit_count,
+                    l.unit_io_count + r.unit_io_count AS unit_io_count,
+                    l.repo_count,l.internal_link_count,l.external_link_count
+                FROM ({}) l CROSS JOIN remote r
+             ) summary",
+            Self::LOCAL_COUNTERS
+        );
+        Ok(sqlx::query_scalar::<_, Json<Value>>(AssertSqlSafe(sql))
+            .bind(moderator)
+            .bind(own)
+            .fetch_one(&self.pool)
+            .await?
+            .0)
     }
     pub(crate) async fn federation_list(
         &self,

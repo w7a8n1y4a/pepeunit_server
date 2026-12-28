@@ -161,7 +161,7 @@ where
             }
             (View::Control, Decree::ScanAll) => (
                 "Operation scheduled",
-                self.scan.execute(agent, PeerScan::All).await?,
+                self.scan.execute(agent, PeerScan::All).await?.uuid,
             ),
             (View::Control, Decree::UpdateAllRepos) => (
                 "Operation scheduled",
@@ -189,7 +189,7 @@ where
                     .context("Telegram peer UUID is invalid")?;
                 (
                     "Peer scan scheduled",
-                    self.scan.execute(agent, PeerScan::One(uuid)).await?,
+                    self.scan.execute(agent, PeerScan::One(uuid)).await?.uuid,
                 )
             }
             _ => return Ok(BotOutcome::Expired),

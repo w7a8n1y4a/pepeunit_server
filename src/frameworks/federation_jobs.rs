@@ -2,10 +2,10 @@ use super::job_limits::{Job, JobLimits};
 use crate::interface_adapters::{federation::Federation, outbound::postgres::PostgresStore};
 use crate::use_cases::{
     errors::ApplicationError,
-    federation::management::{FederationScheduler, PeerScan},
+    federation::management::{FederationScheduler, PeerScan, ScheduledScan},
     operations::{CreateOperation, FinishOperation},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::time::Duration;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
@@ -48,7 +48,7 @@ impl FederationScheduler for FederationJobs {
         creator: Uuid,
         scan: PeerScan,
         cooldown: Option<Duration>,
-    ) -> Result<Uuid, ApplicationError> {
+    ) -> Result<ScheduledScan, ApplicationError> {
         let store = self.store.clone();
         let start = CreateOperation(store.clone());
         let kind = scan.operation();
@@ -66,7 +66,7 @@ impl FederationScheduler for FederationJobs {
         };
         let shutdown = self.shutdown.clone();
         let worker = self.node.clone();
-        drop(self.tasks.spawn(async move {
+        let job = self.tasks.spawn(async move {
             let outcome = tokio::select! {
                 () = shutdown.cancelled() => return,
                 outcome = permit.execute(worker.scan(scan)) => outcome,
@@ -74,7 +74,13 @@ impl FederationScheduler for FederationJobs {
             if let Err(error) = FinishOperation(store).execute(uuid, outcome).await {
                 tracing::error!(%uuid, %error, "Cannot record federation operation result");
             }
-        }));
-        Ok(uuid)
+        });
+        Ok(ScheduledScan {
+            uuid,
+            completion: Box::pin(async move {
+                job.await.context("Federation scan task failed")?;
+                Ok(())
+            }),
+        })
     }
 }

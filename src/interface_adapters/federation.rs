@@ -72,7 +72,7 @@ struct Network {
     sessions: Mutex<HashMap<String, Session>>,
     invites: InviteCache,
     connecting: Mutex<HashSet<String>>,
-    scanning: Mutex<HashSet<Uuid>>,
+    scanning: Mutex<HashMap<Uuid, Arc<tokio::sync::Notify>>>,
     pending: Mutex<HashMap<Uuid, Pending>>,
     received: Mutex<HashMap<(String, Uuid), Instant>>,
     deferred: Mutex<HashMap<Uuid, i64>>,
@@ -375,7 +375,7 @@ impl Federation {
         .await
     }
     pub(crate) async fn summary(&self, moderator: bool) -> Result<Value> {
-        let mut value = self.store().federated_totals(moderator).await?;
+        let mut value = self.store().federated_totals(moderator, self.own()).await?;
         let connected = self
             .0
             .sessions

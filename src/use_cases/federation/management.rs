@@ -2,6 +2,7 @@ use std::{future::Future, time::Duration};
 
 use anyhow::Result;
 use chrono::Utc;
+use futures_util::future::BoxFuture;
 use uuid::Uuid;
 
 use crate::entities::{
@@ -45,13 +46,18 @@ impl PeerScan {
     }
 }
 
+pub struct ScheduledScan {
+    pub uuid: Uuid,
+    pub completion: BoxFuture<'static, Result<(), ApplicationError>>,
+}
+
 pub trait FederationScheduler: Send + Sync {
     fn schedule_scan(
         &self,
         creator: Uuid,
         scan: PeerScan,
         cooldown: Option<Duration>,
-    ) -> impl Future<Output = Result<Uuid, ApplicationError>> + Send;
+    ) -> impl Future<Output = Result<ScheduledScan, ApplicationError>> + Send;
 }
 
 pub struct RegisterPeer<R>(pub R);
@@ -167,7 +173,11 @@ impl<R: PeerManagement> RemovePeer<R> {
 impl<R: PeerManagement + FederationRuntime, S: FederationScheduler> SchedulePeerScan<R, S> {
     const SCAN_ALL_COOLDOWN: Duration = Duration::from_secs(600);
 
-    pub async fn execute(&self, agent: &Agent, scan: PeerScan) -> Result<Uuid, ApplicationError> {
+    pub async fn execute(
+        &self,
+        agent: &Agent,
+        scan: PeerScan,
+    ) -> Result<ScheduledScan, ApplicationError> {
         let creator = Authorization(agent).user(UserRole::Admin)?.uuid;
         FederationSettings::enabled(self.store.federation_settings().await?)?;
         let cooldown = match scan {

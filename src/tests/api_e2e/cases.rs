@@ -1311,26 +1311,19 @@ impl Run {
             .to_string();
         let scan = format!("/peers/{id}/scan");
         Api::expect(
-            self.api.request(Method::POST, &scan, Some(&admin.token)),
+            self.api
+                .request(Method::POST, &scan, Some(&admin.token))
+                .query(&[("wait", true)]),
             StatusCode::NO_CONTENT,
         )
         .await?;
-        let rejected = Api::wait(
-            Api::EVENT_TIMEOUT,
-            "Federation did not report the private peer scan",
-            || async {
-                let peers = self.api.get("/peers", Some(&admin.token)).await?;
-                Ok(peers["peers"]
-                    .as_array()
-                    .context("Peer list is missing")?
-                    .iter()
-                    .find(|peer| peer["uuid"] == id)
-                    .cloned()
-                    .unwrap_or_default())
-            },
-            |peer| !peer["last_collection_status"].is_null(),
-        )
-        .await?;
+        let peers = self.api.get("/peers", Some(&admin.token)).await?;
+        let rejected = peers["peers"]
+            .as_array()
+            .context("Peer list is missing")?
+            .iter()
+            .find(|peer| peer["uuid"] == id)
+            .context("Missing peer after completed scan")?;
         ensure!(
             rejected["last_collection_status"] == "Error"
                 && rejected["state"].is_null()

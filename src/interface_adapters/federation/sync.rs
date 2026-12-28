@@ -1,6 +1,7 @@
 use super::*;
 use crate::use_cases::{errors::ApplicationError, federation::management::PeerScan};
 use futures_util::{StreamExt, TryStreamExt, stream};
+use std::collections::hash_map::Entry;
 
 struct PeerRoute {
     url: String,
@@ -48,7 +49,10 @@ impl PeerUpdates {
 struct Scanning<'a>(&'a Network, Uuid);
 impl Drop for Scanning<'_> {
     fn drop(&mut self) {
-        self.0.scanning.lock().unwrap().remove(&self.1);
+        let completed = self.0.scanning.lock().unwrap().remove(&self.1);
+        if let Some(completed) = completed {
+            completed.notify_waiters();
+        }
     }
 }
 impl Federation {
@@ -262,7 +266,17 @@ impl Federation {
             self.timing().enabled && peer.trust_status != "Blocked",
             "PeerTrustRequired"
         );
-        if !self.0.scanning.lock().unwrap().insert(peer.uuid) {
+        let pending = match self.0.scanning.lock().unwrap().entry(peer.uuid) {
+            Entry::Occupied(entry) => Some(entry.get().clone().notified_owned()),
+            Entry::Vacant(entry) => {
+                entry.insert(Arc::default());
+                None
+            }
+        };
+        if let Some(done) = pending {
+            if manual {
+                done.await;
+            }
             return Ok(());
         }
         let _guard = Scanning(&self.0, peer.uuid);

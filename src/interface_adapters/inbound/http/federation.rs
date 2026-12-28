@@ -11,9 +11,11 @@ use crate::{
     },
 };
 use serde_json::Value;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-use super::{ApiError, PeerResponse, SessionHeaders, ValidationIssue, session};
+use super::{
+    ApiError, PeerResponse, Query, SessionHeaders, ValidationIssue, ValidationResponse, session,
+};
 use crate::entities::federation::PeerTrust;
 use crate::use_cases::{
     federation::{
@@ -28,7 +30,7 @@ use crate::use_cases::{
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, RawQuery, State},
     http::StatusCode,
     routing::{get, patch, post},
 };
@@ -240,25 +242,50 @@ where
         Ok(StatusCode::NO_CONTENT)
     }
 
+    const SCAN_WAIT: Duration = Duration::from_secs(15);
+
     async fn scan_one(
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
         Path(uuid): Path<String>,
+        RawQuery(query): RawQuery,
     ) -> Result<StatusCode, ApiError> {
-        let identity = session(&api.identity, &headers).await?;
-        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        api.scan
-            .execute(&identity.agent, PeerScan::One(uuid))
-            .await?;
-        Ok(StatusCode::NO_CONTENT)
+        api.schedule(headers, Some(uuid), query).await
     }
 
     async fn scan_all(
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
+        RawQuery(query): RawQuery,
     ) -> Result<StatusCode, ApiError> {
-        let identity = session(&api.identity, &headers).await?;
-        api.scan.execute(&identity.agent, PeerScan::All).await?;
+        api.schedule(headers, None, query).await
+    }
+
+    async fn schedule(
+        &self,
+        headers: SessionHeaders,
+        uuid: Option<String>,
+        query: Option<String>,
+    ) -> Result<StatusCode, ApiError> {
+        let identity = session(&self.identity, &headers).await?;
+        let scan = match uuid {
+            Some(uuid) => PeerScan::One(ValidationIssue::path_uuid("uuid", &uuid)?),
+            None => PeerScan::All,
+        };
+        let mut detail = Vec::new();
+        let wait = Query::new(query.as_deref())
+            .boolean("wait", &mut detail)
+            .unwrap_or_default();
+        if !detail.is_empty() {
+            return Err(ApiError::Request(ValidationResponse { detail }));
+        }
+        let job = self.scan.execute(&identity.agent, scan).await?;
+        if wait {
+            match tokio::time::timeout(Self::SCAN_WAIT, job.completion).await {
+                Ok(result) => result?,
+                Err(_) => return Ok(StatusCode::ACCEPTED),
+            }
+        }
         Ok(StatusCode::NO_CONTENT)
     }
 }

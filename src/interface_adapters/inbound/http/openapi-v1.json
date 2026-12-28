@@ -1580,9 +1580,34 @@
         ],
         "summary": "Scan all peers",
         "operationId": "scanPeers",
+        "parameters": [
+          {
+            "name": "wait",
+            "in": "query",
+            "description": "Wait up to 15 seconds for the scan to finish. Read the resulting peer status from GET /peers.",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
         "responses": {
+          "202": {
+            "description": "The requested wait elapsed. The scan continues in the background."
+          },
           "204": {
-            "description": "Successful Response"
+            "description": "Scan scheduled, or finished when wait=true. A finished scan can report a failed exchange."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
           },
           "429": {
             "$ref": "#/components/responses/RateLimitExceeded"
@@ -1623,11 +1648,24 @@
               "format": "uuid",
               "title": "Uuid"
             }
+          },
+          {
+            "name": "wait",
+            "in": "query",
+            "description": "Wait up to 15 seconds for the scan to finish. Read the resulting peer status from GET /peers.",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
           }
         ],
         "responses": {
+          "202": {
+            "description": "The requested wait elapsed. The scan continues in the background."
+          },
           "204": {
-            "description": "Successful Response"
+            "description": "Scan scheduled, or finished when wait=true. A finished scan can report a failed exchange."
           },
           "422": {
             "description": "Validation Error",
@@ -9007,7 +9045,8 @@
           "Federation"
         ],
         "operationId": "federationSummary",
-        "summary": "Sum the latest trusted peer cards",
+        "summary": "Read federation and local instance counts",
+        "description": "Users, units and UnitIOs include the current instance once plus the latest stored card of every other Trust peer, even while disconnected. A missing card contributes zero. Repositories and active links are counted on the current instance only.",
         "security": [
           {
             "APIKeyHeader": []
@@ -12502,6 +12541,7 @@
             "title": "Last Collection Error"
           },
           "state": {
+            "description": "Latest stored instance card, or null until received. The card's state contains only that instance's counters. Its instance.feature_flags contains the peer's feature flags.",
             "anyOf": [
               {
                 "additionalProperties": {
@@ -15201,26 +15241,32 @@
             "minimum": 0
           },
           "user_count": {
+            "description": "Users on the current instance and trusted peers.",
             "type": "integer",
             "minimum": 0
           },
           "repo_count": {
+            "description": "All repositories on the current instance.",
             "type": "integer",
             "minimum": 0
           },
           "unit_count": {
+            "description": "Units on the current instance and trusted peers.",
             "type": "integer",
             "minimum": 0
           },
           "unit_io_count": {
+            "description": "UnitIOs on the current instance and trusted peers.",
             "type": "integer",
             "minimum": 0
           },
           "internal_link_count": {
+            "description": "Active internal links on the current instance, including links with no status.",
             "type": "integer",
             "minimum": 0
           },
           "external_link_count": {
+            "description": "Active external links on the current instance.",
             "type": "integer",
             "minimum": 0
           }

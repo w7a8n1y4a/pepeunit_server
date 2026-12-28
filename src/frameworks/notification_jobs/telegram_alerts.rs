@@ -86,7 +86,7 @@ impl AlertDelivery {
         alerts: &mut mpsc::Receiver<Alert>,
     ) -> Result<()> {
         let settings = self.store.telegram_settings().await?;
-        if !settings.enabled || !settings.notifications || settings.token.is_empty() {
+        if !settings.enabled || settings.token.is_empty() {
             waiting.clear();
             return Ok(());
         }

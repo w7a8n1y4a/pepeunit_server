@@ -32,7 +32,6 @@ pub struct PendingNotification {
 }
 
 pub struct NotificationDeliveryLimits {
-    pub enabled: bool,
     pub batch: i64,
     pub small_text: usize,
     pub stream_maxlen: usize,
@@ -103,9 +102,6 @@ impl<
 {
     pub async fn execute(&self) -> Result<bool> {
         let limits = self.store.delivery_limits().await?;
-        if !limits.enabled {
-            return Ok(false);
-        }
         let batch = self.store.lock_pending(limits.batch).await?;
         let pending = batch.items();
         let is_full = pending.len() as i64 >= limits.batch;

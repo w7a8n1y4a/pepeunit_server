@@ -56,7 +56,31 @@ fn import_error_keeps_each_repository_and_reason_in_its_own_result() -> Result<(
     Ok(())
 }
 
+fn telegram_alerts_command_is_available_to_every_active_account() -> Result<()> {
+    use crate::entities::identity::UserRole;
+    use crate::interface_adapters::inbound::telegram::protocol::{BotCommand, TelegramCommand};
+    use crate::use_cases::identity::telegram::MenuAccess;
+
+    for (role, blocked) in [
+        (None, false),
+        (None, true),
+        (Some(UserRole::User), false),
+        (Some(UserRole::Admin), false),
+        (Some(UserRole::Owner), false),
+    ] {
+        let commands = BotCommand::for_access(&MenuAccess { role, blocked });
+        assert_eq!(
+            commands
+                .iter()
+                .any(|entry| matches!(entry.command, TelegramCommand::Alerts)),
+            role.is_some()
+        );
+    }
+    Ok(())
+}
+
 unit_cases! {
+    sync telegram_alerts_command_is_available_to_every_active_account,
     sync account_export_key_is_one_complete_result_without_a_body,
     sync account_export_completion_keeps_the_operation_status,
     sync import_error_keeps_each_repository_and_reason_in_its_own_result,

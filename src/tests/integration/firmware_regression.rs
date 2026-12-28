@@ -47,7 +47,7 @@ use crate::use_cases::{
     },
     errors::{ApplicationError, Fault},
     notifications::{
-        NotificationCursor, NotificationInbox, NotificationStream,
+        NotificationCursor, ReadNotification, SubscribeNotifications,
         delivery::DeliverPendingNotifications,
     },
     repositories::RepositoryTags,
@@ -591,7 +591,23 @@ async fn automatic_firmware_failures_notify_the_unit_owner_once_per_request() ->
     report_current_version().await?;
 
     let feed = RedisNotifications::new(&database.redis)?;
-    let mut subscription = feed.subscribe(owner, Duration::from_secs(5)).await?;
+    let subscribe = SubscribeNotifications {
+        runtime: store.clone(),
+        stream: feed.clone(),
+    };
+    assert!(matches!(
+        subscribe.execute(&Agent::Bot).await,
+        Err(ApplicationError::Fault(fault)) if fault.code == ErrorCode::AccessNotificationNotAllowed
+    ));
+    assert!(matches!(
+        subscribe.execute(&Agent::Unit(unit)).await,
+        Err(ApplicationError::Fault(fault)) if fault.code == ErrorCode::AccessAgentTypeNotAllowed
+    ));
+    let agent = Agent::User(UserAgent {
+        uuid: owner,
+        role: UserRole::User,
+    });
+    let mut subscription = subscribe.execute(&agent).await?;
     DeliverPendingNotifications {
         store: store.clone(),
         renderer: RenderNotification,
@@ -608,12 +624,18 @@ async fn automatic_firmware_failures_notify_the_unit_owner_once_per_request() ->
     .fetch_all(&database.sql)
     .await?;
     assert_eq!(rows.len(), 2);
+    let read = ReadNotification(store.clone());
+    let other = Agent::User(UserAgent {
+        uuid: uuid::Uuid::new_v4(),
+        role: UserRole::Admin,
+    });
     for (uuid, recipient) in rows {
         assert_eq!(recipient, owner);
-        let message = store
-            .message(uuid)
-            .await?
-            .context("Processed notification")?;
+        assert!(matches!(
+            read.execute(&other, uuid).await,
+            Err(ApplicationError::Fault(fault)) if fault.code == ErrorCode::AccessNotCreator
+        ));
+        let message = read.execute(&agent, uuid).await?;
         assert_eq!(
             message.unit.as_ref().map(|reference| reference.uuid),
             Some(unit)
@@ -627,7 +649,9 @@ async fn automatic_firmware_failures_notify_the_unit_owner_once_per_request() ->
         );
         assert_eq!(message.kind.as_wire(), kind);
         assert!(message.big_text.is_none());
-        let event = subscription.next().await?.context("Notification event")?;
+        let event = tokio::time::timeout(Duration::from_secs(5), subscription.next())
+            .await??
+            .context("Notification event")?;
         assert_eq!(event.uuid, uuid);
         assert_eq!(event.unit.context("Notification actor")?.uuid, unit);
     }

@@ -59,10 +59,9 @@ pub struct DashboardInstance {
 }
 
 impl DashboardInstance {
-    const FLAG_KEYS: [&str; 4] = [
+    const FLAG_KEYS: [&str; 3] = [
         "pu_ff_datapipe_enable",
         "pu_ff_federation_enable",
-        "pu_ff_notification_enable",
         "pu_ff_telegram_bot_enable",
     ];
 

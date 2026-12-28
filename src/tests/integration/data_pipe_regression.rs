@@ -126,7 +126,6 @@ async fn default_last_value_persists_json_within_its_character_and_rate_limits()
             &Bytes::copy_from_slice(value.as_bytes()),
             false,
             at,
-            false,
         )?;
         assert_eq!(result.is_some(), accepted);
         if let Some(result) = result {

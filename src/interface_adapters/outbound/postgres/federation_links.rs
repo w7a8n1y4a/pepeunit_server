@@ -148,7 +148,7 @@ async fn notify(tx: &mut Transaction<'_, Postgres>, link: &SignedLink) -> Result
     sqlx::query("INSERT INTO notifications(uuid,create_datetime,type,data,user_uuid,is_processed,is_read)
         SELECT gen_random_uuid(),now() AT TIME ZONE 'UTC',$1,
             jsonb_build_object('proposal_uuid',$2::uuid,'status',$3::text,'unit_io_uuid',$4::uuid),io.creator_uuid,false,false FROM units_io io
-        WHERE io.uuid=$4 AND EXISTS(SELECT 1 FROM instance_settings WHERE pu_ff_notification_enable)")
+        WHERE io.uuid=$4")
         .bind(ActivityNotice::FederationLink.as_wire()).bind(link.proposal.proposal_uuid)
         .bind(link.status.name()).bind(io)
         .execute(&mut **tx).await?;

@@ -732,17 +732,10 @@ impl Case {
             }
             Self::FederationPrivatePeer => run.check_federation_private_peer().await?,
             Self::FederationExchange => run.check_federation_exchange().await?,
-            Self::AccountMigration
-                if !options.isolated || !run.feature("pu_ff_notification_enable") =>
-            {
-                return Ok(Outcome::Skipped(
-                    "requires a disposable instance with notifications",
-                ));
+            Self::AccountMigration if !options.isolated => {
+                return Ok(Outcome::Skipped("requires a disposable instance"));
             }
             Self::AccountMigration => run.check_account_migration().await?,
-            Self::Notifications if !run.feature("pu_ff_notification_enable") => {
-                return Ok(Outcome::Skipped("notifications are disabled"));
-            }
             Self::Notifications => run.check_notifications().await?,
             Self::Telegram if !run.feature("pu_ff_telegram_bot_enable") => {
                 return Ok(Outcome::Skipped("Telegram is disabled"));
@@ -752,11 +745,8 @@ impl Case {
                 return Ok(Outcome::Skipped("requires DataPipe"));
             }
             Self::Dashboards => run.check_dashboards().await?,
-            Self::DataPipeAlert
-                if !run.feature("pu_ff_datapipe_enable")
-                    || !run.feature("pu_ff_notification_enable") =>
-            {
-                return Ok(Outcome::Skipped("requires DataPipe and notifications"));
+            Self::DataPipeAlert if !run.feature("pu_ff_datapipe_enable") => {
+                return Ok(Outcome::Skipped("requires DataPipe"));
             }
             Self::DataPipeAlert => run.check_data_pipe_alert().await?,
             Self::Prometheus => run.check_prometheus().await?,

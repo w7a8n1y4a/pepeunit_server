@@ -220,7 +220,6 @@ impl MessagePorts for RecordedMessages {
 fn options() -> ProcessingOptions {
     ProcessingOptions {
         firmware_wait: Duration::seconds(30),
-        notifications: true,
     }
 }
 

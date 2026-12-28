@@ -419,7 +419,7 @@ impl PostgresStore {
         sqlx::query("INSERT INTO notifications(uuid,create_datetime,type,data,user_uuid,is_processed,is_read)
           SELECT gen_random_uuid(),now() AT TIME ZONE 'UTC','FederationKeyMismatch',
           jsonb_build_object('url',$1::text,'instance_key_hash',$2::text),u.uuid,false,false FROM users u
-          WHERE role='Owner' AND status='Active' AND EXISTS(SELECT 1 FROM instance_settings WHERE pu_ff_notification_enable)
+          WHERE role='Owner' AND status='Active'
           AND NOT EXISTS(SELECT FROM notifications WHERE type='FederationKeyMismatch' AND data->>'url'=$1
             AND create_datetime>now()-interval '1 hour')")
             .bind(url).bind(hash).execute(&self.pool).await?;

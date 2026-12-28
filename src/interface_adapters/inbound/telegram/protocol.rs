@@ -104,10 +104,8 @@ impl BotCommand {
                 (Command::Unit, "Browse units, topics and logs"),
                 (Command::Peers, "Browse known peers"),
                 (Command::Dashboard, "Browse your dashboards"),
+                (Command::Alerts, "Alerts and operation results"),
             ]);
-        }
-        if access.notifications {
-            entries.push((Command::Alerts, "Alerts and operation results"));
         }
         if access.role.is_some_and(|role| role >= UserRole::Admin) {
             entries.push((Command::Control, "Instance administration"));

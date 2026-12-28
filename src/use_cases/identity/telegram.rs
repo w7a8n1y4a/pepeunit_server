@@ -16,7 +16,6 @@ pub struct TelegramSettings {
     pub link: String,
     pub token: String,
     pub proxy: String,
-    pub notifications: bool,
     pub mode: TelegramMode,
     pub items_per_page: i32,
     pub entity_header_chars: usize,
@@ -152,7 +151,6 @@ impl<R: TelegramAccounts, C: TelegramVerificationCodes> VerifyTelegramAccount<R,
 #[derive(Clone, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
 pub struct MenuAccess {
     pub role: Option<UserRole>,
-    pub notifications: bool,
     #[serde(default)]
     pub blocked: bool,
 }
@@ -168,7 +166,6 @@ impl<R: TelegramAccounts + TelegramRuntime> ReadTelegramMenu<R> {
         let access = match self.0.account_by_chat(chat).await? {
             Some(account) if account.status == UserStatus::Active => MenuAccess {
                 role: Some(account.role),
-                notifications: settings.notifications,
                 blocked: false,
             },
             Some(_) => MenuAccess {

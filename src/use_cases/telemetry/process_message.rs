@@ -73,7 +73,6 @@ pub trait MessagePorts: Send + Sync {
 
 pub struct ProcessingOptions {
     pub firmware_wait: Duration,
-    pub notifications: bool,
 }
 
 pub struct ProcessMessage<'a, P> {
@@ -219,7 +218,6 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
                 &wire,
                 source.declaration.codec == Codec::Raw,
                 at,
-                self.options.notifications,
             )?;
             if let Some(result) = result {
                 self.ports

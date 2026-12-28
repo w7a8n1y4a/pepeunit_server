@@ -407,7 +407,6 @@ impl DataPipeConfig {
         wire: &Bytes,
         raw: bool,
         now: DateTime<Utc>,
-        enable_alerts: bool,
     ) -> Result<Option<PipeOutput>, Rejection> {
         if !self.active_period.contains(now) {
             return Ok(None);
@@ -434,7 +433,6 @@ impl DataPipeConfig {
         let alert = self
             .alerts
             .as_ref()
-            .filter(|_| enable_alerts)
             .and_then(|alerts| alerts.evaluate(target, self.filters.type_input_value, state, now));
         Ok(Some(PipeOutput { sample, alert }))
     }

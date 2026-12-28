@@ -610,7 +610,7 @@ fn raw_data_pipe_uses_base64_and_text_transformations_use_byte_indices() -> Resu
     let now = Utc::now();
     let target = alert_target();
     let result = config
-        .process(&target, &mut state, &data, true, now, false)?
+        .process(&target, &mut state, &data, true, now)?
         .context("Raw message accepted")?;
     assert!(
         matches!(result.sample, Sample::Records { point, max_count: 18 } if point.value == b"P8B"[..])
@@ -623,7 +623,6 @@ fn raw_data_pipe_uses_base64_and_text_transformations_use_byte_indices() -> Resu
             &Bytes::from_static("éé".as_bytes()),
             false,
             now,
-            false,
         )?
         .context("Text message accepted")?;
     assert!(
@@ -666,7 +665,6 @@ fn default_pipe_keeps_valid_json_wire_and_sizes_raw_for_base64() -> Result<()> {
                 &wire,
                 raw,
                 Utc::now(),
-                false,
             )?
             .context("Valid payload rejected by default DataPipe")?;
         assert!(matches!(result.sample, Sample::LastValue { value, .. } if value == expected));
@@ -695,9 +693,32 @@ fn active_period_is_open_and_rate_limit_accepts_its_boundary() -> Result<()> {
             &wire,
             false,
             start + Duration::seconds(seconds),
-            false,
         )?;
         assert_eq!(result.is_some(), accepted, "offset {seconds}");
+    }
+    Ok(())
+}
+
+fn data_pipe_alert_switch_does_not_change_sample_storage() -> Result<()> {
+    let target = alert_target();
+    for enabled in [false, true] {
+        let config: DataPipeConfig = serde_json::from_value(json!({
+            "active_period": {"type": "Permanent"},
+            "filters": {"type_input_value": "Text"},
+            "processing_policy": {"policy_type": "LastValue"},
+            "alerts": {"is_enabled": enabled, "consecutive_count": 1}
+        }))?;
+        let result = config
+            .process(
+                &target,
+                &mut PipeState::default(),
+                &Bytes::from_static(b"ready"),
+                false,
+                Utc::now(),
+            )?
+            .context("Accepted message")?;
+        assert!(matches!(result.sample, Sample::LastValue { value, .. } if value == "ready"));
+        assert_eq!(result.alert.is_some(), enabled);
     }
     Ok(())
 }
@@ -735,7 +756,6 @@ fn alert_streak_resets_and_uses_the_transformed_value_after_filters() -> Result<
             &Bytes::from_static(wire.as_bytes()),
             false,
             start + Duration::seconds(offset),
-            true,
         )?;
         assert_eq!(result.is_some(), accepted);
         let alert_data = result.and_then(|result| result.alert);
@@ -1013,6 +1033,7 @@ unit_cases! {
     sync raw_data_pipe_uses_base64_and_text_transformations_use_byte_indices,
     sync default_pipe_keeps_valid_json_wire_and_sizes_raw_for_base64,
     sync active_period_is_open_and_rate_limit_accepts_its_boundary,
+    sync data_pipe_alert_switch_does_not_change_sample_storage,
     sync alert_streak_resets_and_uses_the_transformed_value_after_filters,
     sync reports_independent_data_pipe_configuration_errors,
     sync data_pipe_validates_record_and_aggregation_policy_boundaries,

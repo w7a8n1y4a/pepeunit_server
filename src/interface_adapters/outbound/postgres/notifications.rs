@@ -9,9 +9,7 @@ use super::{PostgresStore, listing::append_page};
 use crate::entities::notifications::{
     NotificationKind, NotificationMessage, NotificationSettings, NotificationUnit,
 };
-use crate::use_cases::notifications::{
-    ChangePreferences, NotificationFilter, NotificationInbox, NotificationRuntime,
-};
+use crate::use_cases::notifications::{ChangePreferences, NotificationFilter, NotificationInbox};
 use crate::use_cases::pagination::{Page, Paged};
 use crate::use_cases::repositories::GitRuntime;
 
@@ -91,23 +89,11 @@ impl From<SettingsRow> for NotificationSettings {
     }
 }
 
-impl NotificationRuntime for PostgresStore {
-    async fn notifications_enabled(&self) -> Result<bool> {
-        sqlx::query_scalar(
-            "SELECT pu_ff_notification_enable FROM instance_settings WHERE uuid = $1",
-        )
-        .bind(Self::SETTINGS_UUID)
-        .fetch_one(&self.pool)
-        .await
-        .context("Read notification feature flag")
-    }
-
+impl NotificationInbox for PostgresStore {
     async fn notification_stream_timeout(&self) -> Result<Duration> {
         Ok(Duration::try_from_secs_f64(self.http_timeout().await?)?)
     }
-}
 
-impl NotificationInbox for PostgresStore {
     async fn message(&self, uuid: Uuid) -> Result<Option<NotificationMessage>> {
         let mut query = QueryBuilder::new("SELECT ");
         query

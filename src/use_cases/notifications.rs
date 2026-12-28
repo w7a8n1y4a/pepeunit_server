@@ -25,12 +25,8 @@ pub struct ChangePreferences {
     pub is_telegram_alert_enable: Option<bool>,
 }
 
-pub trait NotificationRuntime: Send + Sync {
-    fn notifications_enabled(&self) -> impl Future<Output = Result<bool>> + Send;
+pub trait NotificationInbox: Send + Sync {
     fn notification_stream_timeout(&self) -> impl Future<Output = Result<Duration>> + Send;
-}
-
-pub trait NotificationInbox: NotificationRuntime {
     fn message(
         &self,
         uuid: Uuid,
@@ -96,7 +92,7 @@ impl<R: NotificationInbox> ListNotifications<R> {
         max: i32,
     ) -> Result<Paged<NotificationMessage>, ApplicationError> {
         let page = page.validate(max)?;
-        let user = owner(&self.0, agent).await?;
+        let user = owner(agent)?;
         Ok(self.0.messages(user, filter, page).await?)
     }
 }
@@ -130,14 +126,14 @@ impl<R: NotificationInbox> MarkNotificationRead<R> {
 
 impl<R: NotificationInbox> MarkAllNotificationsRead<R> {
     pub async fn execute(&self, agent: &Agent) -> Result<u64, ApplicationError> {
-        let user = owner(&self.0, agent).await?;
+        let user = owner(agent)?;
         Ok(self.0.mark_all_read(user, Utc::now().naive_utc()).await?)
     }
 }
 
 impl<R: NotificationInbox> ReadNotificationSettings<R> {
     pub async fn execute(&self, agent: &Agent) -> Result<NotificationSettings, ApplicationError> {
-        let user = owner(&self.0, agent).await?;
+        let user = owner(agent)?;
         Ok(self.0.notification_settings(user).await?)
     }
 }
@@ -148,14 +144,14 @@ impl<R: NotificationInbox> ChangeNotificationSettings<R> {
         agent: &Agent,
         change: ChangePreferences,
     ) -> Result<NotificationSettings, ApplicationError> {
-        let user = owner(&self.0, agent).await?;
+        let user = owner(agent)?;
         Ok(self.0.change_notification_settings(user, change).await?)
     }
 }
 
-impl<R: NotificationRuntime, S: NotificationStream> SubscribeNotifications<R, S> {
+impl<R: NotificationInbox, S: NotificationStream> SubscribeNotifications<R, S> {
     pub async fn execute(&self, agent: &Agent) -> Result<S::Cursor, ApplicationError> {
-        let user = self.subscriber(agent).await?;
+        let user = self.subscriber(agent)?;
         let timeout = self.runtime.notification_stream_timeout().await?;
         Ok(self
             .stream
@@ -163,32 +159,19 @@ impl<R: NotificationRuntime, S: NotificationStream> SubscribeNotifications<R, S>
             .await?)
     }
 
-    pub async fn subscriber(&self, agent: &Agent) -> Result<Uuid, ApplicationError> {
-        enabled(&self.runtime).await?;
+    pub fn subscriber(&self, agent: &Agent) -> Result<Uuid, Fault> {
         if matches!(agent, Agent::Bot) {
             return Err(Fault::forbidden(
                 ErrorCode::AccessNotificationNotAllowed,
                 "Notification access not allowed",
-            )
-            .into());
+            ));
         }
-        Ok(Authorization(agent).user(UserRole::User)?.uuid)
+        owner(agent)
     }
 }
 
-async fn owner(
-    runtime: &impl NotificationRuntime,
-    agent: &Agent,
-) -> Result<Uuid, ApplicationError> {
-    enabled(runtime).await?;
+fn owner(agent: &Agent) -> Result<Uuid, Fault> {
     Ok(Authorization(agent).user(UserRole::User)?.uuid)
-}
-
-async fn enabled(runtime: &impl NotificationRuntime) -> Result<(), ApplicationError> {
-    if !runtime.notifications_enabled().await? {
-        return Err(Fault::feature_disabled().into());
-    }
-    Ok(())
 }
 
 async fn owned_message(
@@ -196,7 +179,7 @@ async fn owned_message(
     agent: &Agent,
     uuid: Uuid,
 ) -> Result<NotificationMessage, ApplicationError> {
-    owner(inbox, agent).await?;
+    owner(agent)?;
     let message = inbox.message(uuid).await?.ok_or_else(missing_message)?;
     Authorization(agent).check_creator(Some(message.user_uuid), "Notification")?;
     Ok(message)

@@ -41,7 +41,7 @@ macro_rules! selected_unit_tag_uuid {
 }
 
 macro_rules! queue_firmware_failure {
-    ($kind:literal, $settings_uuid:literal) => {
+    ($kind:literal) => {
         concat!(
             "INSERT INTO notifications (
                 uuid, create_datetime, type, data, user_uuid, is_read, is_processed
@@ -53,12 +53,7 @@ macro_rules! queue_firmware_failure {
                                        'error', error),
                     creator_uuid, false, false
              FROM changed
-             WHERE automatic AND error IS NOT NULL AND creator_uuid IS NOT NULL AND EXISTS (
-                 SELECT 1 FROM instance_settings
-                 WHERE uuid = ",
-            $settings_uuid,
-            " AND pu_ff_notification_enable
-             )"
+             WHERE automatic AND error IS NOT NULL AND creator_uuid IS NOT NULL"
         )
     };
 }
@@ -124,7 +119,6 @@ pub struct DataPipeSettingsRow {
     pub config_sync_interval: i32,
     pub mqtt_keep_alive: i32,
     pub cleanup_interval: i32,
-    pub notifications: bool,
     pub enabled: bool,
     pub unit_state_send_interval: i32,
 }
@@ -251,7 +245,6 @@ impl PostgresStore {
                     pu_datapipe_config_sync_interval AS config_sync_interval,
                     pu_datapipe_mqtt_keepalive AS mqtt_keep_alive,
                     pu_datapipe_nrecords_cleanup_interval AS cleanup_interval,
-                    pu_ff_notification_enable AS notifications,
                     pu_ff_datapipe_enable AS enabled,
                     pu_instance_unit_state_send_interval AS unit_state_send_interval
                FROM instance_settings WHERE uuid = $1",
@@ -296,7 +289,7 @@ impl PostgresStore {
              ), changed AS (
                 UPDATE units AS unit SET
                     unit_state_dict = $2,
-                    last_state_datetime = GREATEST(unit.last_state_datetime, $9),
+                    last_state_datetime = GREATEST(unit.last_state_datetime, $8),
                     current_repository_tag_uuid = transition.tag_uuid,
                     last_update_datetime = GREATEST(unit.last_update_datetime, $4),
                     firmware_update_status = COALESCE(transition.status, unit.firmware_update_status),
@@ -312,7 +305,7 @@ impl PostgresStore {
                     unit.firmware_request_automatic AS automatic,
                     CASE WHEN transition.status = 'Error' THEN unit.firmware_update_error END AS error
              ) ",
-            queue_firmware_failure!("$7", "$8"),
+            queue_firmware_failure!("$7"),
         ))
             .bind(state.unit_uuid)
             .bind(state.json)
@@ -321,7 +314,6 @@ impl PostgresStore {
             .bind((state.at - state.firmware_wait).naive_utc())
             .bind(timeout.reason())
             .bind(ActivityNotice::FirmwareUpdateFailed.as_wire())
-            .bind(Self::SETTINGS_UUID)
             .bind(state.received_at.naive_utc())
             .execute(&self.pool).await.context("Update reported Unit state")?;
         Ok(())

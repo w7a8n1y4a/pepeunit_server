@@ -12,10 +12,9 @@ use crate::interface_adapters::inbound::http::{API_V1_PATH, documentation::ApiDo
 
 impl Run {
     pub(super) async fn check_instance(&self, isolated: bool) -> Result<()> {
-        const FEATURE_FLAGS: [&str; 4] = [
+        const FEATURE_FLAGS: [&str; 3] = [
             "pu_ff_datapipe_enable",
             "pu_ff_federation_enable",
-            "pu_ff_notification_enable",
             "pu_ff_telegram_bot_enable",
         ];
         ensure!(
@@ -296,9 +295,17 @@ impl Run {
         .await?;
         let current = self.api.get(settings, Some(&self.owner)).await?;
         ensure!(
-            current.get("pu_ff_prometheus_enable").is_none()
-                && current.get("pu_ff_grafana_integration_enable").is_none(),
-            "Removed monitoring flags are present in instance settings"
+            current.as_object().is_some_and(|settings| {
+                settings
+                    .keys()
+                    .filter(|key| key.starts_with("pu_ff_"))
+                    .count()
+                    == FEATURE_FLAGS.len()
+                    && FEATURE_FLAGS
+                        .iter()
+                        .all(|key| current[*key] == self.instance["feature_flags"][*key])
+            }),
+            "Owner and public instance flags differ"
         );
         ensure!(
             current["pu_instance_max_pagination_size"]
@@ -1349,7 +1356,6 @@ impl Run {
 
     pub(super) async fn check_launcher(&self) -> Result<()> {
         let before = self.api.get(Api::INSTANCE, None).await?["state"].clone();
-        let lists_notifications = self.feature("pu_ff_notification_enable");
         let notifications = || {
             Api::json(
                 self.api
@@ -1358,16 +1364,12 @@ impl Run {
                 StatusCode::OK,
             )
         };
-        let previous_reports: HashSet<_> = if lists_notifications {
-            notifications().await?["notifications"]
-                .as_array()
-                .context("Missing Owner notification page")?
-                .iter()
-                .map(|report| Api::field(report, "uuid").map(str::to_owned))
-                .collect::<Result<_>>()?
-        } else {
-            HashSet::new()
-        };
+        let previous_reports: HashSet<_> = notifications().await?["notifications"]
+            .as_array()
+            .context("Missing Owner notification page")?
+            .iter()
+            .map(|report| Api::field(report, "uuid").map(str::to_owned))
+            .collect::<Result<_>>()?;
         Api::expect(
             self.api
                 .request(Method::POST, "/maintenance/test-runs", Some(&self.owner)),
@@ -1400,43 +1402,41 @@ impl Run {
             state["last_successful_start_datetime"] == before["last_successful_start_datetime"],
             "Running tests restarted the instance"
         );
-        if lists_notifications {
-            let last_value = if self.feature("pu_ff_datapipe_enable") {
-                "mqtt_last_value_updates_unit_io PASSED"
-            } else {
-                "mqtt_last_value_updates_unit_io SKIPPED (DataPipe is disabled)"
-            };
-            let firmware = Case::ReleaseDelivery.name();
-            let firmware_passed = format!("{firmware} PASSED");
-            Api::wait(
-                Api::EVENT_TIMEOUT,
-                "Owner API test result log was not delivered",
-                notifications,
-                |row| {
-                    row["notifications"].as_array().is_some_and(|items| {
-                        items
+        let last_value = if self.feature("pu_ff_datapipe_enable") {
+            "mqtt_last_value_updates_unit_io PASSED"
+        } else {
+            "mqtt_last_value_updates_unit_io SKIPPED (DataPipe is disabled)"
+        };
+        let firmware = Case::ReleaseDelivery.name();
+        let firmware_passed = format!("{firmware} PASSED");
+        Api::wait(
+            Api::EVENT_TIMEOUT,
+            "Owner API test result log was not delivered",
+            notifications,
+            |row| {
+                row["notifications"].as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .filter(|item| {
+                            item["uuid"]
+                                .as_str()
+                                .is_some_and(|uuid| !previous_reports.contains(uuid))
+                        })
+                        .filter_map(|item| item["big_text"].as_str())
+                        .any(|log| {
+                            [
+                                "owner_controls_admin_role PASSED",
+                                "mqtt_link_chain_stops_after_unlink PASSED",
+                                last_value,
+                                firmware_passed.as_str(),
+                            ]
                             .iter()
-                            .filter(|item| {
-                                item["uuid"]
-                                    .as_str()
-                                    .is_some_and(|uuid| !previous_reports.contains(uuid))
-                            })
-                            .filter_map(|item| item["big_text"].as_str())
-                            .any(|log| {
-                                [
-                                    "owner_controls_admin_role PASSED",
-                                    "mqtt_link_chain_stops_after_unlink PASSED",
-                                    last_value,
-                                    firmware_passed.as_str(),
-                                ]
-                                .iter()
-                                .all(|line| log.contains(line))
-                            })
-                    })
-                },
-            )
-            .await?;
-        }
+                            .all(|line| log.contains(line))
+                        })
+                })
+            },
+        )
+        .await?;
         Ok(())
     }
 }

@@ -39,6 +39,7 @@ use crate::{
         },
         errors::{ApplicationError, Fault},
         identity::accounts::{ChangeProfile, ProfileChanges, ReadUser},
+        notifications::{ChangeNotificationSettings, ChangePreferences},
         repositories::{
             RepositoryCredentialVault,
             mutation::{RepositorySnapshot, RepositoryTagGroup, SyncedTag},
@@ -238,25 +239,16 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     let start = StartTransfer(db.store.clone());
     let finish = FinishTransfer(db.store.clone());
     let export = slots.execute(&source)?;
-    sqlx::query("UPDATE instance_settings SET pu_ff_notification_enable=false")
-        .execute(&db.sql)
-        .await?;
-    let denied = start
-        .execute(&export, OperationKind::ExportAccount)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        denied.error_code(),
-        Some(ErrorCode::FeatureDisabled.number())
-    );
-    let attempted: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM operation_tasks WHERE task_type='ExportAccount')",
-    )
-    .fetch_one(&db.sql)
-    .await?;
-    assert!(!attempted);
-    sqlx::query("UPDATE instance_settings SET pu_ff_notification_enable=true")
-        .execute(&db.sql)
+    ChangeNotificationSettings(db.store.clone())
+        .execute(
+            &source,
+            ChangePreferences {
+                is_scheduled_alert_enable: Some(false),
+                is_data_pipe_alert_enable: Some(false),
+                is_telegram_alert_enable: Some(false),
+                ..Default::default()
+            },
+        )
         .await?;
     let task = start.execute(&export, OperationKind::ExportAccount).await?;
     let file = ExportAccount {
@@ -275,9 +267,21 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     .bind(owner)
     .fetch_one(&db.sql)
     .await?;
+    let delivered: (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER(WHERE user_uuid=$1 AND data->>'status' IN ('Running','Success')),
+                count(*) FILTER(WHERE data ? 'key'), count(*) FILTER(WHERE user_uuid<>$1)
+           FROM notifications WHERE type='ExportAccount'",
+    )
+    .bind(owner)
+    .fetch_one(&db.sql)
+    .await?;
+    assert_eq!(delivered, (2, 1, 0));
     let mut snapshot = AccountDocuments::decode(&file, &key)?;
     assert_eq!(snapshot.profile.language.as_deref(), Some("ru"));
     assert_eq!(snapshot.profile.time_zone, Some(-570));
+    assert!(!snapshot.profile.scheduled);
+    assert!(!snapshot.profile.data_pipe_alert);
+    assert!(!snapshot.profile.telegram_alert);
     assert_eq!(
         serde_json::to_value(&snapshot.repositories[0].tags)?,
         json!([{"uuid":tag,"name":"v1"},{"uuid":current,"name":"v2"}])

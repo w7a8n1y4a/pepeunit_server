@@ -20,7 +20,6 @@ pub enum SchemaVersion {
 pub struct FeatureFlags {
     pub pu_ff_datapipe_enable: bool,
     pub pu_ff_federation_enable: bool,
-    pub pu_ff_notification_enable: bool,
     pub pu_ff_telegram_bot_enable: bool,
 }
 

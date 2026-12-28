@@ -275,10 +275,9 @@ impl MigrationStore for PostgresStore {
         sqlx::query("INSERT INTO notifications(uuid,create_datetime,type,data,user_uuid,is_read,is_processed)
             SELECT gen_random_uuid(),now() AT TIME ZONE 'UTC','ExportAccount',
                 jsonb_build_object('key',$2::text),$1,false,false
-            FROM instance_settings s WHERE s.uuid=$3 AND s.pu_ff_notification_enable AND
-                EXISTS(SELECT 1 FROM notification_settings n JOIN users u ON u.uuid=n.user_uuid
-                    WHERE n.user_uuid=$1 AND u.status='Active') RETURNING uuid")
-            .bind(creator).bind(key).bind(Self::SETTINGS_UUID)
+            FROM notification_settings n JOIN users u ON u.uuid=n.user_uuid
+            WHERE n.user_uuid=$1 AND u.status='Active' RETURNING uuid")
+            .bind(creator).bind(key)
             .fetch_one(&self.pool).await.context("Deliver export key")?;
         Ok(())
     }

@@ -245,9 +245,9 @@ use crate::use_cases::instances::monitoring::collection::{
 
 impl ResourceQuotasStore for PostgresStore {
     async fn resource_quotas(&self) -> anyhow::Result<ResourceQuotas> {
-        let (postgres, clickhouse, network, interfaces, notifications): (i64, i64, i64, String, bool) = sqlx::query_as(
+        let (postgres, clickhouse, network, interfaces): (i64, i64, i64, String) = sqlx::query_as(
             "SELECT pu_instance_pg_size_limit, pu_instance_cc_size_limit, pu_instance_network_speed_limit,
-                    pu_instance_network_interfaces, pu_ff_notification_enable FROM instance_settings WHERE uuid = $1",
+                    pu_instance_network_interfaces FROM instance_settings WHERE uuid = $1",
         ).bind(Self::SETTINGS_UUID).fetch_one(&self.pool).await.context("Read resource settings")?;
         anyhow::ensure!(
             postgres > 0 && clickhouse > 0 && network > 0,
@@ -262,7 +262,6 @@ impl ResourceQuotasStore for PostgresStore {
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
-            notifications,
         })
     }
 }

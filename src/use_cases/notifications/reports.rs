@@ -22,7 +22,7 @@ use crate::use_cases::{
     devices::unit_logs::UnitLogTopics,
     errors::ApplicationError,
     identity::{OwnerAccount, accounts::user_not_found},
-    notifications::{NotificationInbox, NotificationRuntime},
+    notifications::NotificationInbox,
 };
 
 pub struct ScheduledRecipient {
@@ -56,7 +56,7 @@ pub trait ActivityReports: Send + Sync {
     ) -> impl Future<Output = Result<bool>> + Send;
 }
 
-pub trait ScheduledReports: ActivityReports + NotificationRuntime + UnitLogTopics {
+pub trait ScheduledReports: ActivityReports + UnitLogTopics {
     fn scheduled_recipients(
         &self,
         time: &str,
@@ -110,9 +110,6 @@ impl<R: ScheduledReports, B: BackendErrorLogs, U: UnitErrorLogs>
     }
 
     pub async fn execute(&self, moment: DateTime<Utc>) -> Result<()> {
-        if !self.store.notifications_enabled().await? {
-            return Ok(());
-        }
         let users = self
             .store
             .scheduled_recipients(&moment.format("%H:%M").to_string())

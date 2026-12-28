@@ -24,7 +24,6 @@ pub struct ResourceQuotas {
     pub clickhouse_bytes: u64,
     pub network_bytes_per_second: u64,
     pub network_interfaces: Vec<String>,
-    pub notifications: bool,
 }
 
 pub trait ResourceQuotasStore: Send + Sync {
@@ -95,9 +94,6 @@ where
             (ResourceMetric::ClickHouse, sample.cc_disk_percent),
         ];
         self.history.append_resource_sample(sample).await?;
-        if limits.notifications {
-            self.alerts.execute(at, metrics).await?;
-        }
-        Ok(())
+        self.alerts.execute(at, metrics).await
     }
 }

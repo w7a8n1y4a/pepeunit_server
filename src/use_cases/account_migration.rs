@@ -11,7 +11,6 @@ use super::{
     devices::unit::UnitStateCipher,
     errors::{ApplicationError, Fault},
     identity::authorization::Authorization,
-    notifications::NotificationRuntime,
     operations::OperationJournal,
     repositories::{
         RepositoryCredentialVault,
@@ -156,7 +155,7 @@ pub struct RestoreLimits {
     pub sources: usize,
 }
 
-pub trait MigrationStore: OperationJournal + NotificationRuntime {
+pub trait MigrationStore: OperationJournal {
     fn snapshot_account(
         &self,
         creator: Uuid,
@@ -184,17 +183,12 @@ pub trait RestoreEnvironment: Send + Sync {
 
 pub struct StartTransfer<R>(pub R);
 
-impl<R: MigrationStore> StartTransfer<R> {
+impl<R: OperationJournal> StartTransfer<R> {
     pub async fn execute(
         &self,
         slot: &MigrationSlot,
         operation: OperationKind,
     ) -> Result<Uuid, ApplicationError> {
-        if matches!(operation, OperationKind::ExportAccount)
-            && !self.0.notifications_enabled().await?
-        {
-            return Err(Fault::feature_disabled().into());
-        }
         Ok(self
             .0
             .start_operation(slot.creator, operation, Utc::now().naive_utc())

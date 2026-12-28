@@ -227,7 +227,7 @@ where
             |(mut feed, api, headers, mut check_at)| async move {
                 if Instant::now() >= check_at {
                     let identity = session(&api.identity, &headers).await.ok()?;
-                    api.subscribe.subscriber(&identity.agent).await.ok()?;
+                    api.subscribe.subscriber(&identity.agent).ok()?;
                     check_at = Instant::now() + SESSION_CHECK_INTERVAL;
                 }
                 let next = tokio::select! {

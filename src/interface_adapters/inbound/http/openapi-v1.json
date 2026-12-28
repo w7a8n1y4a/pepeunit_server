@@ -318,9 +318,6 @@
                               "pu_ff_federation_enable": {
                                 "type": "boolean"
                               },
-                              "pu_ff_notification_enable": {
-                                "type": "boolean"
-                              },
                               "pu_ff_telegram_bot_enable": {
                                 "type": "boolean"
                               }
@@ -8425,7 +8422,7 @@
         ],
         "summary": "Export the current account",
         "operationId": "exportAccount",
-        "description": "Downloads an AES-256-GCM encrypted CMS container with a tar.gz archive in this response. The key is delivered separately in a personal notification. Personal notifications must be enabled. Both the encrypted file and the unpacked document are limited to 10 MiB.",
+        "description": "Downloads an AES-256-GCM encrypted CMS container with a tar.gz archive in this response. The key is delivered separately in a personal notification. Both the encrypted file and the unpacked document are limited to 10 MiB.",
         "security": [
           {
             "APIKeyHeader": []
@@ -10297,10 +10294,6 @@
             "type": "boolean",
             "title": "Pu Ff Federation Enable"
           },
-          "pu_ff_notification_enable": {
-            "type": "boolean",
-            "title": "Pu Ff Notification Enable"
-          },
           "pu_ff_telegram_bot_enable": {
             "type": "boolean",
             "title": "Pu Ff Telegram Bot Enable"
@@ -10310,7 +10303,6 @@
         "required": [
           "pu_ff_datapipe_enable",
           "pu_ff_federation_enable",
-          "pu_ff_notification_enable",
           "pu_ff_telegram_bot_enable"
         ],
         "title": "FeatureFlags"
@@ -10820,10 +10812,6 @@
             "type": "boolean",
             "title": "Pu Ff Federation Enable"
           },
-          "pu_ff_notification_enable": {
-            "type": "boolean",
-            "title": "Pu Ff Notification Enable"
-          },
           "pu_ff_telegram_bot_enable": {
             "type": "boolean",
             "title": "Pu Ff Telegram Bot Enable"
@@ -11175,7 +11163,6 @@
           "pu_datapipe_nrecords_cleanup_interval",
           "pu_ff_datapipe_enable",
           "pu_ff_federation_enable",
-          "pu_ff_notification_enable",
           "pu_ff_telegram_bot_enable",
           "pu_instance_pg_size_limit",
           "pu_instance_cc_size_limit",
@@ -11331,17 +11318,6 @@
               }
             ],
             "title": "Pu Ff Federation Enable"
-          },
-          "pu_ff_notification_enable": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Pu Ff Notification Enable"
           },
           "pu_ff_telegram_bot_enable": {
             "anyOf": [

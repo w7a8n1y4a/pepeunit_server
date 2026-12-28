@@ -171,7 +171,6 @@ impl PipeRuntimeSettings {
                 firmware_wait: chrono::Duration::seconds(
                     i64::from(row.unit_state_send_interval) * Self::FIRMWARE_CONFIRMATION_INTERVALS,
                 ),
-                notifications: row.notifications,
             },
         })
     }
@@ -182,7 +181,6 @@ impl PipeRuntimeSettings {
             || previous.config_sync_interval != next.config_sync_interval
             || previous.mqtt_keep_alive != next.mqtt_keep_alive
             || previous.cleanup_interval != next.cleanup_interval
-            || previous.notifications != next.notifications
             || previous.unit_state_send_interval != next.unit_state_send_interval
     }
 }

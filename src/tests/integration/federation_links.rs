@@ -225,12 +225,10 @@ async fn fixture(internal: bool) -> Result<LinkFixture> {
         .await?;
     let a = "a".repeat(64);
     let b = if internal { a.clone() } else { "b".repeat(64) };
-    sqlx::query(
-        "UPDATE instance_settings SET pu_ff_notification_enable=true,pu_ff_federation_enable=$1",
-    )
-    .bind(!internal)
-    .execute(&db.sql)
-    .await?;
+    sqlx::query("UPDATE instance_settings SET pu_ff_federation_enable=$1")
+        .bind(!internal)
+        .execute(&db.sql)
+        .await?;
     if !internal {
         for hash in [&a, &b] {
             sqlx::query("INSERT INTO peers(uuid,url,trust_status,consecutive_success_count,create_datetime,instance_key_hash)

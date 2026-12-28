@@ -241,8 +241,7 @@ impl PublicationStore for PostgresStore {
             "SELECT pu_telegram_bot_link AS telegram_bot, pu_instance_owner_email AS email,
                     pu_instance_owner_tg AS telegram, icon_uuid, pu_instance_lat AS latitude, pu_instance_lon AS longitude,
                     (SELECT to_jsonb(flags) FROM (SELECT
-                        pu_ff_datapipe_enable, pu_ff_federation_enable,
-                        pu_ff_notification_enable, pu_ff_telegram_bot_enable
+                        pu_ff_datapipe_enable, pu_ff_federation_enable, pu_ff_telegram_bot_enable
                     ) AS flags) AS feature_flags,
                     (SELECT to_jsonb(settings) FROM (SELECT
                         pu_datapipe_default_last_value_enable, pu_datapipe_limit_unit_io_per_one_panel,

@@ -114,7 +114,7 @@ impl PostgresStore {
             finish_datetime: None,
             result: None,
         }
-        .stage(transaction, Self::SETTINGS_UUID, creator, kind, time)
+        .stage(transaction, creator, kind, time)
         .await?;
         Ok(uuid)
     }
@@ -136,16 +136,14 @@ impl OperationReport<'_> {
     async fn stage(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
-        settings: Uuid,
         user: Uuid,
         kind: OperationKind,
         at: NaiveDateTime,
     ) -> Result<()> {
         sqlx::query(
             "INSERT INTO notifications (uuid, create_datetime, type, data, user_uuid, is_read, is_processed)
-             SELECT $1, $2, $3, $4, $5, false, false FROM instance_settings
-             WHERE uuid = $6 AND pu_ff_notification_enable",
-        ).bind(Uuid::new_v4()).bind(at).bind(kind.as_wire()).bind(Json(self)).bind(user).bind(settings)
+             VALUES ($1, $2, $3, $4, $5, false, false)",
+        ).bind(Uuid::new_v4()).bind(at).bind(kind.as_wire()).bind(Json(self)).bind(user)
             .execute(&mut **transaction).await.context("Store operation notification")?;
         Ok(())
     }
@@ -192,13 +190,7 @@ impl PostgresStore {
                 result: result.as_deref(),
             };
             report
-                .stage(
-                    transaction,
-                    Self::SETTINGS_UUID,
-                    task.creator_uuid,
-                    kind,
-                    time,
-                )
+                .stage(transaction, task.creator_uuid, kind, time)
                 .await?;
         }
         Ok(updated)

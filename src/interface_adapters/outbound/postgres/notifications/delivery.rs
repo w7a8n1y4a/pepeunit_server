@@ -99,8 +99,8 @@ impl NotificationDeliveries for PostgresStore {
     type Batch = LockedNotifications;
 
     async fn delivery_limits(&self) -> Result<NotificationDeliveryLimits> {
-        let (enabled, batch, small_text, stream_maxlen): (bool, i32, i32, i32) = sqlx::query_as(
-            "SELECT pu_ff_notification_enable, pu_notification_data_pipe_alert_batch,
+        let (batch, small_text, stream_maxlen): (i32, i32, i32) = sqlx::query_as(
+            "SELECT pu_notification_data_pipe_alert_batch,
                     pu_notification_small_text_limit, pu_notification_stream_maxlen
              FROM instance_settings WHERE uuid = $1",
         )
@@ -109,7 +109,6 @@ impl NotificationDeliveries for PostgresStore {
         .await
         .context("Read notification delivery settings")?;
         Ok(NotificationDeliveryLimits {
-            enabled,
             batch: i64::from(batch),
             small_text: usize::try_from(small_text).context("Invalid notification text limit")?,
             stream_maxlen: usize::try_from(stream_maxlen)

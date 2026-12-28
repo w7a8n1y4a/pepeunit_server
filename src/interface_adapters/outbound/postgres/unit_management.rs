@@ -216,7 +216,7 @@ impl FirmwareUpdateStore for PostgresStore {
                 RETURNING uuid, name, creator_uuid, $6::timestamp AS at, firmware_update_error AS error,
                     firmware_request_automatic AS automatic
              ) ",
-            queue_firmware_failure!("$7", "$8"),
+            queue_firmware_failure!("$7"),
         ))
         .bind(unit)
         .bind(FirmwareUpdateStatus::Error.as_wire())
@@ -225,7 +225,6 @@ impl FirmwareUpdateStore for PostgresStore {
         .bind(FirmwareUpdateStatus::RequestSent.as_wire())
         .bind(Utc::now().naive_utc())
         .bind(ActivityNotice::FirmwareUpdateFailed.as_wire())
-        .bind(Self::SETTINGS_UUID)
         .execute(&self.pool)
         .await
         .context("Record Unit firmware publish failure")?;

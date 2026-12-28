@@ -63,18 +63,21 @@ macro_rules! queue_firmware_failure {
     };
 }
 
+mod account_migration;
 mod agents;
 mod device_visibility;
 mod e2e_cleanup;
 mod environments;
+mod federation;
+mod federation_links;
 mod icons;
 mod input_signals;
 mod links;
 mod listing;
 mod notifications;
 mod operations;
+pub(crate) use federation::EndpointPeer;
 mod peers;
-mod permissions;
 mod publication;
 mod repositories;
 mod schema;
@@ -412,11 +415,17 @@ impl ConfigurationRepository for PostgresStore {
         let nodes: Vec<UnitIoRow> = sqlx::query_as(
             "SELECT uuid, unit_uuid, creator_uuid, type AS direction, topic_name FROM units_io WHERE unit_uuid IS NOT NULL",
         ).fetch_all(&mut *transaction).await.context("Read UnitIOs")?;
-        let links: Vec<LinkRow> =
-            sqlx::query_as("SELECT output_uuid, input_uuid, creator_uuid FROM links")
-                .fetch_all(&mut *transaction)
-                .await
-                .context("Read links")?;
+        let links: Vec<LinkRow> = sqlx::query_as(
+            "SELECT output_uuid, input_uuid, creator_uuid FROM links
+             WHERE remote_instance_key_hash IS NULL AND (status IS NULL OR status='Active')",
+        )
+        .fetch_all(&mut *transaction)
+        .await
+        .context("Read links")?;
+        let external: Vec<(Uuid,String,Uuid,Uuid)> = sqlx::query_as(
+            "SELECT output_uuid, remote_instance_key_hash, proposal_uuid, remote_unit_io_uuid FROM links
+             WHERE output_uuid IS NOT NULL AND remote_instance_key_hash IS NOT NULL AND status='Active' ORDER BY uuid"
+        ).fetch_all(&mut *transaction).await.context("Read external links")?;
         transaction.commit().await?;
         let units = units
             .into_iter()
@@ -459,6 +468,19 @@ impl ConfigurationRepository for PostgresStore {
             units,
             nodes,
             links,
+            external: external
+                .into_iter()
+                .map(|(output, peer, proposal, input)| {
+                    (
+                        output,
+                        crate::use_cases::federation::delivery::Destination {
+                            peer,
+                            proposal,
+                            input,
+                        },
+                    )
+                })
+                .collect(),
         })
     }
 

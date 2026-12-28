@@ -9,7 +9,7 @@ use axum::{
 };
 use serde::Serialize;
 
-use super::{ApiError, SessionHeaders, ValidationIssue, post_only, private_json, session};
+use super::{ApiError, SessionHeaders, ValidationIssue, post_only, private_json};
 use crate::use_cases::identity::login::{
     AuthenticateUser, IssueLoginChallenge, LoginAccounts, LoginTokens, PendingChallenges,
     VerifyIdentitySignature,
@@ -61,7 +61,7 @@ where
         bytes: Bytes,
     ) -> Result<Response, ApiError> {
         let body = ValidationIssue::body(&headers, &bytes)?;
-        let identity = session(&api.identity, &headers).await?;
+        let identity = super::anonymous_session(&api.identity, &headers).await?;
         let [hash_public_key] = ValidationIssue::strings(body, ["hash_public_key"], Vec::new())?;
         let challenge = api
             .challenge
@@ -76,7 +76,7 @@ where
         bytes: Bytes,
     ) -> Result<Response, ApiError> {
         let body = ValidationIssue::body(&headers, &bytes)?;
-        let identity = session(&api.identity, &headers).await?;
+        let identity = super::anonymous_session(&api.identity, &headers).await?;
         let [challenge, signature] =
             ValidationIssue::strings(body, ["challenge", "signature"], Vec::new())?;
         let token = api

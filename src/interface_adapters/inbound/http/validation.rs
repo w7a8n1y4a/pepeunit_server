@@ -11,7 +11,7 @@ use url::form_urlencoded;
 use uuid::Uuid;
 
 use super::ApiError;
-use crate::entities::devices::topics::Visibility;
+
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::pagination::{PageRequest, SortOrder};
 
@@ -434,20 +434,6 @@ impl ValidationIssue {
                     location,
                     "Input should be a valid number, unable to parse string as a number",
                     value.clone(),
-                )
-            })
-    }
-
-    pub fn visibility(value: &Value, name: &'static str) -> Result<Visibility, Self> {
-        value
-            .as_str()
-            .and_then(Visibility::from_wire)
-            .ok_or_else(|| {
-                let [public, internal, private] = Visibility::ALL.map(Visibility::as_wire);
-                Self::enum_value(
-                    ["body", name],
-                    value.clone(),
-                    format!("'{public}', '{internal}' or '{private}'"),
                 )
             })
     }

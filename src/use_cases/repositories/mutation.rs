@@ -59,6 +59,10 @@ pub struct RepositorySnapshot {
     pub tag_groups: Vec<RepositoryTagGroup>,
 }
 
+impl RepositorySnapshot {
+    pub const MAX_BYTES: usize = 64 * 1024 * 1024;
+}
+
 pub struct RepositoryTagGroup {
     pub available_branches: Vec<String>,
     pub unit_yml_file: Option<Vec<u8>>,
@@ -69,6 +73,37 @@ pub struct SyncedTag {
     pub tag_name: String,
     pub release_publish_datetime: Option<DateTime<Utc>>,
     pub assets: Option<Vec<FirmwareAsset>>,
+}
+
+#[derive(Default)]
+pub(crate) struct RepositoryFront {
+    order: Option<(bool, Option<DateTime<Utc>>, Reverse<String>)>,
+    pub search: Option<ManifestSearch>,
+    pub latest_release: Option<RepositoryReleaseSummary>,
+}
+
+impl RepositoryFront {
+    pub fn consider(
+        &mut self,
+        tag: &SyncedTag,
+        branches: &[String],
+        manifest: &Manifest,
+        now: DateTime<Utc>,
+    ) {
+        let published = tag.release_publish_datetime.filter(|date| *date <= now);
+        let asset_count = tag.assets.as_ref().map_or(0, Vec::len);
+        let can_update = published.is_some() && asset_count > 0 && !branches.is_empty();
+        let order = (can_update, published, Reverse(tag.tag_name.clone()));
+        if self.order.as_ref().is_some_and(|current| *current >= order) {
+            return;
+        }
+        self.order = Some(order);
+        self.search = manifest.search().cloned();
+        self.latest_release = can_update.then(|| RepositoryReleaseSummary {
+            tag_name: tag.tag_name.clone(),
+            asset_count,
+        });
+    }
 }
 
 pub struct RepositorySyncUpdate {
@@ -533,7 +568,7 @@ where
             .open(repo.cipher_credentials_private_repository.as_deref())?;
         let credentials = sync_credentials(repo, requester, &entries)?;
         let mut snapshot = self.platforms.snapshot(repo, credentials).await?;
-        let mut front_tag = None;
+        let mut front = RepositoryFront::default();
         let mut topics_by_tag = HashMap::new();
         let now = Utc::now();
         for group in &mut snapshot.tag_groups {
@@ -549,18 +584,7 @@ where
                     let topics: Arc<[NewTopic]> = new_topics(&manifest).into();
                     for tag in &group.tags {
                         topics_by_tag.insert(tag.tag_name.clone(), Arc::clone(&topics));
-                        let published_at = tag.release_publish_datetime.filter(|date| *date <= now);
-                        let asset_count = tag.assets.as_ref().map_or(0, Vec::len);
-                        let can_update = published_at.is_some()
-                            && asset_count > 0
-                            && !group.available_branches.is_empty();
-                        let order = (can_update, published_at, Reverse(tag.tag_name.as_str()));
-                        if front_tag
-                            .as_ref()
-                            .is_none_or(|(current, _, _)| order > *current)
-                        {
-                            front_tag = Some((order, asset_count, manifest.search().cloned()));
-                        }
+                        front.consider(tag, &group.available_branches, &manifest, now);
                     }
                     group.unit_yml_file = Some(bytes);
                 }
@@ -570,22 +594,10 @@ where
                 Err(error) => return Err(error),
             }
         }
-        let (search, latest_release) = front_tag.map_or(
-            (None, None),
-            |((can_update, _, Reverse(tag_name)), asset_count, search)| {
-                (
-                    search,
-                    can_update.then(|| RepositoryReleaseSummary {
-                        tag_name: tag_name.to_owned(),
-                        asset_count,
-                    }),
-                )
-            },
-        );
         Ok(RepositorySyncUpdate {
             snapshot,
-            search,
-            latest_release,
+            search: front.search,
+            latest_release: front.latest_release,
             topics_by_tag,
         })
     }

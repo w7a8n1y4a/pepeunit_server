@@ -333,6 +333,12 @@ impl Manifest {
 }
 
 impl ManifestContract {
+    pub fn is_reserved(&self, direction: Direction, name: &str) -> bool {
+        match direction {
+            Direction::Input => self.dictionary.input.contains_key(name),
+            Direction::Output => self.dictionary.output.contains_key(name),
+        }
+    }
     pub fn reserved_inputs(&self) -> impl Iterator<Item = &str> {
         self.dictionary.input.keys().map(String::as_str)
     }

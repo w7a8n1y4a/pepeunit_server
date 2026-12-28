@@ -360,12 +360,11 @@ impl Api {
     }
 
     pub fn authenticate(&self, key: &UserKey, challenge: &str) -> Result<RequestBuilder> {
-        let signature =
-            Signer::new_without_digest(&key.key)?.sign_oneshot_to_vec(challenge.as_bytes())?;
+        let signature = key.sign(challenge)?;
         Ok(self
             .request(Method::POST, "/auth/token", None)
             .json(&json!({
-                "challenge": challenge, "signature": STANDARD.encode(signature),
+                "challenge": challenge, "signature": signature,
             })))
     }
 
@@ -394,6 +393,11 @@ impl Api {
 }
 
 impl UserKey {
+    pub fn sign(&self, text: &str) -> Result<String> {
+        Ok(STANDARD
+            .encode(Signer::new_without_digest(&self.key)?.sign_oneshot_to_vec(text.as_bytes())?))
+    }
+
     pub fn generate() -> Result<Self> {
         let mut seed = [0; 32];
         rand_bytes(&mut seed)?;

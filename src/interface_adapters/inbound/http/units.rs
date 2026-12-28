@@ -67,7 +67,7 @@ struct UnitLogsResponse {
 #[derive(Serialize)]
 pub(super) struct UnitListResponse {
     pub count: i64,
-    pub units: Vec<UnitResponse>,
+    pub units: Vec<serde_json::Value>,
 }
 
 impl From<UnitLog> for UnitLogResponse {
@@ -87,9 +87,10 @@ impl From<UnitLog> for UnitLogResponse {
 pub(super) struct UnitResponse {
     uuid: Uuid,
     icon_uuid: Uuid,
-    visibility_level: Visibility,
     name: String,
     create_datetime: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_env_override: Option<bool>,
     is_auto_update_unit: bool,
     target_firmware_asset: Option<String>,
     target_branch: String,
@@ -115,9 +116,9 @@ impl From<Unit> for UnitResponse {
         Self {
             uuid: unit.uuid,
             icon_uuid: unit.icon_uuid,
-            visibility_level: unit.visibility_level,
             name: unit.name,
             create_datetime: utc_timestamp(unit.create_datetime),
+            has_env_override: None,
             is_auto_update_unit: unit.is_auto_update_unit,
             target_firmware_asset: unit.target_firmware_asset,
             target_branch: unit.target_branch,
@@ -140,11 +141,28 @@ impl From<Unit> for UnitResponse {
     }
 }
 
-impl From<UnitWithIo> for UnitResponse {
-    fn from(row: UnitWithIo) -> Self {
-        Self {
-            unit_ios: row.unit_ios.into_iter().map(UnitIoResponse::from).collect(),
-            ..row.unit.into()
+impl UnitResponse {
+    fn for_agent(row: UnitWithIo, agent: &crate::entities::identity::Agent) -> serde_json::Value {
+        let units = row
+            .unit_ios
+            .into_iter()
+            .map(|io| UnitIoResponse::for_agent(io, agent))
+            .collect::<Vec<_>>();
+        let unit = row.unit;
+        if matches!(agent,crate::entities::identity::Agent::User(u) if u.uuid==unit.creator_uuid)
+            || matches!(agent,crate::entities::identity::Agent::Unit(id) if *id==unit.uuid)
+        {
+            let has_env_override = matches!(agent, crate::entities::identity::Agent::User(_))
+                .then_some(unit.has_env_override);
+            serde_json::json!(Self {
+                has_env_override,
+                unit_ios: units,
+                ..unit.into()
+            })
+        } else {
+            serde_json::json!({"uuid":unit.uuid,"icon_uuid":unit.icon_uuid,"name":unit.name,"creator_uuid":unit.creator_uuid,
+                "create_datetime":utc_timestamp(unit.create_datetime),"last_update_datetime":utc_timestamp(unit.last_update_datetime),
+                "is_offline":unit.is_offline,"unit_ios":units})
         }
     }
 }
@@ -203,7 +221,11 @@ where
             .await?;
         Ok(Json(UnitListResponse {
             count: listing.total_count,
-            units: listing.items.into_iter().map(UnitResponse::from).collect(),
+            units: listing
+                .items
+                .into_iter()
+                .map(|row| UnitResponse::for_agent(row, &identity.agent))
+                .collect(),
         }))
     }
 
@@ -223,12 +245,17 @@ where
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
         Path(uuid): Path<String>,
-    ) -> Result<Json<UnitResponse>, ApiError> {
+    ) -> Result<Json<serde_json::Value>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        Ok(Json(
-            api.details.execute(&identity.agent, uuid).await?.into(),
-        ))
+        let unit = api.details.execute(&identity.agent, uuid).await?;
+        Ok(Json(UnitResponse::for_agent(
+            UnitWithIo {
+                unit,
+                unit_ios: Vec::new(),
+            },
+            &identity.agent,
+        )))
     }
 
     async fn selected_version(
@@ -369,8 +396,7 @@ impl UnitListQuery {
             repo: query.uuid("repo_uuid", &mut detail),
             auto_update: query.boolean("is_auto_update_unit", &mut detail),
             status,
-            visibility: query
-                .values_or("visibility_level", Visibility::ALL.map(Visibility::as_wire)),
+            visibility: Visibility::ALL.map(|v| v.as_wire().to_owned()).to_vec(),
             search: query.one("search_string").unwrap_or_default().to_owned(),
             create_order: query
                 .order("order_by_create_date", &mut detail)

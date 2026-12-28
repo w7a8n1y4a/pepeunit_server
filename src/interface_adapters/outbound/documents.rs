@@ -1,3 +1,4 @@
+pub mod account_archive;
 mod cache;
 pub mod data_pipe_config;
 mod deflate;

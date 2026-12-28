@@ -1,0 +1,483 @@
+use std::sync::Arc;
+
+use super::{NoProcessor, TestDatabase};
+use crate::{
+    entities::{
+        account_migration::ArchiveRepo,
+        devices::topics::{Direction, Visibility},
+        identity::{Agent, UserAgent, UserRole},
+        operations::OperationKind,
+        repositories::{FirmwareAsset, GitCredentials, RepositoryId},
+        shared::error_code::ErrorCode,
+    },
+    interface_adapters::outbound::{
+        documents::{
+            account_archive::AccountDocuments, images::PngIcons,
+            unit_manifest::UnitManifestRepository,
+        },
+        processor_configuration::PostgresDefinitions,
+        security::{
+            jwt::JwtTokens, repository_vault::EncryptedRepositoryVault,
+            text_cipher::AesGcmTextCipher,
+        },
+    },
+    use_cases::{
+        account_migration::{
+            ArchiveGit, Export, ExportAccount, FinishTransfer, Import, ImportAccount,
+            ReserveMigration, StartTransfer,
+        },
+        dashboards::management::CreateDashboard,
+        devices::{
+            environment::{
+                ClearEnvironmentOverride, FirmwareEnvironment, ReadUnitEnvironment,
+                SaveEnvironmentOverride, SaveUnitEnvironment, UnitEnvironments,
+            },
+            unit::UnitStateCipher,
+            unit_management::{
+                CreateUnit, NewUnitCommand, ReadSelectedManifest, UnitManagementStore,
+            },
+        },
+        errors::ApplicationError,
+        repositories::{
+            RepositoryCredentialVault,
+            mutation::{RepositorySnapshot, RepositoryTagGroup, SyncedTag},
+        },
+    },
+};
+use anyhow::Result;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde_json::json;
+use uuid::Uuid;
+
+const MANIFEST: &str = r#"
+contract_version: v1
+search: {name: fixture, type: sensor, description: Test Unit, platforms: [linux]}
+env:
+  LIMIT: {type: int, min: 0, max: 10, default: 4}
+input:
+  command: {type: int}
+output:
+  reading: {type: int}
+"#;
+
+struct FixtureGit;
+
+fn firmware(url: &str) -> FirmwareAsset {
+    FirmwareAsset {
+        name: "linux.zip".into(),
+        url: url.into(),
+    }
+}
+
+impl ArchiveGit for FixtureGit {
+    async fn read_repo(&self, _: &ArchiveRepo) -> Result<RepositorySnapshot, ApplicationError> {
+        Ok(RepositorySnapshot {
+            branches: vec!["main".into()],
+            tag_groups: vec![RepositoryTagGroup {
+                available_branches: vec!["main".into()],
+                unit_yml_file: Some(MANIFEST.as_bytes().to_vec()),
+                tags: vec![
+                    SyncedTag {
+                        tag_name: "v1".into(),
+                        release_publish_datetime: Some(
+                            chrono::Utc::now() - chrono::TimeDelta::days(1),
+                        ),
+                        assets: Some(vec![firmware("https://example.test/updated.zip")]),
+                    },
+                    SyncedTag {
+                        tag_name: "v2".into(),
+                        release_publish_datetime: Some(chrono::Utc::now()),
+                        assets: Some(vec![]),
+                    },
+                ],
+            }],
+        })
+    }
+
+    async fn check_asset(
+        &self,
+        _: &ArchiveRepo,
+        asset: &FirmwareAsset,
+    ) -> Result<(), ApplicationError> {
+        assert_eq!(asset.name, "linux.zip");
+        assert_eq!(asset.url, "https://example.test/updated.zip");
+        Ok(())
+    }
+}
+
+async fn account_migration_restores_private_settings_links_and_a_one_time_environment() -> Result<()>
+{
+    let db = TestDatabase::new().await?;
+    let owner = db.register(&TestDatabase::key()?).await?.uuid;
+    let recipient = db.register(&TestDatabase::key()?).await?.uuid;
+    let agent = |uuid| {
+        Agent::User(UserAgent {
+            uuid,
+            role: UserRole::User,
+        })
+    };
+    let source = agent(owner);
+    let target = agent(recipient);
+    let dashboard = CreateDashboard(db.store.clone())
+        .execute(&source, "readings".into())
+        .await?;
+    let repo = db.local_repo(owner).await?;
+    let tag = db
+        .repository_tag(
+            repo,
+            "v1",
+            MANIFEST,
+            &[firmware("https://example.test/original.zip")],
+        )
+        .await?;
+    let current = db.repository_tag(repo, "v2", MANIFEST, &[]).await?;
+    let cipher = Some(AesGcmTextCipher::new(&STANDARD.encode([1u8; 32]))?);
+    let target_cipher = Some(AesGcmTextCipher::new(&STANDARD.encode([2u8; 32]))?);
+    let vault = EncryptedRepositoryVault::new(cipher.clone());
+    let manifests = Arc::new(UnitManifestRepository::new()?);
+    let selected = || ReadSelectedManifest {
+        tags: db.store.clone(),
+        documents: manifests.clone(),
+    };
+    let unit = CreateUnit {
+        store: db.store.clone(),
+        selected: selected(),
+        images: PngIcons,
+        vault: vault.clone(),
+        notifier: NoProcessor,
+    }
+    .execute(
+        &source,
+        NewUnitCommand {
+            repository: RepositoryId(repo),
+            visibility_level: Visibility::Private,
+            name: "source".into(),
+            target_branch: "main".into(),
+            repository_tag_uuid: Some(tag),
+            is_auto_update_unit: false,
+            target_firmware_asset: Some("linux.zip".into()),
+        },
+    )
+    .await?
+    .uuid;
+    let pins = db.store.topic_uuids(unit).await?;
+    let input = pins[&(Direction::Input, "command".into())];
+    let output = pins[&(Direction::Output, "reading".into())];
+    db.local_link(owner, output, input).await?;
+    sqlx::query(
+        "INSERT INTO unit_input_signals(uuid,input_uuid,user_uuid,name,payload)
+                 VALUES(gen_random_uuid(),$1,$2,'set','7')",
+    )
+    .bind(input)
+    .bind(owner)
+    .execute(&db.sql)
+    .await?;
+    sqlx::query("UPDATE units SET cipher_state_storage=$2, unit_state_dict=$3, current_repository_tag_uuid=$4 WHERE uuid=$1")
+        .bind(unit)
+        .bind(cipher.encrypt("saved-state")?)
+        .bind(r#"{"pu_tag_version":"v2"}"#)
+        .bind(current)
+        .execute(&db.sql)
+        .await?;
+    let environments = |domain: &str, cipher, credentials| {
+        Arc::new(UnitEnvironments {
+            store: db.store.clone(),
+            selected: selected(),
+            cipher,
+            credentials,
+            instance: FirmwareEnvironment {
+                domain: domain.into(),
+                http_type: "https",
+                mqtt_host: "emqx".into(),
+                mqtt_port: 1883,
+            },
+        })
+    };
+    let from = environments(
+        TestDatabase::DOMAIN,
+        cipher.clone(),
+        JwtTokens::new(TestDatabase::SECRET)?,
+    );
+    let to = environments(
+        "new.example.test",
+        target_cipher.clone(),
+        JwtTokens::new(TestDatabase::SECRET)?,
+    );
+    SaveUnitEnvironment(from.clone())
+        .execute(&source, unit, r#"{"LIMIT":7}"#)
+        .await?;
+    let old = ReadUnitEnvironment(from.clone())
+        .execute_file(&source, unit)
+        .await?;
+    let slots = ReserveMigration::default();
+    let start = StartTransfer(db.store.clone());
+    let finish = FinishTransfer(db.store.clone());
+    let export = slots.execute(&source)?;
+    sqlx::query("UPDATE instance_settings SET pu_ff_notification_enable=false")
+        .execute(&db.sql)
+        .await?;
+    let denied = start
+        .execute(&export, OperationKind::ExportAccount)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        denied.error_code(),
+        Some(ErrorCode::FeatureDisabled.number())
+    );
+    let attempted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM operation_tasks WHERE task_type='ExportAccount')",
+    )
+    .fetch_one(&db.sql)
+    .await?;
+    assert!(!attempted);
+    sqlx::query("UPDATE instance_settings SET pu_ff_notification_enable=true")
+        .execute(&db.sql)
+        .await?;
+    let task = start.execute(&export, OperationKind::ExportAccount).await?;
+    let file = ExportAccount {
+        store: db.store.clone(),
+        archive: AccountDocuments,
+        cipher,
+        vault,
+    }
+    .execute(&export, "file.cms")
+    .await?;
+    finish.execute(task, None).await?;
+    drop(export);
+    let key: String = sqlx::query_scalar(
+        "SELECT data->>'key' FROM notifications WHERE user_uuid=$1 AND data ? 'key'",
+    )
+    .bind(owner)
+    .fetch_one(&db.sql)
+    .await?;
+    let mut snapshot = AccountDocuments::decode(&file, &key)?;
+    assert_eq!(
+        serde_json::to_value(&snapshot.repositories[0].tags)?,
+        json!([{"uuid":tag,"name":"v1"},{"uuid":current,"name":"v2"}])
+    );
+    assert_eq!(snapshot.units[0].asset.as_deref(), Some("linux.zip"));
+    assert!(!serde_json::to_string(&snapshot)?.contains(&owner.to_string()));
+    assert!(!serde_json::to_string(&snapshot)?.contains("PU_AUTH_TOKEN"));
+    assert_eq!(snapshot.units[0].storage.as_deref(), Some("saved-state"));
+    assert_eq!(snapshot.links.len(), 1);
+    assert_eq!(snapshot.dashboards[0].uuid, dashboard.uuid);
+    let logged: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM operation_tasks WHERE result LIKE '%' || $1::text || '%')",
+    )
+    .bind(&key)
+    .fetch_one(&db.sql)
+    .await?;
+    assert!(!logged);
+    let importer = ImportAccount {
+        store: db.store.clone(),
+        archive: AccountDocuments,
+        vault: EncryptedRepositoryVault::new(target_cipher.clone()),
+        git: FixtureGit,
+        manifests: manifests.clone(),
+        environments: to.clone(),
+        images: PngIcons,
+        definitions: PostgresDefinitions::new(db.store.clone())?,
+        notifier: NoProcessor,
+    };
+    let slot = slots.execute(&target)?;
+    let import = start.execute(&slot, OperationKind::ImportAccount).await?;
+    for (field, replacement) in [
+        ("/format_version", json!(999)),
+        ("/profile/schedule", json!("27:93")),
+        ("/repositories/0/tags/0/name", json!("missing")),
+        ("/repositories/0/tags/0/name", json!("")),
+        ("/repositories/0/tags/0/name", json!("v2")),
+        ("/units/0/branch", json!("missing")),
+        ("/units/0/unit_ios/0/topic", json!("missing")),
+        ("/units/0/unit_ios/0/uuid", json!(unit)),
+        ("/units/0/current_tag", json!(Uuid::new_v4())),
+        ("/units/0/environment", json!(r#"{"LIMIT":11}"#)),
+        ("/units/0/environment", json!(r#"{"PU_ENCRYPT_KEY":"bad"}"#)),
+        ("/units/0/asset", json!("missing")),
+        ("/links/0/output", json!(input)),
+        ("/links/0/input", json!(Uuid::new_v4())),
+    ] {
+        let mut document = serde_json::to_value(&snapshot)?;
+        *document.pointer_mut(field).expect("Existing archive field") = replacement;
+        let invalid = AccountDocuments::encode(&serde_json::from_value(document)?)?;
+        let error = importer
+            .execute(&slot, import, invalid.file, invalid.key)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.error_code(),
+            Some(ErrorCode::AccountArchiveInvalid.number()),
+            "Invalid {field} was accepted"
+        );
+    }
+    let changed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM units WHERE creator_uuid=$1) OR EXISTS(SELECT 1 FROM dashboards WHERE creator_uuid=$1)")
+        .bind(recipient).fetch_one(&db.sql).await?;
+    assert!(!changed);
+    sqlx::query("UPDATE repo SET is_creation_blocked=true WHERE uuid=$1")
+        .bind(repo)
+        .execute(&db.sql)
+        .await?;
+    assert!(
+        importer
+            .execute(&slot, import, file.clone(), key.clone())
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE repo SET is_creation_blocked=false WHERE uuid=$1")
+        .bind(repo)
+        .execute(&db.sql)
+        .await?;
+    importer
+        .execute(&slot, import, file.clone(), key.clone())
+        .await?;
+    let status: String = sqlx::query_scalar("SELECT status FROM operation_tasks WHERE uuid=$1")
+        .bind(import)
+        .fetch_one(&db.sql)
+        .await?;
+    assert_eq!(status, "Success");
+    let (new, storage): (Uuid, String) = sqlx::query_as(
+        "SELECT uuid,cipher_state_storage FROM units WHERE creator_uuid=$1 AND name='source'",
+    )
+    .bind(recipient)
+    .fetch_one(&db.sql)
+    .await?;
+    assert_ne!(new, unit);
+    let selected: (Uuid, Uuid, String, String, String) = sqlx::query_as(
+        "SELECT t.uuid, u.current_repository_tag_uuid, u.target_firmware_asset, t.assets->0->>'url', r.latest_release->>'tag_name'
+         FROM units u JOIN repository_tags t ON t.uuid=u.target_repository_tag_uuid
+         JOIN repo r ON u.repo_uuid=r.uuid
+         WHERE u.uuid=$1",
+    )
+    .bind(new)
+    .fetch_one(&db.sql)
+    .await?;
+    assert_eq!(
+        selected,
+        (
+            tag,
+            current,
+            "linux.zip".into(),
+            "https://example.test/updated.zip".into(),
+            "v1".into(),
+        )
+    );
+    let restored_dashboard: Uuid =
+        sqlx::query_scalar("SELECT uuid FROM dashboards WHERE creator_uuid=$1 AND name='readings'")
+            .bind(recipient)
+            .fetch_one(&db.sql)
+            .await?;
+    assert_ne!(restored_dashboard, dashboard.uuid);
+    let report: String = sqlx::query_scalar("SELECT unit_state_dict FROM units WHERE uuid=$1")
+        .bind(new)
+        .fetch_one(&db.sql)
+        .await?;
+    assert_eq!(snapshot.units[0].state.as_deref(), Some(report.as_str()));
+    assert_eq!(target_cipher.decrypt(&storage)?, "saved-state");
+    let restored = ReadUnitEnvironment(to.clone())
+        .execute_file(&target, new)
+        .await?;
+    assert_eq!(restored.0["LIMIT"], 7);
+    assert_eq!(restored.0["PU_DOMAIN"], "new.example.test");
+    assert_ne!(restored.0["PU_AUTH_TOKEN"], old.0["PU_AUTH_TOKEN"]);
+    assert_eq!(restored.0["PU_SECRET_KEY"], old.0["PU_SECRET_KEY"]);
+    assert_eq!(restored.0["PU_ENCRYPT_KEY"], old.0["PU_ENCRYPT_KEY"]);
+    let (new_output, new_input): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT l.output_uuid,l.input_uuid FROM links l
+         JOIN units_io o ON o.uuid=l.output_uuid JOIN units_io i ON i.uuid=l.input_uuid
+         JOIN unit_input_signals s ON s.input_uuid=i.uuid AND s.user_uuid=l.creator_uuid
+         WHERE l.creator_uuid=$1 AND o.unit_uuid=$2 AND i.unit_uuid=$2 AND s.payload='7'
+           AND NOT o.is_data_pipe_active AND NOT i.is_data_pipe_active",
+    )
+    .bind(recipient)
+    .bind(new)
+    .fetch_one(&db.sql)
+    .await?;
+    assert_ne!(new_input, input);
+    assert_ne!(new_output, output);
+    let icon: Uuid = sqlx::query_scalar("SELECT icon_uuid FROM users WHERE uuid=$1")
+        .bind(recipient)
+        .fetch_one(&db.sql)
+        .await?;
+    sqlx::query(
+        "UPDATE notification_settings SET scheduled_notification_time='13:43' WHERE user_uuid=$1",
+    )
+    .bind(recipient)
+    .execute(&db.sql)
+    .await?;
+    let retry = start.execute(&slot, OperationKind::ImportAccount).await?;
+    assert!(importer.execute(&slot, retry, file, key).await.is_err());
+    finish.execute(retry, Some("conflict")).await?;
+    let (unchanged_icon, schedule, status):(Uuid,String,String)=sqlx::query_as(
+        "SELECT u.icon_uuid, n.scheduled_notification_time,t.status FROM users u JOIN notification_settings n ON n.user_uuid=u.uuid
+        JOIN operation_tasks t ON t.creator_uuid=u.uuid WHERE t.uuid=$1 AND u.uuid=$2")
+        .bind(retry).bind(recipient).fetch_one(&db.sql).await?;
+    assert_eq!(unchanged_icon, icon);
+    assert_eq!(schedule, "13:43");
+    assert_eq!(status, "Error");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM units WHERE creator_uuid=$1")
+        .bind(recipient)
+        .fetch_one(&db.sql)
+        .await?;
+    assert_eq!(count, 1);
+
+    snapshot.repositories[0].url = "https://github.com/example/private.git".into();
+    snapshot.repositories[0].public = false;
+    snapshot.repositories[0].credentials = Some(GitCredentials {
+        username: "fixture".into(),
+        pat_token: "sample-token".into(),
+    });
+    snapshot.dashboards.clear();
+    snapshot.units[0].name = "private".into();
+    let private = AccountDocuments::encode(&snapshot)?;
+    let private_task = start.execute(&slot, OperationKind::ImportAccount).await?;
+    importer
+        .execute(&slot, private_task, private.file, private.key)
+        .await?;
+    let private_cipher:String=sqlx::query_scalar("SELECT cipher_credentials_private_repository FROM repo WHERE repository_url=$1 AND creator_uuid=$2")
+        .bind(&snapshot.repositories[0].url).bind(recipient).fetch_one(&db.sql).await?;
+    assert!(!private_cipher.contains("sample-token"));
+    let credentials = importer
+        .vault
+        .open(Some(&private_cipher))?
+        .for_user(recipient)
+        .unwrap();
+    assert_eq!(credentials.credentials.pat_token, "sample-token");
+
+    let upload = SaveEnvironmentOverride(from.clone());
+    let download = ReadUnitEnvironment(from.clone());
+    let clear = ClearEnvironmentOverride(db.store.clone());
+    let replacement = restored.to_string();
+    let device = Agent::Unit(unit);
+    assert!(
+        upload
+            .execute(&target, unit, replacement.clone().into_bytes())
+            .await
+            .is_err()
+    );
+    assert!(
+        upload
+            .execute(&source, unit, b"bad".to_vec())
+            .await
+            .is_err()
+    );
+    upload
+        .execute(&source, unit, replacement.clone().into_bytes())
+        .await?;
+    assert_ne!(download.download(&source, unit).await?, replacement);
+    assert!(download.download(&Agent::Unit(new), unit).await.is_err());
+    let (first, second) = tokio::try_join!(
+        download.download(&device, unit),
+        download.download(&device, unit)
+    )?;
+    assert_ne!(first == replacement, second == replacement);
+    upload
+        .execute(&source, unit, replacement.clone().into_bytes())
+        .await?;
+    clear.execute(&source, unit).await?;
+    assert_ne!(download.download(&device, unit).await?, replacement);
+    Ok(())
+}
+
+cases! {
+    async account_migration_restores_private_settings_links_and_a_one_time_environment,
+}

@@ -81,7 +81,7 @@ impl<R: UnitListStore> ListUnits<R> {
         if filter.dashboard_shared {
             authorization.user(UserRole::User)?;
         } else {
-            authorization.require(&[AgentType::Bot, AgentType::User, AgentType::Unit])?;
+            authorization.require(&[AgentType::User, AgentType::Unit])?;
         }
         Ok(self
             .units

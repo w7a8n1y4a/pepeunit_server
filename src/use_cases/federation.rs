@@ -1,5 +1,8 @@
 pub mod collection;
+pub mod delivery;
+pub mod links;
 pub mod management;
+pub mod protocol;
 
 use std::future::Future;
 
@@ -26,7 +29,7 @@ pub struct ReadPeers<R>(pub R);
 pub struct ReadPeerAddresses<R>(pub R);
 pub struct ReadPublicRepositories;
 
-fn can_moderate(agent: &Agent) -> bool {
+pub(crate) fn can_moderate(agent: &Agent) -> bool {
     Authorization(agent).user(UserRole::Admin).is_ok()
 }
 
@@ -38,6 +41,7 @@ impl<R: PeerStore> ReadPeers<R> {
         requested: PageRequest,
         maximum: i32,
     ) -> Result<Paged<Peer>, ApplicationError> {
+        Authorization(agent).user(UserRole::User)?;
         let page = requested.validate(maximum)?;
         if can_moderate(agent) {
             return Ok(self.0.list(trust, page).await?);

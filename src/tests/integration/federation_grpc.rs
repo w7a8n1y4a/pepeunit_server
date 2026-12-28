@@ -1,0 +1,478 @@
+use super::{Direction, InstanceDescriptor, PeerTrust, PublishInstance, TestDatabase, Visibility};
+use crate::{
+    entities::{
+        identity::{Agent, UserAgent, UserRole},
+        instances::PublicRepository,
+    },
+    interface_adapters::{
+        federation::{
+            Configuration, Federation, Identity, wire::federation_client::FederationClient,
+        },
+        inbound::http::PublishedView,
+        outbound::{documents::unit_manifest::UnitManifestRepository, postgres::EndpointPeer},
+    },
+    use_cases::{
+        errors::ApplicationError,
+        federation::{
+            collection::DiscoveredRepositories,
+            management::{ChangePeerTrust, PeerManagement, RegisterPeer},
+        },
+    },
+};
+use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
+use serde_json::json;
+use std::sync::{
+    Arc,
+    atomic::{AtomicI32, AtomicUsize, Ordering},
+};
+use tokio_util::sync::CancellationToken;
+use tonic::transport::Channel;
+
+struct Repos(Arc<AtomicUsize>);
+impl DiscoveredRepositories for Repos {
+    async fn import(&self, _: PublicRepository) -> Result<(), ApplicationError> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+struct TestNode {
+    node: Federation,
+    imports: Arc<AtomicUsize>,
+    db: TestDatabase,
+    owner: Agent,
+    shutdown: CancellationToken,
+}
+impl Drop for TestNode {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+impl TestNode {
+    async fn new(url: Option<&str>) -> Result<Self> {
+        let db = TestDatabase::new().await?;
+        let creator = db.register(&TestDatabase::key()?).await?.uuid;
+        sqlx::query("UPDATE instance_settings SET pu_ff_federation_enable=true")
+            .execute(&db.sql)
+            .await?;
+        let snapshot = PublishInstance::new(
+            db.store.clone(),
+            InstanceDescriptor {
+                name: "Test",
+                version: "1.7.0",
+                description: "",
+                license: "AGPL-3.0-only",
+                swagger: String::new(),
+                mqtt_host: "localhost".into(),
+                mqtt_port: 1883,
+                mqtt_secure: false,
+            },
+            "https://instance.test/api/v1/instance".into(),
+        )
+        .execute()
+        .await?;
+        let published = Arc::new(PublishedView {
+            snapshot: Arc::new(ArcSwap::from_pointee(snapshot)),
+            page_limit: AtomicI32::new(50),
+        });
+        let shutdown = CancellationToken::new();
+        let config = Configuration {
+            store: db.store.clone(),
+            url: url.map(str::to_owned),
+            published,
+            manifests: Arc::new(UnitManifestRepository::new()?),
+            shutdown: shutdown.clone(),
+            ntp: String::new(),
+        };
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("key.pem");
+        Identity::generate(&path)?;
+        let identity = Arc::new(Identity::load(&path)?);
+        let imports = Arc::new(AtomicUsize::new(0));
+        let node = Federation::new(config, identity, Repos(imports.clone())).await?;
+        Ok(Self {
+            node,
+            imports,
+            db,
+            owner: Agent::User(UserAgent {
+                uuid: creator,
+                role: UserRole::Owner,
+            }),
+            shutdown,
+        })
+    }
+    async fn serve(&self) -> Result<FederationClient<Channel>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let router = self.node.grpc_router();
+        let shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
+            use axum::serve::ListenerExt;
+            axum::serve(
+                listener.tap_io(|tcp| tcp.set_nodelay(true).unwrap()),
+                router,
+            )
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+            .unwrap();
+        });
+        Ok(FederationClient::connect(format!("http://{addr}")).await?)
+    }
+    async fn peer(&self, remote: &Self) -> Result<EndpointPeer> {
+        self.db
+            .store
+            .endpoint(remote.node.fingerprint())
+            .await?
+            .context("Missing federation peer")
+    }
+    async fn trust(&self, remote: &Self) -> Result<EndpointPeer> {
+        let p = self.peer(remote).await?;
+        assert_eq!(p.trust_status, "Pending");
+        let change = ChangePeerTrust(self.db.store.clone());
+        assert!(
+            change
+                .execute(
+                    &self.owner,
+                    p.uuid,
+                    PeerTrust::Trust,
+                    Some(self.node.fingerprint()),
+                    None
+                )
+                .await
+                .is_err()
+        );
+        change
+            .execute(
+                &self.owner,
+                p.uuid,
+                PeerTrust::Trust,
+                Some(remote.node.fingerprint()),
+                None,
+            )
+            .await?;
+        self.peer(remote).await
+    }
+    async fn join(&self, global: &Self, client: FederationClient<Channel>) -> Result<()> {
+        let peer = RegisterPeer(self.db.store.clone())
+            .execute(&self.owner, global.node.own_address().unwrap())
+            .await?;
+        let endpoint = self.db.store.endpoint_by_uuid(peer.uuid).await?.unwrap();
+        self.node
+            .probe(&endpoint, async { Ok(client.clone()) })
+            .await?;
+        if !self.node.is_local() {
+            let other = self.serve().await?;
+            global
+                .node
+                .probe(&global.peer(self).await?, async { Ok(other) })
+                .await?;
+        }
+        let peer = self.trust(global).await?;
+        global.node.wait_for_invites().await?;
+        assert!(self.node.open(&peer, client.clone()).await.is_err());
+        global.trust(self).await?;
+        self.node.open(&peer, client).await?;
+        Ok(())
+    }
+}
+
+async fn grpc_exchanges_cards_lists_and_signed_search_across_a_gateway() -> Result<()> {
+    let gateway = TestNode::new(Some("https://gateway.test")).await?;
+    let client = gateway.serve().await?;
+    let a = TestNode::new(Some("https://a.test")).await?;
+    let c = TestNode::new(None).await?;
+    a.join(&gateway, client.clone()).await?;
+    c.join(&gateway, client).await?;
+    let a_hash = a.node.fingerprint();
+    let b_hash = gateway.node.fingerprint();
+    let c_hash = c.node.fingerprint();
+    let peers = a
+        .node
+        .request(b_hash, "ListPeers", json!({"limit":50,"offset":0}))
+        .await?;
+    assert_eq!(peers["count"], 1);
+    assert_eq!(peers["peers"][0]["instance_key_hash"], c_hash);
+    assert_eq!(
+        peers["peers"][0]["relay_instance_key_hashes"],
+        json!([b_hash])
+    );
+    a.db.store
+        .add_candidate("", c_hash, &[b_hash.into()])
+        .await?;
+    a.node.verify_remote(&a.peer(&c).await?).await?;
+    c.node
+        .verify_remote(&EndpointPeer {
+            relay_instance_key_hashes: vec![b_hash.into()],
+            ..c.peer(&a).await?
+        })
+        .await?;
+    a.trust(&c).await?;
+    c.trust(&a).await?;
+    let Agent::User(owner) = c.owner else {
+        unreachable!()
+    };
+    let repo = c.db.local_repo(owner.uuid).await?;
+    let unit =
+        c.db.local_unit(owner.uuid, repo, "sensor", Visibility::Private)
+            .await?;
+    let input =
+        c.db.local_io(unit, "power", Direction::Input, Visibility::Private, 1)
+            .await?;
+    let page = gateway
+        .node
+        .request(c_hash, "ListRepositories", json!({"limit":50,"offset":0}))
+        .await?;
+    assert_eq!(page["count"], 1);
+    sqlx::query("INSERT INTO repo (uuid,icon_uuid,platform,repository_url,is_public_repository,branches,is_have_front_unit_yml,create_datetime,last_update_datetime,creator_uuid)
+        SELECT gen_random_uuid(),icon_uuid,platform,'https://git.example/group/project-'||n::text||'.git',true,branches,false,now(),now(),creator_uuid
+        FROM repo CROSS JOIN generate_series(1,50) n WHERE uuid=$1").bind(repo).execute(&c.db.sql).await?;
+    let first = gateway
+        .node
+        .request(c_hash, "ListRepositories", json!({"limit":50,"offset":0}))
+        .await?;
+    assert_eq!(first["count"], 51);
+    assert_eq!(first["repos"].as_array().unwrap().len(), 50);
+    sqlx::query("UPDATE repo SET is_public_repository=false WHERE uuid=$1")
+        .bind(repo)
+        .execute(&c.db.sql)
+        .await?;
+    let error = gateway
+        .node
+        .request(c_hash, "ListRepositories", json!({"limit":50,"offset":50}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "SnapshotUnavailable");
+    sqlx::query("UPDATE repo SET is_public_repository=true WHERE uuid=$1")
+        .bind(repo)
+        .execute(&c.db.sql)
+        .await?;
+    let first = gateway
+        .node
+        .request(c_hash, "ListRepositories", json!({"limit":50,"offset":0}))
+        .await?;
+    let last = gateway
+        .node
+        .request(c_hash, "ListRepositories", json!({"limit":50,"offset":50}))
+        .await?;
+    assert_eq!(last["count"], first["count"]);
+    assert_eq!(last["repos"].as_array().unwrap().len(), 1);
+    assert_ne!(first["repos"][49], last["repos"][0]);
+    assert!(
+        a.node
+            .request(c_hash, "ListRepositories", json!({"limit":50,"offset":0}))
+            .await
+            .is_err()
+    );
+    let card = a.node.card().await?;
+    let response = a.node.request(c_hash, "GetInstance", card.clone()).await?;
+    assert_eq!(response["state"]["unit_count"], 1);
+    assert!(
+        response["instance"]["settings"]
+            .get("pu_instance_federation_publication_interval")
+            .is_none()
+    );
+    assert!(a.node.request(c_hash, "GetInstance", card).await.is_err());
+    assert_eq!(c.node.summary(true).await?["user_count"], 1);
+    let response = a
+        .node
+        .request(c_hash, "SearchUsers", json!({"limit":10,"offset":0}))
+        .await?;
+    assert_eq!(response["users"][0]["uuid"], owner.uuid.to_string());
+    let response = a
+        .node
+        .request(
+            c_hash,
+            "SearchUnits",
+            json!({"limit":10,"offset":0,"creator_uuid":owner.uuid}),
+        )
+        .await?;
+    assert_eq!(response["units"][0]["name"], "sensor");
+    for i in 1..10 {
+        c.db.local_unit(
+            owner.uuid,
+            repo,
+            &format!("sensor-{i}"),
+            Visibility::Private,
+        )
+        .await?;
+    }
+    let mut times = Vec::new();
+    for _ in 0..20 {
+        let at = std::time::Instant::now();
+        let reply = a
+            .node
+            .request(
+                c_hash,
+                "SearchUnits",
+                json!({"limit":10,"offset":0,"creator_uuid":owner.uuid}),
+            )
+            .await?;
+        times.push(at.elapsed());
+        assert_eq!(reply["units"].as_array().unwrap().len(), 10);
+        assert!(
+            reply["units"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["uuid"] == unit.to_string())
+        );
+    }
+    times.sort_unstable();
+    println!(
+        "Federation SearchUnits p95 on loopback with one relay, ten results: {:?}",
+        times[18]
+    );
+    let response = a
+        .node
+        .request(c_hash, "ListUnitIO", json!({"unit_uuid":unit}))
+        .await?;
+    assert_eq!(
+        response["unit_ios"],
+        json!([{"name":"power","uuid":input,"type":"Input"}])
+    );
+    super::federation_links::across_gateway(&a.db, &a.node, &c.db, &c.node, repo).await?;
+    let p = c.peer(&a).await?;
+    c.db.store
+        .update_peer_trust(p.uuid, PeerTrust::Blocking, Some(a_hash), Some("Other"))
+        .await?;
+    assert!(c.node.path(a_hash, None).await.is_err());
+    assert!(
+        a.node
+            .request(c_hash, "SearchUsers", json!({"limit":10,"offset":0}))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+async fn scheduler_pulls_once_publishes_to_the_direct_neighbor_and_stops_when_disabled()
+-> Result<()> {
+    use std::time::Duration;
+    let global = TestNode::new(Some("https://gateway.test")).await?;
+    let local = TestNode::new(None).await?;
+    local.join(&global, global.serve().await?).await?;
+    let source = local.node.fingerprint();
+    let Agent::User(owner) = &global.owner else {
+        unreachable!()
+    };
+    let repo = global.db.local_repo(owner.uuid).await?;
+    sqlx::query("UPDATE repo SET last_update_datetime=(now() AT TIME ZONE 'UTC')-interval '4 days' WHERE uuid=$1")
+        .bind(repo).execute(&global.db.sql).await?;
+    global.node.start();
+    local.node.start();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if !global.peer(&local).await?.needs_schedule
+                && !local.peer(&global).await?.needs_schedule
+                && local.imports.load(Ordering::Relaxed) == 1
+                && global.node.summary(true).await?["user_count"] == 1
+                && local.node.summary(true).await?["user_count"] == 1
+            {
+                break Ok::<(), anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .context("Missing first card or Pull")??;
+    for (node, other) in [(&global, &local), (&local, &global)] {
+        let (success,scheduled):(i32,bool)=sqlx::query_as(
+        "SELECT consecutive_success_count,next_publication_datetime BETWEEN now()-interval '10 seconds' AND now()+interval '1 hour' FROM peers")
+        .fetch_one(&node.db.sql).await?;
+        assert!(scheduled);
+        assert_eq!(success, 1);
+        assert!(node.node.connected(other.node.fingerprint()));
+        assert_eq!(node.node.summary(true).await?["connected_count"], 1);
+        assert!(
+            !node
+                .db
+                .store
+                .schedule_publication(node.peer(other).await?.uuid, 3600.)
+                .await?
+        );
+    }
+    sqlx::query("INSERT INTO repo (uuid,icon_uuid,platform,repository_url,is_public_repository,branches,is_have_front_unit_yml,create_datetime,last_update_datetime,creator_uuid)
+        SELECT gen_random_uuid(),icon_uuid,platform,'https://git.example/group/new.git',true,branches,false,now(),now() AT TIME ZONE 'UTC',creator_uuid FROM repo WHERE uuid=$1")
+        .bind(repo).execute(&global.db.sql).await?;
+    sqlx::query("UPDATE peers SET next_publication_datetime=now()-interval '1 second'")
+        .execute(&global.db.sql)
+        .await?;
+    global.node.wake();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while global.peer(&local).await?.publish_due || local.imports.load(Ordering::Relaxed) < 2 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(local.imports.load(Ordering::Relaxed), 2);
+    sqlx::query("UPDATE instance_settings SET pu_ff_federation_enable=false")
+        .execute(&global.db.sql)
+        .await?;
+    global.node.refresh().await?;
+    assert_eq!(global.node.summary(true).await?["connected_count"], 0);
+    assert!(global.node.path(source, None).await.is_err());
+    local.shutdown.cancel();
+    global.shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(local.node.drain(), global.node.drain());
+    })
+    .await?;
+    Ok(())
+}
+async fn local_instances_exchange_through_two_gateways_with_neighbor_trust() -> Result<()> {
+    let b = TestNode::new(Some("https://b.test")).await?;
+    let d = TestNode::new(Some("https://d.test")).await?;
+    let a = TestNode::new(None).await?;
+    let c = TestNode::new(None).await?;
+    b.join(&d, d.serve().await?).await?;
+    a.join(&b, b.serve().await?).await?;
+    c.join(&d, d.serve().await?).await?;
+
+    // Both gateways know the distant origin's key but only trust their neighbors.
+    for (node, target, via) in [(&b, &c, &d), (&d, &a, &b), (&a, &c, &d), (&c, &a, &b)] {
+        node.db
+            .store
+            .add_candidate(
+                "",
+                target.node.fingerprint(),
+                &[via.node.fingerprint().into()],
+            )
+            .await?;
+        node.node.verify_remote(&node.peer(target).await?).await?;
+        assert_eq!(node.peer(target).await?.trust_status, "Pending");
+    }
+    a.trust(&c).await?;
+    let target = c.node.fingerprint();
+    let search = || {
+        a.node
+            .request(target, "SearchUsers", json!({"limit":10,"offset":0}))
+    };
+    assert_eq!(search().await.unwrap_err().to_string(), "PeerTrustRequired");
+    c.trust(&a).await?;
+    let path = a.node.path(target, None).await?;
+    assert_eq!(
+        path,
+        [
+            a.node.fingerprint(),
+            b.node.fingerprint(),
+            d.node.fingerprint(),
+            target
+        ]
+    );
+    assert_eq!(search().await?["count"], 1);
+    let reply = c
+        .node
+        .request(a.node.fingerprint(), "GetInstance", c.node.card().await?)
+        .await?;
+    assert_eq!(reply["state"]["user_count"], 1);
+    assert_eq!(b.peer(&c).await?.trust_status, "Pending");
+    assert_eq!(d.peer(&a).await?.trust_status, "Pending");
+    Ok(())
+}
+cases! {
+    async local_instances_exchange_through_two_gateways_with_neighbor_trust,
+    async grpc_exchanges_cards_lists_and_signed_search_across_a_gateway,
+    async scheduler_pulls_once_publishes_to_the_direct_neighbor_and_stops_when_disabled,
+}

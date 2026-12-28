@@ -42,9 +42,80 @@ impl NotificationRenderer for RenderNotification {
                 let alert = DataPipeAlert::deserialize(payload)?;
                 alert.render(limit)
             }
+            NotificationKind::Activity(ActivityNotice::FederationKeyMismatch) => {
+                let url = payload["url"].as_str().unwrap_or_default();
+                let hash = payload["instance_key_hash"].as_str().unwrap_or_default();
+                Ok(NotificationText {
+                    small: short_line("Federation key mismatch", limit),
+                    table: MonospaceTable::render(
+                        &[row("URL", url), row("Fingerprint", hash)],
+                        "Federation key mismatch",
+                        Self::NO_WIDTHS,
+                    ),
+                    body: None,
+                })
+            }
+            NotificationKind::Activity(ActivityNotice::FederationLink) => {
+                let status = payload["status"]
+                    .as_str()
+                    .context("Missing federation link status")?;
+                let proposal = payload["proposal_uuid"]
+                    .as_str()
+                    .context("Missing federation proposal")?;
+                let port = payload["unit_io_uuid"].as_str().context("Missing UnitIO")?;
+                Ok(NotificationText {
+                    small: short_line(status, limit),
+                    table: MonospaceTable::render(
+                        &[row("UnitIO", port), row("Proposal", proposal)],
+                        status,
+                        Self::NO_WIDTHS,
+                    ),
+                    body: None,
+                })
+            }
             NotificationKind::Activity(ActivityNotice::FirmwareUpdateFailed) => {
                 let failure = FirmwareUpdateFailure::deserialize(payload)?;
                 Ok(failure.render(limit))
+            }
+            NotificationKind::Operation(OperationKind::ExportAccount)
+                if payload.get("key").is_some() =>
+            {
+                let filename = payload["filename"]
+                    .as_str()
+                    .context("Missing archive name")?;
+                let key = payload["key"].as_str().context("Missing export key")?;
+                Ok(NotificationText {
+                    small: short_line("Account export key", limit),
+                    table: MonospaceTable::render(
+                        &[row("Archive", filename), row("Key", key)],
+                        "Account export",
+                        Self::NO_WIDTHS,
+                    ),
+                    body: Some(format!("{filename}\n{key}")),
+                })
+            }
+            NotificationKind::Operation(OperationKind::ImportAccount)
+                if payload["status"] == "Success" =>
+            {
+                let report: Value = serde_json::from_str(
+                    payload["result"]
+                        .as_str()
+                        .context("Missing import summary")?,
+                )?;
+                let rows = [
+                    ("Added repositories", "repos_added"),
+                    ("Updated repositories", "repos_updated"),
+                    ("Units", "units"),
+                    ("UnitIO", "unit_ios"),
+                    ("Dashboards", "dashboards"),
+                    ("Internal links", "links"),
+                ]
+                .map(|(name, key)| row(name, &report[key]));
+                Ok(NotificationText {
+                    small: short_line("Account imported", limit),
+                    table: MonospaceTable::render(&rows, "Import account", Self::NO_WIDTHS),
+                    body: None,
+                })
             }
             NotificationKind::Operation(operation) => {
                 let alert = OperationAlert::deserialize(payload)?;

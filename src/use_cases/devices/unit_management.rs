@@ -173,6 +173,9 @@ impl<R: UnitCatalog, W: RepositoryTags, M: TaggedManifestReader> ReadUnitDocumen
         uuid: Uuid,
     ) -> Result<Option<(FirmwareTag, ManifestDocs)>, ApplicationError> {
         let unit = self.unit.execute(agent, uuid).await?;
+        if !matches!(agent,Agent::Unit(id) if *id==uuid) {
+            Authorization(agent).check_creator(Some(unit.creator_uuid), "Unit")?;
+        }
         if unit.selected_repository_tag_uuid.is_none() {
             return Ok(None);
         }
@@ -256,6 +259,13 @@ where
             .find(data.repository.0)
             .await?
             .ok_or_else(repository_not_found)?;
+        if row.repository.is_creation_blocked {
+            return Err(Fault::forbidden(
+                crate::entities::shared::error_code::ErrorCode::RepoCreationBlocked,
+                "Unit creation from this repository is disabled",
+            )
+            .into());
+        }
         require_repository_credentials(&self.vault, &row.repository, creator.0)?;
         let created = Utc::now().naive_utc();
         if data.is_auto_update_unit {

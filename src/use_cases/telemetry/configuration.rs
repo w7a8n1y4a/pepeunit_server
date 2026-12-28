@@ -10,6 +10,7 @@ use crate::entities::devices::payload::{Declaration, Routing};
 use crate::entities::devices::routing::{SelectedLink, UnitConversions, UnitPair};
 use crate::entities::devices::topics::Direction;
 use crate::entities::telemetry::data_pipe::{AlertTarget, DataPipeConfig};
+use crate::use_cases::federation::delivery::Destination;
 
 pub struct TagSelection {
     pub unit_uuid: Uuid,
@@ -41,6 +42,7 @@ pub struct ConfigurationRows {
     pub units: Vec<TagSelection>,
     pub nodes: Vec<UnitIo>,
     pub links: Vec<Link>,
+    pub external: Vec<(Uuid, Destination)>,
 }
 
 pub struct Node {
@@ -66,6 +68,7 @@ pub type PipeConfigurations = HashMap<Uuid, Arc<ConfiguredPipe>>;
 pub struct Snapshot {
     pub nodes: HashMap<Uuid, Node>,
     pub links: HashMap<Uuid, HashSet<Uuid>>,
+    pub external: HashMap<Uuid, Vec<Destination>>,
     pub conversions: UnitConversions,
     manifests: HashMap<TagManifestKey, Arc<Manifest>>,
 }
@@ -203,9 +206,21 @@ impl Snapshot {
                 .or_default()
                 .insert(link.input_uuid);
         }
+        let mut external = HashMap::<_, Vec<_>>::new();
+        for (output, destination) in rows.external {
+            if let Some(node) = nodes.get(&output)
+                && node.unit_io.direction == Direction::Output
+                && units.get(&node.unit_io.unit_uuid).is_some_and(|manifest| {
+                    !manifest.is_reserved(Direction::Output, &node.unit_io.topic_name)
+                })
+            {
+                external.entry(output).or_default().push(destination);
+            }
+        }
         Self {
             nodes,
             links,
+            external,
             conversions: UnitConversions::default(),
             manifests,
         }

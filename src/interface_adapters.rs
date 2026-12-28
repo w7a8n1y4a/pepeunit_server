@@ -1,3 +1,5 @@
+pub mod federation;
+pub mod federation_links;
 pub mod inbound;
 pub mod instance_settings;
 pub mod outbound;

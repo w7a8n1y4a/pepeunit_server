@@ -173,3 +173,35 @@ impl fmt::Display for DeviceEnvironment {
         Ok(())
     }
 }
+
+impl DeviceEnvironment {
+    pub fn from_file(text: &str) -> Option<Self> {
+        let mut values = Map::new();
+        for line in text.lines() {
+            let (name, raw) = line.split_once('=')?;
+            let value = if let Some(quoted) = raw.strip_prefix('\'') {
+                let mut decoded = String::new();
+                let mut chars = quoted.strip_suffix('\'')?.chars();
+                while let Some(c) = chars.next() {
+                    decoded.push(if c == '\\' { chars.next()? } else { c });
+                }
+                ManifestLiteral::parse_json(&decoded).ok()?
+            } else {
+                ManifestLiteral::parse_json(raw).unwrap_or_else(|_| Value::String(raw.into()))
+            };
+            if name.is_empty()
+                || Self::value(&value) != raw
+                || values.insert(name.into(), value).is_some()
+            {
+                return None;
+            }
+        }
+        let env = Self(values);
+        for var in [RuntimeVariable::Domain, RuntimeVariable::AuthToken] {
+            if env.0.get(var.name())?.as_str()?.trim().is_empty() {
+                return None;
+            }
+        }
+        Some(env)
+    }
+}

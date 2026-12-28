@@ -290,6 +290,16 @@ impl SettingField {
             "pu_instance_http_connect_timeout",
             SettingKind::Decimal(1.0, 60.0),
         ),
+        Self::required("pu_instance_grpc_timeout", SettingKind::Decimal(1.0, 120.0)),
+        Self::required("pu_instance_unit_io_ttl", SettingKind::Decimal(1.0, 20.0)),
+        Self::required(
+            "pu_instance_ntp_tolerance",
+            SettingKind::Decimal(0.001, 5.0),
+        ),
+        Self::required(
+            "pu_instance_federation_publication_interval",
+            SettingKind::Decimal(10800.0, 57600.0),
+        ),
         Self::required("pu_instance_http_timeout", SettingKind::Decimal(1.0, 120.0)),
         Self::nullable("pu_instance_lat", SettingKind::Decimal(-90.0, 90.0)),
         Self::required(

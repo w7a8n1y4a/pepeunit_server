@@ -14,8 +14,7 @@ use crate::entities::{
         topics::{Direction, TopicLink, Visibility},
         unit::{UnitId, UnitStatusFilter},
     },
-    federation::{PeerAddress, PeerTrust},
-    identity::permissions::PermissionEntity,
+    federation::PeerTrust,
     identity::{
         Agent, MAX_USER_SESSION_SECONDS, UserAgent, UserRole, UserStatus,
         accounts::{AccessChange, UserProfile},
@@ -26,16 +25,10 @@ use crate::entities::{
     shared::error_code::ErrorCode,
 };
 use crate::interface_adapters::{
-    inbound::{
-        http::{API_V1_PATH, documentation::ApiDocumentation},
-        presentation::notifications::RenderNotification,
-    },
+    inbound::presentation::notifications::RenderNotification,
     instance_settings::SettingsDocuments,
     outbound::{
         documents::{images::PngIcons, unit_manifest::UnitManifestRepository},
-        federation::PeerHttp,
-        http_budget::HttpBudget,
-        outbound_network::OutboundNetwork,
         postgres::PostgresStore,
         processor_configuration::PostgresDefinitions,
         redis::{RedisChallenges, RedisTelegramLinks, notifications::RedisNotifications},
@@ -60,15 +53,15 @@ use crate::use_cases::{
     },
     errors::{ApplicationError, Fault},
     federation::{
-        collection::{FederationRuntime, PeerCollections, PeerCollector},
-        management::{EnsureLocalPeer, PeerManagement},
+        ReadPeerAddresses, ReadPeers,
+        collection::PeerCollections,
+        management::{ChangePeerTrust, ReadPeer, RegisterPeer},
     },
     identity::{
         AgentTokens, OwnerAccount,
         accounts::AssignInstanceOwner,
         icons::IconImages,
         login::{AuthenticateUser, IssueLoginChallenge},
-        permissions::{GrantRequest, GrantResourcePermission, RevokeResourcePermission},
         registration::{AccountAccess, ChangeAccountAccess, RefreshAccountMenu, RegisterUser},
         telegram::{OfferTelegramVerification, TelegramAccounts, VerifyTelegramAccount},
     },
@@ -99,7 +92,6 @@ use crate::use_cases::{
     telemetry::process_message::UnitState,
 };
 use anyhow::{Context, Result, ensure};
-use axum::{Json, Router, routing::get};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, NaiveDate, TimeDelta, TimeZone, Utc};
 use openssl::{
@@ -113,8 +105,14 @@ use tokio::sync::Barrier;
 use url::Url;
 use uuid::Uuid;
 
+#[path = "account_migration.rs"]
+pub(super) mod account_migration;
 #[path = "data_pipe_regression.rs"]
 pub(super) mod data_pipe_regression;
+#[path = "federation_grpc.rs"]
+pub(super) mod federation_grpc;
+#[path = "federation_links.rs"]
+pub(super) mod federation_links;
 #[path = "firmware_regression.rs"]
 pub(super) mod firmware_regression;
 
@@ -302,7 +300,7 @@ impl TestDatabase {
     }
 }
 
-async fn unit_io_filters_grants_and_linked_inputs_before_paginating() -> Result<()> {
+async fn unit_io_lists_metadata_and_filters_linked_inputs_before_paginating() -> Result<()> {
     use crate::use_cases::devices::unit_io::ReadUnitIo;
 
     let database = TestDatabase::new().await?;
@@ -349,19 +347,6 @@ async fn unit_io_filters_grants_and_linked_inputs_before_paginating() -> Result<
     }
     let [hidden, internal, granted, public, reserved, unlinked, _] =
         inputs.try_into().expect("Seven test inputs");
-    let grants = GrantResourcePermission(database.store.clone());
-    grants
-        .execute(
-            &creator_agent,
-            GrantRequest {
-                agent_uuid: viewer,
-                agent_type: PermissionEntity::User,
-                resource_uuid: granted,
-                resource_type: PermissionEntity::UnitIo,
-            },
-        )
-        .await?;
-
     let list = ListUnitIos {
         units: database.store.clone(),
         reserved_inputs: Arc::from(["reserved_target".to_owned()]),
@@ -373,34 +358,25 @@ async fn unit_io_filters_grants_and_linked_inputs_before_paginating() -> Result<
         dashboard_source: false,
         search: "target".into(),
         directions: vec![Direction::Input.as_wire().to_owned()],
-        visibility: Visibility::ALL
-            .map(|level| level.as_wire().to_owned())
-            .to_vec(),
         order: SortOrder::Ascending,
     };
     for (agent, output_or_all, expected) in [
         (
             &viewer_agent,
             Some(output),
-            vec![internal, granted, public, reserved],
+            vec![hidden, internal, granted, public, reserved],
         ),
         (
             &viewer_agent,
             None,
-            vec![internal, granted, public, reserved, unlinked],
+            vec![hidden, internal, granted, public, reserved, unlinked],
         ),
         (
             &Agent::Unit(source),
             Some(output),
             vec![hidden, internal, granted, public],
         ),
-        (
-            &Agent::Unit(source),
-            None,
-            vec![internal, public, reserved, unlinked],
-        ),
-        (&Agent::Bot, Some(output), vec![]),
-        (&Agent::Bot, None, vec![public, reserved, unlinked]),
+        (&Agent::Unit(source), None, vec![]),
     ] {
         for (offset, limit) in [(0, 0), (0, 10), (1, 1), (10, 1)] {
             let page = list
@@ -426,54 +402,19 @@ async fn unit_io_filters_grants_and_linked_inputs_before_paginating() -> Result<
             );
         }
     }
-    let unit_agent = Agent::Unit(source);
-    let read = ReadUnitIo(database.store.clone());
-    for uuid in [hidden, granted] {
-        assert!(matches!(
-            read.execute(&unit_agent, uuid).await,
-            Err(ApplicationError::Fault(error)) if error.code == ErrorCode::AccessPrivateVisibility
-        ));
-    }
-    grants
-        .execute(
-            &creator_agent,
-            GrantRequest {
-                agent_uuid: source,
-                agent_type: PermissionEntity::Unit,
-                resource_uuid: granted,
-                resource_type: PermissionEntity::UnitIo,
-            },
-        )
-        .await?;
-    assert_eq!(read.execute(&unit_agent, granted).await?.uuid, granted);
-    let visible = list
-        .execute(&unit_agent, filter(None), PageRequest::default(), 10)
-        .await?;
-    assert_eq!(visible.total_count, 5);
-    assert_eq!(
-        visible
-            .items
-            .into_iter()
-            .map(|io| io.uuid)
-            .collect::<Vec<_>>(),
-        [internal, granted, public, reserved, unlinked],
+    assert!(
+        list.execute(&Agent::Bot, filter(None), PageRequest::default(), 10)
+            .await
+            .is_err()
     );
-    RevokeResourcePermission(database.store.clone())
-        .execute(&creator_agent, viewer, granted)
-        .await?;
-    let result = list
-        .execute(
-            &viewer_agent,
-            filter(Some(output)),
-            PageRequest {
-                offset: Some(1.into()),
-                limit: Some(1.into()),
-            },
-            10,
-        )
-        .await?;
-    assert_eq!(result.total_count, 3);
-    assert_eq!(result.items[0].uuid, public);
+    let read = ReadUnitIo(database.store.clone());
+    for uuid in [hidden, granted, public] {
+        assert_eq!(read.summary(&viewer_agent, uuid).await?.uuid, uuid);
+        assert!(read.summary(&Agent::Unit(source), uuid).await.is_err());
+        assert_eq!(read.execute(&creator_agent, uuid).await?.uuid, uuid);
+        assert!(matches!(read.execute(&viewer_agent, uuid).await,
+            Err(ApplicationError::Fault(error)) if error.code == ErrorCode::AccessNotCreator));
+    }
     Ok(())
 }
 
@@ -698,7 +639,7 @@ async fn unit_removal_rolls_back_after_history_failure_and_can_be_retried() -> R
     Ok(())
 }
 
-async fn unit_io_settings_check_visibility_after_locking_the_parent() -> Result<()> {
+async fn unit_io_settings_lock_parent_and_require_creator() -> Result<()> {
     let database = TestDatabase::new().await?;
     let creator = database.register(&TestDatabase::key()?).await?.uuid;
     let agent = Agent::User(UserAgent {
@@ -731,7 +672,6 @@ async fn unit_io_settings_check_visibility_after_locking_the_parent() -> Result<
         &agent,
         io,
         UnitIoSettings {
-            visibility_level: Some(Visibility::Public),
             is_data_pipe_active: Some(true),
             ..Default::default()
         },
@@ -757,10 +697,15 @@ async fn unit_io_settings_check_visibility_after_locking_the_parent() -> Result<
         result = tokio::time::timeout(Duration::from_secs(5), wait_for_parent) => result??,
     }
     parent.commit().await?;
-    assert!(matches!(
-        update.await,
-        Err(ApplicationError::Fault(fault)) if fault.code == ErrorCode::UnitVisibilityParentBelowChild
-    ));
+    assert!(update.await?.is_data_pipe_active);
+    let other = Agent::User(UserAgent {
+        uuid: Uuid::new_v4(),
+        role: UserRole::Owner,
+    });
+    assert!(
+        matches!(change.execute(&other,io,UnitIoSettings{is_data_pipe_active:Some(false),..Default::default()}).await,
+        Err(ApplicationError::Fault(fault)) if fault.code==ErrorCode::AccessNotCreator)
+    );
     let (visibility, pipe_active): (String, bool) = sqlx::query_as(
         "SELECT visibility_level, is_data_pipe_active FROM units_io WHERE uuid = $1",
     )
@@ -768,7 +713,7 @@ async fn unit_io_settings_check_visibility_after_locking_the_parent() -> Result<
     .fetch_one(&database.sql)
     .await?;
     assert_eq!(visibility, Visibility::Private.as_wire());
-    assert!(!pipe_active);
+    assert!(pipe_active);
     Ok(())
 }
 
@@ -933,7 +878,7 @@ output:
     Ok(())
 }
 
-async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination() -> Result<()> {
+async fn unit_metadata_is_searchable_and_status_filters_are_creator_only() -> Result<()> {
     let database = TestDatabase::new().await?;
     let creator = database.register(&TestDatabase::key()?).await?.uuid;
     let viewer = database.register(&TestDatabase::key()?).await?.uuid;
@@ -958,26 +903,6 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
     let granted = database
         .local_unit(creator, repo, "granted", Visibility::Private)
         .await?;
-
-    let grant = |agent_uuid| GrantRequest {
-        agent_uuid,
-        agent_type: PermissionEntity::User,
-        resource_uuid: granted,
-        resource_type: PermissionEntity::Unit,
-    };
-    let permissions = GrantResourcePermission(database.store.clone());
-    assert!(matches!(permissions.execute(&owner, grant(viewer)).await,
-        Err(ApplicationError::Fault(error)) if error.code == ErrorCode::AccessNotCreator));
-    assert!(
-        matches!(permissions.execute(&creator_agent, grant(creator)).await,
-        Err(ApplicationError::Fault(error)) if error.code == ErrorCode::PermissionExists)
-    );
-    let revoke = RevokeResourcePermission(database.store.clone());
-    assert!(
-        matches!(revoke.execute(&creator_agent, creator, granted).await,
-        Err(ApplicationError::Fault(error)) if error.code == ErrorCode::PermissionNotFound)
-    );
-    permissions.execute(&creator_agent, grant(viewer)).await?;
 
     sqlx::query(
         "UPDATE units SET firmware_update_status = 'Error', unit_state_dict = $2 WHERE uuid = $1",
@@ -1074,7 +999,7 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
         uuids: vec![hidden, visible, internal, granted],
         creator: None,
         dashboard_shared: false,
-        repo: Some(repo),
+        repo: None,
         auto_update: None,
         status: None,
         visibility: [
@@ -1091,9 +1016,13 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
         name_order: SortOrder::Ascending,
         included_io: IncludedIo::Omit,
     };
+    assert!(
+        list.execute(&Agent::Bot, filter(), PageRequest::default(), 100)
+            .await
+            .is_err()
+    );
     for (agent, expected) in [
-        (&Agent::Bot, vec![visible]),
-        (&owner, vec![visible, internal, granted]),
+        (&owner, vec![hidden, visible, internal, granted]),
         (&creator_agent, vec![hidden, visible, internal, granted]),
     ] {
         for offset in 0..=expected.len() {
@@ -1116,17 +1045,13 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
         }
     }
     for (agent, state, expected) in [
-        (
-            &owner,
-            UnitStatusFilter::NeedsAttention,
-            vec![internal, granted],
-        ),
+        (&owner, UnitStatusFilter::NeedsAttention, vec![]),
         (
             &creator_agent,
             UnitStatusFilter::NeedsAttention,
             vec![hidden, internal, granted],
         ),
-        (&owner, UnitStatusFilter::UpdateAvailable, vec![internal]),
+        (&owner, UnitStatusFilter::UpdateAvailable, vec![]),
         (
             &creator_agent,
             UnitStatusFilter::UpdateAvailable,
@@ -1134,8 +1059,8 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
         ),
         (&owner, UnitStatusFilter::UpdateFailed, vec![]),
         (&creator_agent, UnitStatusFilter::UpdateFailed, vec![hidden]),
-        (&owner, UnitStatusFilter::UpToDate, vec![visible]),
-        (&owner, UnitStatusFilter::Offline, vec![granted]),
+        (&owner, UnitStatusFilter::UpToDate, vec![]),
+        (&owner, UnitStatusFilter::Offline, vec![]),
         (
             &creator_agent,
             UnitStatusFilter::Offline,
@@ -1173,7 +1098,7 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
     database.store.touch_unit(visible, now).await?;
     let up_to_date = list
         .execute(
-            &owner,
+            &creator_agent,
             UnitListFilter {
                 status: Some(UnitStatusFilter::UpToDate),
                 ..filter()
@@ -1232,7 +1157,7 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
             1,
         )
         .await?;
-    database
+    let private_output = database
         .local_io(
             visible,
             "private-output",
@@ -1249,7 +1174,7 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
         };
         let result = list
             .execute(
-                &Agent::Bot,
+                &owner,
                 with_outputs,
                 PageRequest {
                     offset: Some(offset.into()),
@@ -1264,10 +1189,9 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
                 row.unit.uuid,
                 row.unit_ios.iter().map(|io| io.uuid).collect::<Vec<_>>()
             )),
-            (offset == 0).then(|| (visible, vec![visible_output]))
+            (offset == 0).then(|| (visible, vec![visible_output, private_output]))
         );
     }
-    revoke.execute(&owner, viewer, granted).await?;
     let page = list
         .execute(
             &owner,
@@ -1279,11 +1203,11 @@ async fn unit_visibility_and_explicit_grants_filter_the_count_before_pagination(
             100,
         )
         .await?;
-    assert_eq!(page.total_count, 2);
+    assert_eq!(page.total_count, 4);
     let metrics = database.store.public_metrics().await?;
     assert_eq!(
         (metrics.user_count, metrics.repo_count, metrics.unit_count),
-        (2, 1, 1)
+        (2, 1, 4)
     );
     Ok(())
 }
@@ -1418,105 +1342,101 @@ async fn scheduled_reports_are_delivered_once_per_recipient_and_slot() -> Result
     Ok(())
 }
 
-async fn startup_keeps_an_existing_peer_and_its_collection() -> Result<()> {
-    const ADDRESS: &str = "https://instance.test/api/v1/instance";
+async fn peer_management_filters_blocked_peers_before_counting_and_paging() -> Result<()> {
     let database = TestDatabase::new().await?;
-    let ensure = EnsureLocalPeer(database.store.clone());
-    ensure
-        .execute("https://INSTANCE.TEST/api/v1/instance/")
-        .await?;
-
-    let uuid = sqlx::query_scalar::<_, Uuid>("SELECT uuid FROM peers WHERE url = $1")
-        .bind(ADDRESS)
-        .fetch_one(&database.sql)
-        .await?;
-    let store = &database.store;
-    let at = Utc::now();
-    let mut collected = store
-        .begin_peer_collection(uuid, at)
-        .await?
-        .context("The startup peer is available for collection")?;
-    assert_eq!(collected.trust_status, PeerTrust::Trust);
-    collected.record_collection(
-        serde_json::Map::from_iter([("name".to_owned(), "Collected instance".into())]),
-        12.0,
-        at,
-    );
-    assert!(store.store_peer_collection(&collected).await?);
-    store.update_peer_trust(uuid, PeerTrust::Blocking).await?;
-
-    ensure.execute(ADDRESS).await?;
-    let peer = store
-        .find_peer(uuid)
-        .await?
-        .context("The same peer remains")?;
-    assert_eq!(peer.url, ADDRESS);
-    assert_eq!(peer.trust_status, PeerTrust::Blocking);
-    assert_eq!(peer.consecutive_success_count, 1);
-    assert_eq!(peer.state, collected.state);
-    Ok(())
-}
-
-async fn collects_the_instance_origin_and_its_federation_pages_over_http() -> Result<()> {
-    const DISCOVERED: &str = "https://instance.test/api/v1/instance";
-    const REPOSITORY: &str = "https://git.test/team/project.git";
-    let database = TestDatabase::new().await?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let origin = Url::parse(&format!("http://{}", listener.local_addr()?))?;
-    let address = origin.join(PeerAddress::CURRENT_PATH)?;
-    let swagger = origin.join(ApiDocumentation::SWAGGER_PATH)?.to_string();
-    let snapshot = PublishInstance::new(
-        database.store.clone(),
-        InstanceDescriptor {
-            name: "Test instance",
-            version: "1.6.0",
-            description: "",
-            license: "",
-            swagger: swagger.clone(),
-            mqtt_host: "localhost".into(),
-            mqtt_port: 1883,
-            mqtt_secure: false,
-        },
-        address.to_string(),
-    )
-    .execute()
-    .await?;
-    let state = serde_json::to_value(snapshot.instance)?;
-    let router = Router::new()
-        .route(
-            PeerAddress::CURRENT_PATH,
-            get(move || async move { Json(state) }),
-        )
-        .route(
-            &format!("{API_V1_PATH}/peers/addresses"),
-            get(|| async { Json(serde_json::json!({"total_count": 1, "urls": [DISCOVERED]})) }),
-        )
-        .route(
-            &format!("{API_V1_PATH}/peers/repositories"),
-            get(|| async {
-                Json(serde_json::json!({
-                    "total_count": 1,
-                    "repos": [{"url": REPOSITORY, "platform": GitPlatform::Gitlab}],
-                }))
-            }),
-        );
-    let settings = database.store.federation_settings().await?;
-    let client = PeerHttp::new(
-        database.store,
-        HttpBudget::new(),
-        OutboundNetwork::new(Some(origin.origin())),
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, router).await });
-    let collection = client.collect(address.as_str(), &settings).await;
-    server.abort();
-    let collection = collection.map_err(|failure| anyhow::anyhow!(failure.message))?;
-    assert_eq!(collection.state["swagger"], swagger);
-    assert_eq!(collection.urls, [DISCOVERED]);
-    let [repository] = collection.repositories.as_slice() else {
-        anyhow::bail!("Expected one discovered repository");
+    let actor = |role| {
+        Agent::User(UserAgent {
+            uuid: Uuid::new_v4(),
+            role,
+        })
     };
-    assert_eq!(repository.url, REPOSITORY);
-    assert!(matches!(repository.platform, GitPlatform::Gitlab));
+    let owner = actor(UserRole::Owner);
+    let admin = actor(UserRole::Admin);
+    let user = actor(UserRole::User);
+    let register = RegisterPeer(database.store.clone());
+    let change = ChangePeerTrust(database.store.clone());
+    let read = ReadPeer(database.store.clone());
+    let list = ReadPeers(database.store.clone());
+    let addresses = ReadPeerAddresses(database.store.clone());
+    let page = |offset: i32| PageRequest {
+        offset: Some(offset.into()),
+        limit: Some(1.into()),
+    };
+    let statuses = PeerTrust::ALL.map(|status| status.as_wire().to_owned());
+    assert!(register.execute(&user, "https://a.example").await.is_err());
+    let first = register.execute(&admin, "https://A.example/").await?;
+    assert_eq!(first.url, "https://a.example");
+    assert_eq!(first.trust_status, PeerTrust::New);
+    assert!(register.execute(&owner, &first.url).await.is_err());
+    let blocked = register.execute(&owner, "https://b.example").await?;
+    let last = register.execute(&admin, "https://c.example").await?;
+    assert!(
+        change
+            .execute(
+                &admin,
+                blocked.uuid,
+                PeerTrust::Blocking,
+                None,
+                Some("Other")
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        change
+            .execute(&owner, blocked.uuid, PeerTrust::Blocking, None, None)
+            .await
+            .is_err()
+    );
+    change
+        .execute(
+            &owner,
+            blocked.uuid,
+            PeerTrust::Blocking,
+            None,
+            Some("Other"),
+        )
+        .await?;
+    sqlx::query("UPDATE peers SET last_collection_error='Diagnostic' WHERE uuid=$1")
+        .bind(first.uuid)
+        .execute(&database.sql)
+        .await?;
+    assert!(read.execute(&user, blocked.uuid).await.is_err());
+    assert_eq!(
+        read.execute(&admin, blocked.uuid)
+            .await?
+            .block_reason
+            .as_deref(),
+        Some("Other")
+    );
+    assert_eq!(
+        read.execute(&admin, first.uuid)
+            .await?
+            .last_collection_error
+            .as_deref(),
+        Some("Diagnostic")
+    );
+    assert!(
+        read.execute(&user, first.uuid)
+            .await?
+            .last_collection_error
+            .is_none()
+    );
+    assert!(
+        list.execute(&Agent::Bot, &statuses, page(0), 50)
+            .await
+            .is_err()
+    );
+    let visible = list.execute(&user, &statuses, page(1), 50).await?;
+    assert_eq!(visible.total_count, 2);
+    assert_eq!(visible.items[0].uuid, last.uuid);
+    let all = list.execute(&admin, &statuses, page(1), 50).await?;
+    assert_eq!(all.total_count, 3);
+    assert_eq!(all.items[0].uuid, blocked.uuid);
+    let urls = addresses.execute(page(1), 50).await?;
+    assert_eq!(urls.total_count, 2);
+    assert_eq!(urls.items, [last.url]);
+    assert!(database.store.trusted_peers().await?.is_empty());
     Ok(())
 }
 
@@ -3275,14 +3195,13 @@ async fn stores_network_interfaces_for_the_next_resource_collection() -> Result<
 
 cases! {
     async api_e2e_cleanup_removes_previous_run_data_and_preserves_ordinary_resources,
-    async unit_io_filters_grants_and_linked_inputs_before_paginating,
+    async unit_io_lists_metadata_and_filters_linked_inputs_before_paginating,
     async unit_removal_rolls_back_after_history_failure_and_can_be_retried,
-    async unit_io_settings_check_visibility_after_locking_the_parent,
+    async unit_io_settings_lock_parent_and_require_creator,
     async links_can_exceed_ten_connections_and_concurrent_duplicates_still_fail,
-    async unit_visibility_and_explicit_grants_filter_the_count_before_pagination,
+    async unit_metadata_is_searchable_and_status_filters_are_creator_only,
     async scheduled_reports_are_delivered_once_per_recipient_and_slot,
-    async startup_keeps_an_existing_peer_and_its_collection,
-    async collects_the_instance_origin_and_its_federation_pages_over_http,
+    async peer_management_filters_blocked_peers_before_counting_and_paging,
     async counts_successfully_collected_peer_versions_without_the_local_address,
     async stores_only_the_latest_observation_for_each_retained_utc_day,
     async stores_hourly_device_counts_from_recently_successful_trusted_peers,

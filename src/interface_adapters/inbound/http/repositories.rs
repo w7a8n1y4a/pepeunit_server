@@ -45,6 +45,7 @@ pub(super) struct RepositoryResponse {
     platform: GitPlatform,
     repository_url: String,
     is_public_repository: bool,
+    is_creation_blocked: bool,
     is_have_front_unit_yml: bool,
     front_unit_yml_search: Option<ManifestSearch>,
     latest_release: Option<RepositoryReleaseSummary>,
@@ -79,6 +80,7 @@ impl From<CatalogRow> for RepositoryResponse {
             platform: repo.platform,
             repository_url: RepositoryAddress::published(repo.repository_url).unwrap_or_default(),
             is_public_repository: repo.is_public_repository,
+            is_creation_blocked: repo.is_creation_blocked,
             is_have_front_unit_yml: repo.is_have_front_unit_yml,
             front_unit_yml_search: repo.front_unit_yml_search,
             latest_release: repo.latest_release,
@@ -105,7 +107,10 @@ where
             .route(&format!("{prefix}/repos"), get(Self::list).head(get_only))
             .route(
                 &format!("{prefix}/repos/{{uuid}}"),
-                get(Self::read).delete(Self::remove).head(get_only),
+                get(Self::read)
+                    .patch(Self::policy)
+                    .delete(Self::remove)
+                    .head(get_only),
             )
             .route(
                 &format!("{prefix}/repos/{{uuid}}/tags"),
@@ -120,6 +125,27 @@ where
                 get(Self::assets).head(get_only),
             )
             .with_state(Arc::new(self))
+    }
+
+    async fn policy(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Path(uuid): Path<String>,
+        body: axum::body::Bytes,
+    ) -> Result<StatusCode, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        let fields = ValidationIssue::object(ValidationIssue::body(&headers, &body)?)
+            .map_err(ValidationIssue::into_request)?;
+        const KEY: &str = "is_creation_blocked";
+        ValidationIssue::required_field(&fields, KEY).map_err(ValidationIssue::into_request)?;
+        let blocked = ValidationIssue::optional_boolean(&fields, KEY)
+            .map_err(ValidationIssue::into_request)?
+            .ok_or(ApiError::MalformedBody)?;
+        crate::use_cases::repositories::SetCreationPolicy(&api.read.0)
+            .execute(&identity.agent, uuid, blocked)
+            .await?;
+        Ok(StatusCode::NO_CONTENT)
     }
 
     async fn read(

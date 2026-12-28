@@ -108,6 +108,11 @@ async fn default_last_value_persists_json_within_its_character_and_rate_limits()
 
     let mut flush = FlushTelemetry::new(LastValueStorage(database.store.clone()), NoTraffic);
     let read = ReadUnitIo(database.store.clone());
+    let actor = Agent::User(UserAgent {
+        uuid: creator,
+        role: UserRole::User,
+    });
+    assert!(read.execute(&Agent::Unit(unit), io).await.is_err());
     for (offset, value, accepted) in [
         (0, first.as_str(), true),
         (4, second.as_str(), false),
@@ -131,7 +136,7 @@ async fn default_last_value_persists_json_within_its_character_and_rate_limits()
             flush.execute().await?;
         }
 
-        let row = read.execute(&Agent::Unit(unit), io).await?;
+        let row = read.execute(&actor, io).await?;
         let expected = if accepted { value } else { first.as_str() };
         assert_eq!(row.state.as_deref(), Some(expected));
         let expected_at = if accepted {

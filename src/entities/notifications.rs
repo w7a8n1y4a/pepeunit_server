@@ -21,6 +21,8 @@ pub enum ActivityNotice {
     UnitDailySummary,
     DataPipeAlert,
     FirmwareUpdateFailed,
+    FederationLink,
+    FederationKeyMismatch,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -84,12 +86,14 @@ impl NotificationKind {
 }
 
 impl ActivityNotice {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::InstanceDailyState,
         Self::InstanceResourceLimit,
         Self::UnitDailySummary,
         Self::DataPipeAlert,
         Self::FirmwareUpdateFailed,
+        Self::FederationLink,
+        Self::FederationKeyMismatch,
     ];
 
     pub fn as_wire(self) -> &'static str {
@@ -99,6 +103,8 @@ impl ActivityNotice {
             Self::UnitDailySummary => "UnitDailySummary",
             Self::DataPipeAlert => "DataPipeAlert",
             Self::FirmwareUpdateFailed => "FirmwareUpdateFailed",
+            Self::FederationLink => "FederationLink",
+            Self::FederationKeyMismatch => "FederationKeyMismatch",
         }
     }
 }

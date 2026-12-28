@@ -1,5 +1,6 @@
 FROM rust:1.100.1-trixie AS toolchain
 WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler && rm -rf /var/lib/apt/lists/*
 
 FROM debian:trixie-slim AS runtime-base
 ARG PEPEUNIT_CI_PROJECT=local
@@ -12,7 +13,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 10001 pepeunit \
  && useradd --uid 10001 --gid 10001 --no-create-home --no-log-init pepeunit \
- && install -d -o 10001 -g 10001 /app/tmp/rust
+ && install -d -o 10001 -g 10001 /app/tmp/rust /app/federation
 WORKDIR /app
 COPY entrypoint.sh ./
 RUN chmod 0755 entrypoint.sh

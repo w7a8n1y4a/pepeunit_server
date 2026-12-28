@@ -1,351 +1,250 @@
-use std::sync::Mutex;
-
-use anyhow::{Result, bail};
+use anyhow::Result;
 use chrono::{DateTime, Utc};
-use serde_json::{Map, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::entities::{
-    federation::{CollectionStatus, Peer, PeerAddress, PeerAddressError, PeerTrust},
-    identity::{Agent, UserAgent, UserRole},
-    instances::PublicRepository,
-    repositories::GitPlatform,
-};
-use crate::use_cases::{
-    errors::ApplicationError,
-    federation::{
-        collection::{
-            CollectPeer, CollectionFailure, DiscoveredRepositories, FederationRuntime,
-            FederationSettings, PeerCollection, PeerCollections, PeerCollector,
-        },
-        management::{PeerManagement, ReadPeer},
-    },
+use crate::interface_adapters::federation::{Identity, InviteCache};
+use crate::use_cases::federation::protocol::{
+    Command, Page, Search, Timing, check_versions, fingerprint_valid, public_address, route_index,
 };
 
-const LOCAL: &str = "https://local.example/api/v1/instance";
-const REMOTE: &str = "https://remote.example/api/v1/instance";
-const DISCOVERED: &str = "https://discovered.example/api/v1/instance";
-const REPOSITORY: &str = "https://git.example/firmware.git";
-
-struct PeerStore {
-    peer: Mutex<Option<Peer>>,
-    replacement: Mutex<Option<Peer>>,
-    saved: Mutex<Vec<(Uuid, Option<CollectionStatus>)>>,
-    inserted: Mutex<Vec<(String, PeerTrust)>>,
-}
-
-impl PeerManagement for PeerStore {
-    async fn find_peer(&self, uuid: Uuid) -> Result<Option<Peer>> {
-        Ok(self
-            .replacement
-            .lock()
-            .unwrap()
-            .take_if(|peer| peer.uuid == uuid))
-    }
-
-    async fn insert_peer(&self, peer: &Peer) -> Result<bool> {
-        self.inserted
-            .lock()
-            .unwrap()
-            .push((peer.url.clone(), peer.trust_status));
-        Ok(true)
-    }
-
-    async fn update_peer_trust(&self, _: Uuid, _: PeerTrust) -> Result<Option<Peer>> {
-        bail!("Unexpected peer trust update")
-    }
-
-    async fn remove_peer(&self, _: Uuid) -> Result<bool> {
-        bail!("Unexpected peer removal")
-    }
-}
-
-impl FederationRuntime for PeerStore {
-    async fn federation_settings(&self) -> Result<FederationSettings> {
-        Ok(FederationSettings {
-            enabled: true,
-            maximum_page: 20,
-            maximum_bytes: 4096,
-            retention_days: 7,
-        })
-    }
-}
-
-impl PeerCollections for PeerStore {
-    async fn trusted_peers(&self) -> Result<Vec<Peer>> {
-        Ok(self
-            .peer
-            .lock()
-            .unwrap()
-            .take_if(|peer| peer.trust_status == PeerTrust::Trust)
-            .into_iter()
-            .collect())
-    }
-
-    async fn begin_peer_collection(&self, uuid: Uuid, at: DateTime<Utc>) -> Result<Option<Peer>> {
-        let mut peer = self
-            .peer
-            .lock()
-            .unwrap()
-            .take_if(|peer| peer.uuid == uuid && peer.trust_status == PeerTrust::Trust);
-        if let Some(peer) = &mut peer {
-            peer.begin_collection(at);
-        }
-        Ok(peer)
-    }
-
-    async fn store_peer_collection(&self, peer: &Peer) -> Result<bool> {
-        if self.replacement.lock().unwrap().is_some() {
-            return Ok(false);
-        }
-        self.saved
-            .lock()
-            .unwrap()
-            .push((peer.uuid, peer.last_collection_status));
-        Ok(true)
-    }
-
-    async fn remove_stale_peer(&self, _: &Peer) -> Result<()> {
-        bail!("Unexpected stale peer removal")
-    }
-}
-
-struct PeerResponse(Mutex<Option<Result<PeerCollection, CollectionFailure>>>);
-
-impl PeerCollector for PeerResponse {
-    async fn collect(
-        &self,
-        url: &str,
-        _: &FederationSettings,
-    ) -> Result<PeerCollection, CollectionFailure> {
-        assert_eq!(url, REMOTE);
-        self.0.lock().unwrap().take().expect("One peer collection")
-    }
-}
-
-#[derive(Default)]
-struct RepositoryImports(Mutex<Vec<String>>);
-
-impl DiscoveredRepositories for RepositoryImports {
-    async fn import(&self, repository: PublicRepository) -> Result<(), ApplicationError> {
-        self.0.lock().unwrap().push(repository.url);
+fn federation_key_requires_explicit_creation_and_preserves_existing_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("federation/identity.pem");
+    let error = Identity::load(&path).err().expect("Missing key accepted");
+    assert!(error.to_string().contains("make federation-key"));
+    assert!(!path.parent().unwrap().exists());
+    std::thread::scope(|scope| -> Result<()> {
+        let a = scope.spawn(|| Identity::generate(&path));
+        let b = scope.spawn(|| Identity::generate(&path));
+        assert_ne!(a.join().unwrap()?, b.join().unwrap()?);
         Ok(())
+    })?;
+    let identity = Identity::load(&path)?;
+    let pem = std::fs::read(&path)?;
+    assert!(pem.starts_with(b"-----BEGIN PRIVATE KEY-----"));
+    assert!(!Identity::generate(&path)?);
+    assert!(pem == std::fs::read(&path)?);
+    assert_eq!(identity.hash, Identity::load(&path)?.hash);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+        let alias = dir.path().join("alias.pem");
+        symlink(&path, &alias)?;
+        assert!(Identity::generate(&alias).is_err());
+        assert!(alias.is_symlink() && std::fs::read(&path)? == pem);
+        let missing = dir.path().join("missing.pem");
+        let dangling = dir.path().join("dangling.pem");
+        symlink(&missing, &dangling)?;
+        assert!(Identity::generate(&dangling).is_err());
+        assert!(dangling.is_symlink() && !missing.exists());
     }
-}
-
-fn collect_peer(
-    peer: Peer,
-    replacement: Option<Peer>,
-    response: Result<PeerCollection, CollectionFailure>,
-) -> CollectPeer<PeerStore, PeerResponse, RepositoryImports> {
-    CollectPeer {
-        parallel_scans: 4,
-        store: PeerStore {
-            peer: Mutex::new(Some(peer)),
-            replacement: Mutex::new(replacement),
-            saved: Mutex::default(),
-            inserted: Mutex::default(),
-        },
-        client: PeerResponse(Mutex::new(Some(response))),
-        discovery: RepositoryImports::default(),
-        local_address: LOCAL.into(),
-    }
-}
-
-fn successful_response() -> PeerCollection {
-    PeerCollection {
-        state: Map::from_iter([("schema_version".into(), Value::from("v1"))]),
-        ping: 8.5,
-        urls: vec![
-            LOCAL.into(),
-            DISCOVERED.into(),
-            DISCOVERED.into(),
-            "https://invalid.example/other-endpoint".into(),
-        ],
-        repositories: vec![PublicRepository {
-            url: REPOSITORY.into(),
-            platform: GitPlatform::Gitlab,
-        }],
-    }
-}
-
-async fn startup_collection_selects_only_an_unchecked_trusted_local_peer() -> Result<()> {
-    for (url, trust, checked, selected) in [
-        (LOCAL, PeerTrust::Trust, false, true),
-        (LOCAL, PeerTrust::Trust, true, false),
-        (LOCAL, PeerTrust::Blocking, false, false),
-        (REMOTE, PeerTrust::Trust, false, false),
-    ] {
-        let mut peer = Peer::new(url.into(), trust, DateTime::UNIX_EPOCH);
-        if checked {
-            peer.record_collection(successful_response().state, 8.5, DateTime::UNIX_EPOCH);
-        }
-        let expected = selected.then_some(peer.uuid);
-        let operation = collect_peer(peer, None, Ok(successful_response()));
-        assert_eq!(operation.uncollected_local_peer().await?, expected);
+    let invalid = dir.path().join("invalid.pem");
+    for data in ["", "invalid private key"] {
+        std::fs::write(&invalid, data)?;
+        assert!(Identity::load(&invalid).is_err());
+        assert!(Identity::generate(&invalid).is_err());
+        assert_eq!(std::fs::read_to_string(&invalid)?, data);
     }
     Ok(())
 }
 
-async fn federation_discovers_unique_pending_peers_after_a_successful_collection() -> Result<()> {
-    let peer = Peer::new(REMOTE.into(), PeerTrust::Trust, DateTime::UNIX_EPOCH);
-    let uuid = peer.uuid;
-    let operation = collect_peer(peer, None, Ok(successful_response()));
-
-    let collected = operation.execute(uuid).await?;
-
-    assert_eq!(collected.last_ping, Some(8.5));
-    assert_eq!(collected.consecutive_success_count, 1);
-    assert_eq!(collected.state.unwrap()["schema_version"], "v1");
-    assert_eq!(
-        operation.store.saved.lock().unwrap().as_slice(),
-        [(uuid, Some(CollectionStatus::Success))]
-    );
-    assert_eq!(
-        operation.store.inserted.lock().unwrap().as_slice(),
-        [(DISCOVERED.to_owned(), PeerTrust::Pending)]
-    );
-    assert_eq!(
-        operation.discovery.0.lock().unwrap().as_slice(),
-        [REPOSITORY]
-    );
-    Ok(())
-}
-
-async fn federation_keeps_the_last_successful_state_after_a_collection_timeout() -> Result<()> {
-    let mut peer = Peer::new(REMOTE.into(), PeerTrust::Trust, DateTime::UNIX_EPOCH);
-    let uuid = peer.uuid;
-    let state = successful_response().state;
-    peer.record_collection(state.clone(), 8.5, DateTime::UNIX_EPOCH);
-    let response = Err(CollectionFailure {
-        status: CollectionStatus::Timeout,
-        message: "é".repeat(300),
+fn federation_invites_are_single_use_per_issuer_until_expiry() -> Result<()> {
+    let cache = InviteCache::new(0, 1000);
+    let id = Uuid::new_v4();
+    let accept = || cache.register(("a".into(), id), 100, 110, 100_000).is_ok();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(accept);
+        let second = scope.spawn(accept);
+        assert_ne!(first.join().unwrap(), second.join().unwrap());
     });
-    let operation = collect_peer(peer, None, response);
-
-    let collected = operation.execute(uuid).await?;
-
-    assert_eq!(
-        collected.last_collection_status,
-        Some(CollectionStatus::Timeout)
-    );
-    assert_eq!(collected.consecutive_success_count, 0);
-    assert_eq!(collected.last_ping, None);
-    assert_eq!(collected.last_success_datetime, Some(DateTime::UNIX_EPOCH));
-    assert_eq!(collected.last_collection_error, Some("é".repeat(256)));
-    assert_eq!(collected.state, Some(state));
-    assert_eq!(
-        operation.store.saved.lock().unwrap().as_slice(),
-        [(uuid, Some(CollectionStatus::Timeout))]
-    );
-    assert!(operation.store.inserted.lock().unwrap().is_empty());
-    assert!(operation.discovery.0.lock().unwrap().is_empty());
+    cache.register(("b".into(), id), 100, 110, 100_000)?;
+    cache.expire(109_999);
+    assert!(cache.register(("a".into(), id), 100, 110, 109_999).is_err());
+    cache.expire(110_000);
+    assert!(cache.register(("a".into(), id), 100, 110, 110_000).is_err());
+    assert!(cache.register(("a".into(), id), 100, 110, 109_999).is_err());
+    cache.register(("a".into(), id), 110, 120, 110_000)?;
     Ok(())
 }
 
-async fn federation_discards_discoveries_when_peer_trust_changes_during_collection() -> Result<()> {
-    let peer = Peer::new(REMOTE.into(), PeerTrust::Trust, DateTime::UNIX_EPOCH);
-    let uuid = peer.uuid;
-    let mut blocked = Peer::new(REMOTE.into(), PeerTrust::Trust, DateTime::UNIX_EPOCH);
-    blocked.uuid = uuid;
-    blocked.change_trust(PeerTrust::Blocking);
-    let operation = collect_peer(peer, Some(blocked), Ok(successful_response()));
-
-    let collected = operation.execute(uuid).await?;
-
-    assert_eq!(collected.trust_status, PeerTrust::Blocking);
-    assert_eq!(
-        collected.last_collection_status,
-        Some(CollectionStatus::Blocking)
-    );
-    assert!(collected.state.is_none());
-    assert!(operation.store.saved.lock().unwrap().is_empty());
-    assert!(operation.store.inserted.lock().unwrap().is_empty());
-    assert!(operation.discovery.0.lock().unwrap().is_empty());
+fn federation_invites_exclude_the_restart_window() -> Result<()> {
+    let cache = InviteCache::new(100_400, 1000);
+    let key = ("a".into(), Uuid::new_v4());
+    for iat in [100, 101] {
+        assert!(cache.register(key.clone(), iat, iat + 10, 102_000).is_err());
+    }
+    cache.register(key, 102, 112, 102_000)?;
     Ok(())
 }
 
-fn accepts_only_the_fixed_peer_discovery_path() -> Result<()> {
-    assert_eq!(PeerAddress::normalize(REMOTE)?, REMOTE);
-    assert_eq!(PeerAddress::base(REMOTE)?, "https://remote.example/api/v1");
-    for url in [
-        "https://remote.example/instance",
-        "https://remote.example/proxy/api/v1/instance",
-        "https://remote.example/proxy/../api/v1/instance",
-        "https://remote.example/api/v2/instance",
+fn federation_accepts_only_https_origins_for_global_peers() -> Result<()> {
+    assert_eq!(
+        public_address("https://INSTANCE.example:443/")?,
+        "https://instance.example"
+    );
+    assert_eq!(
+        public_address("https://instance.example:8443")?,
+        "https://instance.example:8443"
+    );
+    for invalid in [
+        "http://instance.example",
+        "https://localhost",
+        "https://node.localhost",
+        "https://instance.example:0",
+        "https://user@example.com",
+        "https://instance.example?query",
+        "https://instance.example#section",
+        "https://instance.example/api/v1/instance",
+        "https://instance.example/proxy/..",
+        " https://instance.example",
+        "https://instance.example\\path",
     ] {
-        assert!(matches!(
-            PeerAddress::normalize(url),
-            Err(PeerAddressError::Endpoint)
-        ));
-        assert!(matches!(
-            PeerAddress::base(url),
-            Err(PeerAddressError::Endpoint)
-        ));
-    }
-    for suffix in ["?", "#", "?value=/instance", "#/instance"] {
-        let url = format!("{REMOTE}{suffix}");
-        assert!(matches!(
-            PeerAddress::normalize(&url),
-            Err(PeerAddressError::Query)
-        ));
-        assert!(matches!(
-            PeerAddress::base(&url),
-            Err(PeerAddressError::Query)
-        ));
+        assert!(public_address(invalid).is_err(), "{invalid}");
     }
     Ok(())
 }
 
-async fn restricts_blocked_peers_and_diagnostics_to_moderators() -> Result<()> {
-    let account = |role| {
-        Agent::User(UserAgent {
-            uuid: Uuid::new_v4(),
-            role,
+fn federation_commands_bind_list_and_search_fields() -> Result<()> {
+    use Command::*;
+    for command in [
+        GetInstance,
+        ListPeers,
+        ListRepositories,
+        SearchUsers,
+        SearchUnits,
+        ListUnitIO,
+        NegotiateUnitIOLink,
+        VerifyPeer,
+    ] {
+        assert_eq!(Command::parse(command.name())?, command);
+    }
+    assert!(Command::parse("Unknown").is_err());
+    assert_eq!(ListPeers.list_field(), Some("peers"));
+    assert_eq!(ListRepositories.list_field(), Some("repos"));
+    assert_eq!(SearchUnits.list_field(), None);
+    let account = json!({"limit": 50,"offset": 4,"hash_public_key":"a".repeat(64)});
+    let units = json!({"limit":30,"offset":3,"creator_uuid":Uuid::new_v4(),"unit_io_uuids":[Uuid::new_v4()]});
+    assert_eq!(Search::parse(SearchUsers, account.clone())?.offset, 4);
+    assert_eq!(Search::parse(SearchUnits, units.clone())?.limit, 30);
+    assert!(Search::parse(SearchUsers, units).is_err());
+    assert!(Search::parse(SearchUnits, account).is_err());
+    for input in [
+        json!({"limit":51,"offset":0}),
+        json!({"limit":1,"offset":-1}),
+        json!({"limit":1,"offset":0,"uuids":[]}),
+        json!({"limit":1,"offset":0,"uuids":vec![Uuid::new_v4();51]}),
+        json!({"limit":1,"offset":0,"page":10}),
+        json!({"limit":1,"offset":0,"search_string":"s".repeat(257)}),
+        json!({"limit":1,"offset":0,"hash_public_key":"z".repeat(64)}),
+    ] {
+        assert!(Search::parse(SearchUsers, input).is_err());
+    }
+    Ok(())
+}
+
+fn federation_list_pagination_uses_the_returned_size_and_total_count() -> Result<()> {
+    let mut offset = 0usize;
+    for (length, next) in [(50, 50), (30, 80), (2, 82)] {
+        let page = Page::from_request(json!({"limit":50,"offset":offset}))?;
+        offset = page.validate(82, length)?;
+        assert_eq!(offset, next);
+    }
+    assert_eq!(
+        Page {
+            limit: 50,
+            offset: 0
+        }
+        .validate(0, 0)?,
+        0
+    );
+    for input in [
+        json!({"limit":0,"offset":0}),
+        json!({"limit":51,"offset":0}),
+        json!({"limit":10,"offset":-1}),
+        json!({"limit":1}),
+        json!({"limit":1,"page":1,"offset":0}),
+    ] {
+        assert!(Page::from_request(input).is_err());
+    }
+    let page = Page {
+        limit: 30,
+        offset: 20,
+    };
+    assert!(page.validate(80, 0).is_err());
+    assert!(page.validate(80, 31).is_err());
+    assert!(page.validate(27, 8).is_err());
+    assert!(
+        Page {
+            limit: 1,
+            offset: usize::MAX
+        }
+        .validate(usize::MAX, 1)
+        .is_err()
+    );
+    Ok(())
+}
+
+fn federation_routes_check_the_previous_hop_and_reject_loops() -> Result<()> {
+    let [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(|v| v.repeat(64));
+    let path = [a.clone(), b.clone(), c.clone(), d.clone()];
+    assert_eq!(route_index(&path, &b, &a)?, 1);
+    assert_eq!(route_index(&path, &d, &c)?, 3);
+    assert!(route_index(&path, &d, &a).is_err());
+    assert!(route_index(&path, &a, &d).is_err());
+    assert!(route_index(&path, &e, &b).is_err());
+    assert!(route_index(&[a.clone(), b.clone(), a.clone()], &b, &a).is_err());
+    assert!(route_index(&[a.clone(), b.clone(), c, d, e], &b, &a).is_err());
+    assert!(!fingerprint_valid(&"A".repeat(64)));
+    assert!(!fingerprint_valid(&"0".repeat(63)));
+    assert!(!fingerprint_valid(&"z".repeat(64)));
+    Ok(())
+}
+
+fn federation_instance_cards_validate_versions_counters_and_clock_skew() -> Result<()> {
+    let timing = Timing {
+        enabled: true,
+        grpc_timeout: 10.,
+        unit_io_ttl: 20.,
+        ntp_tolerance: 0.5,
+        federation_publication_interval: 28800.,
+    };
+    let now = 1_800_000_000_000i64;
+    let card = |age: i64| {
+        json!({
+            "time":{"instance_datetime":DateTime::<Utc>::from_timestamp_millis(now-age).unwrap().to_rfc3339()},
+            "instance":{"version":"1.7.0","license":"AGPL","feature_flags":{},"settings":{},
+                "supported_protocol_versions":["1.7.0"],"deprecated_protocol_versions":[]},
+            "state":{"user_count":3,"repo_count":2,"unit_count":1,"unit_io_count":6,
+                "internal_link_count":1,"external_link_count":2,"trust_peer_count":1},
+            "image_bin":""
         })
     };
-    let peer = |trust| {
-        let mut peer = Peer::new(REMOTE.into(), trust, Utc::now());
-        peer.last_collection_error = Some("Monitoring detail".into());
-        let uuid = peer.uuid;
-        (
-            ReadPeer(PeerStore {
-                peer: Mutex::default(),
-                replacement: Mutex::new(Some(peer)),
-                saved: Mutex::default(),
-                inserted: Mutex::default(),
-            }),
-            uuid,
-        )
-    };
-    let user = account(UserRole::User);
-    let admin = account(UserRole::Admin);
-    let (reader, uuid) = peer(PeerTrust::Blocking);
-    assert!(reader.execute(&user, uuid).await.is_err());
-    let (reader, uuid) = peer(PeerTrust::Trust);
-    assert!(
-        reader
-            .execute(&user, uuid)
-            .await?
-            .last_collection_error
-            .is_none()
-    );
-    let (reader, uuid) = peer(PeerTrust::Blocking);
-    assert!(
-        reader
-            .execute(&admin, uuid)
-            .await?
-            .last_collection_error
-            .is_some()
-    );
+    for age in [-500, 0, 10_000] {
+        assert_eq!(timing.check_card(&card(age), now)?, now - age);
+    }
+    for age in [-501, 10_001] {
+        assert!(timing.check_card(&card(age), now).is_err());
+    }
+    for bad in [Value::Null, json!(-1), json!(i64::MAX), json!("2")] {
+        let mut snapshot = card(1);
+        snapshot["state"]["repo_count"] = bad;
+        assert!(timing.check_card(&snapshot, now).is_err());
+    }
+    assert!(check_versions(&[], &[]).is_err());
+    assert!(check_versions(&["1.7.0".into()], &["1.8.0".into()]).is_err());
+    check_versions(&["1.7.0".into(), "1.8.0".into()], &["1.7.0".into()])?;
     Ok(())
 }
 
 unit_cases! {
-    sync accepts_only_the_fixed_peer_discovery_path,
-    async startup_collection_selects_only_an_unchecked_trusted_local_peer,
-    async federation_discovers_unique_pending_peers_after_a_successful_collection,
-    async federation_keeps_the_last_successful_state_after_a_collection_timeout,
-    async federation_discards_discoveries_when_peer_trust_changes_during_collection,
-    async restricts_blocked_peers_and_diagnostics_to_moderators,
+    sync federation_key_requires_explicit_creation_and_preserves_existing_files,
+    sync federation_invites_are_single_use_per_issuer_until_expiry,
+    sync federation_invites_exclude_the_restart_window,
+    sync federation_accepts_only_https_origins_for_global_peers,
+    sync federation_commands_bind_list_and_search_fields,
+    sync federation_list_pagination_uses_the_returned_size_and_total_count,
+    sync federation_routes_check_the_previous_hop_and_reject_loops,
+    sync federation_instance_cards_validate_versions_counters_and_clock_skew,
 }

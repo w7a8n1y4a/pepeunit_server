@@ -21,6 +21,8 @@ impl OperationStatus {
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub enum OperationKind {
+    ExportAccount,
+    ImportAccount,
     IntegrationTests,
     ScanAllPeers,
     ScanPeer,
@@ -32,7 +34,9 @@ pub enum OperationKind {
 }
 
 impl OperationKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
+        Self::ExportAccount,
+        Self::ImportAccount,
         Self::IntegrationTests,
         Self::ScanAllPeers,
         Self::ScanPeer,
@@ -45,6 +49,8 @@ impl OperationKind {
 
     pub fn as_wire(self) -> &'static str {
         match self {
+            Self::ExportAccount => "ExportAccount",
+            Self::ImportAccount => "ImportAccount",
             Self::IntegrationTests => "IntegrationTests",
             Self::ScanAllPeers => "ScanAllPeers",
             Self::ScanPeer => "ScanPeer",

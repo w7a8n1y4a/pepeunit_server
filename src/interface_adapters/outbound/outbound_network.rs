@@ -71,7 +71,7 @@ fn blocked_destination() -> io::Error {
     )
 }
 
-fn is_public(address: IpAddr) -> bool {
+pub(crate) fn is_public(address: IpAddr) -> bool {
     match address.to_canonical() {
         IpAddr::V4(address) => !matches!(
             address.octets(),

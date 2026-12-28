@@ -73,7 +73,7 @@ pub enum Routing {
     SelectedLink,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum StringFormat {
     Uuid,
@@ -83,41 +83,55 @@ pub enum StringFormat {
 
 pub type Fields = BTreeMap<String, Field>;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Field {
     #[serde(rename = "type")]
     pub kind: FieldKind,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nullable: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub optional: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub extra: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub secret: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<StringFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub min: Option<Number>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max: Option<Number>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub min_items: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_items: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_length: Option<u64>,
     #[serde(rename = "enum")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub choices: Option<Vec<Value>>,
-    #[serde(default, deserialize_with = "explicit_json")]
+    #[serde(default, skip_serializing, deserialize_with = "explicit_json")]
     pub default: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<Fields>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub variants: Option<BTreeMap<String, Fields>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub items: Option<Box<Field>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Declaration {
     #[serde(flatten)]
     pub field: Field,
     pub codec: Codec,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub routing: Option<Routing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub qos: Option<u8>,
     #[serde(skip)]
     pub example_payloads: indexmap::IndexMap<String, String>,

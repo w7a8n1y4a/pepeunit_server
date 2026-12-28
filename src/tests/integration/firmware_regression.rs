@@ -240,9 +240,9 @@ output:
         selected: selected(),
     };
     let (tag, docs) = documentation
-        .execute(&Agent::Bot, unit)
+        .execute(&agent, unit)
         .await?
-        .context("Public documentation for the selected initial version")?;
+        .context("Creator documentation for the selected initial version")?;
     assert_eq!(tag.uuid, initial_tag);
     assert_eq!(docs.installation.as_deref(), Some("Install firmware v1."));
     assert_eq!(docs.algorithm.as_deref(), Some("Read firmware v1."));
@@ -357,7 +357,7 @@ output:
     assert_eq!(updated.visibility_level.as_wire(), "Private");
     let denied = documentation.execute(&Agent::Bot, unit).await;
     assert!(matches!(denied, Err(ApplicationError::Fault(error))
-        if error.code == ErrorCode::AccessVisibilityLevelNotAllowed));
+        if error.code == ErrorCode::AccessAgentTypeNotAllowed));
     let (tag, docs) = documentation
         .execute(&agent, unit)
         .await?

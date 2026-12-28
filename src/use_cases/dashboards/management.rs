@@ -10,7 +10,6 @@ use super::{
 use crate::entities::{
     dashboards::{Dashboard, DashboardControlMode, DashboardSummary, DashboardTile},
     devices::topics::UnitIo,
-    identity::permissions::{DeviceResource, GrantHolder},
     identity::{Agent, UserRole},
     shared::error_code::ErrorCode,
 };
@@ -143,7 +142,7 @@ fn dashboard_name(name: &str) -> Result<String, Fault> {
     Ok(name.to_owned())
 }
 
-fn validate_timing(time_range_seconds: u32, refresh_seconds: u32) -> Result<(), Fault> {
+pub(crate) fn validate_timing(time_range_seconds: u32, refresh_seconds: u32) -> Result<(), Fault> {
     if !valid_time_range(time_range_seconds)
         || (refresh_seconds != 0 && !(5..=3600).contains(&refresh_seconds))
     {
@@ -271,15 +270,9 @@ pub(super) async fn dashboard_source(
     uuid: Uuid,
 ) -> Result<UnitIo, ApplicationError> {
     let auth = Authorization(agent);
-    let user = auth.user(UserRole::User)?;
+    auth.user(UserRole::User)?;
     let io = store.unit_io(uuid).await?.ok_or_else(unit_io_not_found)?;
-    if io.creator_uuid != user.uuid
-        && !store
-            .has_grant(GrantHolder::User(user.uuid), DeviceResource::UnitIo(uuid))
-            .await?
-    {
-        auth.check_creator(Some(io.creator_uuid), "UnitIO")?;
-    }
+    auth.check_creator(Some(io.creator_uuid), "UnitIO")?;
     Ok(io)
 }
 

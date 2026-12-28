@@ -1,6 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU16;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use crate::frameworks::{
         DataPipeEnvironment, DatabaseEnvironment, HttpEnvironment, HttpOverrides, http_origin,
     },
 };
+use crate::interface_adapters::federation::Identity;
 use crate::interface_adapters::inbound::mqtt::metrics::MqttMetrics;
 use crate::interface_adapters::outbound::{
     emqx::EmqxProvisioning, postgres::PostgresStore, routing_meter::RoutingMeter,
@@ -36,6 +38,7 @@ pub struct Application;
 
 enum Command {
     Serve(u16, HttpOverrides),
+    FederationKey(Option<PathBuf>),
     MigrationCreate(String, MigrationTarget),
     MigrationUpgrade(MigrationTarget),
     MigrationRollback(MigrationTarget),
@@ -75,6 +78,7 @@ impl Application {
                         "    --trusted-proxy <ip-or-cidr>       Accept X-Real-IP from this proxy (repeatable)\n",
                         "    --mqtt-management-origin <url>    Reach EMQX at this HTTP origin\n",
                         "    --mqtt-auth-origin <url>          Advertise this Backend origin to EMQX\n",
+                        "  federation-key [path]               Create a missing ML-DSA-87 federation key\n",
                         "  migration-create <name> [target]     Create upgrade and rollback SQL\n",
                         "  migration-upgrade [target]           Apply pending migrations\n",
                         "  migration-rollback [target]          Roll back the latest migration\n",
@@ -101,6 +105,17 @@ impl Application {
         }
         if !matches!(command, Command::ApiE2eChild(_)) {
             let _ = dotenvy::dotenv();
+        }
+        if let Command::FederationKey(path) = command {
+            let path = path.unwrap_or_else(HttpEnvironment::federation_key_path);
+            let created = Identity::generate(&path)
+                .with_context(|| format!("Cannot prepare federation key at {}", path.display()))?;
+            if created {
+                println!("Created federation key at {}", path.display());
+            } else {
+                println!("Kept existing federation key at {}", path.display());
+            }
+            return Ok(());
         }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -145,6 +160,7 @@ impl Application {
     }
 
     async fn serve(network: DataPipeEnvironment, http: HttpEnvironment, port: u16) -> Result<()> {
+        let federation_identity = Arc::new(Identity::load(&http.federation_key)?);
         let signal = lifecycle::termination()?;
         tokio::pin!(signal);
         let init = async {
@@ -222,7 +238,9 @@ impl Application {
             let restart = lifecycle::RestartRequest::default();
             let routing_meter = RoutingMeter::default();
             let log_writer = crate::frameworks::data_pipe::LogHistoryWriter::default();
+            let (external_links, link_workers) = crate::frameworks::link_jobs::LinkQueue::new();
             let pipe = DataPipe {
+                external_links,
                 environment: network.clone(),
                 postgres: postgres.clone(),
                 tokens: tokens.clone(),
@@ -238,6 +256,8 @@ impl Application {
                 pipe.serve(shutdown.clone()).await;
             };
             let server = HttpServer {
+                federation_identity: federation_identity.clone(),
+                link_workers,
                 postgres: postgres.clone(),
                 clickhouse_dsn: network.clickhouse_dsn.clone(),
                 redis_dsn: network.redis_dsn.clone(),
@@ -323,6 +343,17 @@ impl Command {
         match args.as_slice() {
             [] => Self::parse_serve(&args),
             [command, options @ ..] if command == "serve" => Self::parse_serve(options),
+            [command] if command == "federation-key" => Ok(Self::FederationKey(None)),
+            [command, path]
+                if command == "federation-key"
+                    && !path.is_empty()
+                    && !path.as_encoded_bytes().starts_with(b"-") =>
+            {
+                Ok(Self::FederationKey(Some(PathBuf::from(path))))
+            }
+            [command, ..] if command == "federation-key" => {
+                bail!("Usage: pepeunit federation-key [path]")
+            }
             [option, ..]
                 if option == "--port"
                     || option

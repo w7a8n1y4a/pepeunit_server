@@ -8,7 +8,6 @@ use uuid::Uuid;
 
 use super::pipe_documents::require_data_pipe;
 use crate::entities::devices::topics::UnitIo;
-use crate::entities::identity::permissions::{DeviceResource, ResourceOwners};
 use crate::entities::identity::{Agent, AgentType};
 use crate::entities::shared::error_code::ErrorCode;
 use crate::entities::telemetry::{
@@ -217,11 +216,9 @@ pub(super) async fn sample_owner(
     check_device_ownership(
         units,
         agent,
-        DeviceResource::UnitIo(uuid),
-        ResourceOwners {
-            creator: unit_io.creator_uuid,
-            unit: unit_io.unit_uuid,
-        },
+        "UnitIO",
+        unit_io.creator_uuid,
+        unit_io.unit_uuid,
     )
     .await?;
     Ok(unit_io)

@@ -49,37 +49,7 @@ impl OperationJournal for PostgresStore {
         time: NaiveDateTime,
     ) -> Result<()> {
         let mut transaction = self.pool.begin().await?;
-        let finished: Option<FinishedTask> = sqlx::query_as(
-            "UPDATE operation_tasks SET status = $2, result = $3, finish_datetime = $4
-             WHERE uuid = $1 AND status = $5 RETURNING creator_uuid, task_type, start_datetime",
-        )
-        .bind(uuid)
-        .bind(status.as_wire())
-        .bind(&result)
-        .bind(time)
-        .bind(OperationStatus::Running.as_wire())
-        .fetch_optional(&mut *transaction)
-        .await
-        .context("Finish background operation")?;
-        if let Some(task) = finished {
-            let kind =
-                OperationKind::from_wire(&task.task_type).context("Decode operation kind")?;
-            let report = OperationReport {
-                status,
-                start_datetime: task.start_datetime.map(iso_time),
-                finish_datetime: Some(iso_time(time)),
-                result: result.as_deref(),
-            };
-            report
-                .stage(
-                    &mut transaction,
-                    Self::SETTINGS_UUID,
-                    task.creator_uuid,
-                    kind,
-                    time,
-                )
-                .await?;
-        }
+        Self::stage_operation_finish(&mut transaction, uuid, status, result, time).await?;
         transaction
             .commit()
             .await
@@ -190,3 +160,47 @@ fn iso_time(time: NaiveDateTime) -> String {
     time.format(format).to_string()
 }
 use std::time::Duration;
+
+impl PostgresStore {
+    pub(super) async fn stage_operation_finish(
+        transaction: &mut Transaction<'_, Postgres>,
+        uuid: Uuid,
+        status: OperationStatus,
+        result: Option<String>,
+        time: NaiveDateTime,
+    ) -> Result<bool> {
+        let finished: Option<FinishedTask> = sqlx::query_as(
+            "UPDATE operation_tasks SET status = $2, result = $3, finish_datetime = $4
+             WHERE uuid = $1 AND status = $5 RETURNING creator_uuid, task_type, start_datetime",
+        )
+        .bind(uuid)
+        .bind(status.as_wire())
+        .bind(&result)
+        .bind(time)
+        .bind(OperationStatus::Running.as_wire())
+        .fetch_optional(&mut **transaction)
+        .await
+        .context("Finish background operation")?;
+        let updated = finished.is_some();
+        if let Some(task) = finished {
+            let kind =
+                OperationKind::from_wire(&task.task_type).context("Decode operation kind")?;
+            let report = OperationReport {
+                status,
+                start_datetime: task.start_datetime.map(iso_time),
+                finish_datetime: Some(iso_time(time)),
+                result: result.as_deref(),
+            };
+            report
+                .stage(
+                    transaction,
+                    Self::SETTINGS_UUID,
+                    task.creator_uuid,
+                    kind,
+                    time,
+                )
+                .await?;
+        }
+        Ok(updated)
+    }
+}

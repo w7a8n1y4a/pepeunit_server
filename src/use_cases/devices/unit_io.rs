@@ -9,8 +9,7 @@ use super::firmware::selected_tag;
 use super::manifest::{ManifestFile, TopicSchema, TopicSchemaDocuments};
 use super::unit::{UnitCatalog, unit_not_found};
 use super::unit_management::ProcessorNotifier;
-use super::visibility::VisibilityGrants;
-use crate::entities::devices::topics::{Direction, UnitIo, Visibility};
+use crate::entities::devices::topics::{Direction, UnitIo};
 use crate::entities::identity::{Agent, AgentType, UserRole};
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
@@ -26,11 +25,10 @@ pub struct UnitIoFilter {
     pub dashboard_source: bool,
     pub search: String,
     pub directions: Vec<String>,
-    pub visibility: Vec<String>,
     pub order: SortOrder,
 }
 
-pub trait UnitIoStore: VisibilityGrants {
+pub trait UnitIoStore: Send + Sync {
     fn unit_io(&self, uuid: Uuid) -> impl Future<Output = Result<Option<UnitIo>>> + Send;
     fn list_unit_ios(
         &self,
@@ -43,7 +41,6 @@ pub trait UnitIoStore: VisibilityGrants {
 
 #[derive(Default)]
 pub struct UnitIoSettings {
-    pub visibility_level: Option<Visibility>,
     pub is_rewritable_input: Option<bool>,
     pub is_data_pipe_active: Option<bool>,
 }
@@ -59,8 +56,6 @@ pub trait UnitIoSettingsStore: SampleUnits {
 }
 
 pub trait PendingUnitIoSettings: Send {
-    fn parent_visibility(&self) -> Visibility;
-    fn current_visibility(&self) -> Visibility;
     fn commit(
         self,
         settings: &UnitIoSettings,
@@ -88,11 +83,21 @@ pub struct ChangeUnitIoSettings<R, P> {
 
 impl<R: UnitIoStore> ReadUnitIo<R> {
     pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<UnitIo, ApplicationError> {
-        Authorization(agent).require(&[AgentType::Bot, AgentType::User, AgentType::Unit])?;
+        Ok(user_owned_io(&self.0, agent, uuid).await?.1)
+    }
+
+    pub async fn summary(&self, agent: &Agent, uuid: Uuid) -> Result<UnitIo, ApplicationError> {
+        Authorization(agent).require(&[AgentType::User, AgentType::Unit])?;
         let unit_io = self.0.unit_io(uuid).await?.ok_or_else(unit_io_not_found)?;
-        Authorization(agent)
-            .view_device((&unit_io).into(), &self.0)
-            .await?;
+        if let Agent::Unit(unit) = agent
+            && *unit != unit_io.unit_uuid
+        {
+            return Err(Fault::forbidden(
+                ErrorCode::AccessDockedUnitOnly,
+                "UnitIO belongs to another Unit",
+            )
+            .into());
+        }
         Ok(unit_io)
     }
 }
@@ -133,16 +138,6 @@ impl<R: UnitIoSettingsStore, P: ProcessorNotifier> ChangeUnitIoSettings<R, P> {
             require_direction(&io, Direction::Input)?;
         }
         let change = self.store.lock_unit_io_settings(io.unit_uuid, uuid).await?;
-        let visibility = settings
-            .visibility_level
-            .unwrap_or(change.current_visibility());
-        if !change.parent_visibility().allows_child(visibility) {
-            return Err(Fault::invalid(
-                ErrorCode::UnitVisibilityParentBelowChild,
-                "The visibility level of the parent object Unit is lower than that of the child object UnitIO",
-            )
-            .into());
-        }
         let updated = change
             .commit(&settings, Utc::now().naive_utc())
             .await?
@@ -197,7 +192,7 @@ impl<R: UnitIoStore> ListUnitIos<R> {
         if filter.dashboard_source {
             authorization.user(UserRole::User)?;
         } else {
-            authorization.require(&[AgentType::Bot, AgentType::User, AgentType::Unit])?;
+            authorization.require(&[AgentType::User, AgentType::Unit])?;
         }
         Ok(self
             .units

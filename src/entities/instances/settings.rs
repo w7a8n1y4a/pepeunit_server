@@ -13,6 +13,10 @@ pub struct InstanceSettings {
     public: RuntimePublicSettings,
     #[serde(flatten, default)]
     http_limits: HttpLimits,
+    pu_instance_grpc_timeout: f64,
+    pu_instance_unit_io_ttl: f64,
+    pu_instance_ntp_tolerance: f64,
+    pu_instance_federation_publication_interval: f64,
     pu_datapipe_buffer_flush_interval: i32,
     pu_datapipe_buffer_max_size: i32,
     pu_datapipe_config_sync_interval: i32,

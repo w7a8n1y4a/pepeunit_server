@@ -54,7 +54,8 @@ impl LinkStore for PostgresStore {
 
     async fn find_link(&self, endpoints: LinkEndpoints) -> Result<Option<TopicLink>> {
         let row: Option<(Uuid, Uuid)> = sqlx::query_as(
-            "SELECT uuid, creator_uuid FROM links WHERE output_uuid = $1 AND input_uuid = $2",
+            "SELECT uuid, creator_uuid FROM links WHERE output_uuid = $1 AND input_uuid = $2
+               AND status IS DISTINCT FROM 'Deleted'",
         )
         .bind(endpoints.output_uuid)
         .bind(endpoints.input_uuid)
@@ -70,11 +71,16 @@ impl LinkStore for PostgresStore {
     }
 
     async fn remove_link(&self, uuid: Uuid) -> Result<()> {
-        sqlx::query("DELETE FROM links WHERE uuid = $1")
-            .bind(uuid)
-            .execute(&self.pool)
-            .await
-            .context("Remove UnitIO link")?;
+        sqlx::query(
+            "WITH signed AS (
+                UPDATE links SET status = 'Deleted' WHERE uuid = $1 AND status IN ('Pending', 'Active')
+             )
+             DELETE FROM links WHERE uuid = $1 AND proposal_uuid IS NULL",
+        )
+        .bind(uuid)
+        .execute(&self.pool)
+        .await
+        .context("Remove UnitIO link")?;
         Ok(())
     }
 }
@@ -84,7 +90,8 @@ async fn contains_link<'e>(
     endpoints: LinkEndpoints,
 ) -> Result<bool> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM links WHERE output_uuid = $1 AND input_uuid = $2)",
+        "SELECT EXISTS (SELECT 1 FROM links WHERE output_uuid = $1 AND input_uuid = $2
+                        AND status IS DISTINCT FROM 'Deleted')",
     )
     .bind(endpoints.output_uuid)
     .bind(endpoints.input_uuid)

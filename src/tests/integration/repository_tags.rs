@@ -87,6 +87,7 @@ async fn reads_gitlab_branch_tags_manifests_and_uploaded_release_assets() -> Res
         platform: GitPlatform::Gitlab,
         repository_url: format!("http://{}/team/project.git", listener.local_addr()?),
         is_public_repository: true,
+        is_creation_blocked: false,
         cipher_credentials_private_repository: None,
         branches: Vec::new(),
         is_have_front_unit_yml: false,

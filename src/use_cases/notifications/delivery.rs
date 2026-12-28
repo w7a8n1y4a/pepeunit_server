@@ -127,7 +127,16 @@ impl<
                     .as_ref()
                     .filter(|_| notice.settings.is_telegram_alert_enable)
                 {
-                    telegram.push((chat.clone(), text.small.clone()));
+                    let line = match kind {
+                        crate::entities::notifications::NotificationKind::Operation(
+                            crate::entities::operations::OperationKind::ExportAccount,
+                        ) => text.body.as_ref().unwrap_or(&text.small),
+                        crate::entities::notifications::NotificationKind::Operation(
+                            crate::entities::operations::OperationKind::ImportAccount,
+                        ) => &text.table,
+                        _ => &text.small,
+                    };
+                    telegram.push((chat.clone(), line.clone()));
                 }
             }
             rendered.push((notice.uuid, content.map(|(_, text)| text)));

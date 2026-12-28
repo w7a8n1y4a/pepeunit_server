@@ -34,10 +34,16 @@ impl UnitManagementStore for PostgresStore {
         icon: IconContent,
     ) -> Result<Option<Unit>> {
         let mut transaction = self.pool.begin().await?;
-        sqlx::query("SELECT uuid FROM repo WHERE uuid = $1 FOR SHARE")
-            .bind(record.data.repository.0)
-            .execute(&mut *transaction)
-            .await?;
+        if sqlx::query_scalar::<_, Uuid>(
+            "SELECT uuid FROM repo WHERE uuid=$1 AND NOT is_creation_blocked FOR SHARE",
+        )
+        .bind(record.data.repository.0)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .is_none()
+        {
+            return Ok(None);
+        }
         let default_last_value = lock_data_pipe_default(&mut transaction).await?;
         let icon = stage_icon(&mut transaction, icon, Utc::now().naive_utc()).await?;
         let updated = Utc::now().naive_utc();

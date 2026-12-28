@@ -13,6 +13,7 @@ use crate::entities::devices::routing::SelectedLink;
 use crate::entities::devices::topics::Direction;
 use crate::entities::telemetry::data_pipe::{Alert, PipeState, Sample};
 use crate::entities::telemetry::logs::LogOutput;
+use crate::use_cases::federation::delivery::{Dispatch, outgoing_value};
 use crate::use_cases::telemetry::configuration::{Node, PipeConfigurations, Snapshot};
 use crate::use_cases::telemetry::resources::ResourceIncrement;
 use crate::use_cases::telemetry::routing_timing::RoutingTimestamp;
@@ -53,6 +54,7 @@ pub enum TelemetryWrite {
 }
 
 pub trait MessagePorts: Send + Sync {
+    fn external(&self, message: Dispatch) -> impl Future<Output = Result<()>> + Send;
     fn effect(&self, event: MessageEffect) -> impl Future<Output = Result<()>> + Send;
     fn publish(&self, message: OutgoingMessage) -> impl Future<Output = Result<()>> + Send;
     fn record_forwarding(&self, elapsed: std::time::Duration, succeeded: bool);
@@ -123,6 +125,37 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
         if source.unit_io.direction == Direction::Output {
             self.standard_output(source, &value, &wire, received_at)
                 .await?;
+            let selected_remote = if let Some(destinations) = snapshot.external.get(&unit_io_uuid) {
+                let selected = match (&value, source.declaration.routing) {
+                    (Payload::Json(json), Some(Routing::SelectedLink)) => json[SelectedLink::INPUT]
+                        .as_str()
+                        .and_then(|id| Uuid::parse_str(id).ok()),
+                    _ => None,
+                };
+                let mut selected_remote = false;
+                for destination in destinations {
+                    if source.declaration.routing == Some(Routing::Broadcast)
+                        || selected == Some(destination.input)
+                    {
+                        selected_remote |= selected.is_some();
+                        if let Err(error) = self
+                            .ports
+                            .external(Dispatch {
+                                output: unit_io_uuid,
+                                destination: destination.clone(),
+                                value: outgoing_value(&value),
+                                queued_at: Instant::now(),
+                            })
+                            .await
+                        {
+                            routing_error = Some(error);
+                        }
+                    }
+                }
+                selected_remote
+            } else {
+                false
+            };
             match source.declaration.routing {
                 Some(Routing::Broadcast) => {
                     if let Some(inputs) = snapshot.links.get(&unit_io_uuid)
@@ -147,6 +180,7 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
                             .record_forwarding(started.elapsed(), routing_error.is_none());
                     }
                 }
+                Some(Routing::SelectedLink) if selected_remote => {}
                 Some(Routing::SelectedLink) => {
                     let (input, field, data) = match Self::selected_link(snapshot, source, &value) {
                         Ok(selection) => selection,

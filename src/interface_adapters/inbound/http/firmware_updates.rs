@@ -144,14 +144,6 @@ impl RevisionBody {
     fn parse(value: Option<Value>) -> Result<UnitRevision, ApiError> {
         let fields = ValidationIssue::object(value).map_err(ValidationIssue::into_request)?;
         let mut detail = Vec::new();
-        let visibility_level = fields
-            .get("visibility_level")
-            .filter(|value| !value.is_null())
-            .and_then(|value| {
-                ValidationIssue::visibility(value, "visibility_level")
-                    .map_err(|issue| detail.push(issue))
-                    .ok()
-            });
         let name = ValidationIssue::optional_text(&fields, "name")
             .map_err(|issue| detail.push(issue))
             .ok()
@@ -180,7 +172,7 @@ impl RevisionBody {
             return Err(ApiError::Request(ValidationResponse { detail }));
         }
         Ok(UnitRevision {
-            visibility_level,
+            visibility_level: None,
             name,
             target_branch,
             is_auto_update_unit,

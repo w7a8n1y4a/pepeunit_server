@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{Case, Cleanup, Outcome, Run, UserKey, client::Api};
-use crate::entities::{federation::PeerAddress, instances::http_limits::HttpLimits};
+use crate::entities::instances::http_limits::HttpLimits;
 use crate::interface_adapters::inbound::http::{API_V1_PATH, documentation::ApiDocumentation};
 
 impl Run {
@@ -48,14 +48,19 @@ impl Run {
         let versions_path = "/instance/dashboard/public/versions";
         let devices_path = "/instance/dashboard/public/devices";
         let public_resources_path = "/instance/resources/public";
-        let dashboard = self.api.get(dashboard_path, None).await?;
-        if isolated {
-            let authenticated = self.api.get(dashboard_path, Some(&self.owner)).await?;
-            ensure!(
-                dashboard == authenticated,
-                "Public dashboard cache varies with the session"
-            );
+        for path in [
+            dashboard_path,
+            versions_path,
+            devices_path,
+            public_resources_path,
+        ] {
+            Api::expect(
+                self.api.request(Method::GET, path, None),
+                StatusCode::FORBIDDEN,
+            )
+            .await?;
         }
+        let dashboard = self.api.get(dashboard_path, Some(&self.owner)).await?;
         ensure!(
             dashboard
                 .as_object()
@@ -120,14 +125,7 @@ impl Run {
             "The dashboard summary does not show the local public repository count"
         );
         DateTime::parse_from_rfc3339(Api::field(local, "first_seen_at")?)?;
-        let versions = self.api.get(versions_path, None).await?;
-        if isolated {
-            let authenticated = self.api.get(versions_path, Some(&self.owner)).await?;
-            ensure!(
-                versions == authenticated,
-                "Public version history cache varies with the session"
-            );
-        }
+        let versions = self.api.get(versions_path, Some(&self.owner)).await?;
         ensure!(
             versions.as_object().is_some_and(|object| object.len() == 1),
             "Public version history response contains unrelated fields"
@@ -166,7 +164,7 @@ impl Run {
         } else {
             ensure!(history.is_null(), "Invalid federation version history");
         }
-        let devices = self.api.get(devices_path, None).await?;
+        let devices = self.api.get(devices_path, Some(&self.owner)).await?;
         ensure!(
             devices.as_object().is_some_and(|object| object.len() == 1),
             "Public device history response contains unrelated fields"
@@ -414,13 +412,16 @@ impl Run {
     }
 
     async fn check_public_instance_resources(&self, path: &str) -> Result<()> {
-        let response =
-            Api::expect(self.api.request(Method::GET, path, None), StatusCode::OK).await?;
+        let response = Api::expect(
+            self.api.request(Method::GET, path, Some(&self.owner)),
+            StatusCode::OK,
+        )
+        .await?;
         ensure!(
             response
                 .headers()
                 .get("cache-control")
-                .is_some_and(|header| header == "public, max-age=60"),
+                .is_some_and(|header| header == "private, no-store"),
             "The public resource overview is missing its cache policy"
         );
         let overview: Value = response.json().await?;
@@ -747,7 +748,7 @@ impl Run {
                 include_bytes!("data/unit_manifest/nested_fields.yml").as_slice(),
             ),
         ] {
-            for token in [None, Some(user.token.as_str())] {
+            for token in [Some(user.token.as_str())] {
                 let errors = Api::json(
                     self.api
                         .upload(Method::POST, path, token, "file", name, document.to_vec())
@@ -866,7 +867,10 @@ impl Run {
         ] {
             let url = Self::repository_url(setting, fallback);
             let repo = self.repo(&user.token, &url, platform, None).await?;
-            let row = self.api.get(&format!("/repos/{}", repo.uuid), None).await?;
+            let row = self
+                .api
+                .get(&format!("/repos/{}", repo.uuid), Some(&user.token))
+                .await?;
             ensure!(
                 row["platform"] == platform
                     && row["repository_url"] == url
@@ -912,11 +916,9 @@ impl Run {
             "Tag search did not match"
         );
         let page = Api::json(
-            self.api.request(Method::GET, "/repos", None).query(&[
-                ("uuids", id),
-                ("limit", "1"),
-                ("offset", "1"),
-            ]),
+            self.api
+                .request(Method::GET, "/repos", Some(&user.token))
+                .query(&[("uuids", id), ("limit", "1"), ("offset", "1")]),
             StatusCode::OK,
         )
         .await?;
@@ -983,7 +985,7 @@ impl Run {
                 self.api
                     .request(Method::GET, &format!("/repos/{}", repo.uuid), None),
                 StatusCode::FORBIDDEN,
-                "ACCESS_PRIVATE_REPO",
+                "ACCESS_AGENT_TYPE_NOT_ALLOWED",
             )
             .await?;
             if repo.created {
@@ -1049,41 +1051,23 @@ impl Run {
     }
 
     pub(super) async fn check_federation(&self, isolated: bool) -> Result<()> {
-        let local = if isolated {
-            let origin = Api::field(&self.instance, "swagger")?
-                .strip_suffix(ApiDocumentation::SWAGGER_PATH)
-                .context("The instance Swagger URL does not identify its origin")?;
-            let local = PeerAddress::normalize(&format!("{origin}{}", PeerAddress::CURRENT_PATH))?;
-            let peers = self.api.get("/peers", None).await?;
-            let addresses = self.api.get("/peers/addresses", None).await?;
-            let mut local_rows = peers["peers"]
-                .as_array()
-                .context("The public peer list is missing its peers")?
-                .iter()
-                .filter(|peer| peer["url"].as_str() == Some(local.as_str()));
-            let local_row = local_rows
-                .next()
-                .context("The public peer list does not advertise the local instance")?;
-            ensure!(
-                local_rows.next().is_none() && local_row["trust_status"] == "Trust",
-                "The public peer list must advertise the local instance once as trusted"
-            );
-            ensure!(
-                addresses["urls"].as_array().is_some_and(|urls| urls
-                    .iter()
-                    .filter(|url| url.as_str() == Some(local.as_str()))
-                    .count()
-                    == 1),
-                "The public address list must advertise the local instance once"
-            );
-            Some((
-                Api::field(local_row, "uuid")?.to_owned(),
-                local_row["last_success_datetime"].clone(),
-            ))
-        } else {
-            None
-        };
         let user = self.account('f').await?;
+        Api::expect_error(
+            self.api.request(Method::GET, "/peers", None),
+            StatusCode::FORBIDDEN,
+            "ACCESS_AGENT_TYPE_NOT_ALLOWED",
+        )
+        .await?;
+        let summary = self
+            .api
+            .get("/federation/summary", Some(&user.token))
+            .await?;
+        ensure!(
+            Api::field(&summary, "instance_key_hash")?.len() == 64
+                && summary["total_count"].is_u64()
+                && summary["unit_count"].is_u64(),
+            "Invalid federation summary"
+        );
         let maximum = self.instance["settings"]["pu_instance_max_pagination_size"]
             .as_i64()
             .context("Missing page size")?;
@@ -1094,7 +1078,7 @@ impl Run {
         ] {
             let page = Api::json(
                 self.api
-                    .request(Method::GET, path, None)
+                    .request(Method::GET, path, Some(&user.token))
                     .query(&[("limit", 0)]),
                 StatusCode::OK,
             )
@@ -1138,38 +1122,7 @@ impl Run {
             )
             .await;
         }
-        if let Some((local_id, last_success)) = local {
-            Api::expect(
-                self.api.request(
-                    Method::POST,
-                    &format!("/peers/{local_id}/scan"),
-                    Some(&admin.token),
-                ),
-                StatusCode::NO_CONTENT,
-            )
-            .await?;
-            Api::wait(
-                Api::EVENT_TIMEOUT,
-                "The local peer did not publish a successful scan",
-                || self.api.get("/peers", None),
-                |page| {
-                    page["peers"].as_array().is_some_and(|peers| {
-                        peers.iter().any(|peer| {
-                            peer["uuid"] == local_id
-                                && peer["last_collection_status"] == "Success"
-                                && peer["last_success_datetime"] != last_success
-                                && peer["state"]["version"] == self.instance["version"]
-                        })
-                    })
-                },
-            )
-            .await?;
-        }
-        let peer_url = format!(
-            "http://api-e2e-{}.test:1{}",
-            self.id,
-            PeerAddress::CURRENT_PATH
-        );
+        let peer_url = format!("https://api-e2e-{}.test:1", self.id);
         let id = self.create_peer(&peer_url, &admin.token).await?.to_string();
         Api::expect(
             self.api.request(
@@ -1204,46 +1157,46 @@ impl Run {
             page["total_count"].as_u64().is_some_and(|count| count > 0),
             "Peer scan did not reach the administrator list"
         );
+        let path = format!("/peers/{id}");
+        let block = json!({"trust_status":"Blocked","block_reason":"Other"});
+        Api::expect_error(
+            self.api
+                .request(Method::PATCH, &path, Some(&admin.token))
+                .json(&block),
+            StatusCode::FORBIDDEN,
+            "ACCESS_ROLE_NOT_ALLOWED",
+        )
+        .await?;
+        Api::expect_error(
+            self.api
+                .request(Method::PATCH, &path, Some(&self.owner))
+                .json(&json!({"trust_status":"Trust","instance_key_hash":"a".repeat(64)})),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "PEER_TRUST_STATUS_INVALID",
+        )
+        .await?;
         Api::expect(
             self.api
-                .request(Method::PATCH, &format!("/peers/{id}"), Some(&admin.token))
-                .json(&json!({"trust_status":"Blocking"})),
+                .request(Method::PATCH, &path, Some(&self.owner))
+                .json(&block),
             StatusCode::OK,
         )
         .await?;
-        for token in [None, Some(user.token.as_str())] {
+        for (token, visible) in [(&admin.token, true), (&user.token, false)] {
             let page = Api::json(
                 self.api
-                    .request(Method::GET, "/peers", token)
-                    .query(&[("trust_status", "Blocking")]),
+                    .request(Method::GET, "/peers", Some(token))
+                    .query(&[("trust_status", "Blocked")]),
                 StatusCode::OK,
             )
             .await?;
             ensure!(
-                page["total_count"] == 0 && page["peers"] == json!([]),
-                "Blocked peers must be hidden"
+                page["peers"]
+                    .as_array()
+                    .is_some_and(|peers| peers.iter().any(|peer| peer["uuid"] == id) == visible),
+                "Invalid blocked peer visibility"
             );
         }
-        let visible_to_admin = Api::json(
-            self.api
-                .request(Method::GET, "/peers", Some(&admin.token))
-                .query(&[("trust_status", "Blocking")]),
-            StatusCode::OK,
-        )
-        .await?;
-        ensure!(
-            visible_to_admin["peers"]
-                .as_array()
-                .is_some_and(|peers| peers.iter().any(|peer| peer["uuid"] == id)),
-            "Administrators must retain the blocked peer for moderation"
-        );
-        let addresses = self.api.get("/peers/addresses", None).await?;
-        ensure!(
-            addresses["urls"]
-                .as_array()
-                .is_some_and(|urls| !urls.iter().any(|url| url == &peer_url)),
-            "Blocked peers must be excluded from federation discovery"
-        );
         Ok(())
     }
 
@@ -1267,11 +1220,16 @@ impl Run {
             "Use a separate instance for federation"
         );
         let admin = self.admin().await?;
+        Api::expect_error(
+            self.api
+                .request(Method::POST, "/peers", Some(&admin.token))
+                .json(&json!({"url":PEER})),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "PEER_URL_ENDPOINT",
+        )
+        .await?;
         let id = self
-            .create_peer(
-                &format!("{PEER}{}", PeerAddress::CURRENT_PATH),
-                &admin.token,
-            )
+            .create_peer("https://127.0.0.1:5000", &admin.token)
             .await?
             .to_string();
         let scan = format!("/peers/{id}/scan");

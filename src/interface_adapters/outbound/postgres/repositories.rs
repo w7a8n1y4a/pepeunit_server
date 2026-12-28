@@ -74,6 +74,7 @@ impl RepositoryMutations for PostgresStore {
             platform: repo.platform,
             repository_url: repo.url,
             is_public_repository: repo.public,
+            is_creation_blocked: false,
             cipher_credentials_private_repository: repo.credentials,
             branches: Vec::new(),
             is_have_front_unit_yml: false,
@@ -329,6 +330,7 @@ struct RepositoryRow {
     platform: String,
     repository_url: String,
     is_public_repository: bool,
+    is_creation_blocked: bool,
     cipher_credentials_private_repository: Option<String>,
     branches: Vec<String>,
     is_have_front_unit_yml: bool,
@@ -405,7 +407,7 @@ mod tests {
 
 impl RepositoryRow {
     const SELECT: &str = "SELECT repo.uuid, repo.icon_uuid, repo.platform, repo.repository_url,
-            repo.is_public_repository, repo.cipher_credentials_private_repository,
+            repo.is_public_repository,repo.is_creation_blocked, repo.cipher_credentials_private_repository,
             repo.branches, repo.is_have_front_unit_yml,
             repo.front_unit_yml_search, repo.latest_release, repo.sync_status, repo.sync_error, repo.sync_last_datetime,
             repo.create_datetime, repo.last_update_datetime, repo.creator_uuid,
@@ -488,6 +490,7 @@ impl TryFrom<RepositoryRow> for CatalogRow {
                 platform,
                 repository_url: row.repository_url,
                 is_public_repository: row.is_public_repository,
+                is_creation_blocked: row.is_creation_blocked,
                 cipher_credentials_private_repository: row.cipher_credentials_private_repository,
                 branches: row.branches,
                 is_have_front_unit_yml: row.is_have_front_unit_yml,
@@ -508,6 +511,17 @@ impl TryFrom<RepositoryRow> for CatalogRow {
 }
 
 impl RepositoryCatalog for PostgresStore {
+    async fn block_creation(&self, uuid: Uuid, blocked: bool) -> Result<bool> {
+        Ok(
+            sqlx::query("UPDATE repo SET is_creation_blocked=$2 WHERE uuid=$1")
+                .bind(uuid)
+                .bind(blocked)
+                .execute(&self.pool)
+                .await?
+                .rows_affected()
+                == 1,
+        )
+    }
     async fn find(&self, uuid: Uuid) -> Result<Option<CatalogRow>> {
         let mut query = QueryBuilder::new(RepositoryRow::SELECT);
         query.push(" WHERE repo.uuid = ").push_bind(uuid);

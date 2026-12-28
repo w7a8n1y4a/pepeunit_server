@@ -48,6 +48,7 @@ use crate::use_cases::telemetry::process_message::{
 use crate::use_cases::telemetry::resources::RecordTraffic;
 
 pub struct DataPipe {
+    pub(crate) external_links: crate::frameworks::link_jobs::LinkQueue,
     pub environment: DataPipeEnvironment,
     pub postgres: PostgresStore,
     pub tokens: JwtTokens,
@@ -63,6 +64,7 @@ struct LiveConfiguration {
 }
 
 struct ProcessorIo {
+    external_links: crate::frameworks::link_jobs::LinkQueue,
     postgres: PostgresStore,
     publisher: MqttPublisher,
     effects: mpsc::Sender<WriteRequest>,
@@ -137,6 +139,7 @@ impl DataPipe {
         let (effects, effect_inbox) = mpsc::channel(Self::EFFECT_CAPACITY);
         self.log_writer.set_writer(Some(effects.clone()));
         let io = Arc::new(ProcessorIo {
+            external_links: self.external_links.clone(),
             postgres: postgres.clone(),
             publisher,
             effects,
@@ -560,6 +563,26 @@ impl DataPipe {
 }
 
 impl MessagePorts for ProcessorIo {
+    async fn external(
+        &self,
+        delivery: crate::use_cases::federation::delivery::Dispatch,
+    ) -> Result<()> {
+        use crate::use_cases::federation::links::LinkStore;
+        let target = delivery.destination.clone();
+        if let Err(error) = self.external_links.enqueue(delivery) {
+            if let Some(link) = self
+                .postgres
+                .proposal(&target.peer, target.proposal)
+                .await?
+            {
+                self.postgres
+                    .delivery_result(link.uuid, Some("BufferFull"))
+                    .await?;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
     async fn effect(&self, event: MessageEffect) -> Result<()> {
         match event {
             MessageEffect::Resource(increment) => {

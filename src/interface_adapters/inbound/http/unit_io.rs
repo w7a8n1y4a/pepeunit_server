@@ -17,7 +17,8 @@ use super::{
     ApiError, PublishedView, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only,
     session,
 };
-use crate::entities::devices::topics::{Direction, UnitIo, Visibility};
+use crate::entities::devices::topics::{Direction, UnitIo};
+use crate::entities::identity::Agent;
 use crate::use_cases::devices::manifest::TopicSchemaDocuments;
 use crate::use_cases::devices::unit::UnitCatalog;
 use crate::use_cases::devices::unit_io::{
@@ -47,9 +48,16 @@ pub(super) struct UnitIoResponse {
     uuid: Uuid,
     #[serde(rename = "type")]
     direction: Direction,
-    visibility_level: Visibility,
-    is_rewritable_input: bool,
     topic_name: String,
+    unit_uuid: Uuid,
+    creator_uuid: Uuid,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    details: Option<UnitIoDetails>,
+}
+
+#[derive(Serialize)]
+struct UnitIoDetails {
+    is_rewritable_input: bool,
     last_update_datetime: String,
     is_data_pipe_active: bool,
     data_pipe_yml: Option<String>,
@@ -58,28 +66,28 @@ pub(super) struct UnitIoResponse {
     create_datetime: String,
     state: Option<String>,
     last_message_error: Option<String>,
-    unit_uuid: Uuid,
-    creator_uuid: Uuid,
 }
 
-impl From<UnitIo> for UnitIoResponse {
-    fn from(unit_io: UnitIo) -> Self {
+impl UnitIoResponse {
+    pub(super) fn for_agent(unit_io: UnitIo, agent: &Agent) -> Self {
+        let owner = matches!(agent,Agent::User(user) if user.uuid==unit_io.creator_uuid);
         Self {
             uuid: unit_io.uuid,
             direction: unit_io.direction,
-            visibility_level: unit_io.visibility_level,
-            is_rewritable_input: unit_io.is_rewritable_input,
             topic_name: unit_io.topic_name,
-            last_update_datetime: utc_timestamp(unit_io.last_update_datetime),
-            is_data_pipe_active: unit_io.is_data_pipe_active,
-            data_pipe_yml: unit_io.data_pipe_yml,
-            data_pipe_status: unit_io.data_pipe_status,
-            data_pipe_error: unit_io.data_pipe_error,
-            create_datetime: utc_timestamp(unit_io.create_datetime),
-            state: unit_io.state,
-            last_message_error: unit_io.last_message_error,
             unit_uuid: unit_io.unit_uuid,
             creator_uuid: unit_io.creator_uuid,
+            details: owner.then(|| UnitIoDetails {
+                is_rewritable_input: unit_io.is_rewritable_input,
+                last_update_datetime: utc_timestamp(unit_io.last_update_datetime),
+                is_data_pipe_active: unit_io.is_data_pipe_active,
+                data_pipe_yml: unit_io.data_pipe_yml,
+                data_pipe_status: unit_io.data_pipe_status,
+                data_pipe_error: unit_io.data_pipe_error,
+                create_datetime: utc_timestamp(unit_io.create_datetime),
+                state: unit_io.state,
+                last_message_error: unit_io.last_message_error,
+            }),
         }
     }
 }
@@ -158,7 +166,7 @@ where
             unit_ios: listing
                 .items
                 .into_iter()
-                .map(UnitIoResponse::from)
+                .map(|io| UnitIoResponse::for_agent(io, &identity.agent))
                 .collect(),
         }))
     }
@@ -170,13 +178,8 @@ where
     ) -> Result<Json<UnitIoResponse>, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
-        Ok(Json(
-            api.traffic
-                .unit_io
-                .execute(&identity.agent, uuid)
-                .await?
-                .into(),
-        ))
+        let io = api.traffic.unit_io.summary(&identity.agent, uuid).await?;
+        Ok(Json(UnitIoResponse::for_agent(io, &identity.agent)))
     }
 
     async fn schema(
@@ -228,8 +231,6 @@ impl UnitIoQuery {
                 .unwrap_or_default(),
             search: query.one("search_string").unwrap_or_default().to_owned(),
             directions: query.values_or("type", Direction::ALL.map(Direction::as_wire)),
-            visibility: query
-                .values_or("visibility_level", Visibility::ALL.map(Visibility::as_wire)),
             order: query
                 .order("order_by_create_date", &mut detail)
                 .unwrap_or(SortOrder::Descending),

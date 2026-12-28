@@ -4,9 +4,7 @@ use sqlx::{Executor, FromRow, Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
 
 use super::PostgresStore;
-use super::device_visibility::{
-    DeviceTable, input_allows_link, linked_to_owned_output, user_has_io_grant,
-};
+use super::device_visibility::{input_allows_link, linked_to_owned_output};
 use super::listing::{append_page, counted_page, search_patterns, sort_direction};
 use super::units::UnitRow;
 use crate::entities::devices::topics::{Direction, UnitIo, Visibility};
@@ -146,9 +144,7 @@ impl UnitIoDetailsRow {
         reserved_inputs: &[String],
     ) {
         query
-            .push(" WHERE io.visibility_level = ANY(")
-            .push_bind(&filter.visibility)
-            .push(") AND io.type = ANY(")
+            .push(" WHERE io.type = ANY(")
             .push_bind(&filter.directions)
             .push(")");
         if !search.is_empty() {
@@ -172,37 +168,38 @@ impl UnitIoDetailsRow {
                 return;
             };
             query
-                .push(" AND io.is_data_pipe_active AND io.data_pipe_yml IS NOT NULL AND (io.creator_uuid = ")
-                .push_bind(user.uuid)
-                .push(" OR ");
-            user_has_io_grant(query, user.uuid);
-            query.push(")");
+                .push(" AND io.is_data_pipe_active AND io.data_pipe_yml IS NOT NULL AND io.creator_uuid = ")
+                .push_bind(user.uuid);
         }
         let Some(output) = filter.output_uuid else {
-            query.push(" AND ");
-            DeviceTable::Io.visible(query, viewer);
+            if let Agent::Unit(unit) = viewer {
+                query.push(" AND io.unit_uuid = ").push_bind(*unit);
+            }
             return;
         };
         query
-            .push(
-                " AND EXISTS (SELECT 1 FROM links
+            .push(" AND EXISTS (SELECT 1 FROM links
              JOIN units_io AS linked_output ON linked_output.uuid = links.output_uuid
-             WHERE links.input_uuid = io.uuid AND links.output_uuid = ",
-            )
-            .push_bind(output)
-            .push(" AND ");
-        DeviceTable::LinkedOutput.visible(query, viewer);
-        if let Agent::Unit(owner) = viewer {
-            query.push(" AND ");
-            input_allows_link(query, reserved_inputs);
-            query.push(" AND (");
-            DeviceTable::Io.visible(query, viewer);
-            query.push(" OR ");
-            linked_to_owned_output(query, *owner);
-            query.push(")");
-        } else {
-            query.push(" AND ");
-            DeviceTable::Io.visible(query, viewer);
+             WHERE (links.status IS NULL OR links.status='Active') AND links.input_uuid = io.uuid AND links.output_uuid = ")
+            .push_bind(output);
+        match viewer {
+            Agent::Unit(owner) => {
+                query.push(" AND ");
+                input_allows_link(query, reserved_inputs);
+                query.push(" AND ");
+                linked_to_owned_output(query, *owner);
+            }
+            Agent::User(user) => {
+                query
+                    .push(" AND (linked_output.creator_uuid = ")
+                    .push_bind(user.uuid)
+                    .push(" OR io.creator_uuid = ")
+                    .push_bind(user.uuid)
+                    .push(")");
+            }
+            _ => {
+                query.push(" AND FALSE");
+            }
         }
         query.push(")");
     }
@@ -314,8 +311,6 @@ impl PipeSettingsStore for PostgresStore {
 pub struct LockedUnitIoSettings {
     transaction: Transaction<'static, Postgres>,
     uuid: Uuid,
-    parent_visibility: Visibility,
-    current_visibility: Visibility,
 }
 
 impl UnitIoSettingsStore for PostgresStore {
@@ -331,45 +326,30 @@ impl UnitIoSettingsStore for PostgresStore {
             .begin()
             .await
             .context("Begin UnitIO settings change")?;
-        let parent = UnitRow::for_uuid(&mut *transaction, unit, true)
+        UnitRow::for_uuid(&mut *transaction, unit, true)
             .await?
             .ok_or_else(unit_not_found)?;
-        let io = UnitIoDetailsRow::for_uuid(&mut *transaction, uuid)
+        UnitIoDetailsRow::for_uuid(&mut *transaction, uuid)
             .await?
             .filter(|io| io.unit_uuid == unit)
             .ok_or_else(unit_io_not_found)?;
-        Ok(LockedUnitIoSettings {
-            transaction,
-            uuid,
-            parent_visibility: parent.visibility_level,
-            current_visibility: io.visibility_level,
-        })
+        Ok(LockedUnitIoSettings { transaction, uuid })
     }
 }
 
 impl PendingUnitIoSettings for LockedUnitIoSettings {
-    fn parent_visibility(&self) -> Visibility {
-        self.parent_visibility
-    }
-
-    fn current_visibility(&self) -> Visibility {
-        self.current_visibility
-    }
-
     async fn commit(
         mut self,
         settings: &UnitIoSettings,
         updated_at: NaiveDateTime,
     ) -> Result<Option<UnitIo>> {
         let changed = sqlx::query(
-            "UPDATE units_io SET visibility_level = COALESCE($2, visibility_level),
-             is_rewritable_input = COALESCE($3, is_rewritable_input),
-             is_data_pipe_active = COALESCE($4, is_data_pipe_active),
-             last_update_datetime = $5
+            "UPDATE units_io SET is_rewritable_input = COALESCE($2, is_rewritable_input),
+             is_data_pipe_active = COALESCE($3, is_data_pipe_active),
+             last_update_datetime = $4
              WHERE uuid = $1",
         )
         .bind(self.uuid)
-        .bind(settings.visibility_level.map(Visibility::as_wire))
         .bind(settings.is_rewritable_input)
         .bind(settings.is_data_pipe_active)
         .bind(updated_at)

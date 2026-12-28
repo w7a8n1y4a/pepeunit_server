@@ -199,14 +199,7 @@ impl<R: SampleUnits, D: DataPipeDocuments> DownloadDataPipeConfig<R, D> {
         uuid: Uuid,
     ) -> Result<D::Artifact, ApplicationError> {
         require_data_pipe(&self.store).await?;
-        let auth = Authorization(agent);
-        auth.require(&[AgentType::User])?;
-        let io = self
-            .store
-            .unit_io(uuid)
-            .await?
-            .ok_or_else(unit_io_not_found)?;
-        auth.view_device((&io).into(), &self.store).await?;
+        let (_, io) = user_owned_io(&self.store, agent, uuid).await?;
         require_active(&io)?;
         let configuration = require_config(&io)?.to_owned();
         self.documents.export(configuration).await

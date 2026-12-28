@@ -7,6 +7,23 @@ use crate::entities::devices::unit::Unit;
 use crate::use_cases::devices::environment::{EnvironmentStore, FirmwareIntervals};
 
 impl EnvironmentStore for PostgresStore {
+    async fn put_override(
+        &self,
+        uuid: Uuid,
+        creator: Uuid,
+        ciphertext: Option<String>,
+    ) -> Result<()> {
+        sqlx::query("UPDATE units SET cipher_env_override=$3 WHERE uuid=$1 AND creator_uuid=$2 RETURNING uuid")
+        .bind(uuid).bind(creator).bind(ciphertext).fetch_one(&self.pool).await?;
+        Ok(())
+    }
+    async fn override_limit(&self) -> Result<i32> {
+        crate::use_cases::devices::unit::UnitStateStore::cipher_max_length(self).await
+    }
+    async fn take_override(&self, uuid: Uuid) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("UPDATE units SET cipher_env_override = NULL WHERE uuid=$1 AND cipher_env_override IS NOT NULL RETURNING OLD.cipher_env_override")
+        .bind(uuid).fetch_optional(&self.pool).await?)
+    }
     async fn firmware_intervals(&self) -> Result<FirmwareIntervals> {
         let (mqtt_keepalive, state_send_interval) = sqlx::query_as(
             "SELECT pu_mqtt_keepalive, pu_instance_unit_state_send_interval FROM instance_settings WHERE uuid = $1",

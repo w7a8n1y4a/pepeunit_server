@@ -8,7 +8,7 @@ use axum::{
     routing::get,
 };
 
-use super::{ApiError, PublishedView, get_only, public_json};
+use super::{ApiError, PublishedView, get_only, private_json};
 use crate::use_cases::{
     federation::collection::PeerCollections,
     instances::public_dashboard::{
@@ -57,11 +57,11 @@ impl<P: PeerCollections + DashboardFederationStore + 'static, V: DashboardVersio
 
     async fn versions(State(api): State<Arc<Self>>) -> Response {
         let versions = api.versions.execute().await;
-        public_json(versions.as_ref())
+        private_json(versions.as_ref())
     }
 
     async fn devices(State(api): State<Arc<Self>>) -> Response {
         let devices = api.devices.execute().await;
-        public_json(devices.as_ref())
+        private_json(devices.as_ref())
     }
 }

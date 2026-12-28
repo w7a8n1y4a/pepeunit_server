@@ -4,9 +4,9 @@ use crate::entities::devices::{
     compatibility::{CompatibilityIssue, LinkCompatibility},
     payload::Declaration,
     routing::UnitConversions,
-    topics::{Direction, MqttAction, Visibility},
+    topics::{Direction, MqttAction},
 };
-use crate::entities::identity::permissions::{DeviceResource, GrantHolder, ResourceOwners};
+
 use crate::entities::instances::monitoring::TrafficPeriod;
 use crate::entities::operations::integration_tests::IntegrationTestsStats;
 use crate::entities::{
@@ -25,7 +25,7 @@ use crate::use_cases::{
         access::{AuthorizeMqttTopic, MqttTopicAccess, MqttTopics, TopicOwner},
         environment::FirmwareCredentials,
         manifest::ManifestDocuments,
-        visibility::{DeviceVisibility, VisibilityGrants},
+        unit::{UnitOwners, check_device_ownership},
     },
     errors::ApplicationError,
     identity::authorization::Authorization,
@@ -149,19 +149,6 @@ impl ApiE2eScheduler for ScheduledTests {
     ) -> Result<Uuid, crate::use_cases::errors::ApplicationError> {
         self.users.lock().unwrap().push(owner);
         Ok(self.id)
-    }
-}
-
-struct VisibilityGrant(Option<(GrantHolder, DeviceResource)>);
-
-impl VisibilityGrants for VisibilityGrant {
-    async fn has_grant(&self, holder: GrantHolder, resource: DeviceResource) -> Result<bool> {
-        Ok(self.0.is_some_and(|(granted_holder, granted_resource)| {
-            granted_holder.kind() == holder.kind()
-                && granted_holder.uuid() == holder.uuid()
-                && granted_resource.kind() == resource.kind()
-                && granted_resource.uuid() == resource.uuid()
-        }))
     }
 }
 
@@ -305,86 +292,33 @@ fn owner_and_admin_roles_do_not_confer_resource_ownership() {
     }
 }
 
-async fn unit_and_io_visibility_respect_ownership_and_scoped_grants() -> Result<()> {
-    let unit = Uuid::new_v4();
-    let io = Uuid::new_v4();
-    let creator = Uuid::new_v4();
-    let author = Agent::User(UserAgent {
-        uuid: creator,
-        role: UserRole::User,
-    });
-    let visitor = Uuid::new_v4();
-    let owner = Agent::User(UserAgent {
-        uuid: visitor,
-        role: UserRole::Owner,
-    });
-    let other_unit = Uuid::new_v4();
-    let unit_resource = DeviceResource::Unit(unit);
-    let io_resource = DeviceResource::UnitIo(io);
-    for (resource, unrelated) in [(unit_resource, io_resource), (io_resource, unit_resource)] {
-        for (level, guest_allowed, authenticated_allowed) in [
-            (Visibility::Public, true, true),
-            (Visibility::Internal, false, true),
-            (Visibility::Private, false, false),
-        ] {
-            for (agent, allowed, error_code) in [
-                (
-                    Agent::Bot,
-                    guest_allowed,
-                    ErrorCode::AccessVisibilityLevelNotAllowed,
-                ),
-                (
-                    Agent::Backend("instance".into()),
-                    guest_allowed,
-                    ErrorCode::AccessVisibilityLevelNotAllowed,
-                ),
-                (
-                    owner.clone(),
-                    authenticated_allowed,
-                    ErrorCode::AccessPrivateVisibility,
-                ),
-                (
-                    Agent::Unit(other_unit),
-                    authenticated_allowed,
-                    ErrorCode::AccessPrivateVisibility,
-                ),
-                (author.clone(), true, ErrorCode::AccessPrivateVisibility),
-                (Agent::Unit(unit), true, ErrorCode::AccessPrivateVisibility),
-            ] {
-                let device = DeviceVisibility {
-                    resource,
-                    level,
-                    owners: ResourceOwners { creator, unit },
-                };
-                let outcome = Authorization(&agent)
-                    .view_device(device, &VisibilityGrant(None))
-                    .await;
-                if allowed {
-                    outcome?;
-                } else {
-                    assert!(
-                        matches!(outcome, Err(ApplicationError::Fault(error)) if error.code == error_code)
-                    );
-                }
-            }
+async fn unit_and_io_values_require_the_creator_or_the_device() -> Result<()> {
+    struct Directory;
+    impl UnitOwners for Directory {
+        async fn unit_owner(&self, _: Uuid) -> Result<Option<Uuid>> {
+            Ok(None)
         }
-        for (agent, holder) in [
-            (&owner, GrantHolder::User(visitor)),
-            (&Agent::Unit(other_unit), GrantHolder::Unit(other_unit)),
+        async fn unit_name(&self, _: Uuid) -> Result<Option<String>> {
+            Ok(None)
+        }
+    }
+    let creator = Uuid::new_v4();
+    let unit = Uuid::new_v4();
+    let account = |uuid, role| Agent::User(UserAgent { uuid, role });
+    for entity in ["Unit", "UnitIO"] {
+        for viewer in [account(creator, UserRole::User), Agent::Unit(unit)] {
+            check_device_ownership(&Directory, &viewer, entity, creator, unit).await?;
+        }
+        for viewer in [
+            Agent::Bot,
+            Agent::Unit(Uuid::new_v4()),
+            account(Uuid::new_v4(), UserRole::Admin),
+            account(Uuid::new_v4(), UserRole::Owner),
         ] {
-            let private = || DeviceVisibility {
-                resource,
-                level: Visibility::Private,
-                owners: ResourceOwners { creator, unit },
-            };
-            Authorization(agent)
-                .view_device(private(), &VisibilityGrant(Some((holder, resource))))
-                .await?;
-            let outcome = Authorization(agent)
-                .view_device(private(), &VisibilityGrant(Some((holder, unrelated))))
-                .await;
             assert!(
-                matches!(outcome, Err(ApplicationError::Fault(error)) if error.code == ErrorCode::AccessPrivateVisibility)
+                check_device_ownership(&Directory, &viewer, entity, creator, unit)
+                    .await
+                    .is_err()
             );
         }
     }
@@ -859,7 +793,7 @@ unit_cases! {
     async signed_sessions_use_the_current_account_and_expiration,
     sync user_role_requirements_distinguish_all_agents_and_roles,
     sync owner_and_admin_roles_do_not_confer_resource_ownership,
-    async unit_and_io_visibility_respect_ownership_and_scoped_grants,
+    async unit_and_io_values_require_the_creator_or_the_device,
     sync checks_link_compatibility_for_bounded_input_values,
     sync nested_link_contracts_identify_the_incompatible_field,
     async mqtt_permissions_bind_tokens_to_the_instance_unit_direction_and_action,

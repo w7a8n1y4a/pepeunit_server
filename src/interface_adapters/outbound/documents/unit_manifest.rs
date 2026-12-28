@@ -69,6 +69,14 @@ impl UnitManifestRepository {
         })
     }
 
+    pub(crate) fn service_topic(
+        &self,
+        direction: crate::entities::devices::topics::Direction,
+        name: &str,
+    ) -> bool {
+        self.v1.is_reserved(direction, name)
+    }
+
     pub fn reserved_inputs(&self) -> impl Iterator<Item = &str> {
         self.v1.reserved_inputs()
     }

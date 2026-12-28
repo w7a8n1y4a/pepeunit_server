@@ -110,6 +110,7 @@ start_storage() {
 
 start_api() {
     "${compose[@]}" up -d --wait --wait-timeout 60 emqx
+    "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit federation-key
     "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit migration-upgrade
     if [[ "$suite" = load ]]; then
         "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_test --set ON_ERROR_STOP=1 \
@@ -121,6 +122,7 @@ start_api() {
         fi
         "${compose[@]}" exec -T postgres psql --username pepeunit --dbname pepeunit_test --set ON_ERROR_STOP=1 \
             --command 'CREATE DATABASE pepeunit_peer'
+        "${compose[@]}" run --rm --no-deps peer /app/bin/pepeunit federation-key
         "${compose[@]}" run --rm --no-deps peer /app/bin/pepeunit migration-upgrade
         "${compose[@]}" up -d --no-deps peer
     fi
@@ -131,9 +133,36 @@ start_api() {
     fi
 }
 
+run_gateway_e2e() {
+    local gateway=("${compose[@]}" run --rm --no-deps --env PU_SECURE=False peer /app/bin/pepeunit test-api-e2e --wait)
+    if ! "${gateway[@]}" --bootstrap-owner ||
+       ! "${gateway[@]}" --isolated-instance --require-case federation_exchange_with_local_instance; then
+        "${compose[@]}" logs --tail 150 peer peer-emqx
+        return 1
+    fi
+}
+
 run_api_e2e() {
+    local filtered=false gateway=false primary=false
+    local args=()
+    while (($#)); do
+        if [[ $1 == --case && $# -ge 2 ]]; then
+            filtered=true
+            if [[ federation_exchange_with_local_instance == *"$2"* ]]; then gateway=true; fi
+            if [[ "$2" != federation_exchange* ]]; then
+                primary=true
+                args+=("$1" "$2")
+            fi
+            shift 2
+        else
+            args+=("$1")
+            shift
+        fi
+    done
+    if ! "$filtered" || "$gateway"; then run_gateway_e2e; fi
+    if "$filtered" && ! "$primary"; then return 0; fi
     if ! "${compose[@]}" run --rm --no-deps backend /app/bin/pepeunit test-api-e2e \
-        --wait --isolated-instance "$@"; then
+        --wait --isolated-instance "${args[@]}"; then
         "${compose[@]}" logs --tail 150 backend nginx emqx peer peer-emqx
         return 1
     fi
@@ -141,6 +170,7 @@ run_api_e2e() {
 
 run_required_api_e2e() {
     run_api_e2e --require-case mqtt_to_data_pipe_storage \
+        --require-case federation_account_migration \
         --require-case federation_pages_and_peer_scan \
         --require-case federation_rejects_private_peer "$@"
 }

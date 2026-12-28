@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "pepeunit-backend",
-    "version": "1.6.0",
+    "version": "1.7.0",
     "description": "Pepeunit REST API v1. Read the local instance and discover peers at /api/v1/instance."
   },
   "tags": [
@@ -174,7 +174,11 @@
         "summary": "Read the public instance dashboard",
         "description": "Cached federation statistics and a table of the local instance and its trusted peers. The local instance is listed first.",
         "operationId": "getPublicInstanceDashboard",
-        "security": [],
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
         "responses": {
           "200": {
             "description": "Public dashboard",
@@ -182,20 +186,56 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["generated_at", "statistics", "instances"],
+                  "required": [
+                    "generated_at",
+                    "statistics",
+                    "instances"
+                  ],
                   "additionalProperties": false,
                   "properties": {
-                    "generated_at": {"type": "string", "format": "date-time"},
+                    "generated_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
                     "statistics": {
                       "type": "object",
-                      "required": ["active_instances", "repositories", "devices", "connections_percent", "users"],
+                      "required": [
+                        "active_instances",
+                        "repositories",
+                        "devices",
+                        "connections_percent",
+                        "users"
+                      ],
                       "additionalProperties": false,
                       "properties": {
-                        "active_instances": {"type": "integer", "minimum": 0, "description": "Trusted peers with a successful collection during the last 24 hours."},
-                        "repositories": {"type": "integer", "minimum": 0, "description": "Public repositories on this instance."},
-                        "devices": {"type": "integer", "minimum": 0, "description": "Public devices reported by the active instances."},
-                        "connections_percent": {"type": ["number", "null"], "minimum": 0, "description": "Total public links divided by total public devices across active instances, multiplied by 100. Null when the device count is zero."},
-                        "users": {"type": "integer", "minimum": 0, "description": "Registered user accounts reported by the active instances."}
+                        "active_instances": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "description": "Trusted peers with a successful collection during the last 24 hours."
+                        },
+                        "repositories": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "description": "Public repositories on this instance."
+                        },
+                        "devices": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "description": "Public devices reported by the active instances."
+                        },
+                        "connections_percent": {
+                          "type": [
+                            "number",
+                            "null"
+                          ],
+                          "minimum": 0,
+                          "description": "Total public links divided by total public devices across active instances, multiplied by 100. Null when the device count is zero."
+                        },
+                        "users": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "description": "Registered user accounts reported by the active instances."
+                        }
                       }
                     },
                     "instances": {
@@ -203,25 +243,87 @@
                       "minItems": 1,
                       "items": {
                         "type": "object",
-                        "required": ["url", "is_up", "version", "last_scraped_at", "first_seen_at", "user_count", "unit_count", "repo_count", "flags"],
+                        "required": [
+                          "url",
+                          "is_up",
+                          "version",
+                          "last_scraped_at",
+                          "first_seen_at",
+                          "user_count",
+                          "unit_count",
+                          "repo_count",
+                          "flags"
+                        ],
                         "additionalProperties": false,
                         "properties": {
-                          "url": {"type": "string", "format": "uri"},
-                          "is_up": {"type": ["boolean", "null"]},
-                          "version": {"type": ["string", "null"]},
-                          "last_scraped_at": {"type": ["string", "null"], "format": "date-time", "description": "Completion time of the last successful collection."},
-                          "first_seen_at": {"type": ["string", "null"], "format": "date-time"},
-                          "user_count": {"type": ["integer", "null"], "minimum": 0},
-                          "unit_count": {"type": ["integer", "null"], "minimum": 0},
-                          "repo_count": {"type": ["integer", "null"], "minimum": 0},
+                          "url": {
+                            "type": "string",
+                            "format": "uri"
+                          },
+                          "is_up": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "version": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "last_scraped_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time",
+                            "description": "Completion time of the last successful collection."
+                          },
+                          "first_seen_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "user_count": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0
+                          },
+                          "unit_count": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0
+                          },
+                          "repo_count": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "minimum": 0
+                          },
                           "flags": {
                             "type": "object",
                             "additionalProperties": false,
                             "properties": {
-                              "pu_ff_datapipe_enable": {"type": "boolean"},
-                              "pu_ff_federation_enable": {"type": "boolean"},
-                              "pu_ff_notification_enable": {"type": "boolean"},
-                              "pu_ff_telegram_bot_enable": {"type": "boolean"}
+                              "pu_ff_datapipe_enable": {
+                                "type": "boolean"
+                              },
+                              "pu_ff_federation_enable": {
+                                "type": "boolean"
+                              },
+                              "pu_ff_notification_enable": {
+                                "type": "boolean"
+                              },
+                              "pu_ff_telegram_bot_enable": {
+                                "type": "boolean"
+                              }
                             }
                           }
                         }
@@ -249,7 +351,11 @@
         "summary": "Read public federation version history",
         "description": "Latest daily UTC counts of active instances by version, including the local instance. The current day is refreshed hourly.",
         "operationId": "getPublicInstanceVersionHistory",
-        "security": [],
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
         "responses": {
           "200": {
             "description": "Public federation version history",
@@ -257,23 +363,37 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["version_history"],
+                  "required": [
+                    "version_history"
+                  ],
                   "additionalProperties": false,
                   "properties": {
                     "version_history": {
-                      "type": ["array", "null"],
+                      "type": [
+                        "array",
+                        "null"
+                      ],
                       "maxItems": 90,
                       "description": "Stored daily UTC snapshots from the latest 90 calendar days. Missing days are omitted. Null when history is unavailable.",
                       "items": {
                         "type": "object",
-                        "required": ["date", "counts"],
+                        "required": [
+                          "date",
+                          "counts"
+                        ],
                         "additionalProperties": false,
                         "properties": {
-                          "date": {"type": "string", "format": "date"},
+                          "date": {
+                            "type": "string",
+                            "format": "date"
+                          },
                           "counts": {
                             "type": "object",
                             "minProperties": 1,
-                            "additionalProperties": {"type": "integer", "minimum": 1}
+                            "additionalProperties": {
+                              "type": "integer",
+                              "minimum": 1
+                            }
                           }
                         }
                       }
@@ -300,7 +420,11 @@
         "summary": "Read public federation device history",
         "description": "Hourly totals of public devices reported by trusted peers with a successful collection during the previous 24 hours.",
         "operationId": "getPublicInstanceDeviceHistory",
-        "security": [],
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
         "responses": {
           "200": {
             "description": "Public federation device history",
@@ -308,20 +432,35 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["device_history"],
+                  "required": [
+                    "device_history"
+                  ],
                   "additionalProperties": false,
                   "properties": {
                     "device_history": {
-                      "type": ["array", "null"],
+                      "type": [
+                        "array",
+                        "null"
+                      ],
                       "maxItems": 2160,
                       "description": "Stored counts from the latest 2160 hourly UTC buckets, in ascending order. Missing hours are omitted. Null when history is unavailable.",
                       "items": {
                         "type": "object",
-                        "required": ["timestamp", "count"],
+                        "required": [
+                          "timestamp",
+                          "count"
+                        ],
                         "additionalProperties": false,
                         "properties": {
-                          "timestamp": {"type": "string", "format": "date-time", "description": "Start of the hour in UTC."},
-                          "count": {"type": "integer", "minimum": 0}
+                          "timestamp": {
+                            "type": "string",
+                            "format": "date-time",
+                            "description": "Start of the hour in UTC."
+                          },
+                          "count": {
+                            "type": "integer",
+                            "minimum": 0
+                          }
                         }
                       }
                     }
@@ -460,7 +599,11 @@
             "in": "query",
             "schema": {
               "type": "string",
-              "enum": ["backend", "docker", "emqx"]
+              "enum": [
+                "backend",
+                "docker",
+                "emqx"
+              ]
             }
           }
         ],
@@ -637,7 +780,11 @@
         "summary": "Read the public instance resource overview",
         "description": "Cached hourly UTC summaries for the latest seven days, including the current partial hour. Missing hours are omitted from each series.",
         "operationId": "getPublicInstanceResources",
-        "security": [],
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
         "responses": {
           "200": {
             "description": "Public instance resource overview",
@@ -645,26 +792,83 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "required": ["range_start", "range_end", "instance_load", "device_activity"],
+                  "required": [
+                    "range_start",
+                    "range_end",
+                    "instance_load",
+                    "device_activity"
+                  ],
                   "additionalProperties": false,
                   "properties": {
-                    "range_start": {"type": "string", "format": "date-time", "description": "Inclusive start of the UTC hour window."},
-                    "range_end": {"type": "string", "format": "date-time", "description": "Exclusive end of the window at the next UTC hour. Samples are read through the present time."},
+                    "range_start": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "Inclusive start of the UTC hour window."
+                    },
+                    "range_end": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "Exclusive end of the window at the next UTC hour. Samples are read through the present time."
+                    },
                     "instance_load": {
                       "type": "array",
                       "maxItems": 168,
                       "description": "Hourly arithmetic means from available minute samples. Null percentages indicate missing or invalid measurements.",
                       "items": {
                         "type": "object",
-                        "required": ["timestamp", "cpu_percent", "ram_percent", "network_width_percent", "pg_disk_percent", "cc_disk_percent"],
+                        "required": [
+                          "timestamp",
+                          "cpu_percent",
+                          "ram_percent",
+                          "network_width_percent",
+                          "pg_disk_percent",
+                          "cc_disk_percent"
+                        ],
                         "additionalProperties": false,
                         "properties": {
-                          "timestamp": {"type": "string", "format": "date-time", "description": "Start of the hour in UTC."},
-                          "cpu_percent": {"type": ["number", "null"], "minimum": 0},
-                          "ram_percent": {"type": ["number", "null"], "minimum": 0},
-                          "network_width_percent": {"type": ["number", "null"], "minimum": 0, "description": "Percent of the configured network throughput limit."},
-                          "pg_disk_percent": {"type": ["number", "null"], "minimum": 0, "description": "Percent of the configured PostgreSQL storage quota."},
-                          "cc_disk_percent": {"type": ["number", "null"], "minimum": 0, "description": "Percent of the configured ClickHouse storage quota."}
+                          "timestamp": {
+                            "type": "string",
+                            "format": "date-time",
+                            "description": "Start of the hour in UTC."
+                          },
+                          "cpu_percent": {
+                            "type": [
+                              "number",
+                              "null"
+                            ],
+                            "minimum": 0
+                          },
+                          "ram_percent": {
+                            "type": [
+                              "number",
+                              "null"
+                            ],
+                            "minimum": 0
+                          },
+                          "network_width_percent": {
+                            "type": [
+                              "number",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "description": "Percent of the configured network throughput limit."
+                          },
+                          "pg_disk_percent": {
+                            "type": [
+                              "number",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "description": "Percent of the configured PostgreSQL storage quota."
+                          },
+                          "cc_disk_percent": {
+                            "type": [
+                              "number",
+                              "null"
+                            ],
+                            "minimum": 0,
+                            "description": "Percent of the configured ClickHouse storage quota."
+                          }
                         }
                       }
                     },
@@ -674,13 +878,34 @@
                       "description": "Hourly totals across all inputs and outputs on this instance. The series contains instance totals only.",
                       "items": {
                         "type": "object",
-                        "required": ["timestamp", "requests", "bytes", "data_pipe_bytes"],
+                        "required": [
+                          "timestamp",
+                          "requests",
+                          "bytes",
+                          "data_pipe_bytes"
+                        ],
                         "additionalProperties": false,
                         "properties": {
-                          "timestamp": {"type": "string", "format": "date-time", "description": "Start of the hour in UTC."},
-                          "requests": {"type": "integer", "minimum": 0, "description": "Received MQTT messages processed for the instance's UnitIO topics, including rejected payloads."},
-                          "bytes": {"type": "integer", "minimum": 0, "description": "Received MQTT payload bytes."},
-                          "data_pipe_bytes": {"type": "integer", "minimum": 0, "description": "Estimated bytes of DataPipe Aggregation, NRecords and TimeWindow rows written to ClickHouse during the hour."}
+                          "timestamp": {
+                            "type": "string",
+                            "format": "date-time",
+                            "description": "Start of the hour in UTC."
+                          },
+                          "requests": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Received MQTT messages processed for the instance's UnitIO topics, including rejected payloads."
+                          },
+                          "bytes": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Received MQTT payload bytes."
+                          },
+                          "data_pipe_bytes": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Estimated bytes of DataPipe Aggregation, NRecords and TimeWindow rows written to ClickHouse during the hour."
+                          }
                         }
                       }
                     }
@@ -900,7 +1125,6 @@
         "summary": "List peers",
         "operationId": "listPeers",
         "security": [
-          {},
           {
             "APIKeyHeader": []
           }
@@ -923,9 +1147,10 @@
                 }
               ],
               "default": [
-                "Trust",
+                "New",
                 "Pending",
-                "Blocking"
+                "Trust",
+                "Blocked"
               ],
               "title": "Trust Status"
             }
@@ -1164,7 +1389,6 @@
         "summary": "List peer discovery addresses",
         "operationId": "listPeerAddresses",
         "security": [
-          {},
           {
             "APIKeyHeader": []
           }
@@ -1187,9 +1411,10 @@
                 }
               ],
               "default": [
-                "Trust",
+                "New",
                 "Pending",
-                "Blocking"
+                "Trust",
+                "Blocked"
               ],
               "title": "Trust Status"
             }
@@ -1260,7 +1485,6 @@
         "summary": "List peer repositories",
         "operationId": "listPeerRepositories",
         "security": [
-          {},
           {
             "APIKeyHeader": []
           }
@@ -1283,9 +1507,10 @@
                 }
               ],
               "default": [
-                "Trust",
+                "New",
                 "Pending",
-                "Blocking"
+                "Trust",
+                "Blocked"
               ],
               "title": "Trust Status"
             }
@@ -2238,7 +2463,6 @@
         "summary": "List repositories",
         "operationId": "listRepositories",
         "security": [
-          {},
           {
             "APIKeyHeader": []
           }
@@ -2508,7 +2732,6 @@
         "summary": "Read a repository",
         "operationId": "getRepository",
         "security": [
-          {},
           {
             "APIKeyHeader": []
           }
@@ -2600,6 +2823,53 @@
           },
           "413": {
             "$ref": "#/components/responses/BodyTooLarge"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "Repositories"
+        ],
+        "operationId": "setRepositoryCreationPolicy",
+        "summary": "Allow or block new units on this instance",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "is_creation_blocked": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "is_creation_blocked"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Updated"
           }
         }
       }
@@ -3044,7 +3314,6 @@
           }
         },
         "security": [
-          {},
           {
             "APIKeyHeader": []
           }
@@ -3115,7 +3384,6 @@
         "summary": "List Units",
         "operationId": "listUnits",
         "security": [
-          {},
           {
             "APIKeyHeader": []
           }
@@ -3225,31 +3493,15 @@
             "description": "Filter by unit status before pagination. Needs attention matches an available update, a failed update, or an offline unit.",
             "schema": {
               "type": "string",
-              "enum": ["needs_attention", "update_available", "update_failed", "offline", "updating", "up_to_date", "unknown"]
-            }
-          },
-          {
-            "name": "visibility_level",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": [
-                "Public",
-                "Internal",
-                "Private"
-              ],
-              "title": "Visibility Level"
+              "enum": [
+                "needs_attention",
+                "update_available",
+                "update_failed",
+                "offline",
+                "updating",
+                "up_to_date",
+                "unknown"
+              ]
             }
           },
           {
@@ -3517,25 +3769,64 @@
                     "attention"
                   ],
                   "properties": {
-                    "total": { "type": "integer", "minimum": 0 },
-                    "updates_available": { "type": "integer", "minimum": 0 },
-                    "update_failed": { "type": "integer", "minimum": 0 },
-                    "offline": { "type": "integer", "minimum": 0 },
-                    "low_memory": { "type": "integer", "minimum": 0 },
-                    "memory_reporting": { "type": "integer", "minimum": 0 },
-                    "needs_attention": { "type": "integer", "minimum": 0 },
-                    "status_needs_attention": { "type": "integer", "minimum": 0, "description": "Units with an available update, a failed update, or an offline status, counted once." },
+                    "total": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "updates_available": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "update_failed": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "offline": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "low_memory": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "memory_reporting": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "needs_attention": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "status_needs_attention": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Units with an available update, a failed update, or an offline status, counted once."
+                    },
                     "attention": {
                       "type": "array",
                       "maxItems": 3,
                       "items": {
                         "type": "object",
-                        "required": ["uuid", "name", "update_failed", "low_memory"],
+                        "required": [
+                          "uuid",
+                          "name",
+                          "update_failed",
+                          "low_memory"
+                        ],
                         "properties": {
-                          "uuid": { "type": "string", "format": "uuid" },
-                          "name": { "type": "string" },
-                          "update_failed": { "type": "boolean" },
-                          "low_memory": { "type": "boolean" }
+                          "uuid": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "update_failed": {
+                            "type": "boolean"
+                          },
+                          "low_memory": {
+                            "type": "boolean"
+                          }
                         }
                       }
                     }
@@ -3561,7 +3852,6 @@
         "summary": "Read a Unit",
         "operationId": "getUnit",
         "security": [
-          {},
           {
             "APIKeyHeader": []
           }
@@ -3780,7 +4070,7 @@
             "$ref": "#/components/responses/CapacityReached"
           }
         },
-        "description": "Returns JSON for the Unit creator. Use Accept: text/plain to download the .env file. Unit tokens receive .env text. Requires the unit creator or the unit itself. Both response formats are marked private, no-store."
+        "description": "Returns JSON for the Unit creator. Use Accept: text/plain to download the .env file. Unit tokens receive .env text. Requires the unit creator or the unit itself. Both response formats are marked private, no-store. A request from the matching Unit consumes any pending one-time .env file. A creator download always returns the regular file and leaves the pending override intact."
       },
       "patch": {
         "tags": [
@@ -3825,8 +4115,12 @@
               "application/json": {
                 "schema": {
                   "oneOf": [
-                    {"$ref": "#/components/schemas/HTTPValidationError"},
-                    {"$ref": "#/components/schemas/UnitEnvironmentValidationError"}
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/UnitEnvironmentValidationError"
+                    }
                   ]
                 }
               }
@@ -3982,7 +4276,9 @@
                       "type": "string"
                     }
                   },
-                  "required": ["env_yml"]
+                  "required": [
+                    "env_yml"
+                  ]
                 }
               }
             }
@@ -4231,9 +4527,6 @@
         "operationId": "downloadFirmwareAsset",
         "security": [
           {
-            "HTTPBearer": []
-          },
-          {
             "APIKeyHeader": []
           }
         ],
@@ -4310,7 +4603,6 @@
         "summary": "Read documentation for the selected Unit firmware",
         "operationId": "getUnitFirmwareDocumentation",
         "security": [
-          {},
           {
             "APIKeyHeader": []
           }
@@ -4702,7 +4994,6 @@
         "summary": "List Unit inputs and outputs",
         "operationId": "listUnitIo",
         "security": [
-          {},
           {
             "APIKeyHeader": []
           }
@@ -4783,30 +5074,6 @@
                 "Input"
               ],
               "title": "Type"
-            }
-          },
-          {
-            "name": "visibility_level",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": [
-                "Public",
-                "Internal",
-                "Private"
-              ],
-              "title": "Visibility Level"
             }
           },
           {
@@ -4908,7 +5175,7 @@
             "$ref": "#/components/responses/CapacityReached"
           }
         },
-        "description": "Guests can read Public resources. Additional visibility requires a valid token and resource access."
+        "description": "Other users see only the required fields. The creator also sees settings, state, errors and DataPipe configuration."
       }
     },
     "/api/v1/unit-io/{uuid}": {
@@ -4919,7 +5186,6 @@
         "summary": "Read a Unit input or output",
         "operationId": "getUnitIo",
         "security": [
-          {},
           {
             "APIKeyHeader": []
           }
@@ -4964,7 +5230,7 @@
             "$ref": "#/components/responses/CapacityReached"
           }
         },
-        "description": "Guests can read Public resources. Additional visibility requires a valid token and resource access."
+        "description": "Other users see only the required fields. The creator also sees settings, state, errors and DataPipe configuration."
       },
       "patch": {
         "tags": [
@@ -5038,10 +5304,9 @@
           "Unit I/O"
         ],
         "summary": "Read the manifest declaration and value type of a Unit input or output",
-        "description": "Reads one named topic from the selected repository tag after validating its unit.yml. Built-in topics use their reserved declarations. Guests can read Public resources. Additional visibility requires a valid token and resource access.",
+        "description": "Only the creator can read this information.",
         "operationId": "getUnitIoSchema",
         "security": [
-          {},
           {
             "APIKeyHeader": []
           }
@@ -5085,7 +5350,9 @@
                     },
                     "example_payloads": {
                       "type": "object",
-                      "additionalProperties": {"type": "string"},
+                      "additionalProperties": {
+                        "type": "string"
+                      },
                       "description": "Named input examples as validated message text for the topic codec. Raw messages are Base64."
                     }
                   }
@@ -5120,7 +5387,6 @@
         "summary": "Read Unit I/O traffic windows",
         "operationId": "getUnitIoResources",
         "security": [
-          {},
           {
             "APIKeyHeader": []
           }
@@ -5168,7 +5434,7 @@
             "$ref": "#/components/responses/CapacityReached"
           }
         },
-        "description": "Guests can read Public resources. Additional visibility requires a valid token and resource access."
+        "description": "Only the creator can read this information."
       }
     },
     "/api/v1/unit-io/{uuid}/messages/validate": {
@@ -5794,7 +6060,8 @@
           {
             "APIKeyHeader": []
           }
-        ]
+        ],
+        "description": "Use this operation for two local endpoints owned by the authenticated user. For different owners or instances, use /api/v1/federation/links."
       },
       "delete": {
         "tags": [
@@ -6533,221 +6800,6 @@
         }
       }
     },
-    "/api/v1/permissions": {
-      "get": {
-        "tags": [
-          "Permissions"
-        ],
-        "summary": "List resource permissions",
-        "operationId": "listPermissions",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "resource_uuid",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Resource Uuid"
-            }
-          },
-          {
-            "name": "resource_type",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/PermissionEntities"
-            }
-          },
-          {
-            "name": "agent_type",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/PermissionEntities"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Agent Type"
-            }
-          },
-          {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Offset"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Limit"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/PermissionsRead"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          }
-        }
-      },
-      "post": {
-        "tags": [
-          "Permissions"
-        ],
-        "summary": "Grant access to a resource",
-        "operationId": "grantPermission",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PermissionCreate"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/PermissionRead"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          },
-          "413": {
-            "$ref": "#/components/responses/BodyTooLarge"
-          }
-        },
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ]
-      },
-      "delete": {
-        "tags": [
-          "Permissions"
-        ],
-        "summary": "Revoke access to a resource",
-        "operationId": "revokePermission",
-        "security": [
-          {
-            "APIKeyHeader": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "agent_uuid",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Agent Uuid"
-            }
-          },
-          {
-            "name": "resource_uuid",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid",
-              "title": "Resource Uuid"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimitExceeded"
-          },
-          "503": {
-            "$ref": "#/components/responses/CapacityReached"
-          },
-          "413": {
-            "$ref": "#/components/responses/BodyTooLarge"
-          }
-        }
-      }
-    },
     "/api/v1/notifications": {
       "get": {
         "tags": [
@@ -6799,6 +6851,8 @@
                 "UnitDailySummary",
                 "DataPipeAlert",
                 "FirmwareUpdateFailed",
+                "FederationLink",
+                "FederationKeyMismatch",
                 "IntegrationTests",
                 "ScanAllPeers",
                 "ScanPeer",
@@ -7342,17 +7396,26 @@
     },
     "/api/v1/units/{uuid}/dashboard": {
       "post": {
-        "tags": ["Dashboards"],
+        "tags": [
+          "Dashboards"
+        ],
         "summary": "Create a dashboard for a Unit",
         "description": "Creates an editable dashboard for the Unit's creator from its selected manifest. Requires DataPipe.",
         "operationId": "createUnitDashboard",
-        "security": [{"APIKeyHeader": []}],
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
         "parameters": [
           {
             "name": "uuid",
             "in": "path",
             "required": true,
-            "schema": {"type": "string", "format": "uuid"}
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
           }
         ],
         "responses": {
@@ -7360,21 +7423,31 @@
             "description": "Dashboard created",
             "content": {
               "application/json": {
-                "schema": {"$ref": "#/components/schemas/DashboardRead"}
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardRead"
+                }
               }
             }
           },
-          "405": {"$ref": "#/components/responses/DataPipeDisabled"},
+          "405": {
+            "$ref": "#/components/responses/DataPipeDisabled"
+          },
           "422": {
             "description": "Validation Error",
             "content": {
               "application/json": {
-                "schema": {"$ref": "#/components/schemas/HTTPValidationError"}
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           },
-          "429": {"$ref": "#/components/responses/RateLimitExceeded"},
-          "503": {"$ref": "#/components/responses/CapacityReached"}
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
         }
       }
     },
@@ -7536,7 +7609,9 @@
     },
     "/api/v1/dashboards/import": {
       "post": {
-        "tags": ["Dashboards"],
+        "tags": [
+          "Dashboards"
+        ],
         "summary": "Create a dashboard from an imported configuration",
         "description": "Creates the dashboard and all its tiles atomically. Tile sources and commands listed as pending need a UnitIO to be selected before the tile is usable. The request body is limited to 2 MiB.",
         "operationId": "importDashboard",
@@ -7581,7 +7656,11 @@
             "$ref": "#/components/responses/BodyTooLarge"
           }
         },
-        "security": [{"APIKeyHeader": []}]
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ]
       }
     },
     "/api/v1/dashboards/{uuid}": {
@@ -7846,7 +7925,9 @@
                   },
                   "payloads": {
                     "type": "array",
-                    "items": { "type": "string" }
+                    "items": {
+                      "type": "string"
+                    }
                   },
                   "number": {
                     "$ref": "#/components/schemas/DashboardControlNumber"
@@ -7855,7 +7936,10 @@
                     "$ref": "#/components/schemas/DashboardControl/properties/message_codec"
                   }
                 },
-                "required": [ "mode", "payloads" ]
+                "required": [
+                  "mode",
+                  "payloads"
+                ]
               }
             }
           }
@@ -8280,6 +8364,977 @@
           }
         },
         "security": []
+      }
+    },
+    "/api/v1/account/export": {
+      "post": {
+        "tags": [
+          "Users"
+        ],
+        "summary": "Export the current account",
+        "operationId": "exportAccount",
+        "description": "Downloads an AES-256-GCM encrypted CMS container with a tar.gz archive in this response. The key is delivered separately in a personal notification. Personal notifications must be enabled. Both the encrypted file and the unpacked document are limited to 10 MiB.",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Encrypted account archive",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              },
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/pkcs7-mime": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires a signed-in user."
+          },
+          "422": {
+            "description": "Invalid archive or key, missing repository revision, or unavailable notifications."
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded",
+            "description": "The account already has a transfer in progress (586110) or the request rate was exceeded."
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached",
+            "description": "Ten transfers are active on the instance (586111) or the instance is busy."
+          }
+        }
+      }
+    },
+    "/api/v1/account/import": {
+      "post": {
+        "tags": [
+          "Users"
+        ],
+        "summary": "Import an account archive",
+        "operationId": "importAccount",
+        "description": "Receives a CMS archive and the key from the export notification, then starts ImportAccount. The final result is delivered in a notification. Both the encrypted file and the unpacked document are limited to 10 MiB.",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "file",
+                  "key"
+                ],
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "An encrypted account archive up to 10 MiB."
+                  },
+                  "key": {
+                    "type": "string",
+                    "format": "password",
+                    "pattern": "^[0-9A-Fa-f]{64}$",
+                    "writeOnly": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Import accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "task_uuid"
+                  ],
+                  "properties": {
+                    "task_uuid": {
+                      "type": "string",
+                      "format": "uuid"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires a signed-in user."
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
+          },
+          "422": {
+            "description": "Invalid archive or key, missing repository revision, or unavailable notifications."
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded",
+            "description": "The account already has a transfer in progress (586110) or the request rate was exceeded."
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached",
+            "description": "Ten transfers are active on the instance (586111) or the instance is busy."
+          }
+        }
+      }
+    },
+    "/api/v1/units/{uuid}/env/override": {
+      "post": {
+        "tags": [
+          "Units"
+        ],
+        "summary": "Stage a one-time Unit environment",
+        "operationId": "saveUnitEnvironmentOverride",
+        "description": "Save the full .env downloaded from the target instance. Send the EnvUpdate command separately to request a download. Only the matching Unit can consume this file.",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "text/plain": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "One-time environment stored."
+          },
+          "403": {
+            "description": "Requires the Unit creator."
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
+          },
+          "422": {
+            "description": "Invalid environment or Unit identifier."
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Units"
+        ],
+        "summary": "Cancel a one-time Unit environment",
+        "operationId": "clearUnitEnvironmentOverride",
+        "description": "Clear any pending one-time .env file without changing the saved environment.",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No pending override."
+          },
+          "403": {
+            "description": "Requires the Unit creator."
+          },
+          "422": {
+            "description": "Invalid environment or Unit identifier."
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          }
+        }
+      }
+    },
+    "/api/v1/federation/links": {
+      "get": {
+        "tags": [
+          "I/O links"
+        ],
+        "operationId": "listConnections",
+        "summary": "List connections for the signed-in user",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionPage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
+          }
+        },
+        "parameters": [
+          {
+            "name": "type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "Internal",
+                "External"
+              ]
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "Pending",
+                "Active"
+              ]
+            }
+          },
+          {
+            "name": "unit_io_uuid",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "I/O links"
+        ],
+        "operationId": "proposeLink",
+        "summary": "Submit a proposal signed by the output owner",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProposeLink"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/federation/links/prepare": {
+      "post": {
+        "tags": [
+          "I/O links"
+        ],
+        "operationId": "prepareLink",
+        "summary": "Prepare the exact text to sign",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreparedLink"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrepareLink"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/federation/links/{uuid}/accept": {
+      "post": {
+        "tags": [
+          "I/O links"
+        ],
+        "operationId": "acceptLink",
+        "summary": "Accept a proposal with the input owner signature",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcceptLink"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/federation/links/{uuid}/send": {
+      "post": {
+        "tags": [
+          "I/O links"
+        ],
+        "operationId": "resendLink",
+        "summary": "Resend an external proposal or acceptance",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionRead"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
+          }
+        },
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/federation/links/{uuid}": {
+      "delete": {
+        "tags": [
+          "I/O links"
+        ],
+        "operationId": "deleteSignedLink",
+        "summary": "Delete a local proposal or signed connection",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitExceeded"
+          },
+          "503": {
+            "$ref": "#/components/responses/CapacityReached"
+          },
+          "413": {
+            "$ref": "#/components/responses/BodyTooLarge"
+          }
+        },
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/federation/summary": {
+      "get": {
+        "tags": [
+          "Federation"
+        ],
+        "operationId": "federationSummary",
+        "summary": "Sum the latest trusted peer cards",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FederationSummary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/peers/{uuid}/search-users": {
+      "post": {
+        "tags": [
+          "Federation"
+        ],
+        "operationId": "searchPeerUsers",
+        "summary": "Search users on a trusted instance",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "search_string": {
+                    "type": "string"
+                  },
+                  "uuids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "format": "uuid"
+                    }
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "hash_public_key": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  }
+                },
+                "required": [
+                  "limit",
+                  "offset"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "count": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "users": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "uuid": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "image_bin": {
+                            "type": "string",
+                            "contentEncoding": "base64"
+                          },
+                          "login": {
+                            "type": "string"
+                          },
+                          "hash_public_key": {
+                            "type": "string",
+                            "pattern": "^[0-9a-f]{64}$"
+                          }
+                        },
+                        "required": [
+                          "uuid",
+                          "hash_public_key"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "count",
+                    "users"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/peers/{uuid}/search-units": {
+      "post": {
+        "tags": [
+          "Federation"
+        ],
+        "operationId": "searchPeerUnits",
+        "summary": "Search units on a trusted instance",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "search_string": {
+                    "type": "string"
+                  },
+                  "uuids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "format": "uuid"
+                    }
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "creator_uuid": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "repository_url": {
+                    "type": "string"
+                  },
+                  "unit_io_uuids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "format": "uuid"
+                    }
+                  }
+                },
+                "required": [
+                  "limit",
+                  "offset"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "count": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "units": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "uuid": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "image_bin": {
+                            "type": "string",
+                            "contentEncoding": "base64"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "repo_name": {
+                            "type": "string"
+                          },
+                          "is_offline": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "uuid",
+                          "name",
+                          "is_offline"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "count",
+                    "units"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/peers/{uuid}/list-unit-io": {
+      "post": {
+        "tags": [
+          "Federation"
+        ],
+        "operationId": "listPeerUnitIO",
+        "summary": "List application inputs and outputs on a trusted instance",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "uuid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "unit_uuid": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                "required": [
+                  "unit_uuid"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "owner_key_hash": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    },
+                    "unit_ios": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "uuid": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "type": {
+                            "type": "string",
+                            "enum": [
+                              "Input",
+                              "Output"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "uuid",
+                          "name",
+                          "type"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "unit_ios"
+                  ]
+                }
+              }
+            }
+          }
+        }
       }
     }
   },
@@ -8815,13 +9870,19 @@
             "maxLength": 120
           },
           "time_range_seconds": {
-            "type": ["integer", "null"],
+            "type": [
+              "integer",
+              "null"
+            ],
             "minimum": 60,
             "maximum": 7776000,
             "default": 21600
           },
           "refresh_seconds": {
-            "type": ["integer", "null"],
+            "type": [
+              "integer",
+              "null"
+            ],
             "description": "Use 0 to disable refreshing, or set an interval of 5–3600 seconds.",
             "default": 30
           },
@@ -8833,7 +9894,9 @@
             "maxItems": 32
           }
         },
-        "required": ["name"]
+        "required": [
+          "name"
+        ]
       },
       "DashboardPanelTypeEnum": {
         "type": "string",
@@ -8906,35 +9969,67 @@
       "DashboardThumbnailTile": {
         "type": "object",
         "properties": {
-          "type": {"$ref": "#/components/schemas/DashboardPanelTypeEnum"},
-          "x": {"type": "integer"},
-          "y": {"type": "integer"},
-          "w": {"type": "integer", "minimum": 1},
-          "h": {"type": "integer", "minimum": 1},
+          "type": {
+            "$ref": "#/components/schemas/DashboardPanelTypeEnum"
+          },
+          "x": {
+            "type": "integer"
+          },
+          "y": {
+            "type": "integer"
+          },
+          "w": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "h": {
+            "type": "integer",
+            "minimum": 1
+          },
           "colors": {
             "type": "object",
             "properties": {
-              "start": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
-              "end": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"}
+              "start": {
+                "type": "string",
+                "pattern": "^#[0-9A-Fa-f]{6}$"
+              },
+              "end": {
+                "type": "string",
+                "pattern": "^#[0-9A-Fa-f]{6}$"
+              }
             },
-            "required": ["start"]
+            "required": [
+              "start"
+            ]
           }
         },
-        "required": ["type", "x", "y", "w", "h"]
+        "required": [
+          "type",
+          "x",
+          "y",
+          "w",
+          "h"
+        ]
       },
       "DashboardListItem": {
         "allOf": [
-          {"$ref": "#/components/schemas/DashboardRead"},
+          {
+            "$ref": "#/components/schemas/DashboardRead"
+          },
           {
             "type": "object",
             "properties": {
               "preview": {
                 "type": "array",
                 "description": "Panel layout and appearance for rendering a thumbnail.",
-                "items": {"$ref": "#/components/schemas/DashboardThumbnailTile"}
+                "items": {
+                  "$ref": "#/components/schemas/DashboardThumbnailTile"
+                }
               }
             },
-            "required": ["preview"]
+            "required": [
+              "preview"
+            ]
           }
         ]
       },
@@ -9979,6 +11074,30 @@
             "minimum": 1,
             "maximum": 100000,
             "default": 60
+          },
+          "pu_instance_grpc_timeout": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 120,
+            "description": "Seconds"
+          },
+          "pu_instance_unit_io_ttl": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 20,
+            "description": "Seconds"
+          },
+          "pu_instance_ntp_tolerance": {
+            "type": "number",
+            "minimum": 0.001,
+            "maximum": 5,
+            "description": "Seconds"
+          },
+          "pu_instance_federation_publication_interval": {
+            "type": "number",
+            "minimum": 10800,
+            "maximum": 57600,
+            "description": "Seconds"
           }
         },
         "type": "object",
@@ -10040,7 +11159,11 @@
           "pu_telegram_header_entity_length",
           "pu_telegram_items_per_page",
           "pu_telegram_proxy_url",
-          "pu_telegram_token"
+          "pu_telegram_token",
+          "pu_instance_grpc_timeout",
+          "pu_instance_unit_io_ttl",
+          "pu_instance_ntp_tolerance",
+          "pu_instance_federation_publication_interval"
         ],
         "title": "InstanceSettingsRead",
         "description": "Owner view of the stored row."
@@ -10714,6 +11837,30 @@
             "minimum": 1,
             "maximum": 100000,
             "default": 60
+          },
+          "pu_instance_grpc_timeout": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 120,
+            "description": "Seconds"
+          },
+          "pu_instance_unit_io_ttl": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 20,
+            "description": "Seconds"
+          },
+          "pu_instance_ntp_tolerance": {
+            "type": "number",
+            "minimum": 0.001,
+            "maximum": 5,
+            "description": "Seconds"
+          },
+          "pu_instance_federation_publication_interval": {
+            "type": "number",
+            "minimum": 10800,
+            "maximum": 57600,
+            "description": "Seconds"
           }
         },
         "type": "object",
@@ -10905,7 +12052,10 @@
           "result": {
             "type": "string",
             "title": "Result",
-            "enum": ["allow", "deny"]
+            "enum": [
+              "allow",
+              "deny"
+            ]
           },
           "expire_at": {
             "type": "integer",
@@ -11127,6 +12277,8 @@
           "UnitDailySummary",
           "DataPipeAlert",
           "FirmwareUpdateFailed",
+          "FederationLink",
+          "FederationKeyMismatch",
           "IntegrationTests",
           "ScanAllPeers",
           "ScanPeer",
@@ -11134,7 +12286,9 @@
           "UpdateRepo",
           "UpdateUnitsFirmware",
           "UpdateAllUnitsFirmware",
-          "RebootInstance"
+          "RebootInstance",
+          "ExportAccount",
+          "ImportAccount"
         ],
         "title": "NotificationType",
         "description": "What a notification shows"
@@ -11150,7 +12304,10 @@
             "type": "string"
           }
         },
-        "required": ["uuid", "name"]
+        "required": [
+          "uuid",
+          "name"
+        ]
       },
       "NotificationsResult": {
         "properties": {
@@ -11219,7 +12376,8 @@
         "properties": {
           "url": {
             "type": "string",
-            "title": "Url"
+            "format": "uri",
+            "description": "Public HTTPS origin without a path"
           }
         },
         "type": "object",
@@ -11337,6 +12495,43 @@
             "type": "string",
             "format": "date-time",
             "title": "Create Datetime"
+          },
+          "connected": {
+            "type": "boolean"
+          },
+          "instance_key_hash": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "relay_instance_key_hashes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "block_reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "ExcessiveLoad",
+                  "AbnormalTraffic",
+                  "SuspectedFraud",
+                  "Other"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -11379,9 +12574,10 @@
       "PeerTrustStatus": {
         "type": "string",
         "enum": [
-          "Trust",
+          "New",
           "Pending",
-          "Blocking"
+          "Trust",
+          "Blocked"
         ],
         "title": "PeerTrustStatus"
       },
@@ -11389,14 +12585,32 @@
         "properties": {
           "trust_status": {
             "type": "string",
-            "enum": ["Trust", "Blocking"]
+            "enum": [
+              "Pending",
+              "Trust",
+              "Blocked"
+            ]
+          },
+          "instance_key_hash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "block_reason": {
+            "type": "string",
+            "enum": [
+              "ExcessiveLoad",
+              "AbnormalTraffic",
+              "SuspectedFraud",
+              "Other"
+            ]
           }
         },
         "type": "object",
         "required": [
           "trust_status"
         ],
-        "title": "PeerUpdate"
+        "title": "PeerUpdate",
+        "description": "Owner only. Trust requires the complete verified fingerprint. Blocked requires a reason."
       },
       "PeerUrlsPage": {
         "properties": {
@@ -11439,34 +12653,6 @@
           "peers"
         ],
         "title": "PeersPage"
-      },
-      "PermissionCreate": {
-        "properties": {
-          "agent_uuid": {
-            "type": "string",
-            "format": "uuid",
-            "title": "Agent Uuid"
-          },
-          "agent_type": {
-            "$ref": "#/components/schemas/PermissionEntities"
-          },
-          "resource_uuid": {
-            "type": "string",
-            "format": "uuid",
-            "title": "Resource Uuid"
-          },
-          "resource_type": {
-            "$ref": "#/components/schemas/PermissionEntities"
-          }
-        },
-        "type": "object",
-        "required": [
-          "agent_uuid",
-          "agent_type",
-          "resource_uuid",
-          "resource_type"
-        ],
-        "title": "PermissionCreate"
       },
       "PermissionEntities": {
         "type": "string",
@@ -11511,27 +12697,6 @@
           "resource_type"
         ],
         "title": "PermissionRead"
-      },
-      "PermissionsRead": {
-        "properties": {
-          "count": {
-            "type": "integer",
-            "title": "Count"
-          },
-          "permissions": {
-            "items": {
-              "$ref": "#/components/schemas/PermissionRead"
-            },
-            "type": "array",
-            "title": "Permissions"
-          }
-        },
-        "type": "object",
-        "required": [
-          "count",
-          "permissions"
-        ],
-        "title": "PermissionsRead"
       },
       "PipeDataResult": {
         "properties": {
@@ -11723,6 +12888,9 @@
                 "type": "null"
               }
             ]
+          },
+          "is_creation_blocked": {
+            "type": "boolean"
           }
         },
         "type": "object",
@@ -11862,9 +13030,6 @@
             "format": "uuid",
             "title": "Repo Uuid"
           },
-          "visibility_level": {
-            "$ref": "#/components/schemas/VisibilityLevel"
-          },
           "name": {
             "type": "string",
             "title": "Name"
@@ -11902,7 +13067,6 @@
         "type": "object",
         "required": [
           "repo_uuid",
-          "visibility_level",
           "name",
           "target_branch"
         ],
@@ -11912,22 +13076,37 @@
         "type": "object",
         "properties": {
           "repository_tag_uuid": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "uuid"
           },
           "revision": {
-            "type": ["string", "null"]
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "installation": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "Installation guide in Markdown."
           },
           "algorithm": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "Unit operation guide in Markdown."
           },
           "schema_url": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "Diagram link declared by the manifest."
           }
         },
@@ -11942,33 +13121,87 @@
       },
       "UnitEnvironmentValidationError": {
         "type": "object",
-        "required": ["detail", "error_code"],
+        "required": [
+          "detail",
+          "error_code"
+        ],
         "properties": {
-          "detail": {"type": "string"},
-          "error_code": {"type": "integer"},
+          "detail": {
+            "type": "string"
+          },
+          "error_code": {
+            "type": "integer"
+          },
           "environment_issue": {
             "type": "object",
-            "required": ["path", "reason"],
+            "required": [
+              "path",
+              "reason"
+            ],
             "properties": {
               "path": {
                 "type": "array",
-                "items": {"type": ["string", "integer"]}
+                "items": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ]
+                }
               },
               "reason": {
                 "type": "string",
                 "enum": [
-                  "type", "number_range", "item_range", "max_length", "max_bytes",
-                  "format", "unknown", "required", "enum", "variant", "missing_fields",
-                  "syntax", "invalid_value"
+                  "type",
+                  "number_range",
+                  "item_range",
+                  "max_length",
+                  "max_bytes",
+                  "format",
+                  "unknown",
+                  "required",
+                  "enum",
+                  "variant",
+                  "missing_fields",
+                  "syntax",
+                  "invalid_value"
                 ]
               },
-              "actual": {"type": ["string", "number", "null"]},
-              "expected": {"type": "string"},
-              "min": {"type": ["number", "null"]},
-              "max": {"type": ["number", "null"]},
-              "fields": {"type": "array", "items": {"type": "string"}},
-              "line": {"type": "integer", "minimum": 1},
-              "column": {"type": "integer", "minimum": 1}
+              "actual": {
+                "type": [
+                  "string",
+                  "number",
+                  "null"
+                ]
+              },
+              "expected": {
+                "type": "string"
+              },
+              "min": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "max": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "fields": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "column": {
+                "type": "integer",
+                "minimum": 1
+              }
             }
           }
         }
@@ -12020,9 +13253,6 @@
           },
           "type": {
             "$ref": "#/components/schemas/UnitIOTypeEnum"
-          },
-          "visibility_level": {
-            "$ref": "#/components/schemas/VisibilityLevel"
           },
           "is_rewritable_input": {
             "type": "boolean",
@@ -12116,16 +13346,12 @@
         "required": [
           "uuid",
           "type",
-          "visibility_level",
-          "is_rewritable_input",
           "topic_name",
-          "last_update_datetime",
-          "is_data_pipe_active",
-          "create_datetime",
           "unit_uuid",
           "creator_uuid"
         ],
-        "title": "UnitIORead"
+        "title": "UnitIORead",
+        "description": "Other users see only the required fields. The creator also sees settings, state, errors and DataPipe configuration."
       },
       "UnitIOResourceWindowRead": {
         "properties": {
@@ -12186,16 +13412,6 @@
       },
       "UnitIOUpdate": {
         "properties": {
-          "visibility_level": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/VisibilityLevel"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "is_rewritable_input": {
             "anyOf": [
               {
@@ -12372,9 +13588,6 @@
             "format": "uuid",
             "title": "Icon Uuid"
           },
-          "visibility_level": {
-            "$ref": "#/components/schemas/VisibilityLevel"
-          },
           "name": {
             "type": "string",
             "title": "Name"
@@ -12518,25 +13731,25 @@
           "is_offline": {
             "type": "boolean",
             "description": "More than one hour has elapsed since a state report was received by the instance. Units with no recorded receipt are not classified as offline."
+          },
+          "has_env_override": {
+            "type": "boolean",
+            "description": "The creator sees whether this Unit has a pending one-time .env file."
           }
         },
         "type": "object",
         "required": [
           "uuid",
           "icon_uuid",
-          "visibility_level",
           "name",
           "create_datetime",
-          "is_auto_update_unit",
-          "target_branch",
-          "last_update_datetime",
           "creator_uuid",
-          "repo_uuid",
-          "target_firmware_asset",
-          "selected_asset_available",
-          "is_offline"
+          "is_offline",
+          "last_update_datetime",
+          "unit_ios"
         ],
-        "title": "UnitRead"
+        "title": "UnitRead",
+        "description": "Only the creator and the device itself receive settings, firmware details and telemetry."
       },
       "UnitSchemaWarningKind": {
         "type": "string",
@@ -12693,16 +13906,6 @@
       },
       "UnitUpdate": {
         "properties": {
-          "visibility_level": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/VisibilityLevel"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "name": {
             "anyOf": [
               {
@@ -12972,16 +14175,6 @@
           "type"
         ],
         "title": "ValidationError"
-      },
-      "VisibilityLevel": {
-        "type": "string",
-        "enum": [
-          "Public",
-          "Internal",
-          "Private"
-        ],
-        "title": "VisibilityLevel",
-        "description": "Visibility level for all entities"
       },
       "RepositoryTag": {
         "type": "object",
@@ -13289,11 +14482,23 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "minimum": { "type": "number" },
-          "maximum": { "type": "number" },
-          "step": { "type": "number", "exclusiveMinimum": 0 },
-          "initial": { "type": "number" },
-          "integer": { "type": "boolean", "default": false }
+          "minimum": {
+            "type": "number"
+          },
+          "maximum": {
+            "type": "number"
+          },
+          "step": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "initial": {
+            "type": "number"
+          },
+          "integer": {
+            "type": "boolean",
+            "default": false
+          }
         },
         "required": [
           "minimum",
@@ -13336,7 +14541,11 @@
           },
           "message_codec": {
             "type": "string",
-            "enum": ["json", "utf8", "raw"],
+            "enum": [
+              "json",
+              "utf8",
+              "raw"
+            ],
             "description": "Input codec required in message mode."
           }
         },
@@ -13383,7 +14592,9 @@
                 "description": "Arithmetic expression using N for the original numeric value."
               }
             },
-            "required": ["formula"]
+            "required": [
+              "formula"
+            ]
           },
           {
             "type": "object",
@@ -13396,7 +14607,9 @@
                 "description": "Target UCUM code compatible with the source unit."
               }
             },
-            "required": ["unit"]
+            "required": [
+              "unit"
+            ]
           }
         ]
       },
@@ -13454,7 +14667,10 @@
           "value_format": {
             "description": "Presentation of a last-value stat whose sample is in milliseconds",
             "type": "string",
-            "enum": ["datetime-ms", "duration-ms"]
+            "enum": [
+              "datetime-ms",
+              "duration-ms"
+            ]
           },
           "control": {
             "$ref": "#/components/schemas/DashboardControl"
@@ -13465,7 +14681,10 @@
           "image_format": {
             "description": "Format of Base64 data for an image tile",
             "type": "string",
-            "enum": ["png", "jpeg"],
+            "enum": [
+              "png",
+              "jpeg"
+            ],
             "default": "png"
           },
           "note": {
@@ -13674,6 +14893,268 @@
             "minimum": 0
           }
         }
+      },
+      "LinkEndpoint": {
+        "type": "object",
+        "required": [
+          "instance_key_hash",
+          "unit_uuid",
+          "unit_io_uuid",
+          "owner_key_hash"
+        ],
+        "properties": {
+          "instance_key_hash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "unit_uuid": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "unit_io_uuid": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "owner_key_hash": {
+            "type": "string",
+            "pattern": "^([0-9a-f]{64})?$",
+            "description": "For another local owner, an empty string requests the current fingerprint in the returned payload."
+          }
+        }
+      },
+      "PrepareLink": {
+        "type": "object",
+        "required": [
+          "output_uuid",
+          "input"
+        ],
+        "properties": {
+          "output_uuid": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "input": {
+            "$ref": "#/components/schemas/LinkEndpoint"
+          }
+        }
+      },
+      "PreparedLink": {
+        "type": "object",
+        "required": [
+          "payload"
+        ],
+        "properties": {
+          "payload": {
+            "type": "string",
+            "description": "JSON text containing proposal_uuid, output and input. Both owners sign this string without reformatting it."
+          }
+        }
+      },
+      "ProposeLink": {
+        "type": "object",
+        "required": [
+          "payload",
+          "signature"
+        ],
+        "properties": {
+          "payload": {
+            "type": "string",
+            "description": "JSON text containing proposal_uuid, output and input. Both owners sign this string without reformatting it."
+          },
+          "signature": {
+            "type": "string",
+            "description": "Base64 ML-DSA-87 signature of the exact UTF-8 bytes of payload."
+          }
+        }
+      },
+      "AcceptLink": {
+        "type": "object",
+        "required": [
+          "signature"
+        ],
+        "properties": {
+          "signature": {
+            "type": "string",
+            "description": "Base64 ML-DSA-87 signature of the exact UTF-8 bytes of payload."
+          }
+        }
+      },
+      "ConnectionRead": {
+        "type": "object",
+        "required": [
+          "uuid",
+          "type",
+          "input_uuid",
+          "output_uuid",
+          "input_unit_uuid",
+          "output_unit_uuid"
+        ],
+        "properties": {
+          "uuid": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "Internal",
+              "External"
+            ]
+          },
+          "input_uuid": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "output_uuid": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "input_unit_uuid": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "output_unit_uuid": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/UnitIOTypeEnum"
+          },
+          "proposal_uuid": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "Pending",
+              "Active"
+            ]
+          },
+          "payload": {
+            "type": "string",
+            "description": "JSON text containing proposal_uuid, output and input. Both owners sign this string without reformatting it."
+          },
+          "output_public_key": {
+            "type": "string"
+          },
+          "output_signature": {
+            "type": "string",
+            "description": "Base64 ML-DSA-87 signature of the exact UTF-8 bytes of payload."
+          },
+          "input_public_key": {
+            "type": "string"
+          },
+          "input_signature": {
+            "type": "string",
+            "description": "Base64 ML-DSA-87 signature of the exact UTF-8 bytes of payload."
+          },
+          "last_delivery_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "description": "Local connections with one owner have only the required fields. Signed connections include the local direction, proposal, status and output proof. Active contracts include both proofs."
+      },
+      "ConnectionPage": {
+        "type": "object",
+        "required": [
+          "count",
+          "links"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer"
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConnectionRead"
+            }
+          }
+        }
+      },
+      "FederationSummary": {
+        "type": "object",
+        "properties": {
+          "instance_key_hash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "is_local": {
+            "type": "boolean"
+          },
+          "total_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "new_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pending_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "trust_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "blocked_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "connected_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "user_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "repo_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unit_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unit_io_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "internal_link_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "external_link_count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "instance_key_hash",
+          "enabled",
+          "is_local",
+          "total_count",
+          "new_count",
+          "pending_count",
+          "trust_count",
+          "blocked_count",
+          "connected_count",
+          "user_count",
+          "repo_count",
+          "unit_count",
+          "unit_io_count",
+          "internal_link_count",
+          "external_link_count"
+        ]
       }
     },
     "securitySchemes": {

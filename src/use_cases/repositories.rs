@@ -42,6 +42,11 @@ pub struct RepositoryBranchRead<T> {
 }
 
 pub trait RepositoryCatalog: Send + Sync {
+    fn block_creation(
+        &self,
+        uuid: Uuid,
+        blocked: bool,
+    ) -> impl Future<Output = Result<bool>> + Send;
     fn find(&self, uuid: Uuid) -> impl Future<Output = Result<Option<CatalogRow>>> + Send;
     fn list(
         &self,
@@ -171,6 +176,23 @@ impl<T> RepositoryBranchRead<T> {
     }
 }
 
+pub struct SetCreationPolicy<'a, C>(pub &'a C);
+impl<C: RepositoryCatalog> SetCreationPolicy<'_, C> {
+    pub async fn execute(
+        &self,
+        agent: &Agent,
+        uuid: Uuid,
+        blocked: bool,
+    ) -> Result<(), ApplicationError> {
+        Authorization(agent).user(UserRole::Admin)?;
+        self.0
+            .block_creation(uuid, blocked)
+            .await?
+            .then_some(())
+            .ok_or_else(repository_not_found)?;
+        Ok(())
+    }
+}
 impl<C: RepositoryCatalog> ReadRepository<C> {
     pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<CatalogRow, ApplicationError> {
         Self::read(&self.0, agent, uuid).await

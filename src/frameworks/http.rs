@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::routes::{DeviceRoutes, HttpRoutes};
 use crate::entities::federation::PeerAddress;
-use crate::entities::instances::http_limits::HttpLimits;
+
 use crate::frameworks::{
     api_e2e_jobs::ApiE2eJobs,
     data_pipe::{DeviceLogHistory, LogHistoryWriter},
@@ -29,9 +29,10 @@ use crate::frameworks::{
     monitoring_jobs::MonitoringJobs,
     notification_jobs::NotificationJobs,
     repository_jobs::RepositoryJobs,
-    settings::{ApiE2eEnvironment, HttpEnvironment, http_origin},
+    settings::{ApiE2eEnvironment, HttpEnvironment},
     telegram_jobs::TelegramBotJob,
 };
+use crate::interface_adapters::federation::Identity;
 use crate::interface_adapters::inbound::{
     http::{
         API_V1_PATH, PublishedView, access_log,
@@ -56,7 +57,6 @@ use crate::interface_adapters::outbound::{
         data_pipe_config::YamlDataPipe, images::PngIcons, sample_csv::DataPipeCsv,
         unit_manifest::UnitManifestRepository,
     },
-    federation::PeerHttp,
     git::hosting::HostingApi,
     http_budget::HttpBudget,
     outbound_network::OutboundNetwork,
@@ -87,10 +87,7 @@ use crate::use_cases::{
         unit_io::ReadUnitIo,
         unit_management::{ListUnitTopics, ReadSelectedManifest},
     },
-    federation::{
-        collection::CollectPeer,
-        management::{EnsureLocalPeer, SchedulePeerScan, normalize_peer_address},
-    },
+    federation::management::{SchedulePeerScan, normalize_peer_address},
     identity::telegram::{ReadTelegramUpdateSettings, TelegramRuntime},
     instances::{
         PublishInstance,
@@ -110,6 +107,8 @@ use crate::use_cases::{
 };
 
 pub struct HttpServer {
+    pub(crate) federation_identity: Arc<Identity>,
+    pub(crate) link_workers: crate::frameworks::link_jobs::LinkWorkers,
     pub environment: HttpEnvironment,
     pub postgres: PostgresStore,
     pub clickhouse_dsn: String,
@@ -204,7 +203,7 @@ impl HttpServer {
             outbound_http.clone(),
             OutboundNetwork::new(None),
         );
-        let federation_network = OutboundNetwork::new(Some(http_origin(&frontend)?.origin()));
+
         let notifier = ProcessorReload::new(&self.redis_dsn)?;
         let refresh_repository = Arc::new(RefreshRepository {
             store: self.postgres.clone(),
@@ -218,27 +217,36 @@ impl HttpServer {
             shutdown.clone(),
             job_limits.clone(),
         );
-        EnsureLocalPeer(self.postgres.clone())
-            .execute(&instance_address)
-            .await
-            .context("Register the local instance as a peer")?;
-        let federation_jobs = FederationJobs::new(
-            CollectPeer {
-                parallel_scans: HttpLimits::UPSTREAM_MAX_IN_FLIGHT / 3,
+        let federation = crate::interface_adapters::federation::Federation::new(
+            crate::interface_adapters::federation::Configuration {
                 store: self.postgres.clone(),
-                client: PeerHttp::new(self.postgres.clone(), outbound_http, federation_network),
-                discovery: ImportPublicRepository {
-                    creation: CreateGitRepository {
-                        store: self.postgres.clone(),
-                        platforms: platforms.clone(),
-                        vault: credentials.clone(),
-                        images: PngIcons,
-                    },
-                    refresh: refresh_repository,
+                published: published.clone(),
+                manifests: manifests.clone(),
+                shutdown: shutdown.clone(),
+                ntp: self.environment.federation_ntp,
+                url: if self.environment.federation_local {
+                    None
+                } else {
+                    Some(crate::use_cases::federation::protocol::public_address(
+                        &frontend,
+                    )?)
                 },
-                local_address: instance_address.clone(),
             },
-            publication_requested.clone(),
+            self.federation_identity,
+            ImportPublicRepository {
+                creation: CreateGitRepository {
+                    store: self.postgres.clone(),
+                    platforms: platforms.clone(),
+                    vault: credentials.clone(),
+                    images: PngIcons,
+                },
+                refresh: refresh_repository,
+            },
+        )
+        .await?;
+        let federation_jobs = FederationJobs::new(
+            federation.clone(),
+            self.postgres.clone(),
             shutdown.clone(),
             job_limits.clone(),
         );
@@ -269,6 +277,35 @@ impl HttpServer {
             selected: selected.clone(),
             definitions,
         });
+        let link_service = Arc::new(crate::interface_adapters::federation_links::ActiveLinks {
+            links: Arc::new(crate::use_cases::federation::links::Links {
+                store: self.postgres.clone(),
+                transport: federation.clone(),
+                signatures: crate::interface_adapters::outbound::security::signatures::Mldsa87,
+                schemas: link_contracts.clone(),
+                notifier: notifier.clone(),
+            }),
+            publisher: mqtt.clone(),
+            state: Default::default(),
+        });
+        federation.install_links(Arc::new(
+            crate::interface_adapters::federation_links::IncomingLinks(Arc::downgrade(
+                &link_service,
+            )),
+        ));
+        let link_workers = self
+            .link_workers
+            .start(link_service.clone(), shutdown.clone());
+        let federation_links =
+            crate::interface_adapters::inbound::http::federation_links::FederatedLinksApi {
+                identity: crate::use_cases::identity::ResolveAgent {
+                    accounts: self.postgres.clone(),
+                    tokens: self.tokens.clone(),
+                },
+                service: link_service,
+                instance: published.clone(),
+            }
+            .router(API_V1_PATH);
         let environments = Arc::new(UnitEnvironments {
             store: self.postgres.clone(),
             selected: selected.clone(),
@@ -403,8 +440,10 @@ impl HttpServer {
             samples: &samples,
             notifier: &notifier,
         };
+        let migration_jobs = tokio_util::task::TaskTracker::new();
         let router = routes
             .instances(federation_jobs.clone(), cleanup, &e2e_jobs, self.restart)?
+            .merge(federation_links)
             .merge(routes.public_dashboard(instance_address.clone()))
             .merge(ApiDocumentation::router()?)
             .merge(routes.instance_dashboard(&self.environment.monitoring))
@@ -428,6 +467,8 @@ impl HttpServer {
                 platforms,
                 reserved_inputs,
                 temporary,
+                migration_jobs: migration_jobs.clone(),
+                shutdown: shutdown.clone(),
                 firmware_jobs: &firmware_jobs,
                 revisions,
                 messages,
@@ -446,7 +487,9 @@ impl HttpServer {
             http_limits,
             self.tokens.clone(),
         );
-        let router = metrics.observe_router(router);
+        let router = metrics
+            .observe_router(router)
+            .merge(federation.grpc_router());
         RecordInstanceStarted(self.postgres.clone())
             .execute()
             .await?;
@@ -514,12 +557,21 @@ impl HttpServer {
         ));
         let app =
             access_log::instrument(router).into_make_service_with_connect_info::<SocketAddr>();
-        let result = axum::serve(self.listener, app)
+        use axum::serve::ListenerExt;
+        let listener = self.listener.tap_io(|stream| {
+            if let Err(error) = stream.set_nodelay(true) {
+                tracing::debug!(%error,"TCP_NODELAY unavailable");
+            }
+        });
+        let result = axum::serve(listener, app)
             .with_graceful_shutdown(shutdown.clone().cancelled_owned())
             .await;
         shutdown.cancel();
         mqtt_shutdown.cancel();
+        migration_jobs.close();
+        migration_jobs.wait().await;
         tokio::join!(
+            link_workers.join_all(),
             repository_jobs.drain(),
             firmware_jobs.drain(),
             menus.drain(),

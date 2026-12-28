@@ -1,6 +1,7 @@
 pub(crate) mod access_log;
 pub mod dashboards;
 pub mod documentation;
+pub mod federation_links;
 pub mod firmware_downloads;
 pub mod firmware_environment;
 pub mod firmware_updates;
@@ -13,7 +14,7 @@ pub mod manifests;
 pub mod metrics;
 pub mod mqtt;
 pub mod notifications;
-pub mod permissions;
+
 pub mod pipe_configuration;
 pub mod public_cache;
 pub mod public_dashboard;
@@ -54,6 +55,7 @@ use self::validation::{Query, ValidationIssue, ValidationResponse};
 use crate::entities::federation::{Peer, PeerTrust};
 use crate::entities::instances::PublicRepository;
 use crate::entities::shared::error_code::ErrorCode;
+use crate::interface_adapters::federation::Federation;
 use crate::use_cases::errors::{ApplicationError, Fault, FaultKind};
 use crate::use_cases::federation::{
     PeerStore, ReadPeerAddresses, ReadPeers, ReadPublicRepositories,
@@ -70,12 +72,25 @@ fn private_json(payload: impl Serialize) -> Response {
     ([(header::CACHE_CONTROL, PRIVATE_NO_STORE)], Json(payload)).into_response()
 }
 
-fn public_json(payload: &impl Serialize) -> Response {
-    (
-        [(header::CACHE_CONTROL, "public, max-age=60")],
-        Json(payload),
-    )
-        .into_response()
+pub(crate) fn authenticated<R: AgentAccounts + 'static, T: AgentTokens + 'static>(
+    router: Router,
+    identity: ResolveAgent<T, R>,
+) -> Router {
+    router.route_layer(axum::middleware::from_fn_with_state(
+        Arc::new(identity),
+        require_account::<R, T>,
+    ))
+}
+async fn require_account<R: AgentAccounts, T: AgentTokens>(
+    State(identity): State<Arc<ResolveAgent<T, R>>>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Result<Response, ApiError> {
+    let viewer = request_session(&identity, &request).await?;
+    crate::use_cases::identity::authorization::Authorization(&viewer.agent)
+        .user(crate::entities::identity::UserRole::User)
+        .map_err(ApiError::Fault)?;
+    Ok(next.run(request).await)
 }
 
 pub const API_V1_PATH: &str = "/api/v1";
@@ -86,6 +101,7 @@ pub struct PublishedView {
 }
 
 pub struct PublicApi<R, T> {
+    pub network: Federation,
     pub identity: ResolveAgent<T, R>,
     pub peers: ReadPeers<R>,
     pub addresses: ReadPeerAddresses<R>,
@@ -93,9 +109,26 @@ pub struct PublicApi<R, T> {
 }
 
 #[derive(Serialize)]
+struct PeerResponse {
+    #[serde(flatten)]
+    peer: Peer,
+    connected: bool,
+}
+
+impl PeerResponse {
+    fn new(peer: Peer, network: &Federation) -> Self {
+        let connected = peer
+            .instance_key_hash
+            .as_deref()
+            .is_some_and(|hash| network.connected(hash));
+        Self { peer, connected }
+    }
+}
+
+#[derive(Serialize)]
 struct PeersResponse {
     total_count: i64,
-    peers: Vec<Peer>,
+    peers: Vec<PeerResponse>,
 }
 
 #[derive(Serialize)]
@@ -202,7 +235,7 @@ impl<R: PeerStore + AgentAccounts + 'static, T: AgentTokens + 'static> PublicApi
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
     ) -> Result<Response, ApiError> {
-        session(&api.identity, &headers).await?;
+        anonymous_session(&api.identity, &headers).await?;
         let snapshot = api.published.snapshot.load();
         Ok(Json(&snapshot.instance).into_response())
     }
@@ -225,7 +258,11 @@ impl<R: PeerStore + AgentAccounts + 'static, T: AgentTokens + 'static> PublicApi
             .await?;
         Ok(Json(PeersResponse {
             total_count: page.total_count,
-            peers: page.items,
+            peers: page
+                .items
+                .into_iter()
+                .map(|peer| PeerResponse::new(peer, &api.network))
+                .collect(),
         }))
     }
 
@@ -295,11 +332,24 @@ async fn post_only() -> impl IntoResponse {
     )
 }
 
-async fn session<R: AgentAccounts, T: AgentTokens>(
+async fn anonymous_session<R: AgentAccounts, T: AgentTokens>(
     identity: &ResolveAgent<T, R>,
     headers: &SessionHeaders,
 ) -> Result<crate::use_cases::identity::Session, ApiError> {
     session_token(identity, request_token(headers)?, headers.verified.as_ref()).await
+}
+async fn session<R: AgentAccounts, T: AgentTokens>(
+    identity: &ResolveAgent<T, R>,
+    headers: &SessionHeaders,
+) -> Result<crate::use_cases::identity::Session, ApiError> {
+    let identity = anonymous_session(identity, headers).await?;
+    if matches!(identity.agent, crate::entities::identity::Agent::Bot) {
+        return Err(ApiError::Fault(Fault::forbidden(
+            ErrorCode::AccessAgentTypeNotAllowed,
+            "Authentication required",
+        )));
+    }
+    Ok(identity)
 }
 
 fn request_session<'a, R: AgentAccounts, T: AgentTokens>(
@@ -427,6 +477,23 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
             Self::Fault(fault) => {
+                if matches!(
+                    fault.code,
+                    ErrorCode::AccountMigrationAlreadyRunning
+                        | ErrorCode::InstanceMigrationLimitExceeded
+                ) {
+                    let status = if fault.code == ErrorCode::AccountMigrationAlreadyRunning {
+                        StatusCode::TOO_MANY_REQUESTS
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    };
+                    return FaultResponse::respond(
+                        status,
+                        "Account migration",
+                        fault.code,
+                        fault.message,
+                    );
+                }
                 if matches!(fault.kind, FaultKind::Overloaded) {
                     return capacity_response(fault.message);
                 }
@@ -548,6 +615,7 @@ fn capacity_response(message: impl Into<Cow<'static, str>>) -> Response {
         .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     response
 }
+pub mod account_migration;
 pub mod account_writes;
 pub mod e2e_cleanup;
 pub mod federation;

@@ -1,6 +1,6 @@
 [package]
 name = "pepeunit"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2024"
 rust-version = "1.100"
 build = "src/frameworks/build.rs"
@@ -10,7 +10,15 @@ publish = false
 [dependencies]
 anyhow = "1"
 arc-swap = "1"
-axum = { version = "0.8", features = ["multipart"] }
+axum = { version = "0.8", features = ["multipart", "http2"] }
+prost = "0.14"
+tonic = { version = "0.14", features = ["tls-native-roots", "tls-ring"] }
+tonic-prost = "0.14"
+tokio-stream = "0.1"
+tower = { version = "0.5", features = ["util"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tar = "0.4"
+flate2 = "1"
 base64 = "0.22"
 bytes = { version = "1", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -38,7 +46,7 @@ regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "query", "gzip", "multipart", "stream", "socks"] }
 rumqttc = { package = "rumqttc-v5-next", version = "0.34", default-features = false, features = ["use-native-tls"] }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1.0.157", features = ["arbitrary_precision", "float_roundtrip", "preserve_order"] }
+serde_json = { version = "1.0.157", features = ["arbitrary_precision", "float_roundtrip", "preserve_order", "raw_value"] }
 serde_path_to_error = "0.1"
 sha2 = "0.10"
 speedate = "0.18"
@@ -57,10 +65,9 @@ yaml-rust2 = { version = "0.13", default-features = false }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
+tonic-prost-build = "0.14"
 chrono = { version = "0.4", default-features = false }
 
-[dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
 
 [lints.rust]
 unsafe_code = "deny"

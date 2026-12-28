@@ -81,18 +81,13 @@ impl<R: UnitIoStore> ReadLinkEndpoints<R> {
             .await?
             .ok_or_else(unit_io_not_found)?;
         require_direction(&output, Direction::Output)?;
-        authorization
-            .view_device((&output).into(), &self.store)
-            .await?;
+        authorization.check_creator(Some(output.creator_uuid), "UnitIO")?;
         let input = self
             .store
             .unit_io(endpoints.input_uuid)
             .await?
             .ok_or_else(unit_io_not_found)?;
         require_direction(&input, Direction::Input)?;
-        authorization
-            .view_device((&input).into(), &self.store)
-            .await?;
         if self.reserved_inputs.contains(&input.topic_name) {
             authorization.check_creator(Some(input.creator_uuid), "UnitIO")?;
         }
@@ -163,6 +158,7 @@ where
         endpoints: LinkEndpoints,
     ) -> Result<TopicLink, ApplicationError> {
         let (creator, output, input) = self.endpoints.execute(agent, endpoints).await?;
+        Authorization(agent).check_creator(Some(input.creator_uuid), "UnitIO")?;
         let store = &self.endpoints.store;
         if store.contains_link(endpoints).await? {
             return Err(link_exists().into());

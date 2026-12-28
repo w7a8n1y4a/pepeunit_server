@@ -2,7 +2,6 @@ pub mod accounts;
 pub mod authorization;
 pub mod icons;
 pub mod login;
-pub mod permissions;
 pub mod registration;
 pub mod telegram;
 

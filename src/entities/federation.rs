@@ -1,3 +1,4 @@
+pub mod links;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -6,15 +7,20 @@ use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum PeerTrust {
+    New,
     Trust,
     Pending,
+    #[serde(rename = "Blocked", alias = "Blocking")]
     Blocking,
 }
 
 impl PeerTrust {
-    pub const ALL: [Self; 3] = [Self::Trust, Self::Pending, Self::Blocking];
+    pub const ALL: [Self; 4] = [Self::Trust, Self::Pending, Self::New, Self::Blocking];
 
     pub fn parse(value: &str) -> Option<Self> {
+        if value == "Blocking" {
+            return Some(Self::Blocking);
+        }
         Self::ALL
             .into_iter()
             .find(|status| status.as_wire() == value)
@@ -22,9 +28,10 @@ impl PeerTrust {
 
     pub fn as_wire(self) -> &'static str {
         match self {
+            Self::New => "New",
             Self::Trust => "Trust",
             Self::Pending => "Pending",
-            Self::Blocking => "Blocking",
+            Self::Blocking => "Blocked",
         }
     }
 }
@@ -118,15 +125,6 @@ impl PeerAddress {
             None => format!("{scheme}://{host}{path}"),
         })
     }
-
-    pub fn base(current: &str) -> Result<&str, PeerAddressError> {
-        if Self::normalize(current)? != current {
-            return Err(PeerAddressError::Endpoint);
-        }
-        current
-            .strip_suffix("/instance")
-            .ok_or(PeerAddressError::Endpoint)
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -134,6 +132,11 @@ pub struct Peer {
     pub uuid: Uuid,
     pub url: String,
     pub trust_status: PeerTrust,
+    pub instance_key_hash: Option<String>,
+    pub relay_instance_key_hashes: Vec<String>,
+    pub block_reason: Option<String>,
+    #[serde(skip)]
+    pub public_key: Option<Vec<u8>>,
     pub last_ping: Option<f64>,
     pub last_collection_status: Option<CollectionStatus>,
     pub last_success_datetime: Option<DateTime<Utc>>,
@@ -145,13 +148,15 @@ pub struct Peer {
 }
 
 impl Peer {
-    const MAX_COLLECTION_ERROR_LENGTH: usize = 256;
-
     pub fn new(url: String, trust_status: PeerTrust, at: DateTime<Utc>) -> Self {
         Self {
             uuid: Uuid::new_v4(),
             url,
             trust_status,
+            instance_key_hash: None,
+            relay_instance_key_hashes: vec![],
+            block_reason: None,
+            public_key: None,
             create_datetime: at,
             last_ping: None,
             last_collection_status: None,
@@ -161,40 +166,5 @@ impl Peer {
             last_collection_error: None,
             state: None,
         }
-    }
-
-    pub fn change_trust(&mut self, status: PeerTrust) {
-        self.trust_status = status;
-        if status == PeerTrust::Blocking {
-            self.last_collection_status = Some(CollectionStatus::Blocking);
-            self.last_ping = None;
-            self.last_collection_error = None;
-        }
-    }
-
-    pub fn begin_collection(&mut self, at: DateTime<Utc>) {
-        self.last_attempt_datetime = Some(at);
-        self.last_collection_error = None;
-    }
-
-    pub fn record_collection(&mut self, state: Map<String, Value>, ping: f64, at: DateTime<Utc>) {
-        self.state = Some(state);
-        self.last_ping = Some(ping);
-        self.last_collection_status = Some(CollectionStatus::Success);
-        self.last_success_datetime = Some(at);
-        self.consecutive_success_count += 1;
-        self.last_collection_error = None;
-    }
-
-    pub fn record_collection_failure(&mut self, status: CollectionStatus, message: &str) {
-        self.last_collection_status = Some(status);
-        self.last_ping = None;
-        self.consecutive_success_count = 0;
-        self.last_collection_error = Some(
-            message
-                .chars()
-                .take(Self::MAX_COLLECTION_ERROR_LENGTH)
-                .collect(),
-        );
     }
 }

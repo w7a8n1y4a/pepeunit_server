@@ -6,6 +6,7 @@ mod firmware_jobs;
 mod http;
 mod job_limits;
 pub(crate) mod lifecycle;
+mod link_jobs;
 mod logging;
 mod migration_files;
 mod migrations;

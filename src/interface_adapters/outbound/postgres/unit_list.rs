@@ -7,9 +7,7 @@ use uuid::Uuid;
 
 use super::{
     PostgresStore,
-    device_visibility::{
-        DeviceTable, input_allows_link, linked_to_owned_output, user_has_io_grant,
-    },
+    device_visibility::{DeviceTable, input_allows_link, linked_to_owned_output},
     listing::{append_page, counted_page, search_patterns, sort_direction},
     topics::UnitIoDetailsRow,
     units::UnitRow,
@@ -264,19 +262,14 @@ impl<'a> Listings<'a> {
             query.push(" AND unit.creator_uuid = ").push_bind(creator);
         }
         if self.filter.dashboard_shared {
-            let Agent::User(user) = self.viewer else {
-                query.push(" AND FALSE");
-                return;
-            };
-            query
-                .push(" AND unit.creator_uuid <> ")
-                .push_bind(user.uuid)
-                .push(
-                    " AND EXISTS (SELECT 1 FROM units_io AS io WHERE io.unit_uuid = unit.uuid
-                    AND io.is_data_pipe_active AND io.data_pipe_yml IS NOT NULL AND ",
-                );
-            user_has_io_grant(query, user.uuid);
-            query.push(")");
+            query.push(" AND FALSE");
+        }
+        if (self.filter.status.is_some()
+            || self.filter.auto_update.is_some()
+            || self.filter.repo.is_some())
+            && let Agent::User(user) = self.viewer
+        {
+            query.push(" AND unit.creator_uuid = ").push_bind(user.uuid);
         }
         if let Some(repo) = self.filter.repo {
             query.push(" AND unit.repo_uuid = ").push_bind(repo);
@@ -307,6 +300,7 @@ impl<'a> Listings<'a> {
         DeviceTable::Io.visible(&mut query, self.viewer);
         self.allow_linked_input(&mut query);
         query.push(")");
+        query.push(" ORDER BY io.create_datetime,io.uuid");
         let rows = query
             .build_query_as::<UnitIoDetailsRow>()
             .fetch_all(&mut **transaction)
@@ -337,7 +331,7 @@ impl<'a> Listings<'a> {
                     .push(
                         " AND EXISTS (SELECT 1 FROM links
                       JOIN units_io AS linked_input ON linked_input.uuid = links.input_uuid
-                      WHERE links.output_uuid = io.uuid AND links.input_uuid = ",
+                      WHERE (links.status IS NULL OR links.status='Active') AND links.output_uuid = io.uuid AND links.input_uuid = ",
                     )
                     .push_bind(*uuid)
                     .push(" AND ");
@@ -352,7 +346,7 @@ impl<'a> Listings<'a> {
             query.push(
                 " OR EXISTS (SELECT 1 FROM links
                  JOIN units_io AS linked_output ON linked_output.uuid = links.output_uuid
-                 WHERE links.input_uuid = io.uuid AND ",
+                 WHERE (links.status IS NULL OR links.status='Active') AND links.input_uuid = io.uuid AND ",
             );
             linked_to_owned_output(query, viewer);
             query.push(" AND ");

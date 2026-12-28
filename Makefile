@@ -18,7 +18,7 @@ export CARGO_TARGET_DIR NAME DB
 BINARY := bin/pepeunit
 .DEFAULT_GOAL := help
 
-.PHONY: help install update-deps build start stop clean migration-create migration-upgrade migration-rollback \
+.PHONY: help install update-deps build start stop clean federation-key migration-create migration-upgrade migration-rollback \
 	fmt lint lint-rust test-module test-integration test-binary test-api-e2e test-load-rest test-load-mqtt
 
 help:
@@ -26,6 +26,7 @@ help:
 		'install           Fetch locked Rust dependencies' \
 		'update-deps       Update the Cargo lockfile' \
 		'build             Build bin/pepeunit in release mode' \
+		'federation-key    Create or check the instance key at PU_FEDERATION_KEY_FILE' \
 		'start             Build and run the server on port 5000' \
 		'stop              Stop the server started from this checkout' \
 		'clean             Stop the local server and clean Cargo artifacts' \
@@ -53,6 +54,9 @@ build:
 		--config "profile.release.package.pepeunit.incremental=$(LOCAL_RELEASE_INCREMENTAL)" \
 		--config "profile.release.package.pepeunit.codegen-units=$(LOCAL_RELEASE_CODEGEN_UNITS)"
 	install -D "$(CARGO_TARGET_DIR)/release/pepeunit" "$(BINARY)"
+
+federation-key: build
+	$(BINARY) federation-key
 
 start: build
 	@$(MAKE) --no-print-directory stop

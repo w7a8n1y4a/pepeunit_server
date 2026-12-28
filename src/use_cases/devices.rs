@@ -10,4 +10,3 @@ pub mod unit_io;
 pub mod unit_list;
 pub mod unit_logs;
 pub mod unit_management;
-pub mod visibility;

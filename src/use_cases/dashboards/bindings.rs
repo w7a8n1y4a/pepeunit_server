@@ -7,7 +7,6 @@ use crate::entities::{
     devices::{firmware::BackendCommand, payload::Codec, topics::UnitIo},
     identity::{Agent, UserRole},
     repositories::RepositoryAddress,
-    shared::error_code::ErrorCode,
 };
 use crate::use_cases::{
     devices::messages::{InputStateStore, InspectInputState},
@@ -116,15 +115,7 @@ async fn describe_binding(
         unit_name: None,
     };
     if let Some(unit) = store.unit(io.unit_uuid).await? {
-        match auth.view_device((&unit).into(), store).await {
-            Ok(()) => {}
-            Err(ApplicationError::Fault(fault))
-                if fault.code == ErrorCode::AccessPrivateVisibility =>
-            {
-                return Ok(hint.discard_invalid_text());
-            }
-            Err(error) => return Err(error),
-        }
+        auth.check_creator(Some(unit.creator_uuid), "Unit")?;
         hint.unit_name = Some(unit.name);
         if let Some(row) = store.find(unit.repo_uuid).await?
             && auth.view_repository(&row.repository).is_ok()

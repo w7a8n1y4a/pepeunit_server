@@ -11,6 +11,10 @@ use migration_files::Backend;
 fn main() -> Result<(), Box<dyn Error>> {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let output = PathBuf::from(env::var("OUT_DIR")?);
+    let proto = "src/interface_adapters/federation/federation.proto";
+    println!("cargo:rerun-if-changed={proto}");
+    tonic_prost_build::configure()
+        .compile_protos(&[proto], &["src/interface_adapters/federation"])?;
     for backend in Backend::ALL {
         println!("cargo:rerun-if-changed={}", backend.directory());
         let sources = backend.sources(&root)?;

@@ -1,3 +1,4 @@
+pub mod account_migration;
 pub mod dashboards;
 pub mod devices;
 pub mod errors;

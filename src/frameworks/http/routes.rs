@@ -1,5 +1,12 @@
 use std::{path::PathBuf, sync::Arc};
 
+use crate::interface_adapters::{
+    inbound::http::account_migration::AccountMigrationApi,
+    outbound::documents::account_archive::AccountDocuments,
+};
+use crate::use_cases::account_migration::{
+    ExportAccount, FinishTransfer, ImportAccount, StartTransfer,
+};
 use anyhow::Result;
 use axum::Router;
 use tokio_util::sync::CancellationToken;
@@ -30,7 +37,6 @@ use crate::interface_adapters::inbound::http::{
     manifests::ManifestApi,
     mqtt::MqttApi,
     notifications::NotificationsApi,
-    permissions::PermissionsApi,
     pipe_configuration::DataPipeConfigApi,
     public_dashboard::PublicDashboardApi,
     repositories::RepositoriesApi,
@@ -99,16 +105,13 @@ use crate::use_cases::{
     },
     federation::{
         ReadPeerAddresses, ReadPeers,
-        management::{
-            ChangePeerTrust, FederationScheduler, RegisterPeer, RemovePeer, SchedulePeerScan,
-        },
+        management::{ChangePeerTrust, RegisterPeer, RemovePeer, SchedulePeerScan},
     },
     identity::{
         ResolveAgent,
         accounts::{ChangeLogin, ListUsers, ReadUser},
         icons::{ReadIcon, UploadIcon},
         login::{AuthenticateUser, IssueLoginChallenge},
-        permissions::{GrantResourcePermission, ListResourcePermissions, RevokeResourcePermission},
         registration::{ChangeAccountAccess, RegisterUser},
         telegram::OfferTelegramVerification,
     },
@@ -178,6 +181,8 @@ pub(super) struct DeviceRoutes<'a> {
     pub(super) platforms: HostingApi<PostgresStore>,
     pub(super) reserved_inputs: Arc<[String]>,
     pub(super) temporary: PathBuf,
+    pub(super) migration_jobs: tokio_util::task::TaskTracker,
+    pub(super) shutdown: CancellationToken,
     pub(super) firmware_jobs: &'a FirmwareJobs,
     pub(super) revisions: Arc<RevisionWorkflow>,
     pub(super) messages: Arc<InputMessages>,
@@ -187,13 +192,18 @@ pub(super) struct DeviceRoutes<'a> {
 
 impl HttpRoutes<'_> {
     pub(super) fn public_dashboard(&self, local_address: String) -> Router {
-        PublicDashboardApi {
+        let router = PublicDashboardApi {
             dashboard: ReadPublicDashboard::new(self.postgres.clone(), local_address),
             versions: ReadDashboardVersions::new(self.postgres.clone()),
             devices: ReadDashboardDevices::new(self.postgres.clone()),
             published: self.published.clone(),
         }
         .router(API_V1_PATH)
+        .merge(
+            PublicInstanceResourcesApi(ReadPublicInstanceResources::new(self.resources.clone()))
+                .router(API_V1_PATH),
+        );
+        crate::interface_adapters::inbound::http::authenticated(router, self.identity())
     }
 
     fn identity(&self) -> ResolveAgent<JwtTokens, PostgresStore> {
@@ -220,12 +230,13 @@ impl HttpRoutes<'_> {
 
     pub(super) fn instances(
         &self,
-        federation_jobs: impl FederationScheduler + 'static,
+        federation_jobs: crate::frameworks::federation_jobs::FederationJobs,
         cleanup: Arc<TestCleanup>,
         e2e_jobs: &ApiE2eJobs,
         restart: RestartRequest,
     ) -> Result<Router> {
         Ok(PublicApi {
+            network: federation_jobs.node.clone(),
             identity: self.identity(),
             peers: ReadPeers(self.postgres.clone()),
             addresses: ReadPeerAddresses(self.postgres.clone()),
@@ -233,18 +244,15 @@ impl HttpRoutes<'_> {
         }
         .router(API_V1_PATH)
         .merge(
-            PublicInstanceResourcesApi(ReadPublicInstanceResources::new(self.resources.clone()))
-                .router(API_V1_PATH),
-        )
-        .merge(
             FederationApi {
+                network: federation_jobs.node.clone(),
                 identity: self.identity(),
                 register: RegisterPeer(self.postgres.clone()),
                 change: ChangePeerTrust(self.postgres.clone()),
                 remove: RemovePeer(self.postgres.clone()),
                 scan: SchedulePeerScan {
                     store: self.postgres.clone(),
-                    scheduler: federation_jobs,
+                    scheduler: federation_jobs.clone(),
                 },
             }
             .router(API_V1_PATH),
@@ -279,6 +287,7 @@ impl HttpRoutes<'_> {
         ))
         .merge(
             InstanceOwnerApi {
+                network: federation_jobs.node,
                 identity: self.identity(),
                 settings: ReadInstanceSettings(self.postgres.clone()),
                 change: ChangeInstanceSettings {
@@ -345,16 +354,6 @@ impl HttpRoutes<'_> {
                     read: ReadUser(self.postgres.clone()),
                     list: ListUsers(self.postgres.clone()),
                     change_login: ChangeLogin(self.postgres.clone()),
-                    instance: self.published.clone(),
-                }
-                .router(API_V1_PATH),
-            )
-            .merge(
-                PermissionsApi {
-                    identity: self.identity(),
-                    grant: GrantResourcePermission(self.postgres.clone()),
-                    list: ListResourcePermissions(self.postgres.clone()),
-                    revoke: RevokeResourcePermission(self.postgres.clone()),
                     instance: self.published.clone(),
                 }
                 .router(API_V1_PATH),
@@ -566,6 +565,8 @@ impl HttpRoutes<'_> {
             platforms,
             reserved_inputs,
             temporary,
+            migration_jobs,
+            shutdown,
             firmware_jobs,
             revisions,
             messages,
@@ -613,7 +614,7 @@ impl HttpRoutes<'_> {
                     },
                     create_link: CreateLink {
                         endpoints: link_endpoints,
-                        compare: link_contracts,
+                        compare: link_contracts.clone(),
                         notifier: self.notifier.clone(),
                     },
                     remove_link: RemoveLink {
@@ -626,9 +627,44 @@ impl HttpRoutes<'_> {
                 .router(API_V1_PATH),
             )
             .merge(
+                AccountMigrationApi {
+                    identity: self.identity(),
+                    slots: Default::default(),
+                    start: StartTransfer(self.postgres.clone()),
+                    finish: FinishTransfer(self.postgres.clone()),
+                    export: ExportAccount {
+                        store: self.postgres.clone(),
+                        archive: AccountDocuments,
+                        cipher: environments.cipher.clone(),
+                        vault: credentials.clone(),
+                    },
+                    import: ImportAccount {
+                        store: self.postgres.clone(),
+                        archive: AccountDocuments,
+                        vault: credentials.clone(),
+                        git: platforms.clone(),
+                        manifests: selected.documents.clone(),
+                        environments: environments.clone(),
+                        images: PngIcons,
+                        definitions: link_contracts.definitions.clone(),
+                        notifier: self.notifier.clone(),
+                    },
+                    shutdown,
+                    jobs: migration_jobs,
+                }
+                .router(API_V1_PATH),
+            )
+            .merge(
                 FirmwareEnvironmentApi {
                     identity: self.identity(),
                     read: ReadUnitEnvironment(environments.clone()),
+                    save_override: crate::use_cases::devices::environment::SaveEnvironmentOverride(
+                        environments.clone(),
+                    ),
+                    clear_override:
+                        crate::use_cases::devices::environment::ClearEnvironmentOverride(
+                            self.postgres.clone(),
+                        ),
                     measure: MeasureUnitEnvironment(environments.clone()),
                     save: SaveUnitEnvironment(environments.clone()),
                     reset: ResetUnitEnvironment(self.postgres.clone()),

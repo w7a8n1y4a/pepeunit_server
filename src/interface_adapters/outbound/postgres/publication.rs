@@ -69,7 +69,7 @@ impl InstanceMetricCounts for PostgresStore {
                     (SELECT count(*) FROM repo) AS repo_count,
                     (SELECT count(*) FROM units) AS unit_count,
                     (SELECT count(*) FROM units_io) AS unit_io_count,
-                    (SELECT count(*) FROM links) AS link_count",
+                    (SELECT count(*) FROM links WHERE status IS DISTINCT FROM 'Deleted') AS link_count",
         )
         .fetch_one(&self.pool)
         .await
@@ -79,8 +79,6 @@ impl InstanceMetricCounts for PostgresStore {
 }
 
 impl PostgresStore {
-    const PUBLIC_VISIBILITY: &str = "Public";
-
     pub async fn public_pagination_limit(&self) -> Result<i32> {
         sqlx::query_scalar(
             "SELECT pu_instance_max_pagination_size FROM instance_settings WHERE uuid = $1",
@@ -152,7 +150,8 @@ impl DashboardFederationStore for PostgresStore {
     ) -> Result<ActivePeerMetrics> {
         let (instances, devices, users, links) = sqlx::query_as(
             "WITH active AS (
-                SELECT state->'metrics' AS metrics FROM peers
+                SELECT COALESCE(state->'metrics', (state->'state') || jsonb_build_object('link_count',
+                    COALESCE((state#>>'{state,external_link_count}')::numeric,0)+COALESCE((state#>>'{state,internal_link_count}')::numeric,0))) AS metrics FROM peers
                 WHERE trust_status = $1 AND last_success_datetime BETWEEN $2 AND $3
                     AND ($5::text IS NULL OR url <> $5)
              ), peer_counts AS (
@@ -300,14 +299,10 @@ impl PublicationStore for PostgresStore {
             "SELECT
                 (SELECT count(*) FROM users) AS user_count,
                 (SELECT count(*) FROM repo WHERE is_public_repository IS TRUE) AS repo_count,
-                (SELECT count(*) FROM units WHERE visibility_level = $1) AS unit_count,
-                (SELECT count(*) FROM units_io WHERE visibility_level = $1) AS unit_io_count,
-                (SELECT count(*) FROM links
-                 JOIN units_io AS input ON input.uuid = links.input_uuid
-                 JOIN units_io AS output ON output.uuid = links.output_uuid
-                 WHERE input.visibility_level = $1 AND output.visibility_level = $1) AS link_count",
+                (SELECT count(*) FROM units) AS unit_count,
+                (SELECT count(*) FROM units_io) AS unit_io_count,
+                (SELECT count(*) FROM links WHERE status IS NULL OR status='Active') AS link_count",
         )
-        .bind(Self::PUBLIC_VISIBILITY)
         .fetch_one(&self.pool)
         .await
         .context("Read public instance metrics")?;
@@ -319,10 +314,10 @@ impl PublicationStore for PostgresStore {
         local_address: &str,
     ) -> Result<BTreeMap<String, i64>> {
         let counts: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT state->>'version' AS version, count(*)
+            "SELECT COALESCE(state#>>'{instance,version}',state->>'version') AS version, count(*)
              FROM peers
              WHERE trust_status = $1 AND last_collection_status = $2 AND url <> $3
-                 AND jsonb_typeof(state->'version') = 'string' AND state->>'version' <> ''
+                 AND COALESCE(state#>>'{instance,version}',state->>'version','') <> ''
              GROUP BY version",
         )
         .bind(PeerTrust::Trust.as_wire())

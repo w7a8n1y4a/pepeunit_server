@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
@@ -182,7 +182,7 @@ impl<R: GitHostingRuntime> HostingApi<R> {
             public_github: settings.github,
             budget: self.budget.clone(),
             deadline: tokio::time::Instant::now() + self.budget.deadline,
-            retained_bytes: AtomicUsize::new(Project::MAX_SNAPSHOT_BYTES),
+            retained_bytes: AtomicUsize::new(RepositorySnapshot::MAX_BYTES),
         })
     }
 }
@@ -211,6 +211,15 @@ impl<R: GitHostingRuntime> GitHosting for HostingApi<R> {
         let project = self
             .project(repo.platform, &repo.repository_url, credentials)
             .await?;
+        Self::snapshot_project(project, None).await
+    }
+}
+
+impl<R: GitHostingRuntime> HostingApi<R> {
+    async fn snapshot_project(
+        project: Project<'_>,
+        required: Option<HashSet<&str>>,
+    ) -> Result<RepositorySnapshot, ApplicationError> {
         let (branches, tags, mut releases) = tokio::try_join!(
             project.refs("branches"),
             project.refs("tags"),
@@ -218,6 +227,12 @@ impl<R: GitHostingRuntime> GitHosting for HostingApi<R> {
         )?;
         let mut commits = BTreeMap::<String, Vec<SyncedTag>>::new();
         for tag in tags {
+            if required
+                .as_ref()
+                .is_some_and(|tags| !tags.contains(tag.name.as_str()))
+            {
+                continue;
+            }
             let release = releases.remove(&tag.name);
             commits.entry(tag.commit).or_default().push(SyncedTag {
                 tag_name: tag.name,
@@ -252,8 +267,6 @@ impl<R: GitHostingRuntime> GitHosting for HostingApi<R> {
 }
 
 impl Project<'_> {
-    const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
-
     fn reserve_snapshot(&self, bytes: usize) -> Result<(), Fault> {
         self.retained_bytes
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
@@ -669,8 +682,18 @@ impl<R: GitHostingRuntime> crate::use_cases::devices::firmware::artifacts::Firmw
         let project = self
             .project(repo.platform, &repo.repository_url, credentials)
             .await?;
+        Self::project_asset(project, repo.platform, asset).await
+    }
+}
+
+impl<R: GitHostingRuntime> HostingApi<R> {
+    async fn project_asset(
+        project: Project<'_>,
+        platform: GitPlatform,
+        asset: &FirmwareAsset,
+    ) -> Result<AssetBody, ApplicationError> {
         let mut url = Url::parse(&asset.url).map_err(|_| request_failed())?;
-        let project_id = if matches!(repo.platform, GitPlatform::Gitlab)
+        let project_id = if matches!(platform, GitPlatform::Gitlab)
             && url.origin() == project.url.origin()
             && !project.hosts_asset(&url, None)
         {
@@ -715,5 +738,82 @@ impl<R: GitHostingRuntime> crate::use_cases::devices::firmware::artifacts::Firmw
             url = Project::redirect_url(&response)?;
         }
         Err(request_failed().into())
+    }
+}
+
+use crate::{entities::account_migration::ArchiveRepo, use_cases::account_migration::ArchiveGit};
+
+impl<R: GitHostingRuntime> ArchiveGit for HostingApi<R> {
+    async fn read_repo(&self, repo: &ArchiveRepo) -> Result<RepositorySnapshot, ApplicationError> {
+        if let Some(credentials) = repo.credentials.as_ref()
+            && !self
+                .validate_credentials(repo.platform, &repo.url, credentials)
+                .await
+        {
+            return Err(Fault::git_platform_invalid(
+                ErrorCode::GitPlatformInvalidCredentials,
+                "Private repository access denied",
+            )
+            .into());
+        }
+        let project = self
+            .project(repo.platform, &repo.url, repo.credentials.as_ref())
+            .await?;
+        Self::snapshot_project(
+            project,
+            Some(repo.tags.iter().map(|tag| tag.name.as_str()).collect()),
+        )
+        .await
+    }
+
+    async fn check_asset(
+        &self,
+        repo: &ArchiveRepo,
+        asset: &FirmwareAsset,
+    ) -> Result<(), ApplicationError> {
+        let project = self
+            .project(repo.platform, &repo.url, repo.credentials.as_ref())
+            .await?;
+        let timeout = project.timeout;
+        let mut response = match Self::project_asset(project, repo.platform, asset).await? {
+            AssetBody::Data(data) => data,
+            AssetBody::Redirect(mut url) => {
+                let mut found = None;
+                for _ in 0..10 {
+                    let private = self
+                        .network
+                        .permits_private(&url)
+                        .map_err(|_| request_failed())?;
+                    let client = OutboundNetwork::client(private)
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(timeout)
+                        .build()
+                        .map_err(http_error)?;
+                    let permit = self.budget.acquire(&url, timeout).await?;
+                    let data = client
+                        .get(url.clone())
+                        .header(header::RANGE, "bytes=0-0")
+                        .send()
+                        .await
+                        .map_err(http_error)?;
+                    if data.status().is_redirection() {
+                        url = Project::redirect_url(&data)?;
+                    } else {
+                        found = Some(Project::check(LimitedResponse::new(data, permit))?);
+                        break;
+                    }
+                }
+                found.ok_or_else(request_failed)?
+            }
+        };
+        if response
+            .chunk()
+            .await
+            .map_err(http_error)?
+            .is_none_or(|chunk| chunk.is_empty())
+        {
+            return Err(request_failed().into());
+        }
+        Ok(())
     }
 }

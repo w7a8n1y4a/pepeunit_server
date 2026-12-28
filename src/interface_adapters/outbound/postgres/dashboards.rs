@@ -227,43 +227,12 @@ struct PanelSourceRow {
 
 impl DashboardStore for PostgresStore {
     async fn insert_dashboard(&self, dashboard: Dashboard) -> Result<Dashboard, ApplicationError> {
-        let settings = BoardSettings::from_tiles(
-            dashboard.time_range_seconds,
-            dashboard.refresh_seconds,
-            &dashboard.tiles,
-        );
         let mut transaction = self
             .pool
             .begin()
             .await
             .context("Start dashboard creation")?;
-        let inserted = sqlx::query(
-            "INSERT INTO dashboards (uuid, name, create_datetime, creator_uuid,
-                sync_status, inc_last_version, sync_error)
-             VALUES ($1, $2, $3, $4, 'Native', 0, $5)
-             ON CONFLICT ON CONSTRAINT dashboards_creator_name_key DO NOTHING",
-        )
-        .bind(dashboard.uuid)
-        .bind(&dashboard.name)
-        .bind(dashboard.create_datetime)
-        .bind(dashboard.creator_uuid)
-        .bind(serde_json::to_string(&settings).context("Encode dashboard")?)
-        .execute(&mut *transaction)
-        .await
-        .context("Create dashboard")?;
-        if inserted.rows_affected() == 0 {
-            transaction
-                .rollback()
-                .await
-                .context("Roll back dashboard creation")?;
-            return Err(name_conflict().into());
-        }
-        if !dashboard.tiles.is_empty() {
-            let creator = dashboard
-                .creator_uuid
-                .context("A dashboard with tiles needs a creator")?;
-            insert_tiles(&mut transaction, dashboard.uuid, creator, &dashboard.tiles).await?;
-        }
+        stage_dashboard(&mut transaction, &dashboard).await?;
         transaction
             .commit()
             .await
@@ -273,56 +242,9 @@ impl DashboardStore for PostgresStore {
 
     async fn find_dashboard(&self, uuid: Uuid) -> Result<Option<Dashboard>> {
         let mut transaction = self.read_snapshot().await?;
-        let row: Option<DashboardRow> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {} FROM dashboards WHERE uuid = $1",
-            DashboardRow::COLUMNS
-        )))
-        .bind(uuid)
-        .fetch_optional(&mut *transaction)
-        .await
-        .context("Read dashboard")?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let (mut dashboard, saved) = row.into_dashboard()?;
-        let panels = sqlx::query_as::<_, PanelRow>(
-            "SELECT uuid, type AS kind, title FROM dashboard_panels
-             WHERE dashboard_uuid = $1 ORDER BY create_datetime, uuid",
-        )
-        .bind(uuid)
-        .fetch_all(&mut *transaction)
-        .await
-        .context("Read dashboard tiles")?;
-        let rows = sqlx::query_as::<_, PanelSourceRow>(
-            "SELECT assignments.dashboard_panels_uuid AS panel_uuid, assignments.unit_io_uuid,
-                    assignments.is_last_data AS last_only
-             FROM mtm_panels_unit_ios AS assignments
-             JOIN dashboard_panels AS panels ON panels.uuid = assignments.dashboard_panels_uuid
-             WHERE panels.dashboard_uuid = $1 AND assignments.unit_io_uuid IS NOT NULL
-             ORDER BY assignments.create_datetime, assignments.uuid",
-        )
-        .bind(uuid)
-        .fetch_all(&mut *transaction)
-        .await
-        .context("Read dashboard sources")?;
+        let result = read_dashboard(&mut transaction, uuid).await?;
         transaction.commit().await?;
-
-        let mut by_panel: IndexMap<Uuid, Vec<PanelSourceRow>> = IndexMap::new();
-        for row in rows {
-            by_panel.entry(row.panel_uuid).or_default().push(row);
-        }
-        let panels = panels
-            .into_iter()
-            .filter_map(|panel| {
-                let kind = panel.kind.parse::<PanelType>().ok()?;
-                Some((panel.uuid, (panel, kind)))
-            })
-            .collect();
-        dashboard.tiles = order_panel_settings(panels, saved)
-            .into_iter()
-            .map(|((panel, kind), settings)| tile_from_rows(panel, kind, settings, &mut by_panel))
-            .collect();
-        Ok(Some(dashboard))
+        Ok(result)
     }
 
     async fn list_dashboards(
@@ -625,4 +547,94 @@ fn tile_from_rows(
         sources,
         pending_bindings: settings.pending_bindings,
     }
+}
+
+pub(super) async fn stage_dashboard(
+    connection: &mut PgConnection,
+    dashboard: &Dashboard,
+) -> Result<(), ApplicationError> {
+    let settings = BoardSettings::from_tiles(
+        dashboard.time_range_seconds,
+        dashboard.refresh_seconds,
+        &dashboard.tiles,
+    );
+    let inserted = sqlx::query(
+        "INSERT INTO dashboards (uuid, name, create_datetime, creator_uuid,
+                sync_status, inc_last_version, sync_error)
+             VALUES ($1, $2, $3, $4, 'Native', 0, $5)
+             ON CONFLICT ON CONSTRAINT dashboards_creator_name_key DO NOTHING",
+    )
+    .bind(dashboard.uuid)
+    .bind(&dashboard.name)
+    .bind(dashboard.create_datetime)
+    .bind(dashboard.creator_uuid)
+    .bind(serde_json::to_string(&settings).context("Encode dashboard")?)
+    .execute(&mut *connection)
+    .await
+    .context("Create dashboard")?;
+    if inserted.rows_affected() == 0 {
+        return Err(name_conflict().into());
+    }
+    if !dashboard.tiles.is_empty() {
+        let creator = dashboard
+            .creator_uuid
+            .context("A dashboard with tiles needs a creator")?;
+        insert_tiles(connection, dashboard.uuid, creator, &dashboard.tiles).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn read_dashboard(
+    connection: &mut PgConnection,
+    uuid: Uuid,
+) -> Result<Option<Dashboard>> {
+    let row: Option<DashboardRow> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT {} FROM dashboards WHERE uuid = $1",
+        DashboardRow::COLUMNS
+    )))
+    .bind(uuid)
+    .fetch_optional(&mut *connection)
+    .await
+    .context("Read dashboard")?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let (mut dashboard, saved) = row.into_dashboard()?;
+    let panels = sqlx::query_as::<_, PanelRow>(
+        "SELECT uuid, type AS kind, title FROM dashboard_panels
+             WHERE dashboard_uuid = $1 ORDER BY create_datetime, uuid",
+    )
+    .bind(uuid)
+    .fetch_all(&mut *connection)
+    .await
+    .context("Read dashboard tiles")?;
+    let rows = sqlx::query_as::<_, PanelSourceRow>(
+        "SELECT assignments.dashboard_panels_uuid AS panel_uuid, assignments.unit_io_uuid,
+                    assignments.is_last_data AS last_only
+             FROM mtm_panels_unit_ios AS assignments
+             JOIN dashboard_panels AS panels ON panels.uuid = assignments.dashboard_panels_uuid
+             WHERE panels.dashboard_uuid = $1 AND assignments.unit_io_uuid IS NOT NULL
+             ORDER BY assignments.create_datetime, assignments.uuid",
+    )
+    .bind(uuid)
+    .fetch_all(&mut *connection)
+    .await
+    .context("Read dashboard sources")?;
+
+    let mut by_panel: IndexMap<Uuid, Vec<PanelSourceRow>> = IndexMap::new();
+    for row in rows {
+        by_panel.entry(row.panel_uuid).or_default().push(row);
+    }
+    let panels = panels
+        .into_iter()
+        .filter_map(|panel| {
+            let kind = panel.kind.parse::<PanelType>().ok()?;
+            Some((panel.uuid, (panel, kind)))
+        })
+        .collect();
+    dashboard.tiles = order_panel_settings(panels, saved)
+        .into_iter()
+        .map(|((panel, kind), settings)| tile_from_rows(panel, kind, settings, &mut by_panel))
+        .collect();
+    Ok(Some(dashboard))
 }

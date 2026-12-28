@@ -72,9 +72,12 @@ services:
     <<: *backend-image
     profiles: [api-e2e]
     depends_on: [postgres, redis, clickhouse, emqx]
+    volumes:
+      - backend-federation:/app/federation
     command: [/app/bin/pepeunit, serve, --mqtt-auth-origin, 'http://backend:5000', --mqtt-management-origin, 'http://emqx:18083']
     ulimits: *mqtt-ulimits
     environment: &backend-environment
+      PU_FEDERATION_KEY_FILE: /app/federation/identity.pem
       PU_DOMAIN: nginx
       PU_SECURE: "False"
       PU_SECRET_KEY: pepeunit-isolated-test-signing-key
@@ -107,9 +110,18 @@ services:
     <<: *backend-image
     profiles: [api-e2e]
     depends_on: [postgres, clickhouse, peer-emqx, peer-redis]
+    volumes:
+      - peer-federation:/app/federation
+    command: [/app/bin/pepeunit, serve, --mqtt-auth-origin, 'http://peer:5000', --mqtt-management-origin, 'http://peer-emqx:18083']
+    networks:
+      default:
+        aliases: [gateway.test]
     environment:
       <<: *backend-environment
-      PU_DOMAIN: peer:5000
+      PU_DOMAIN: gateway.test:5000
+      PU_SECURE: "True"
+      PU_FEDERATION_MODE: Global
+      PU_FEDERATION_NTP: ""
       PU_POSTGRES_DATABASE_URL: postgresql://pepeunit:pepeunit-test@postgres:5432/pepeunit_peer
       PU_CLICKHOUSE_DATABASE_URL: clickhouse://pepeunit:pepeunit-test@clickhouse:9000/pepeunit_peer
       PU_REDIS_URL: redis://peer-redis:6379/0
@@ -119,6 +131,8 @@ services:
 volumes:
   postgres-data:
   clickhouse-data:
+  backend-federation:
+  peer-federation:
   emqx-data:
   emqx-log:
   peer-emqx-data:

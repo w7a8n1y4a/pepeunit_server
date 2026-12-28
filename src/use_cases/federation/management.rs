@@ -24,6 +24,8 @@ pub trait PeerManagement: Send + Sync {
         &self,
         uuid: Uuid,
         trust: PeerTrust,
+        key: Option<&str>,
+        reason: Option<&str>,
     ) -> impl Future<Output = Result<Option<Peer>>> + Send;
     fn remove_peer(&self, uuid: Uuid) -> impl Future<Output = Result<bool>> + Send;
 }
@@ -53,7 +55,6 @@ pub trait FederationScheduler: Send + Sync {
 }
 
 pub struct RegisterPeer<R>(pub R);
-pub struct EnsureLocalPeer<R>(pub R);
 pub struct ReadPeer<R>(pub R);
 pub struct ReadPeerScanAccess<R>(pub R);
 pub struct ChangePeerTrust<R>(pub R);
@@ -63,20 +64,13 @@ pub struct SchedulePeerScan<R, S> {
     pub scheduler: S,
 }
 
-impl<R: PeerManagement> EnsureLocalPeer<R> {
-    pub async fn execute(&self, address: &str) -> Result<(), ApplicationError> {
-        let url = normalize_peer_address(address)?;
-        let peer = Peer::new(url, PeerTrust::Trust, Utc::now());
-        self.0.insert_peer(&peer).await?;
-        Ok(())
-    }
-}
-
 impl<R: PeerManagement> RegisterPeer<R> {
     pub async fn execute(&self, agent: &Agent, url: &str) -> Result<Peer, ApplicationError> {
         Authorization(agent).user(UserRole::Admin)?;
-        let url = normalize_peer_address(url)?;
-        let peer = Peer::new(url, PeerTrust::Trust, Utc::now());
+        let url = super::protocol::public_address(url).map_err(|_| {
+            Fault::peer_invalid(ErrorCode::PeerUrlEndpoint, "Expected a public HTTPS origin")
+        })?;
+        let peer = Peer::new(url, PeerTrust::New, Utc::now());
         if !self.0.insert_peer(&peer).await? {
             return Err(Fault::peer_invalid(
                 ErrorCode::PeerUrlExists,
@@ -117,27 +111,50 @@ impl<R: PeerManagement> ChangePeerTrust<R> {
         agent: &Agent,
         uuid: Uuid,
         trust: PeerTrust,
+        key: Option<&str>,
+        reason: Option<&str>,
     ) -> Result<Peer, ApplicationError> {
-        Authorization(agent).user(UserRole::Admin)?;
-        if trust == PeerTrust::Pending {
-            require_peer(self.0.find_peer(uuid).await?)?;
+        Authorization(agent).user(UserRole::Owner)?;
+        let peer = require_peer(self.0.find_peer(uuid).await?)?;
+        let valid = match trust {
+            PeerTrust::New => false,
+            PeerTrust::Pending => {
+                peer.public_key.is_some() || peer.trust_status == PeerTrust::Blocking
+            }
+            PeerTrust::Trust => {
+                peer.trust_status == PeerTrust::Pending
+                    && peer.public_key.is_some()
+                    && key.is_some()
+                    && key == peer.instance_key_hash.as_deref()
+            }
+            PeerTrust::Blocking => matches!(
+                reason,
+                Some("ExcessiveLoad" | "AbnormalTraffic" | "SuspectedFraud" | "Other")
+            ),
+        };
+        if !valid {
             return Err(Fault::peer_invalid(
                 ErrorCode::PeerTrustStatusInvalid,
-                format!(
-                    "Trust status can only be {} or {}",
-                    PeerTrust::Trust.as_wire(),
-                    PeerTrust::Blocking.as_wire()
-                ),
+                "Verify the peer fingerprint or select a block reason",
             )
             .into());
         }
-        Ok(require_peer(self.0.update_peer_trust(uuid, trust).await?)?)
+        let trust = if trust == PeerTrust::Pending && peer.public_key.is_none() {
+            PeerTrust::New
+        } else {
+            trust
+        };
+        Ok(require_peer(
+            self.0
+                .update_peer_trust(uuid, trust, peer.instance_key_hash.as_deref(), reason)
+                .await?,
+        )?)
     }
 }
 
 impl<R: PeerManagement> RemovePeer<R> {
     pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<(), ApplicationError> {
-        Authorization(agent).user(UserRole::Admin)?;
+        Authorization(agent).user(UserRole::Owner)?;
         self.0
             .remove_peer(uuid)
             .await?

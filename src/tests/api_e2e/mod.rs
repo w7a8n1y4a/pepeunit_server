@@ -15,11 +15,14 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::frameworks::settings::ApiE2eEnvironment;
+use crate::interface_adapters::inbound::http::API_V1_PATH;
 
+mod account_migration;
 mod cases;
 pub(crate) mod client;
 mod device_client;
 mod devices;
+mod federation;
 mod mqtt;
 #[path = "../load/mqtt.rs"]
 pub(super) mod mqtt_load;
@@ -83,6 +86,8 @@ enum Case {
     LinkChain,
     Federation,
     FederationPrivatePeer,
+    FederationExchange,
+    AccountMigration,
     Notifications,
     Telegram,
     Dashboards,
@@ -100,14 +105,26 @@ enum Outcome {
 impl Suite {
     pub async fn execute(args: Vec<OsString>) -> Result<i32> {
         let options = Options::parse(&args)?;
+        let api = Api::from_env()?;
+        let available: &[Case] = if options.isolated
+            && api.target()
+                == format!(
+                    "http://{}{API_V1_PATH}",
+                    ApiE2eEnvironment::ISOLATED_GATEWAY
+                ) {
+            &[Case::FederationExchange]
+        } else {
+            &Case::ALL
+        };
         for filter in &options.filters {
             ensure!(
-                !filter.is_empty() && Case::ALL.iter().any(|case| case.name().contains(filter)),
+                !filter.is_empty() && available.iter().any(|case| case.name().contains(filter)),
                 "No API E2E scenario matches {filter:?}"
             );
         }
-        let cases = Case::ALL
-            .into_iter()
+        let cases = available
+            .iter()
+            .copied()
             .filter(|case| options.selects(case.name()))
             .collect::<Vec<_>>();
         ensure!(!cases.is_empty(), "No API E2E scenarios match the filter");
@@ -117,7 +134,6 @@ impl Suite {
                 "Required API E2E scenario {required:?} is not selected"
             );
         }
-        let api = Api::from_env()?;
         let clear = Api::enabled(ApiE2eEnvironment::CLEAR_DATA);
         println!("\nAPI E2E profile");
         println!("  API                {}", api.target());
@@ -621,7 +637,7 @@ impl Run {
 }
 
 impl Case {
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 26] = [
         Self::Instance,
         Self::Account,
         Self::Roles,
@@ -640,6 +656,7 @@ impl Case {
         Self::LinkChain,
         Self::Federation,
         Self::FederationPrivatePeer,
+        Self::AccountMigration,
         Self::Notifications,
         Self::Telegram,
         Self::Dashboards,
@@ -669,6 +686,8 @@ impl Case {
             Self::LinkChain => "mqtt_link_chain_stops_after_unlink",
             Self::Federation => "federation_pages_and_peer_scan",
             Self::FederationPrivatePeer => "federation_rejects_private_peer",
+            Self::FederationExchange => "federation_exchange_with_local_instance",
+            Self::AccountMigration => "federation_account_migration",
             Self::Notifications => "repository_notifications_stream_and_read_status",
             Self::Telegram => "telegram_webhook_authentication",
             Self::Dashboards => "native_dashboard_configuration_and_data",
@@ -712,6 +731,15 @@ impl Case {
                 ));
             }
             Self::FederationPrivatePeer => run.check_federation_private_peer().await?,
+            Self::FederationExchange => run.check_federation_exchange().await?,
+            Self::AccountMigration
+                if !options.isolated || !run.feature("pu_ff_notification_enable") =>
+            {
+                return Ok(Outcome::Skipped(
+                    "requires a disposable instance with notifications",
+                ));
+            }
+            Self::AccountMigration => run.check_account_migration().await?,
             Self::Notifications if !run.feature("pu_ff_notification_enable") => {
                 return Ok(Outcome::Skipped("notifications are disabled"));
             }

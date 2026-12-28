@@ -13,7 +13,7 @@ use serde_json::{Map, Number, Value};
 
 use super::{
     ApiError, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only, private_json,
-    public_json, session,
+    session,
 };
 use crate::entities::instances::monitoring::{
     InstanceNetworkTraffic, InstanceResourceSample, InstanceStorageUsage,
@@ -50,11 +50,12 @@ impl<H: PublicResourceHistory + 'static> PublicInstanceResourcesApi<H> {
 
     async fn history(State(api): State<Arc<Self>>) -> Result<Response, ApiError> {
         let resources = api.0.execute(Utc::now()).await?;
-        Ok(public_json(resources.as_ref()))
+        Ok(private_json(resources.as_ref()))
     }
 }
 
 pub struct InstanceOwnerApi<S, T, H, P, N> {
+    pub network: crate::interface_adapters::federation::Federation,
     pub identity: ResolveAgent<T, S>,
     pub settings: ReadInstanceSettings<S>,
     pub history: ReadInstanceResources<H>,
@@ -195,11 +196,13 @@ where
         if !detail.is_empty() {
             return Err(ApiError::Request(ValidationResponse { detail }));
         }
-        Ok(private_json(
-            api.change
-                .execute(&identity.agent, InstanceSettingsChanges(changes))
-                .await?,
-        ))
+        let updated = api
+            .change
+            .execute(&identity.agent, InstanceSettingsChanges(changes))
+            .await?;
+        api.network.refresh().await?;
+        api.network.wake();
+        Ok(private_json(updated))
     }
 
     async fn history(

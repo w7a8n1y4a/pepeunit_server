@@ -6,7 +6,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use serde::Serialize;
 use serde_json::Number;
@@ -16,8 +16,9 @@ use super::{
 };
 use crate::entities::identity::Agent;
 use crate::use_cases::devices::environment::{
-    EnvironmentSchemaDocuments, EnvironmentStore, FirmwareCredentials, MeasureUnitEnvironment,
-    ReadUnitEnvironment, ReadUnitEnvironmentSchema, ResetUnitEnvironment, SaveUnitEnvironment,
+    ClearEnvironmentOverride, EnvironmentSchemaDocuments, EnvironmentStore, FirmwareCredentials,
+    MeasureUnitEnvironment, ReadUnitEnvironment, ReadUnitEnvironmentSchema, ResetUnitEnvironment,
+    SaveEnvironmentOverride, SaveUnitEnvironment,
 };
 use crate::use_cases::devices::unit::UnitStateCipher;
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
@@ -27,6 +28,8 @@ use crate::use_cases::repositories::mutation::TaggedManifestReader;
 pub struct FirmwareEnvironmentApi<R, T, W, M, C, K> {
     pub identity: ResolveAgent<T, R>,
     pub read: ReadUnitEnvironment<R, W, M, C, K>,
+    pub save_override: SaveEnvironmentOverride<R, W, M, C, K>,
+    pub clear_override: ClearEnvironmentOverride<R>,
     pub measure: MeasureUnitEnvironment<R, W, M, C, K>,
     pub schema: ReadUnitEnvironmentSchema<R, W, M>,
     pub save: SaveUnitEnvironment<R, W, M, C, K>,
@@ -62,6 +65,10 @@ where
                     .head(get_only),
             )
             .route(
+                &format!("{prefix}/units/{{uuid}}/env/override"),
+                post(Self::save_override).delete(Self::clear_override),
+            )
+            .route(
                 &format!("{prefix}/units/{{uuid}}/env/max-size"),
                 get(Self::measure).head(get_only),
             )
@@ -85,18 +92,49 @@ where
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.split(',').any(|item| item.trim() == "text/plain"));
         if dotenv || matches!(identity.agent, Agent::Unit(_)) {
-            let environment = api.read.execute_file(&identity.agent, uuid).await?;
+            let environment = api.read.download(&identity.agent, uuid).await?;
             return Ok((
                 [
                     (header::CACHE_CONTROL, PRIVATE_NO_STORE),
                     (header::CONTENT_DISPOSITION, "attachment; filename=\".env\""),
                 ],
-                environment.to_string(),
+                environment,
             )
                 .into_response());
         }
         let environment = api.read.execute(&identity.agent, uuid).await?;
         Ok(private_json(environment.0))
+    }
+
+    async fn save_override(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Path(uuid): Path<String>,
+        body: axum::body::Body,
+    ) -> Result<StatusCode, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        let bytes = axum::body::to_bytes(
+            body,
+            crate::entities::instances::http_limits::HttpLimits::UPLOAD_MAX_BYTES,
+        )
+        .await
+        .map_err(|_| ApiError::BodyTooLarge)?;
+        api.save_override
+            .execute(&identity.agent, uuid, bytes.to_vec())
+            .await?;
+        Ok(StatusCode::NO_CONTENT)
+    }
+
+    async fn clear_override(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        Path(uuid): Path<String>,
+    ) -> Result<StatusCode, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
+        api.clear_override.execute(&identity.agent, uuid).await?;
+        Ok(StatusCode::NO_CONTENT)
     }
 
     async fn measure(

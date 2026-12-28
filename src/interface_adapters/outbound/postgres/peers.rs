@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::NaiveDateTime;
 use serde_json::{Map, Value};
 use sqlx::{AssertSqlSafe, Postgres, QueryBuilder, Transaction, types::Json};
 use uuid::Uuid;
@@ -18,6 +18,10 @@ struct PeerRow {
     uuid: Uuid,
     url: String,
     trust_status: String,
+    instance_key_hash: Option<String>,
+    relay_instance_key_hashes: Vec<String>,
+    public_key: Option<Vec<u8>>,
+    block_reason: Option<String>,
     last_ping: Option<f64>,
     last_collection_status: Option<String>,
     last_success_datetime: Option<NaiveDateTime>,
@@ -29,10 +33,10 @@ struct PeerRow {
 }
 
 impl PeerRow {
-    const COLUMNS: &str = "uuid, url, trust_status, last_ping, last_collection_status,
+    const COLUMNS: &str = "uuid, url, trust_status, instance_key_hash, relay_instance_key_hashes, public_key, block_reason, last_ping, last_collection_status,
             last_success_datetime, last_attempt_datetime, consecutive_success_count,
             last_collection_error, state, create_datetime";
-    const ORDER: &str = " ORDER BY last_success_datetime DESC NULLS LAST, url ASC";
+    const ORDER: &str = " ORDER BY last_success_datetime DESC NULLS LAST, url ASC,uuid ASC";
 
     fn filter_list(query: &mut QueryBuilder<Postgres>, trust: &[String]) {
         query
@@ -72,6 +76,10 @@ impl TryFrom<PeerRow> for Peer {
             uuid: row.uuid,
             url: row.url,
             trust_status,
+            instance_key_hash: row.instance_key_hash,
+            relay_instance_key_hashes: row.relay_instance_key_hashes,
+            public_key: row.public_key,
+            block_reason: row.block_reason,
             last_collection_status,
             last_ping: row.last_ping,
             last_success_datetime: row.last_success_datetime.map(|time| time.and_utc()),
@@ -113,11 +121,13 @@ impl PeerStore for PostgresStore {
 
     async fn addresses(&self, page: Page) -> Result<Paged<String>> {
         let mut transaction = self.read_snapshot().await?;
-        let total_count = sqlx::query_scalar("SELECT count(*) FROM peers WHERE trust_status <> $1")
-            .bind(PeerTrust::Blocking.as_wire())
-            .fetch_one(&mut *transaction)
-            .await?;
-        let mut query = QueryBuilder::new("SELECT url FROM peers WHERE trust_status <> ");
+        let total_count =
+            sqlx::query_scalar("SELECT count(*) FROM peers WHERE url<>'' AND trust_status <> $1")
+                .bind(PeerTrust::Blocking.as_wire())
+                .fetch_one(&mut *transaction)
+                .await?;
+        let mut query =
+            QueryBuilder::new("SELECT url FROM peers WHERE url<>'' AND trust_status <> ");
         query
             .push_bind(PeerTrust::Blocking.as_wire())
             .push(" ORDER BY url COLLATE \"C\" ASC");
@@ -148,7 +158,9 @@ impl PeerManagement for PostgresStore {
     async fn insert_peer(&self, peer: &Peer) -> Result<bool> {
         let inserted = sqlx::query(
             "INSERT INTO peers (uuid, url, trust_status, consecutive_success_count, create_datetime)
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (url) DO NOTHING",
+             SELECT $1,$2,$3,$4,$5 WHERE
+                (SELECT count(*) FROM peers WHERE trust_status IN ('New','Pending'))<1024
+             ON CONFLICT DO NOTHING",
         )
         .bind(peer.uuid)
         .bind(&peer.url)
@@ -161,58 +173,54 @@ impl PeerManagement for PostgresStore {
         Ok(inserted.rows_affected() != 0)
     }
 
-    async fn update_peer_trust(&self, uuid: Uuid, trust: PeerTrust) -> Result<Option<Peer>> {
-        let mut transaction = self.pool.begin().await?;
-        let Some(mut peer) = PeerRow::locked(&mut transaction, uuid).await? else {
+    async fn update_peer_trust(
+        &self,
+        uuid: Uuid,
+        trust: PeerTrust,
+        key: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<Option<Peer>> {
+        let mut tx = self.pool.begin().await?;
+        let Some(mut peer) = PeerRow::locked(&mut tx, uuid).await? else {
             return Ok(None);
         };
-        peer.change_trust(trust);
+        if peer.instance_key_hash.as_deref() != key
+            || (trust == PeerTrust::Trust && peer.trust_status != PeerTrust::Pending)
+        {
+            return Ok(None);
+        }
+        peer.trust_status = trust;
+        peer.block_reason = reason
+            .filter(|_| trust == PeerTrust::Blocking)
+            .map(str::to_owned);
         sqlx::query(
-            "UPDATE peers SET trust_status = $2, last_collection_status = $3,
-                    last_ping = $4, last_collection_error = $5 WHERE uuid = $1",
+            "UPDATE peers SET trust_status=$2, block_reason=$3, next_poll_datetime=NULL,
+              next_publication_datetime=NULL WHERE uuid=$1",
         )
         .bind(uuid)
-        .bind(peer.trust_status.as_wire())
-        .bind(peer.last_collection_status.map(CollectionStatus::as_wire))
-        .bind(peer.last_ping)
-        .bind(&peer.last_collection_error)
-        .execute(&mut *transaction)
-        .await
-        .context("Change peer trust")?;
-        transaction.commit().await?;
+        .bind(trust.as_wire())
+        .bind(&peer.block_reason)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(Some(peer))
     }
 
     async fn remove_peer(&self, uuid: Uuid) -> Result<bool> {
-        let removed = sqlx::query("DELETE FROM peers WHERE uuid = $1")
-            .bind(uuid)
-            .execute(&self.pool)
-            .await
-            .context("Delete peer")?;
-        Ok(removed.rows_affected() != 0)
+        self.remove_federated_peer(uuid, false).await
     }
 }
 
 impl FederationRuntime for PostgresStore {
     async fn federation_settings(&self) -> Result<FederationSettings> {
-        let (enabled, maximum_page, maximum_bytes, retention_days): (bool, i32, i32, i32) =
-            sqlx::query_as(
-                "SELECT pu_ff_federation_enable, pu_instance_max_pagination_size,
-                    pu_instance_max_state_size, pu_instance_retention_days FROM instance_settings
-             WHERE uuid = $1",
-            )
-            .bind(Self::SETTINGS_UUID)
-            .fetch_one(&self.pool)
-            .await
-            .context("Read federation settings")?;
-        Ok(FederationSettings {
-            enabled,
-            maximum_page,
-            maximum_bytes: maximum_bytes
-                .try_into()
-                .context("Invalid peer response size limit")?,
-            retention_days,
-        })
+        let enabled = sqlx::query_scalar(
+            "SELECT pu_ff_federation_enable FROM instance_settings WHERE uuid = $1",
+        )
+        .bind(Self::SETTINGS_UUID)
+        .fetch_one(&self.pool)
+        .await
+        .context("Read federation settings")?;
+        Ok(FederationSettings { enabled })
     }
 }
 
@@ -228,65 +236,5 @@ impl PeerCollections for PostgresStore {
         .await
         .context("Read trusted peers")?;
         rows.into_iter().map(Peer::try_from).collect()
-    }
-
-    async fn begin_peer_collection(&self, uuid: Uuid, at: DateTime<Utc>) -> Result<Option<Peer>> {
-        let mut transaction = self.pool.begin().await?;
-        let Some(mut peer) = PeerRow::locked(&mut transaction, uuid).await? else {
-            return Ok(None);
-        };
-        if peer.trust_status != PeerTrust::Trust {
-            return Ok(None);
-        }
-        peer.begin_collection(at);
-        sqlx::query(
-            "UPDATE peers SET last_attempt_datetime = $2, last_collection_error = $3
-             WHERE uuid = $1",
-        )
-        .bind(uuid)
-        .bind(peer.last_attempt_datetime.map(|time| time.naive_utc()))
-        .bind(&peer.last_collection_error)
-        .execute(&mut *transaction)
-        .await
-        .context("Start peer collection")?;
-        transaction.commit().await?;
-        Ok(Some(peer))
-    }
-
-    async fn store_peer_collection(&self, peer: &Peer) -> Result<bool> {
-        let saved = sqlx::query(
-            "UPDATE peers SET last_ping = $4, last_collection_status = $5,
-                    last_success_datetime = $6, consecutive_success_count = $7,
-                    last_collection_error = $8, state = $9
-             WHERE uuid = $1 AND trust_status = $2 AND last_attempt_datetime = $3",
-        )
-        .bind(peer.uuid)
-        .bind(peer.trust_status.as_wire())
-        .bind(peer.last_attempt_datetime.map(|time| time.naive_utc()))
-        .bind(peer.last_ping)
-        .bind(peer.last_collection_status.map(CollectionStatus::as_wire))
-        .bind(peer.last_success_datetime.map(|time| time.naive_utc()))
-        .bind(peer.consecutive_success_count)
-        .bind(&peer.last_collection_error)
-        .bind(Json(&peer.state))
-        .execute(&self.pool)
-        .await
-        .context("Store peer collection outcome")?;
-        Ok(saved.rows_affected() != 0)
-    }
-
-    async fn remove_stale_peer(&self, peer: &Peer) -> Result<()> {
-        sqlx::query(
-            "DELETE FROM peers WHERE uuid = $1 AND trust_status = $2
-                    AND last_attempt_datetime = $3 AND last_collection_status = $4",
-        )
-        .bind(peer.uuid)
-        .bind(PeerTrust::Trust.as_wire())
-        .bind(peer.last_attempt_datetime.map(|time| time.naive_utc()))
-        .bind(peer.last_collection_status.map(CollectionStatus::as_wire))
-        .execute(&self.pool)
-        .await
-        .context("Delete stale peer after collection")?;
-        Ok(())
     }
 }

@@ -189,6 +189,9 @@ impl PipeRuntimeSettings {
 
 #[derive(Clone)]
 pub struct HttpEnvironment {
+    pub federation_key: PathBuf,
+    pub federation_local: bool,
+    pub federation_ntp: String,
     pub trusted_proxies: Vec<IpNet>,
     pub domain: String,
     pub encryption_key: Option<String>,
@@ -344,6 +347,7 @@ impl ApiE2eEnvironment {
     pub const BACKEND_TOKEN: &str = "PU_TEST_API_E2E_BACKEND_TOKEN";
     pub const CLEAR_DATA: &str = "PU_TEST_API_E2E_CLEAR_DATA_AFTER_RUN";
     pub(crate) const ISOLATED_DOMAIN: &str = "nginx";
+    pub(crate) const ISOLATED_GATEWAY: &str = "gateway.test:5000";
     const REPOSITORIES: [&str; 5] = [
         "PU_TEST_API_E2E_UNIVERSAL_REPO_URL",
         "PU_TEST_API_E2E_GITHUB_PUBLIC_REPO_URL",
@@ -401,6 +405,12 @@ impl HttpEnvironment {
     const DEFAULT_MQTT_API_PORT: u16 = 18_083;
     const ENCRYPT_KEY: &str = "PU_ENCRYPT_KEY";
 
+    pub fn federation_key_path() -> PathBuf {
+        env::var_os("PU_FEDERATION_KEY_FILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("identity.pem"))
+    }
+
     pub(super) fn load(network: &DataPipeEnvironment, overrides: HttpOverrides) -> Result<Self> {
         let protocol = if Self::secure(Self::SECURE)? {
             "https"
@@ -426,6 +436,18 @@ impl HttpEnvironment {
             mqtt_secure,
         };
         Ok(Self {
+            federation_key: Self::federation_key_path(),
+            federation_local: match env::var("PU_FEDERATION_MODE").as_deref() {
+                Ok("Local") => true,
+                Ok("Global") => {
+                    ensure!(protocol == "https", "Global federation requires HTTPS");
+                    false
+                }
+                Ok("Auto") | Err(_) => protocol != "https",
+                _ => anyhow::bail!("PU_FEDERATION_MODE must be Local, Global or Auto"),
+            },
+            federation_ntp: env::var("PU_FEDERATION_NTP")
+                .unwrap_or_else(|_| "pool.ntp.org:123".into()),
             trusted_proxies: overrides.trusted_proxies,
             domain: network.domain.clone(),
             encryption_key: env::var(Self::ENCRYPT_KEY).ok(),

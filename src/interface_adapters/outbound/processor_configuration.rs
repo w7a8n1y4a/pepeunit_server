@@ -12,6 +12,7 @@ use crate::use_cases::telemetry::configuration::{RepositoryDefinitions, TagManif
 
 use super::postgres::PostgresStore;
 
+#[derive(Clone)]
 pub struct PostgresDefinitions {
     store: PostgresStore,
     manifests: Arc<UnitManifestRepository>,

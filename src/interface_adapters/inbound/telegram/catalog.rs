@@ -209,7 +209,6 @@ where
                             dashboard_source: false,
                             search,
                             directions: filters.unit_types.clone(),
-                            visibility: filters.visibility_levels.clone(),
                             order: SortOrder::Descending,
                         },
                         requested,
@@ -222,20 +221,10 @@ where
                     [Direction::Output.as_wire(), Direction::Input.as_wire()],
                     &filters.unit_types,
                 ));
-                keyboard.extend(filters.choices(
-                    view,
-                    Visibility::ALL.map(Visibility::as_wire),
-                    &filters.visibility_levels,
-                ));
                 let has_items = !result.items.is_empty();
                 keyboard.extend(result.items.into_iter().map(|io| {
                     item(
-                        format!(
-                            "{} · {} · {}",
-                            header(&io.topic_name),
-                            io.direction.as_wire(),
-                            io.visibility_level.as_wire()
-                        ),
+                        format!("{} · {}", header(&io.topic_name), io.direction.as_wire()),
                         io.uuid,
                     )
                 }));
@@ -501,20 +490,25 @@ where
                 ))
             }
             View::UnitIo => {
-                let io = ReadUnitIo(self.store.clone()).execute(agent, uuid).await?;
-                let mut rows = vec![
-                    row("Type", io.direction.as_wire()),
-                    row("Visibility", io.visibility_level.as_wire()),
-                    row("Last update", display_time(Some(io.last_update_datetime))),
-                ];
-                if io.direction == Direction::Input {
+                let io = ReadUnitIo(self.store.clone()).summary(agent, uuid).await?;
+                let mut rows = vec![row("Type", io.direction.as_wire())];
+                let owner = matches!(agent,Agent::User(user) if user.uuid==io.creator_uuid);
+                if owner {
+                    rows.push(row(
+                        "Last update",
+                        display_time(Some(io.last_update_datetime)),
+                    ));
+                }
+                if owner && io.direction == Direction::Input {
                     rows.push(row("Rewritable", display_bool(io.is_rewritable_input)));
                 }
-                if let Some(error) = io.last_message_error.filter(|message| !message.is_empty()) {
+                if owner
+                    && let Some(error) = io.last_message_error.filter(|message| !message.is_empty())
+                {
                     rows.push(row("Last error", error));
                 }
                 let mut body = rows_table(&rows, "Unit IO");
-                if let Some(state) = io.state {
+                if owner && let Some(state) = io.state {
                     let state = serde_json::from_str::<Value>(&state)
                         .ok()
                         .and_then(|value| serde_json::to_string_pretty(&value).ok())

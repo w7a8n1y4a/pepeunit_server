@@ -11,7 +11,10 @@ mod telegram_transport;
 pub(super) const SUITES: &[&[Case]] = &[
     api_e2e_setup::CASES,
     backend_storage::CASES,
+    backend_storage::account_migration::CASES,
     backend_storage::data_pipe_regression::CASES,
+    backend_storage::federation_links::CASES,
+    backend_storage::federation_grpc::CASES,
     backend_storage::firmware_regression::CASES,
     data_pipe_storage::CASES,
     repository_tags::CASES,

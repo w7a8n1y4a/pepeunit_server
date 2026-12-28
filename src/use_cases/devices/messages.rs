@@ -17,7 +17,6 @@ use crate::entities::devices::firmware::BackendCommand;
 use crate::entities::devices::literal::{JsonLiteralError, ManifestLiteral};
 use crate::entities::devices::payload::{Codec, Declaration, Payload};
 use crate::entities::devices::topics::{Direction, MqttQos, UnitIo};
-use crate::entities::identity::permissions::{DeviceResource, ResourceOwners};
 use crate::entities::identity::{Agent, AgentType};
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
@@ -115,20 +114,9 @@ where
             .await?
             .ok_or_else(unit_io_not_found)?;
         require_direction(&io, Direction::Input)?;
-        if self.reserved_inputs.contains(&io.topic_name) {
-            check_device_ownership(
-                &self.store,
-                agent,
-                DeviceResource::UnitIo(uuid),
-                ResourceOwners {
-                    creator: io.creator_uuid,
-                    unit: io.unit_uuid,
-                },
-            )
-            .await?;
-        } else {
+        check_device_ownership(&self.store, agent, "UnitIO", io.creator_uuid, io.unit_uuid).await?;
+        if !self.reserved_inputs.contains(&io.topic_name) {
             auth.rewrite_input(&io)?;
-            auth.view_device((&io).into(), &self.store).await?;
         }
         Ok(io)
     }

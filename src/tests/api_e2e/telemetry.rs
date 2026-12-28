@@ -522,39 +522,6 @@ impl Run {
             denied["tiles"][0]["series"][0]["error"].is_string(),
             "An unshared source was readable"
         );
-        for (resource_type, resource_uuid) in [("UnitIO", &output.uuid), ("Unit", &device.uuid)] {
-            Api::expect(
-                self.api
-                    .request(Method::POST, "/permissions", Some(&account.token))
-                    .json(
-                        &json!({"resource_type": resource_type, "resource_uuid": resource_uuid,
-                    "agent_type": "User", "agent_uuid": other.uuid}),
-                    ),
-                StatusCode::CREATED,
-            )
-            .await?;
-            let described = self.api.get(&output_binding, Some(&other.token)).await?;
-            ensure!(
-                described["topic"] == "output_counter"
-                    && described["unit_name"].is_string() == (resource_type == "Unit")
-                    && described["repository_url"].is_string() == (resource_type == "Unit"),
-                "Binding metadata must respect access to the topic and its parent Unit"
-            );
-        }
-        let units = Api::json(
-            self.api
-                .request(Method::GET, "/units", Some(&other.token))
-                .query(&[
-                    ("dashboard_shared", "true"),
-                    ("uuids", device.uuid.as_str()),
-                ]),
-            StatusCode::OK,
-        )
-        .await?;
-        ensure!(
-            units["units"][0]["uuid"] == device.uuid,
-            "A shared Unit was not offered in the picker"
-        );
         let ios = Api::json(
             self.api
                 .request(Method::GET, "/unit-io", Some(&other.token))
@@ -566,13 +533,8 @@ impl Run {
         )
         .await?;
         ensure!(
-            ios["count"] == 1 && ios["unit_ios"][0]["uuid"] == output.uuid,
-            "The picker should offer only the explicitly shared DataPipe source"
-        );
-        let shared = Api::json(preview_other(), StatusCode::OK).await?;
-        ensure!(
-            shared["tiles"][0]["series"][0]["points"][0]["value"] == 70.0,
-            "The granted source was not readable in preview"
+            ios["count"] == 0 && ios["unit_ios"] == json!([]),
+            "Another owner's DataPipe was offered in the picker"
         );
         let mut other_update = requested;
         other_update["revision"] = other_board["revision"].clone();
@@ -593,29 +555,14 @@ impl Run {
             .truncate(2);
         other_update["tiles"][0]["uuid"] = json!(uuid::Uuid::new_v4());
         other_update["tiles"][1]["uuid"] = json!(uuid::Uuid::new_v4());
-        Api::expect(
+        Api::expect_error(
             self.api
                 .request(Method::PUT, &other_path, Some(&other.token))
                 .json(&other_update),
-            StatusCode::OK,
+            StatusCode::FORBIDDEN,
+            "ACCESS_NOT_CREATOR",
         )
         .await?;
-        Api::expect(
-            self.api
-                .request(Method::DELETE, "/permissions", Some(&account.token))
-                .query(&[
-                    ("agent_uuid", other.uuid.as_str()),
-                    ("resource_uuid", output.uuid.as_str()),
-                ]),
-            StatusCode::NO_CONTENT,
-        )
-        .await?;
-        let revoked = self.api.get(&other_data, Some(&other.token)).await?;
-        ensure!(
-            revoked["tiles"][0]["series"][0]["error"].is_string()
-                && revoked["tiles"][0]["series"][0]["points"] == json!([]),
-            "Saved tiles must re-check access after revocation"
-        );
         Api::expect(
             self.api
                 .request(Method::GET, &output_binding, Some(&other.token)),

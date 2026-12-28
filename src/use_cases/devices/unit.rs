@@ -4,15 +4,13 @@ use anyhow::Result;
 use chrono::Utc;
 use uuid::Uuid;
 
-use super::visibility::VisibilityGrants;
 use crate::entities::devices::unit::Unit;
-use crate::entities::identity::permissions::{DeviceResource, ResourceOwners};
 use crate::entities::identity::{Agent, AgentType};
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::authorization::Authorization;
 
-pub trait UnitCatalog: VisibilityGrants {
+pub trait UnitCatalog: Send + Sync {
     fn unit(&self, uuid: Uuid) -> impl Future<Output = Result<Option<Unit>>> + Send;
 }
 
@@ -58,9 +56,11 @@ pub struct SetUnitState<R, C> {
 impl<R: UnitCatalog> ReadUnit<R> {
     pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<Unit, ApplicationError> {
         let authorization = Authorization(agent);
-        authorization.require(&[AgentType::Bot, AgentType::User, AgentType::Unit])?;
+        authorization.require(&[AgentType::User, AgentType::Unit])?;
         let unit = self.0.unit(uuid).await?.ok_or_else(unit_not_found)?;
-        authorization.view_device((&unit).into(), &self.0).await?;
+        if matches!(agent,Agent::Unit(id) if *id!=uuid) {
+            return Err(unit_not_found().into());
+        }
         Ok(unit)
     }
 }
@@ -142,27 +142,20 @@ pub(super) async fn check_unit_ownership(
     uuid: Uuid,
     creator: Uuid,
 ) -> Result<(), ApplicationError> {
-    check_device_ownership(
-        units,
-        agent,
-        DeviceResource::Unit(uuid),
-        ResourceOwners {
-            creator,
-            unit: uuid,
-        },
-    )
-    .await
+    check_device_ownership(units, agent, "Unit", creator, uuid).await
 }
 
 pub(crate) async fn check_device_ownership(
     units: &impl UnitOwners,
     agent: &Agent,
-    resource: DeviceResource,
-    owners: ResourceOwners,
+    entity: &'static str,
+    creator: Uuid,
+    unit: Uuid,
 ) -> Result<(), ApplicationError> {
-    Authorization(agent).check_creator(Some(owners.creator), resource.kind().as_wire())?;
+    Authorization(agent).require(&[AgentType::User, AgentType::Unit])?;
+    Authorization(agent).check_creator(Some(creator), entity)?;
     if let Agent::Unit(requester) = agent
-        && *requester != owners.unit
+        && *requester != unit
     {
         let name = units
             .unit_name(*requester)

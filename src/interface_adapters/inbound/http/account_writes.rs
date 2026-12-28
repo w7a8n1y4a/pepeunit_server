@@ -68,7 +68,7 @@ where
         bytes: Bytes,
     ) -> Result<(StatusCode, Json<UserResponse>), ApiError> {
         let body = ValidationIssue::body(&headers, &bytes)?;
-        let identity = session(&api.identity, &headers).await?;
+        let identity = super::anonymous_session(&api.identity, &headers).await?;
         let [key] = ValidationIssue::strings(body, ["public_key"], Vec::new())?;
         let user = api.register.execute(&identity.agent, &key).await?;
         Ok((StatusCode::CREATED, Json(user.into())))

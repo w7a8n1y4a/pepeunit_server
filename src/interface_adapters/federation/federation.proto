@@ -1,0 +1,64 @@
+syntax = "proto3";
+package pepeunit.federation.v1;
+
+service Federation {
+  rpc OpenGlobalInstance(OpenGlobalInstanceRequest) returns (OpenGlobalInstanceResponse);
+  rpc OpenLocalInstance(OpenLocalInstanceRequest) returns (OpenLocalInstanceResponse);
+  rpc Exchange(stream FederationMessage) returns (stream FederationMessage);
+}
+
+message OpenGlobalInstanceRequest {
+  string url = 1;
+  bytes challenge = 2;
+  repeated string supported_protocol_versions = 3;
+  repeated string deprecated_protocol_versions = 4;
+  bytes public_key = 5;
+  string instance_key_hash = 6;
+}
+
+message OpenGlobalInstanceResponse {
+  string url = 1;
+  repeated string supported_protocol_versions = 2;
+  repeated string deprecated_protocol_versions = 3;
+  bytes public_key = 4;
+  string instance_key_hash = 5;
+  bytes signature = 6;
+}
+
+message OpenLocalInstanceRequest {
+  bytes challenge = 1;
+  repeated string supported_protocol_versions = 2;
+  repeated string deprecated_protocol_versions = 3;
+  bytes public_key = 4;
+  string instance_key_hash = 5;
+  bytes signature = 6;
+}
+
+message OpenLocalInstanceResponse {
+  string url = 1;
+  repeated string supported_protocol_versions = 2;
+  repeated string deprecated_protocol_versions = 3;
+  bytes public_key = 4;
+  string instance_key_hash = 5;
+  bytes challenge = 6;
+  bytes signature = 7;
+}
+
+message Open { string jwt = 1; }
+message Accept { string protocol_version = 1; bytes signature = 2; }
+
+message FederationMessage {
+  string command = 1;
+  string request_id = 2;
+  repeated string route = 3;
+  bytes signature = 4;
+  oneof payload {
+    Open open = 5;
+    Accept accept = 6;
+    bytes request = 7;
+    bytes response = 8;
+    bytes push = 9;
+    string error = 10;
+    bytes signed_bytes = 11;
+  }
+}

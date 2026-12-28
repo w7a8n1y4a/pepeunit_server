@@ -41,6 +41,14 @@ pub trait FirmwareCredentials: Send + Sync {
 }
 
 pub trait EnvironmentStore: UnitCatalog + UnitOwners + RepositoryCatalog {
+    fn put_override(
+        &self,
+        uuid: Uuid,
+        creator: Uuid,
+        ciphertext: Option<String>,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn take_override(&self, uuid: Uuid) -> impl Future<Output = Result<Option<String>>> + Send;
+    fn override_limit(&self) -> impl Future<Output = Result<i32>> + Send;
     fn firmware_intervals(&self) -> impl Future<Output = Result<FirmwareIntervals>> + Send;
     fn save_environment(
         &self,
@@ -197,7 +205,7 @@ where
             .encrypt(&Value::Object(environment.0).to_string())?)
     }
 
-    fn runtime(
+    pub(crate) fn runtime(
         &self,
         uuid: Uuid,
         tag_name: &str,
@@ -284,6 +292,16 @@ where
     ) -> Result<DeviceEnvironment, ApplicationError> {
         self.read(agent, uuid, matches!(agent, Agent::Unit(_)))
             .await
+    }
+
+    pub async fn download(&self, agent: &Agent, uuid: Uuid) -> Result<String, ApplicationError> {
+        if let Agent::Unit(requester) = agent
+            && *requester == uuid
+            && let Some(ciphertext) = self.0.store.take_override(uuid).await?
+        {
+            return Ok(self.0.cipher.decrypt(&ciphertext)?);
+        }
+        Ok(self.execute_file(agent, uuid).await?.to_string())
     }
 
     pub async fn execute_file(
@@ -417,6 +435,64 @@ impl<R: EnvironmentStore> ResetUnitEnvironment<R> {
         {
             return Err(unit_not_found().into());
         }
+        Ok(())
+    }
+}
+
+pub struct SaveEnvironmentOverride<R, W, M, C, T>(pub Arc<UnitEnvironments<R, W, M, C, T>>);
+pub struct ClearEnvironmentOverride<R>(pub R);
+
+impl<
+    R: EnvironmentStore,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
+    C: UnitStateCipher,
+    T: FirmwareCredentials,
+> SaveEnvironmentOverride<R, W, M, C, T>
+{
+    pub async fn execute(
+        &self,
+        agent: &Agent,
+        uuid: Uuid,
+        bytes: Vec<u8>,
+    ) -> Result<(), ApplicationError> {
+        let selected = self.0.select_unit(agent, uuid, &[AgentType::User]).await?;
+        let invalid = || {
+            Fault::unit_invalid(
+                ErrorCode::UnitEnvOverrideInvalid,
+                "Expected a complete target .env file matching the Unit manifest",
+            )
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+        if text.chars().count() > self.0.store.override_limit().await?.max(0) as usize {
+            return Err(Fault::unit_invalid(
+                ErrorCode::CipherContentTooLong,
+                "Target .env exceeds the instance limit",
+            )
+            .into());
+        }
+        let env = DeviceEnvironment::from_file(text).ok_or_else(invalid)?;
+        if env
+            .0
+            .keys()
+            .any(|key| !selected.manifest.environment().contains_key(key))
+            || UnitEnvironments::<R, W, M, C, T>::validate(&env, &selected.manifest).is_err()
+        {
+            return Err(invalid().into());
+        }
+        let encrypted = self.0.cipher.encrypt(text)?;
+        self.0
+            .store
+            .put_override(uuid, selected.unit.creator_uuid, Some(encrypted))
+            .await?;
+        Ok(())
+    }
+}
+
+impl<R: EnvironmentStore> ClearEnvironmentOverride<R> {
+    pub async fn execute(&self, agent: &Agent, uuid: Uuid) -> Result<(), ApplicationError> {
+        let unit = owned_unit(&self.0, agent, uuid, &[AgentType::User]).await?;
+        self.0.put_override(uuid, unit.creator_uuid, None).await?;
         Ok(())
     }
 }

@@ -1,6 +1,5 @@
 pub mod accounts;
 pub mod icons;
-pub mod permissions;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

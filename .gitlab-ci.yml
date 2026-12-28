@@ -269,6 +269,7 @@ deploy:image:master:
   variables:
     PROJ: pepeunit-backend-dev
     DEV_MQTT_AUTH_ORIGIN: "http://192.168.0.15:5401"
+    DEV_FEDERATION_KEY_FILE: /etc/pepeunit/dev/identity.pem
   rules:
     - if: $CI_COMMIT_REF_NAME == "master" && $CI_PIPELINE_SOURCE != "merge_request_event"
       when: on_success
@@ -276,12 +277,23 @@ deploy:image:master:
   script:
     - previous_image=$(docker inspect --type container --format '{{.Config.Image}}' "$PROJ" 2>/dev/null || true)
     - bash docker/ci-image.sh pull "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG"
+    - |
+      key_file=$DEV_FEDERATION_KEY_FILE
+      if [[ ! -s "$key_file" || ! -f "$key_file" || -L "$key_file" ]]; then
+        echo "DEV_FEDERATION_KEY_FILE must point to a persistent instance key on the Docker host." >&2
+        exit 1
+      fi
+      key_mount="type=bind,source=$(realpath "$key_file"),target=/app/identity.pem,readonly"
+      docker run --rm --network none --read-only --mount "$key_mount" \
+        "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" /app/bin/pepeunit federation-key /app/identity.pem
     - docker stop $PROJ || echo $?
     - docker rm $PROJ || echo $?
     - >-
       docker run -d --name="$PROJ" -p 5401:5000 --restart=always --env-file "$ENV_FILE"
+      --mount "$key_mount" --env PU_FEDERATION_KEY_FILE=/app/identity.pem
       "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" /app/bin/pepeunit serve
       --mqtt-auth-origin "$DEV_MQTT_AUTH_ORIGIN"
+    - !reference [.wait_deployed_backend, script]
     - |
       if [[ "$previous_image" == "$DOCKER_IMAGE_NAME:"* && "$previous_image" != "$DOCKER_IMAGE_NAME:$DOCKER_IMAGE_TAG" ]]; then
         docker image rm "$previous_image" || true

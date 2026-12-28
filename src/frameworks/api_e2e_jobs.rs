@@ -169,9 +169,12 @@ impl ApiE2eJobs {
     async fn bootstrap_owner(environment: &ApiE2eEnvironment, dsn: &str) -> Result<i32> {
         let database = url::Url::parse(dsn)?;
         ensure!(
-            environment.domain == ApiE2eEnvironment::ISOLATED_DOMAIN
-                && database.host_str() == Some("postgres")
-                && database.path() == "/pepeunit_test",
+            database.host_str() == Some("postgres")
+                && matches!(
+                    (environment.domain.as_str(), database.path()),
+                    (ApiE2eEnvironment::ISOLATED_DOMAIN, "/pepeunit_test")
+                        | (ApiE2eEnvironment::ISOLATED_GATEWAY, "/pepeunit_peer")
+                ),
             "Owner fixture setup requires the isolated test instance"
         );
         let postgres = PostgresStore::connect(dsn, 1).await?;

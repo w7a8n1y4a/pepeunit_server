@@ -164,6 +164,7 @@ pub struct Repository {
     pub platform: GitPlatform,
     pub repository_url: String,
     pub is_public_repository: bool,
+    pub is_creation_blocked: bool,
     pub cipher_credentials_private_repository: Option<String>,
     pub branches: Vec<String>,
     pub is_have_front_unit_yml: bool,

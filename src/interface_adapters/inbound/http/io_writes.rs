@@ -143,7 +143,7 @@ where
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
         let change = UnitIoBody::settings(value)?;
         let io = api.settings.execute(&identity.agent, uuid, change).await?;
-        Ok(Json(io.into()))
+        Ok(Json(UnitIoResponse::for_agent(io, &identity.agent)))
     }
 
     async fn check_link(
@@ -226,12 +226,8 @@ where
         let identity = session(&api.identity, &headers).await?;
         let uuid = ValidationIssue::path_uuid("uuid", &uuid)?;
         let [state] = ValidationIssue::strings(value, [UnitIoBody::STATE], Vec::new())?;
-        Ok(Json(
-            api.input
-                .execute(&identity.agent, uuid, &state)
-                .await?
-                .into(),
-        ))
+        let io = api.input.execute(&identity.agent, uuid, &state).await?;
+        Ok(Json(UnitIoResponse::for_agent(io, &identity.agent)))
     }
 
     async fn list_signals(
@@ -346,19 +342,12 @@ impl UnitIoBody {
     const INPUT: &str = "input_uuid";
     const OUTPUT: &str = "output_uuid";
     const STATE: &str = "state";
-    const VISIBILITY: &str = "visibility_level";
     const REWRITABLE: &str = "is_rewritable_input";
     const ACTIVE: &str = "is_data_pipe_active";
 
     fn settings(value: Option<Value>) -> Result<UnitIoSettings, ApiError> {
         let fields = ValidationIssue::object(value).map_err(ValidationIssue::into_request)?;
-        let optional = |name| fields.get(name).filter(|value| !value.is_null());
         let mut detail = Vec::new();
-        let visibility_level = optional(Self::VISIBILITY).and_then(|value| {
-            ValidationIssue::visibility(value, Self::VISIBILITY)
-                .map_err(|issue| detail.push(issue))
-                .ok()
-        });
         let is_rewritable_input = ValidationIssue::optional_boolean(&fields, Self::REWRITABLE)
             .map_err(|issue| detail.push(issue))
             .ok()
@@ -371,7 +360,6 @@ impl UnitIoBody {
             return Err(ApiError::Request(ValidationResponse { detail }));
         }
         Ok(UnitIoSettings {
-            visibility_level,
             is_rewritable_input,
             is_data_pipe_active,
         })

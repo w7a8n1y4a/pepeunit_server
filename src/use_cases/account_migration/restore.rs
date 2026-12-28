@@ -1,0 +1,501 @@
+use super::*;
+use crate::entities::{
+    account_migration::ArchiveBoard,
+    devices::{
+        compatibility::LinkCompatibility, environment::DeviceEnvironment, payload::Declaration,
+        topics::Direction, unit::UnitTelemetry,
+    },
+    notifications::NotificationSettings,
+    repositories::{CredentialStatus, RepositoryAddress, RepositoryCredential},
+    shared::name::NamePolicy,
+};
+use crate::use_cases::{
+    dashboards::management::validate_timing,
+    devices::{
+        environment::{EnvironmentStore, FirmwareCredentials, UnitEnvironments},
+        manifest::ManifestFile,
+        unit_management::ProcessorNotifier,
+    },
+    identity::icons::IconImages,
+    repositories::{
+        RepositoryTags,
+        mutation::{RepositoryFront, TaggedManifestReader},
+    },
+    telemetry::configuration::RepositoryDefinitions,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+impl<
+    R: EnvironmentStore,
+    W: RepositoryTags,
+    M: TaggedManifestReader,
+    C: UnitStateCipher,
+    T: FirmwareCredentials,
+> RestoreEnvironment for Arc<UnitEnvironments<R, W, M, C, T>>
+{
+    async fn restore(
+        &self,
+        unit: &mut ArchiveUnit,
+        definition: &Manifest,
+        tag: &str,
+    ) -> Result<(), ApplicationError> {
+        let mut env = DeviceEnvironment::defaults(definition);
+        if let Some(text) = unit.environment.take() {
+            let mut edits: Map<String, Value> =
+                serde_json::from_str(&text).map_err(|_| invalid("Invalid Unit environment"))?;
+            clear_runtime(&mut edits);
+            env.apply_edits(definition, edits)
+                .map_err(|_| invalid("Unit environment differs from its manifest"))?;
+        }
+        for var in [RuntimeVariable::SigningKey, RuntimeVariable::EncryptionKey] {
+            let name = var.name();
+            if let Some(value) = env.0.get(name) {
+                if !value
+                    .as_str()
+                    .is_some_and(|s| STANDARD.decode(s).is_ok_and(|bytes| bytes.len() == 32))
+                {
+                    return Err(invalid("Invalid Unit key").into());
+                }
+            } else {
+                env.0.insert(
+                    name.into(),
+                    Value::String(self.credentials.random_unit_key()?),
+                );
+            }
+        }
+        let intervals = self.store.firmware_intervals().await?;
+        env.0.extend(self.runtime(unit.uuid, tag, &intervals)?);
+        env.validate(definition)
+            .map_err(|_| invalid("Unit environment differs from its manifest"))?;
+        env.0.shift_remove(RuntimeVariable::TagVersion.name());
+        unit.environment = Some(self.cipher.encrypt(&Value::Object(env.0).to_string())?);
+        unit.storage = unit
+            .storage
+            .as_deref()
+            .map(|text| self.cipher.encrypt(text))
+            .transpose()?;
+        Ok(())
+    }
+}
+
+struct Version {
+    repo: Uuid,
+    name: String,
+    branches: Arc<[String]>,
+    manifest: Arc<Manifest>,
+}
+struct Topic {
+    uuid: Uuid,
+    direction: Direction,
+    declaration: Arc<Declaration>,
+}
+
+#[derive(Default)]
+struct References {
+    ids: HashMap<Uuid, Uuid>,
+    topics: HashMap<Uuid, Topic>,
+    versions: HashMap<Uuid, Version>,
+}
+
+impl References {
+    fn allocate(&mut self, old: Uuid) -> Result<Uuid, Fault> {
+        let new = Uuid::new_v4();
+        if old.is_nil() || self.ids.insert(old, new).is_some() {
+            return Err(invalid("Invalid or duplicate identifier in archive"));
+        }
+        Ok(new)
+    }
+
+    fn unit(&mut self, unit: &mut ArchiveUnit, limits: &RestoreLimits) -> Result<&Version, Fault> {
+        unit.uuid = self.allocate(unit.uuid)?;
+        let version = self
+            .versions
+            .get(&unit.selected_tag)
+            .ok_or_else(|| invalid("Missing selected tag"))?;
+        if !NamePolicy::allows(&unit.name)
+            || version.repo != unit.repo
+            || !version.branches.contains(&unit.branch)
+            || unit
+                .current_tag
+                .is_some_and(|tag| self.versions.get(&tag).is_none_or(|v| v.repo != unit.repo))
+            || unit.unit_ios.len() != version.manifest.topic_count()
+            || unit.automatic && unit.asset.is_none()
+            || unit
+                .storage
+                .as_ref()
+                .is_some_and(|text| text.chars().count() > limits.secret)
+            || unit
+                .environment
+                .as_ref()
+                .is_some_and(|text| text.chars().count() > limits.secret)
+            || unit.state.as_ref().is_some_and(|text| {
+                text.len() > limits.state || UnitTelemetry::from_stored_report(text).is_none()
+            })
+        {
+            return Err(invalid("Invalid Unit, tag, state or storage"));
+        }
+        let mut names = HashSet::new();
+        for io in &mut unit.unit_ios {
+            let declaration = version
+                .manifest
+                .topics(io.direction)
+                .get(&io.topic)
+                .ok_or_else(|| invalid("UnitIO differs from the selected manifest"))?;
+            let uuid = Uuid::new_v4();
+            if io.uuid.is_nil()
+                || !names.insert((io.direction, &io.topic))
+                || self.ids.insert(io.uuid, uuid).is_some()
+                || (!io.signals.is_empty()
+                    && (io.direction != Direction::Input
+                        || version.manifest.is_reserved_input(&io.topic)))
+                || io
+                    .signals
+                    .iter()
+                    .any(|signal| signal.name.trim().is_empty())
+            {
+                return Err(invalid("Duplicate or invalid UnitIO"));
+            }
+            self.topics.insert(
+                io.uuid,
+                Topic {
+                    uuid,
+                    direction: io.direction,
+                    declaration: declaration.clone(),
+                },
+            );
+            io.uuid = uuid;
+        }
+        Ok(version)
+    }
+
+    fn topic(&self, id: Uuid, direction: Direction) -> Result<&Topic, Fault> {
+        self.topics
+            .get(&id)
+            .filter(|topic| topic.direction == direction)
+            .ok_or_else(|| invalid("Unknown or incompatible UnitIO reference"))
+    }
+
+    async fn links(
+        &self,
+        links: &mut [ArchiveLink],
+        definitions: &impl RepositoryDefinitions,
+    ) -> Result<(), ApplicationError> {
+        let mut pairs = HashSet::new();
+        let mut seen = HashSet::new();
+        for link in &*links {
+            let from = self.topic(link.output, Direction::Output)?;
+            let to = self.topic(link.input, Direction::Input)?;
+            if !seen.insert((link.output, link.input)) {
+                return Err(invalid("Duplicate internal link").into());
+            }
+            pairs.extend(LinkCompatibility::required_conversions(
+                &from.declaration,
+                &to.declaration,
+            ));
+        }
+        let conversions = definitions.conversions(pairs).await?;
+        for link in links {
+            let from = self.topic(link.output, Direction::Output)?;
+            let to = self.topic(link.input, Direction::Input)?;
+            if LinkCompatibility::compare(&from.declaration, &to.declaration, &conversions)
+                .issue
+                .is_some()
+            {
+                return Err(invalid("Incompatible internal link").into());
+            }
+            link.output = from.uuid;
+            link.input = to.uuid;
+        }
+        Ok(())
+    }
+
+    fn dashboards(
+        &mut self,
+        boards: Vec<ArchiveBoard>,
+        creator: Uuid,
+        limits: &RestoreLimits,
+    ) -> Result<Vec<Dashboard>, Fault> {
+        for board in &boards {
+            self.allocate(board.uuid)?;
+            for tile in &board.tiles {
+                self.allocate(tile.uuid)?;
+            }
+        }
+        let mut result = Vec::new();
+        for board in boards {
+            if !Dashboard::permitted_name(&board.name) || board.tiles.len() > Dashboard::MAX_TILES {
+                return Err(invalid("Invalid dashboard"));
+            }
+            validate_timing(board.time_range_seconds, board.refresh_seconds)?;
+            let mut target = Dashboard::new(board.name, creator, Utc::now().naive_utc());
+            target.uuid = self.ids[&board.uuid];
+            target.time_range_seconds = board.time_range_seconds;
+            target.refresh_seconds = board.refresh_seconds;
+            for mut tile in board.tiles {
+                tile.uuid = self.ids[&tile.uuid];
+                let mut pending = HashMap::new();
+                for hint in &mut tile.pending_bindings {
+                    let key = Uuid::new_v4();
+                    if self.topics.contains_key(&hint.key)
+                        || pending.insert(hint.key, key).is_some()
+                    {
+                        return Err(invalid("Invalid pending binding"));
+                    }
+                    hint.key = key;
+                }
+                let binding = |id: Uuid, input: bool| {
+                    pending
+                        .get(&id)
+                        .copied()
+                        .or_else(|| {
+                            self.topics
+                                .get(&id)
+                                .filter(|io| !input || io.direction == Direction::Input)
+                                .map(|io| io.uuid)
+                        })
+                        .ok_or_else(|| invalid("Invalid dashboard source"))
+                };
+                for source in &mut tile.sources {
+                    source.unit_io_uuid = binding(source.unit_io_uuid, false)?;
+                }
+                if let Some(control) = &mut tile.control {
+                    control.unit_io_uuid = binding(control.unit_io_uuid, true)?;
+                    for command in control
+                        .buttons
+                        .iter_mut()
+                        .flat_map(|button| &mut button.linked_commands)
+                    {
+                        command.unit_io_uuid = binding(command.unit_io_uuid, true)?;
+                    }
+                }
+                tile.validate(limits.sources).map_err(invalid)?;
+                target.tiles.push(tile);
+            }
+            result.push(target);
+        }
+        Ok(result)
+    }
+}
+
+async fn icon(images: &impl IconImages, encoded: &str) -> Result<IconContent, ApplicationError> {
+    let bytes = STANDARD
+        .decode(encoded)
+        .map_err(|_| invalid("Invalid account image"))?;
+    if bytes.len() > IconContent::MAX_BYTES {
+        return Err(invalid("Image exceeds the instance limit").into());
+    }
+    images.read(bytes).await
+}
+
+impl<
+    R: MigrationStore,
+    A: ArchiveCodec,
+    V: RepositoryCredentialVault,
+    G: ArchiveGit,
+    M: TaggedManifestReader,
+    E: RestoreEnvironment,
+    I: IconImages,
+    D: RepositoryDefinitions,
+    N: ProcessorNotifier,
+> Import for ImportAccount<R, A, V, G, M, E, I, D, N>
+{
+    async fn execute(
+        &self,
+        slot: &MigrationSlot,
+        task: Uuid,
+        file: Vec<u8>,
+        key: String,
+    ) -> Result<(), ApplicationError> {
+        validate_upload(&file, &key)?;
+        let creator = slot.creator;
+        let archive = self.archive.unpack(file, key).await?;
+        if archive.format_version != AccountArchive::VERSION
+            || !NotificationSettings::valid_schedule(&archive.profile.schedule)
+            || archive
+                .profile
+                .login
+                .as_deref()
+                .is_some_and(|login| !NamePolicy::allows(login))
+        {
+            return Err(invalid("Unsupported version or invalid profile").into());
+        }
+        let limits = self.store.restore_limits().await?;
+        let profile_icon = icon(&self.images, &archive.profile.icon).await?;
+        let mut refs = References::default();
+        let mut repositories = Vec::new();
+        let mut urls = HashSet::new();
+        let mut assets = HashMap::<_, HashSet<_>>::new();
+        for unit in &archive.units {
+            if let Some(name) = unit.asset.as_deref() {
+                assets
+                    .entry((unit.repo, unit.selected_tag))
+                    .or_default()
+                    .insert(name);
+            }
+        }
+        let mut budget = RepositorySnapshot::MAX_BYTES;
+        for repo in archive.repositories {
+            if !urls.insert(repo.url.clone())
+                || !RepositoryAddress::is_valid(&repo.url)
+                || repo.tags.is_empty()
+                || repo.public == repo.credentials.is_some()
+                || !archive.units.iter().any(|unit| unit.repo == repo.uuid)
+            {
+                return Err(invalid("Invalid repository in archive").into());
+            }
+            refs.allocate(repo.uuid)?;
+            let previous = self.store.existing_repo(&repo.url).await?;
+            if previous.as_ref().is_some_and(|r| {
+                r.blocked || r.public != repo.public || r.platform != repo.platform.as_wire()
+            }) {
+                return Err(
+                    invalid("Repository is blocked or conflicts with the target catalog").into(),
+                );
+            }
+            let encrypted_credentials = if let Some(credentials) = &repo.credentials {
+                if credentials.username.is_empty() || credentials.pat_token.is_empty() {
+                    return Err(invalid("Invalid private repository credentials").into());
+                }
+                let mut entries = self.vault.open(
+                    previous
+                        .as_ref()
+                        .and_then(|r| r.encrypted_credentials.as_deref()),
+                )?;
+                entries.set(
+                    creator,
+                    RepositoryCredential {
+                        credentials: credentials.clone(),
+                        status: CredentialStatus::Valid,
+                    },
+                );
+                Some(self.vault.seal(&entries)?)
+            } else {
+                None
+            };
+            let mut wanted = HashMap::new();
+            for tag in &repo.tags {
+                refs.allocate(tag.uuid)?;
+                if tag.name.is_empty() || wanted.insert(tag.name.as_str(), tag.uuid).is_some() {
+                    return Err(invalid("Missing or duplicate tag name").into());
+                }
+            }
+            let snapshot = self.git.read_repo(&repo).await?;
+            let mut tags = Vec::with_capacity(wanted.len());
+            let mut front = RepositoryFront::default();
+            let now = Utc::now();
+            for group in snapshot.tag_groups {
+                let mut matches = group
+                    .tags
+                    .into_iter()
+                    .filter_map(|tag| wanted.remove(tag.tag_name.as_str()).map(|uuid| (uuid, tag)))
+                    .peekable();
+                if matches.peek().is_none() {
+                    continue;
+                }
+                let bytes = group
+                    .unit_yml_file
+                    .ok_or_else(|| invalid("Tag has no unit.yml"))?;
+                ManifestFile::validate_size(bytes.len())?;
+                budget = budget
+                    .checked_sub(bytes.len())
+                    .ok_or_else(|| invalid("Verified Git data exceeds the instance limit"))?;
+                let manifest = Arc::new(self.manifests.parse(bytes.clone()).await?);
+                let content = Arc::new(bytes);
+                let branches: Arc<[String]> = group.available_branches.into();
+                for (uuid, tag) in matches {
+                    let published = tag.release_publish_datetime.is_some_and(|date| date <= now);
+                    for name in assets.remove(&(repo.uuid, uuid)).into_iter().flatten() {
+                        let asset = tag
+                            .assets
+                            .iter()
+                            .flatten()
+                            .find(|asset| published && asset.name == name)
+                            .ok_or_else(|| invalid("Release asset is missing"))?;
+                        self.git.check_asset(&repo, asset).await?;
+                    }
+                    front.consider(&tag, &branches, &manifest, now);
+                    refs.versions.insert(
+                        uuid,
+                        Version {
+                            repo: repo.uuid,
+                            branches: branches.clone(),
+                            name: tag.tag_name.clone(),
+                            manifest: manifest.clone(),
+                        },
+                    );
+                    tags.push(RestoreTag {
+                        uuid,
+                        tag,
+                        branches: branches.clone(),
+                        manifest: content.clone(),
+                    });
+                }
+            }
+            if !wanted.is_empty() {
+                return Err(invalid("Repository tag is no longer available").into());
+            }
+            let generated = self.images.generate(repo.url.clone()).await?;
+            repositories.push(RestoreRepo {
+                data: repo,
+                previous,
+                encrypted_credentials,
+                tags,
+                icon: generated,
+                branches: snapshot.branches,
+                search: front.search,
+                latest_release: front.latest_release,
+            });
+        }
+        let mut units = Vec::new();
+        for mut unit in archive.units {
+            let version = refs.unit(&mut unit, &limits)?;
+            let image = icon(&self.images, &unit.icon).await?;
+            self.environments
+                .restore(&mut unit, &version.manifest, &version.name)
+                .await?;
+            units.push(RestoreUnit {
+                data: unit,
+                icon: image,
+            });
+        }
+        let mut links = archive.links;
+        refs.links(&mut links, &self.definitions).await?;
+        let dashboards = refs.dashboards(archive.dashboards, creator, &limits)?;
+        self.store
+            .restore_account(
+                creator,
+                task,
+                RestorePlan {
+                    profile: archive.profile,
+                    icon: profile_icon,
+                    repositories,
+                    units,
+                    links,
+                    dashboards,
+                    identifiers: refs.ids,
+                },
+            )
+            .await?;
+        self.notifier.reload().await;
+        Ok(())
+    }
+}
+
+impl RestorePlan {
+    pub fn resolve_dashboard_links(boards: &mut [Dashboard], ids: &HashMap<Uuid, Uuid>) {
+        for tile in boards.iter_mut().flat_map(|board| &mut board.tiles) {
+            if let Some(link) = &mut tile.link
+                && (link.url.starts_with('/') || link.url.starts_with("#tile="))
+            {
+                let old = link.url.clone();
+                for segment in old.split(['/', '=', '?', '&', '#']) {
+                    if let Ok(uuid) = Uuid::parse_str(segment)
+                        && let Some(new) = ids.get(&uuid)
+                    {
+                        link.url = link.url.replace(segment, &new.to_string());
+                    }
+                }
+            }
+        }
+    }
+}

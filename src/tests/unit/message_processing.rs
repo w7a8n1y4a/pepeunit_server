@@ -20,6 +20,7 @@ use crate::entities::{
     telemetry::data_pipe::{AlertTarget, DataPipeConfig, Sample},
 };
 use crate::interface_adapters::outbound::documents::unit_manifest::UnitManifestRepository;
+use crate::use_cases::federation::delivery::{Destination, Dispatch};
 use crate::use_cases::telemetry::{
     configuration::{
         ConfigurationRepository, ConfigurationRows, ConfiguredPipe, Link, PipeConfiguration,
@@ -138,6 +139,7 @@ output:
                 }],
                 nodes,
                 links,
+                external: vec![],
             }))),
             definitions: Definitions(manifest),
         }
@@ -163,6 +165,7 @@ output:
 
 #[derive(Default)]
 struct RecordedMessages {
+    external: Mutex<Vec<Dispatch>>,
     effects: Mutex<Vec<MessageEffect>>,
     publications: Mutex<Vec<OutgoingMessage>>,
     forwarding: Mutex<Vec<bool>>,
@@ -172,6 +175,11 @@ struct RecordedMessages {
 }
 
 impl MessagePorts for RecordedMessages {
+    async fn external(&self, message: Dispatch) -> Result<()> {
+        self.external.lock().unwrap().push(message);
+        Ok(())
+    }
+
     async fn effect(&self, effect: MessageEffect) -> Result<()> {
         self.effects.lock().unwrap().push(effect);
         Ok(())
@@ -526,7 +534,46 @@ async fn mqtt_state_validates_nested_fields_and_rejects_flat_reports() -> Result
     Ok(())
 }
 
+async fn mqtt_federation_forwards_only_matching_destinations_and_keeps_local_routes() -> Result<()>
+{
+    let mut fixture = ProcessorFixture::new().await?;
+    let ports = RecordedMessages::default();
+    let options = options();
+    let mut process = ProcessMessage::new(&ports, &options);
+    let destinations = ["a", "b"].map(|peer| Destination {
+        peer: peer.repeat(64),
+        proposal: Uuid::new_v4(),
+        input: Uuid::new_v4(),
+    });
+    for topic in ["broadcast", "selected"] {
+        fixture
+            .snapshot
+            .external
+            .insert(fixture.topics[topic], destinations.to_vec());
+    }
+    let selected = json!({"input_uuid":destinations[1].input,"data":7});
+    for message in [
+        fixture.message("broadcast", Bytes::from_static(b"3")),
+        fixture.message("selected", selected.to_string()),
+        fixture.message(
+            "selected",
+            json!({"input_uuid":fixture.topics["a"],"data":4}).to_string(),
+        ),
+    ] {
+        process.execute(&fixture.snapshot, None, message).await?;
+    }
+    let external = ports.external.lock().unwrap();
+    assert_eq!(external.len(), 3);
+    assert_eq!(external[0].value, 3);
+    assert_eq!(external[1].value, 3);
+    assert_eq!(external[2].value, selected);
+    assert_eq!(external[2].destination.proposal, destinations[1].proposal);
+    assert_eq!(ports.publications.lock().unwrap().len(), 3);
+    Ok(())
+}
+
 unit_cases! {
+    async mqtt_federation_forwards_only_matching_destinations_and_keeps_local_routes,
     async mqtt_processing_preserves_payload_qos_and_the_selected_recipient,
     async mqtt_processing_persists_transformed_samples_independently_of_alerts,
     async mqtt_state_confirms_the_selected_tag_and_log_batches_normalize_event_times,

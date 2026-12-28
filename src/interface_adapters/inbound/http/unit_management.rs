@@ -147,9 +147,6 @@ impl UnitBody {
         let mut detail = Vec::new();
         let repo_uuid =
             ValidationIssue::body_uuid(&fields, "repo_uuid").map_err(|issue| detail.push(issue));
-        let visibility = ValidationIssue::required_field(&fields, "visibility_level")
-            .and_then(|value| ValidationIssue::visibility(value, "visibility_level"))
-            .map_err(|issue| detail.push(issue));
         let name = ValidationIssue::text(&fields, "name").map_err(|issue| detail.push(issue));
         let branch =
             ValidationIssue::text(&fields, "target_branch").map_err(|issue| detail.push(issue));
@@ -161,13 +158,12 @@ impl UnitBody {
             .map_err(|issue| detail.push(issue));
         let (
             Ok(repo_uuid),
-            Ok(visibility_level),
             Ok(name),
             Ok(target_branch),
             Ok(is_auto_update_unit),
             Ok(target_firmware_asset),
             Ok(repository_tag_uuid),
-        ) = (repo_uuid, visibility, name, branch, auto, asset, tag)
+        ) = (repo_uuid, name, branch, auto, asset, tag)
         else {
             return Err(ApiError::Request(ValidationResponse { detail }));
         };
@@ -176,7 +172,7 @@ impl UnitBody {
         }
         Ok(NewUnitCommand {
             repository: RepositoryId(repo_uuid),
-            visibility_level,
+            visibility_level: crate::entities::devices::topics::Visibility::Private,
             name,
             target_branch,
             is_auto_update_unit,

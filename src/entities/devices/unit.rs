@@ -41,6 +41,7 @@ pub struct Unit {
     pub last_update_datetime: NaiveDateTime,
     pub creator_uuid: Uuid,
     pub repo_uuid: Uuid,
+    pub has_env_override: bool,
     pub cipher_env_dict: Option<String>,
     pub firmware_update_status: Option<FirmwareUpdateStatus>,
     pub firmware_update_error: Option<String>,

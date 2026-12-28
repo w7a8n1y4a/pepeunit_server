@@ -78,12 +78,17 @@ impl From<Peer> for DashboardInstance {
     fn from(peer: Peer) -> Self {
         let version = peer.state.as_ref().and_then(|state| {
             state
-                .get("version")
+                .get("instance")
+                .and_then(|v| v.get("version"))
+                .or_else(|| state.get("version"))
                 .and_then(Value::as_str)
                 .filter(|version| !version.is_empty())
                 .map(str::to_owned)
         });
-        let metrics = peer.state.as_ref().and_then(|state| state.get("metrics"));
+        let metrics = peer
+            .state
+            .as_ref()
+            .and_then(|state| state.get("state").or_else(|| state.get("metrics")));
         let count = |key| {
             metrics
                 .and_then(|metrics| metrics.get(key))
@@ -101,11 +106,12 @@ impl From<Peer> for DashboardInstance {
             user_count: count("user_count"),
             unit_count: count("unit_count"),
             repo_count: count("repo_count"),
-            flags: Self::flags(
-                peer.state
-                    .as_ref()
-                    .and_then(|state| state.get("feature_flags")),
-            ),
+            flags: Self::flags(peer.state.as_ref().and_then(|state| {
+                state
+                    .get("instance")
+                    .and_then(|v| v.get("feature_flags"))
+                    .or_else(|| state.get("feature_flags"))
+            })),
         }
     }
 }
@@ -240,7 +246,10 @@ impl<P: PeerCollections + DashboardFederationStore> ReadPublicDashboard<P> {
             is_up: Some(true),
             version: Some(instance.version.clone()),
             last_scraped_at: local_peer.and_then(|peer| peer.last_success_datetime),
-            first_seen_at: local_peer.map(|peer| peer.create_datetime),
+            first_seen_at: local_peer
+                .map(|peer| peer.create_datetime)
+                .or(instance.state.last_successful_start_datetime)
+                .or(Some(instance.state.instance_datetime)),
             user_count: Some(instance.metrics.user_count),
             unit_count: Some(instance.metrics.unit_count),
             repo_count: Some(instance.metrics.repo_count),

@@ -193,17 +193,17 @@ impl Run {
             "Firmware state filter must scope results before pagination"
         );
         ensure!(
-            self.api.get(&path, None).await?["name"] == name,
-            "Public unit cannot be read"
+            self.api.get(&path, Some(&other.token)).await?["name"] == name,
+            "Unit summary cannot be read"
         );
         let documentation = self
             .api
-            .get(&format!("{path}/firmware/documentation"), None)
+            .get(&format!("{path}/firmware/documentation"), Some(&user.token))
             .await?;
         ensure!(
             documentation["repository_tag_uuid"] == repo.tag_uuid
                 && !Api::field(&documentation, "revision")?.is_empty(),
-            "Public documentation did not identify the selected version"
+            "Firmware documentation did not identify the selected version"
         );
         for token in [&other.token, &self.owner] {
             Api::expect_error(
@@ -350,159 +350,250 @@ impl Run {
         let row = self.unit(&user, &repo, "Private").await?;
         let device = Device::configure(&self.api, &user.token, &row).await?;
         let output = device.topic("output", "output_counter")?;
-        for (id, resource, list, items) in [
-            (device.uuid.as_str(), "Unit", "/units", "units"),
-            (output.uuid.as_str(), "UnitIO", "/unit-io", "unit_ios"),
+        let unit_fields = [
+            "uuid",
+            "icon_uuid",
+            "name",
+            "create_datetime",
+            "creator_uuid",
+            "is_offline",
+            "last_update_datetime",
+            "unit_ios",
+        ];
+        let io_fields = ["uuid", "unit_uuid", "creator_uuid", "topic_name", "type"];
+        let summary = |record: &Value, fields: &[&str]| {
+            record.as_object().is_some_and(|object| {
+                object.len() == fields.len() && fields.iter().all(|key| object.contains_key(*key))
+            })
+        };
+        for (id, list, items, private, fields) in [
+            (
+                device.uuid.as_str(),
+                "/units",
+                "units",
+                "firmware/documentation",
+                &unit_fields[..],
+            ),
+            (
+                output.uuid.as_str(),
+                "/unit-io",
+                "unit_ios",
+                "schema",
+                &io_fields[..],
+            ),
         ] {
-            let endpoint = format!("{list}/{id}");
-            let details_path = if resource == "UnitIO" {
-                format!("{endpoint}/schema")
-            } else {
-                format!("{endpoint}/firmware/documentation")
-            };
-            let grant_path = "/permissions";
-            let body = json!({"resource_type": resource, "resource_uuid": id, "agent_type": "User", "agent_uuid": other.uuid});
-            let check_listing = |token: Option<&str>, visible: bool| {
-                let request = self
-                    .api
+            let path = format!("{list}/{id}");
+            let listing = |token: Option<&str>| {
+                self.api
                     .request(Method::GET, list, token)
-                    .query(&[("uuids", id), ("limit", "1")]);
-                async move {
-                    let result = Api::json(request, StatusCode::OK).await?;
-                    let rows = result[items].as_array().context("Missing device list")?;
-                    let count = usize::from(visible);
-                    ensure!(
-                        result["count"] == count
-                            && rows.len() == count
-                            && (!visible || rows[0]["uuid"] == id),
-                        "{resource} list visibility disagrees with the direct read: {result}"
-                    );
-                    Ok::<_, anyhow::Error>(())
-                }
+                    .query(&[("uuids", id), ("limit", "1")])
             };
-            Api::expect_error(
-                self.api.request(Method::GET, &endpoint, None),
-                StatusCode::FORBIDDEN,
-                "ACCESS_VISIBILITY_LEVEL_NOT_ALLOWED",
-            )
-            .await?;
-            check_listing(None, false).await?;
+            for request in [listing(None), self.api.request(Method::GET, &path, None)] {
+                Api::expect_error(
+                    request,
+                    StatusCode::FORBIDDEN,
+                    "ACCESS_AGENT_TYPE_NOT_ALLOWED",
+                )
+                .await?;
+            }
+            let owner = self.api.get(&path, Some(&user.token)).await?;
             ensure!(
-                self.api.get(&endpoint, Some(&user.token)).await?["uuid"] == id,
-                "Creator could not read its own resource"
+                owner["uuid"] == id && owner.get("visibility_level").is_none(),
+                "Creator received an outdated response"
             );
-            check_listing(Some(&user.token), true).await?;
+            let sensitive = if items == "units" {
+                "unit_state"
+            } else {
+                "state"
+            };
             ensure!(
-                self.api.get(&endpoint, Some(device.token()?)).await?["uuid"] == id,
-                "Unit could not read its own resource"
+                owner.get(sensitive).is_some(),
+                "Creator cannot inspect state"
             );
-            check_listing(Some(device.token()?), true).await?;
+            let details = self
+                .api
+                .get(&format!("{path}/{private}"), Some(&user.token))
+                .await?;
+            ensure!(details.is_object(), "Missing owner details");
+            ensure!(
+                self.api.get(&path, Some(device.token()?)).await?["uuid"] == id,
+                "Device cannot read its own information"
+            );
             for token in [&other.token, &self.owner] {
-                Api::expect_error(
-                    self.api.request(Method::GET, &endpoint, Some(token)),
-                    StatusCode::FORBIDDEN,
-                    "ACCESS_PRIVATE_VISIBILITY",
-                )
-                .await?;
-                check_listing(Some(token), false).await?;
-                Api::expect_error(
-                    self.api.request(Method::GET, &details_path, Some(token)),
-                    StatusCode::FORBIDDEN,
-                    "ACCESS_PRIVATE_VISIBILITY",
-                )
-                .await?;
+                let card = self.api.get(&path, Some(token)).await?;
+                ensure!(
+                    card["uuid"] == id && summary(&card, fields),
+                    "Unexpected fields in another user's {items} summary"
+                );
+                let page = Api::json(listing(Some(token)), StatusCode::OK).await?;
+                ensure!(
+                    page["count"] == 1
+                        && page[items][0]["uuid"] == id
+                        && summary(&page[items][0], fields),
+                    "Unexpected {items} list summary"
+                );
                 Api::expect_error(
                     self.api
-                        .request(Method::POST, grant_path, Some(token))
-                        .json(&body),
+                        .request(Method::GET, &format!("{path}/{private}"), Some(token)),
                     StatusCode::FORBIDDEN,
                     "ACCESS_NOT_CREATOR",
                 )
                 .await?;
             }
-            for (field, value, code) in [
-                ("agent_type", "UnitIO", "PERMISSION_AGENT_TYPE_INVALID"),
-                ("resource_type", "User", "PERMISSION_RESOURCE_TYPE_INVALID"),
-                ("agent_uuid", user.uuid.as_str(), "PERMISSION_EXISTS"),
-            ] {
-                let mut invalid = body.clone();
-                invalid[field] = json!(value);
-                Api::expect_error(
-                    self.api
-                        .request(Method::POST, grant_path, Some(&user.token))
-                        .json(&invalid),
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    code,
-                )
-                .await?;
-            }
-            let permission = Api::json(
-                self.api
-                    .request(Method::POST, grant_path, Some(&user.token))
-                    .json(&body),
-                StatusCode::CREATED,
-            )
-            .await?;
-            ensure!(
-                permission["agent_uuid"] == other.uuid && permission["resource_uuid"] == id,
-                "Wrong permission granted"
-            );
-            Api::expect_error(
-                self.api
-                    .request(Method::POST, grant_path, Some(&user.token))
-                    .json(&body),
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "PERMISSION_EXISTS",
-            )
-            .await?;
-            let listing = Api::json(
-                self.api
-                    .request(Method::GET, "/permissions", Some(&user.token))
-                    .query(&[
-                        ("resource_type", resource),
-                        ("resource_uuid", id),
-                        ("limit", "0"),
-                    ]),
-                StatusCode::OK,
-            )
-            .await?;
-            ensure!(
-                listing == json!({"count": 1, "permissions": []}),
-                "Permission count must be calculated before pagination"
-            );
-            ensure!(
-                self.api.get(&endpoint, Some(&other.token)).await?["uuid"] == id,
-                "Grant did not allow reading"
-            );
-            check_listing(Some(&other.token), true).await?;
-            let details = self.api.get(&details_path, Some(&other.token)).await?;
-            if resource == "UnitIO" {
-                ensure!(
-                    !Api::field(&details, "yaml")?.is_empty(),
-                    "Grant did not give access to the topic declaration"
-                );
-            } else {
-                ensure!(
-                    details["repository_tag_uuid"] == repo.tag_uuid,
-                    "Grant did not give access to the selected firmware documentation"
-                );
-            }
-            Api::field(&permission, "uuid")?;
-            Api::expect(
-                self.api
-                    .request(Method::DELETE, grant_path, Some(&other.token))
-                    .query(&[("agent_uuid", other.uuid.as_str()), ("resource_uuid", id)]),
-                StatusCode::NO_CONTENT,
-            )
-            .await?;
-            Api::expect_error(
-                self.api.request(Method::GET, &endpoint, Some(&other.token)),
-                StatusCode::FORBIDDEN,
-                "ACCESS_PRIVATE_VISIBILITY",
-            )
-            .await?;
-            check_listing(Some(&other.token), false).await?;
         }
+        let included = Api::json(
+            self.api
+                .request(Method::GET, "/units", Some(&other.token))
+                .query(&[
+                    ("uuids", device.uuid.as_str()),
+                    ("is_include_output_unit_ios", "true"),
+                    ("unit_io_uuids", output.uuid.as_str()),
+                ]),
+            StatusCode::OK,
+        )
+        .await?;
+        let io = &included["units"][0]["unit_ios"][0];
+        ensure!(
+            io["uuid"] == output.uuid && summary(io, &io_fields),
+            "Embedded UnitIO is missing or discloses state"
+        );
+        for token in [&other.token, &self.owner] {
+            Api::expect_error(
+                self.api
+                    .request(
+                        Method::PATCH,
+                        &format!("/unit-io/{}", output.uuid),
+                        Some(token),
+                    )
+                    .json(&json!({"is_data_pipe_active":true})),
+                StatusCode::FORBIDDEN,
+                "ACCESS_NOT_CREATOR",
+            )
+            .await?;
+            Api::expect_error(
+                self.api.request(
+                    Method::GET,
+                    &format!("/units/{}/topics", device.uuid),
+                    Some(token),
+                ),
+                StatusCode::FORBIDDEN,
+                "ACCESS_NOT_CREATOR",
+            )
+            .await?;
+        }
+        Api::expect(self.api.request(Method::POST,"/permissions",Some(&user.token))
+            .json(&json!({"resource_type":"UnitIO","resource_uuid":output.uuid,"agent_type":"User","agent_uuid":other.uuid})),
+            StatusCode::NOT_FOUND).await?;
+        let target = Device::configure(
+            &self.api,
+            &other.token,
+            &self.unit(&other, &repo, "Private").await?,
+        )
+        .await?;
+        let input = target.topic("input", "binary_input")?;
+        let output = device.topic("output", "binary_output")?;
+        Api::expect_error(
+            self.api
+                .request(Method::POST, "/io-links", Some(&user.token))
+                .json(&json!({"input_uuid":input.uuid,"output_uuid":output.uuid})),
+            StatusCode::FORBIDDEN,
+            "ACCESS_NOT_CREATOR",
+        )
+        .await?;
+        let instance = self
+            .api
+            .get("/federation/summary", Some(&user.token))
+            .await?;
+        let fingerprint = Api::field(&instance, "instance_key_hash")?;
+        let links = "/federation/links";
+        let draft=Api::json(self.api.request(Method::POST,&format!("{links}/prepare"),Some(&user.token)).json(&json!({
+            "output_uuid":output.uuid,
+            "input":{"instance_key_hash":fingerprint,"unit_uuid":target.uuid,"unit_io_uuid":input.uuid,"owner_key_hash":""}
+        })),StatusCode::OK).await?;
+        let payload = Api::field(&draft, "payload")?;
+        let contract: Value = serde_json::from_str(payload)?;
+        ensure!(
+            contract["output"]["owner_key_hash"] == user.key.hash
+                && contract["input"]["owner_key_hash"] == other.key.hash
+                && contract["output"]["instance_key_hash"] == fingerprint
+                && contract["input"]["instance_key_hash"] == fingerprint,
+            "Prepared link endpoints do not identify their actual owners"
+        );
+        let proof = user.key.sign(payload)?;
+        let propose = || {
+            self.api
+                .request(Method::POST, links, Some(&user.token))
+                .json(&json!({"payload":payload,"signature":proof}))
+        };
+        let sent = Api::json(propose(), StatusCode::CREATED).await?;
+        let uuid = Api::field(&sent, "uuid")?;
+        ensure!(
+            sent["status"] == "Pending"
+                && sent["type"] == "Internal"
+                && sent["direction"] == "Output",
+            "Invalid proposal state"
+        );
+        let pending = Api::json(
+            self.api
+                .request(Method::GET, links, Some(&other.token))
+                .query(&[
+                    ("unit_io_uuid", input.uuid.as_str()),
+                    ("status", "Pending"),
+                    ("type", "Internal"),
+                ]),
+            StatusCode::OK,
+        )
+        .await?;
+        let received = &pending["links"][0];
+        ensure!(
+            pending["count"] == 1
+                && received["uuid"] == uuid
+                && received["direction"] == "Input"
+                && received["payload"] == payload
+                && received["output_signature"] == proof
+                && received["output_public_key"] == user.key.public_key,
+            "Invalid received proposal"
+        );
+        let accept = |signature: &str| {
+            self.api
+                .request(
+                    Method::POST,
+                    &format!("{links}/{uuid}/accept"),
+                    Some(&other.token),
+                )
+                .json(&json!({"signature":signature}))
+        };
+        Api::expect_error(
+            accept(&proof),
+            StatusCode::FORBIDDEN,
+            "ACCESS_SIGNATURE_MISMATCH",
+        )
+        .await?;
+        let signature = other.key.sign(payload)?;
+        let result = Api::json(accept(&signature), StatusCode::OK).await?;
+        ensure!(
+            result["status"] == "Active" && result["input_signature"] == signature,
+            "Missing acceptance proof"
+        );
+        let from = UnitConnection::connect(&device.environment).await?;
+        let mut to = UnitConnection::connect(&target.environment).await?;
+        to.subscribe(&input).await?;
+        let wire = Bytes::copy_from_slice(Uuid::new_v4().as_bytes());
+        from.wait_for_route(&output, &mut to, &input, wire.clone(), |message| {
+            message == &wire
+        })
+        .await?;
+        tokio::try_join!(from.disconnect(), to.disconnect())?;
+        Api::expect(
+            self.api.request(
+                Method::DELETE,
+                &format!("{links}/{uuid}"),
+                Some(&other.token),
+            ),
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        Api::expect_error(propose(), StatusCode::UNPROCESSABLE_ENTITY, "LINK_EXISTS").await?;
         Ok(())
     }
 

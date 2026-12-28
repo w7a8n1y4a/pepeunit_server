@@ -38,6 +38,7 @@ use crate::{
             },
         },
         errors::ApplicationError,
+        identity::accounts::{ChangeProfile, ProfileChanges, ReadUser},
         repositories::{
             RepositoryCredentialVault,
             mutation::{RepositorySnapshot, RepositoryTagGroup, SyncedTag},
@@ -118,6 +119,23 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     };
     let source = agent(owner);
     let target = agent(recipient);
+    let read = ReadUser(db.store.clone());
+    let change = ChangeProfile(db.store.clone());
+    let profile = read.execute(&source, owner).await?;
+    assert_eq!((profile.language, profile.time_zone), (None, None));
+    change
+        .execute(
+            &source,
+            owner,
+            ProfileChanges {
+                language: Some("ru".into()),
+                time_zone: Some(-570),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let other = read.execute(&target, owner).await?;
+    assert_eq!((other.language, other.time_zone), (None, None));
     let dashboard = CreateDashboard(db.store.clone())
         .execute(&source, "readings".into())
         .await?;
@@ -251,6 +269,8 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     .fetch_one(&db.sql)
     .await?;
     let mut snapshot = AccountDocuments::decode(&file, &key)?;
+    assert_eq!(snapshot.profile.language.as_deref(), Some("ru"));
+    assert_eq!(snapshot.profile.time_zone, Some(-570));
     assert_eq!(
         serde_json::to_value(&snapshot.repositories[0].tags)?,
         json!([{"uuid":tag,"name":"v1"},{"uuid":current,"name":"v2"}])
@@ -284,6 +304,8 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     for (field, replacement) in [
         ("/format_version", json!(999)),
         ("/profile/schedule", json!("27:93")),
+        ("/profile/language", json!("RU")),
+        ("/profile/time_zone", json!(15)),
         ("/repositories/0/tags/0/name", json!("missing")),
         ("/repositories/0/tags/0/name", json!("")),
         ("/repositories/0/tags/0/name", json!("v2")),
@@ -335,6 +357,9 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
         .fetch_one(&db.sql)
         .await?;
     assert_eq!(status, "Success");
+    let restored = read.execute(&target, recipient).await?;
+    assert_eq!(restored.language.as_deref(), Some("ru"));
+    assert_eq!(restored.time_zone, Some(-570));
     let (new, storage): (Uuid, String) = sqlx::query_as(
         "SELECT uuid,cipher_state_storage FROM units WHERE creator_uuid=$1 AND name='source'",
     )
@@ -427,12 +452,17 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
         pat_token: "sample-token".into(),
     });
     snapshot.dashboards.clear();
+    snapshot.profile.language = None;
+    snapshot.profile.time_zone = None;
     snapshot.units[0].name = "private".into();
     let private = AccountDocuments::encode(&snapshot)?;
     let private_task = start.execute(&slot, OperationKind::ImportAccount).await?;
     importer
         .execute(&slot, private_task, private.file, private.key)
         .await?;
+    let profile = read.execute(&target, recipient).await?;
+    assert_eq!(profile.language.as_deref(), Some("ru"));
+    assert_eq!(profile.time_zone, Some(-570));
     let private_cipher:String=sqlx::query_scalar("SELECT cipher_credentials_private_repository FROM repo WHERE repository_url=$1 AND creator_uuid=$2")
         .bind(&snapshot.repositories[0].url).bind(recipient).fetch_one(&db.sql).await?;
     assert!(!private_cipher.contains("sample-token"));

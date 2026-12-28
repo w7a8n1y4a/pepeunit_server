@@ -5,6 +5,7 @@ use crate::entities::{
         compatibility::LinkCompatibility, environment::DeviceEnvironment, payload::Declaration,
         topics::Direction, unit::UnitTelemetry,
     },
+    identity::accounts::UserProfile,
     notifications::NotificationSettings,
     repositories::{CredentialStatus, RepositoryAddress, RepositoryCredential},
     shared::name::NamePolicy,
@@ -311,6 +312,15 @@ impl<
         let archive = self.archive.unpack(file, key).await?;
         if archive.format_version != AccountArchive::VERSION
             || !NotificationSettings::valid_schedule(&archive.profile.schedule)
+            || archive
+                .profile
+                .language
+                .as_deref()
+                .is_some_and(|language| !UserProfile::LANGUAGES.contains(&language))
+            || archive
+                .profile
+                .time_zone
+                .is_some_and(|offset| !UserProfile::TIME_ZONES.contains(&offset))
             || archive
                 .profile
                 .login

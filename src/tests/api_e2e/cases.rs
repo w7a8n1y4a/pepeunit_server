@@ -525,8 +525,81 @@ impl Run {
         }
         let profile = self.api.get(&member, Some(&user.token)).await?;
         ensure!(
-            profile["login"] == user.login,
-            "An invalid change replaced the login"
+            profile["login"] == user.login
+                && profile["language"].is_null()
+                && profile["time_zone"].is_null(),
+            "An invalid change replaced the login or the instance supplied local defaults"
+        );
+        let patch = |body: Value| {
+            self.api
+                .request(Method::PATCH, &member, Some(&user.token))
+                .json(&body)
+        };
+        let name = self.name('p');
+        let changed = Api::json(
+            patch(json!({"login":name,"language":"ru","time_zone":345})),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            changed["login"] == name && changed["language"] == "ru" && changed["time_zone"] == 345,
+            "A profile update did not return the saved preferences"
+        );
+        for (fields, code) in [
+            (
+                json!({"language":"RU","time_zone":0}),
+                "USER_LANGUAGE_INVALID",
+            ),
+            (
+                json!({"time_zone":15,"language":"en"}),
+                "USER_TIME_ZONE_INVALID",
+            ),
+        ] {
+            Api::expect_error(patch(fields), StatusCode::UNPROCESSABLE_ENTITY, code).await?;
+        }
+        for invalid in [json!("180"), json!(false), json!(5.5)] {
+            Api::expect(
+                patch(json!({"time_zone":invalid})),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            )
+            .await?;
+        }
+        Api::expect_error(
+            self.api
+                .request(Method::PATCH, &member, Some(&other.token))
+                .json(&json!({"language":"en"})),
+            StatusCode::FORBIDDEN,
+            "ACCESS_NOT_CREATOR",
+        )
+        .await?;
+        ensure!(
+            self.api.get(&member, Some(&user.token)).await? == changed,
+            "An invalid or unauthorized change overwrote profile data"
+        );
+        let public = self.api.get(&member, Some(&other.token)).await?;
+        ensure!(
+            public.get("language").is_none() && public.get("time_zone").is_none(),
+            "Another user could read private preferences"
+        );
+        let legacy = Api::json(patch(json!({"login":user.login})), StatusCode::OK).await?;
+        ensure!(
+            legacy["login"] == user.login
+                && legacy["language"] == "ru"
+                && legacy["time_zone"] == 345,
+            "A login-only update overwrote preferences"
+        );
+        Api::json(patch(json!({"language":"en"})), StatusCode::OK).await?;
+        Api::json(
+            patch(json!({"time_zone":0,"language":null})),
+            StatusCode::OK,
+        )
+        .await?;
+        let updated = self.api.get(&member, Some(&user.token)).await?;
+        ensure!(
+            updated["login"] == user.login
+                && updated["language"] == "en"
+                && updated["time_zone"] == 0,
+            "Partial preference updates did not preserve the other profile fields"
         );
         let malformed = "0".repeat(64);
         for (digest, code) in [
@@ -627,6 +700,10 @@ impl Run {
                 "Invalid user pagination"
             );
             for user in users {
+                ensure!(
+                    user.get("language").is_none() && user.get("time_zone").is_none(),
+                    "The user list exposed private preferences"
+                );
                 seen.insert(Api::field(user, "uuid")?.to_owned());
             }
         }

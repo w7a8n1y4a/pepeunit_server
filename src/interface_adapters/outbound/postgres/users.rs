@@ -15,7 +15,9 @@ use crate::entities::notifications::NotificationSettings;
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::OwnerAccount;
-use crate::use_cases::identity::accounts::{InstanceOwnerStore, UserFilter, UserProfiles};
+use crate::use_cases::identity::accounts::{
+    InstanceOwnerStore, ProfileChanges, UserFilter, UserProfiles,
+};
 use crate::use_cases::identity::registration::{
     AccountAccess, AccountRegistration, PublicIdentity, UserQuota,
 };
@@ -73,6 +75,8 @@ pub(super) struct UserRow {
     role: String,
     status: String,
     login: Option<String>,
+    language: Option<String>,
+    time_zone: Option<i16>,
     telegram_chat_id: Option<String>,
     public_key: String,
     hash_public_key: String,
@@ -89,6 +93,8 @@ impl TryFrom<UserRow> for UserProfile {
             role: UserRole::from_wire(&row.role).context("Invalid user role")?,
             status: UserStatus::from_wire(&row.status).context("Invalid user status")?,
             login: row.login,
+            language: row.language,
+            time_zone: row.time_zone,
             telegram_chat_id: row.telegram_chat_id,
             public_key: row.public_key,
             hash_public_key: row.hash_public_key,
@@ -98,7 +104,8 @@ impl TryFrom<UserRow> for UserProfile {
 }
 
 impl UserRow {
-    pub(super) const COLUMNS: &str = "uuid, icon_uuid, role, status, login, telegram_chat_id,
+    pub(super) const COLUMNS: &str =
+        "uuid, icon_uuid, role, status, login, language, time_zone, telegram_chat_id,
          public_key, hash_public_key, create_datetime";
 
     fn filter_list(query: &mut QueryBuilder<Postgres>, filter: &UserFilter, search: &[String]) {
@@ -181,17 +188,27 @@ impl UserProfiles for PostgresStore {
         Ok(Paged { total_count, items })
     }
 
-    async fn put_login(&self, uuid: Uuid, login: &str) -> Result<Option<UserProfile>> {
-        let row: Option<UserRow> = sqlx::query_as(
-            "UPDATE users SET login = $2 WHERE uuid = $1
-             RETURNING uuid, icon_uuid, role, status, login, telegram_chat_id, public_key, hash_public_key,
-                       create_datetime",
-        )
-        .bind(uuid)
-        .bind(login)
-        .fetch_optional(&self.pool)
-        .await
-        .context("Change user login")?;
+    async fn update_profile(
+        &self,
+        uuid: Uuid,
+        changes: ProfileChanges,
+    ) -> Result<Option<UserProfile>> {
+        let mut query = QueryBuilder::new("UPDATE users SET login = COALESCE(");
+        query
+            .push_bind(changes.login)
+            .push(", login), language = COALESCE(")
+            .push_bind(changes.language)
+            .push(", language), time_zone = COALESCE(")
+            .push_bind(changes.time_zone)
+            .push(", time_zone) WHERE uuid = ")
+            .push_bind(uuid)
+            .push(" RETURNING ")
+            .push(UserRow::COLUMNS);
+        let row = query
+            .build_query_as::<UserRow>()
+            .fetch_optional(&self.pool)
+            .await
+            .context("Change user profile")?;
         row.map(UserProfile::try_from).transpose()
     }
 }

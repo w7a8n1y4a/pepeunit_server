@@ -247,4 +247,6 @@ error_catalog! {
     UserPublicKeyHashInvalid => ("USER_PUBLIC_KEY_HASH_INVALID", 933_106),
     UserVerificationCodeNotFound => ("USER_VERIFICATION_CODE_NOT_FOUND", 933_107),
     UserUuidInvalid => ("USER_UUID_INVALID", 933_110),
+    UserLanguageInvalid => ("USER_LANGUAGE_INVALID", 933_111),
+    UserTimeZoneInvalid => ("USER_TIME_ZONE_INVALID", 933_112),
 }

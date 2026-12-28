@@ -466,18 +466,6 @@ impl ValidationIssue {
         }
     }
 
-    pub fn optional_string(
-        body: Option<Value>,
-        name: &'static str,
-    ) -> Result<Option<String>, ApiError> {
-        let mut fields = Self::object(body).map_err(Self::into_request)?;
-        match fields.remove(name) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(text)) => Ok(Some(text)),
-            Some(other) => Err(Self::string_type(name, other).into_request()),
-        }
-    }
-
     pub fn object(body: Option<Value>) -> Result<Map<String, Value>, Self> {
         match body {
             Some(Value::Object(fields)) => Ok(fields),

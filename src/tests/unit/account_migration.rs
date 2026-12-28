@@ -21,6 +21,8 @@ fn sample() -> AccountArchive {
         format_version: AccountArchive::VERSION,
         profile: Profile {
             login: Some("test-user".into()),
+            language: None,
+            time_zone: None,
             icon: String::new(),
             scheduled: false,
             schedule: "0 0 * * *".into(),

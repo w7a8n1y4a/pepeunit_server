@@ -109,7 +109,7 @@ use crate::use_cases::{
     },
     identity::{
         ResolveAgent,
-        accounts::{ChangeLogin, ListUsers, ReadUser},
+        accounts::{ChangeProfile, ListUsers, ReadUser},
         icons::{ReadIcon, UploadIcon},
         login::{AuthenticateUser, IssueLoginChallenge},
         registration::{ChangeAccountAccess, RegisterUser},
@@ -353,7 +353,7 @@ impl HttpRoutes<'_> {
                     identity: self.identity(),
                     read: ReadUser(self.postgres.clone()),
                     list: ListUsers(self.postgres.clone()),
-                    change_login: ChangeLogin(self.postgres.clone()),
+                    change_profile: ChangeProfile(self.postgres.clone()),
                     instance: self.published.clone(),
                 }
                 .router(API_V1_PATH),

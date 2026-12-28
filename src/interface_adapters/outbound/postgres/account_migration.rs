@@ -26,6 +26,8 @@ use uuid::Uuid;
 #[derive(sqlx::FromRow)]
 struct UserRow {
     login: Option<String>,
+    language: Option<String>,
+    time_zone: Option<i16>,
     image_bin: Vec<u8>,
     scheduled: bool,
     schedule: String,
@@ -101,7 +103,7 @@ async fn snapshot(
 ) -> Result<ExportSnapshot, ApplicationError> {
     let mut budget = AccountArchive::MAX_BYTES;
     let user=sqlx::query_as::<_,UserRow>(
-        "SELECT u.login,i.image_bin,coalesce(n.is_scheduled_alert_enable,true) AS scheduled,
+        "SELECT u.login,u.language,u.time_zone,i.image_bin,coalesce(n.is_scheduled_alert_enable,true) AS scheduled,
             coalesce(n.scheduled_notification_time,'16:00') AS schedule,
             coalesce(n.is_data_pipe_alert_enable,true) AS data_pipe_alert,
             coalesce(n.is_telegram_alert_enable,true) AS telegram_alert
@@ -110,6 +112,8 @@ async fn snapshot(
         .bind(creator).fetch_one(&mut *db).await.context("Read account profile")?;
     let profile = Profile {
         login: user.login,
+        language: user.language,
+        time_zone: user.time_zone,
         icon: STANDARD.encode(user.image_bin),
         scheduled: user.scheduled,
         schedule: user.schedule,
@@ -328,9 +332,19 @@ impl MigrationStore for PostgresStore {
         }
         let profile = plan.profile;
         let icon = stage_icon(&mut tx, plan.icon, now).await?;
-        let previous:Uuid=sqlx::query_scalar(
-            "UPDATE users SET login=COALESCE($2,login),icon_uuid=$3 WHERE uuid=$1 AND status='Active' RETURNING OLD.icon_uuid")
-            .bind(creator).bind(profile.login).bind(icon.uuid).fetch_one(&mut *tx).await.context("Restore profile")?;
+        let previous: Uuid = sqlx::query_scalar(
+            "UPDATE users SET login = COALESCE($2, login), icon_uuid = $3,
+                language = COALESCE($4, language), time_zone = COALESCE($5, time_zone)
+             WHERE uuid = $1 AND status = 'Active' RETURNING OLD.icon_uuid",
+        )
+        .bind(creator)
+        .bind(profile.login)
+        .bind(icon.uuid)
+        .bind(profile.language)
+        .bind(profile.time_zone)
+        .fetch_one(&mut *tx)
+        .await
+        .context("Restore profile")?;
         sqlx::query("DELETE FROM icons WHERE uuid=$1 AND NOT EXISTS(SELECT 1 FROM users WHERE icon_uuid=$1)
            AND NOT EXISTS(SELECT 1 FROM units WHERE icon_uuid=$1) AND NOT EXISTS(SELECT 1 FROM repo WHERE icon_uuid=$1)
            AND NOT EXISTS(SELECT 1 FROM instance_settings WHERE icon_uuid=$1)")

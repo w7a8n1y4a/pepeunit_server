@@ -10,7 +10,7 @@ use crate::entities::devices::{
 use crate::entities::instances::monitoring::TrafficPeriod;
 use crate::entities::operations::integration_tests::IntegrationTestsStats;
 use crate::entities::{
-    identity::{Agent, AgentType, UserAgent, UserRole, UserStatus},
+    identity::{Agent, AgentType, UserAgent, UserRole, UserStatus, accounts::UserProfile},
     shared::error_code::ErrorCode,
 };
 use crate::interface_adapters::outbound::security::{
@@ -39,6 +39,19 @@ use anyhow::{Context, Result};
 use chrono::{TimeZone, Utc};
 use serde_json::json;
 use uuid::Uuid;
+
+fn profile_preferences_match_the_public_schema() -> Result<()> {
+    let schema: serde_json::Value = serde_json::from_str(include_str!(
+        "../../interface_adapters/inbound/http/openapi-v1.json"
+    ))?;
+    let types = &schema["components"]["schemas"];
+    assert_eq!(types["UserLanguage"]["enum"], json!(UserProfile::LANGUAGES));
+    assert_eq!(
+        types["UserTimeZone"]["enum"],
+        json!(UserProfile::TIME_ZONES.to_vec())
+    );
+    Ok(())
+}
 
 fn tagged_manifest_preserves_markdown_documentation() -> Result<()> {
     let manifest = UnitManifestRepository::new()?
@@ -787,6 +800,7 @@ fn backend_tokens_preserve_claims_and_reject_another_signing_key() -> Result<()>
 }
 
 unit_cases! {
+    sync profile_preferences_match_the_public_schema,
     sync tagged_manifest_preserves_markdown_documentation,
     async readme_uses_compact_tables_and_command_names,
     sync aborted_api_e2e_runs_count_only_executed_scenarios_in_pass_rate,

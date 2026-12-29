@@ -141,10 +141,14 @@ macro_rules! list_filter {
 }
 
 async fn notify(tx: &mut Transaction<'_, Postgres>, link: &SignedLink) -> Result<()> {
-    let io = match link.status {
-        LinkStatus::Pending => link.proposal.input.unit_io_uuid,
-        LinkStatus::Active => link.proposal.output.unit_io_uuid,
+    let recipient = match link.status {
+        LinkStatus::Pending => link.proposal.recipient(),
+        LinkStatus::Active => link.proposal.initiator,
     };
+    if !link.proposal.internal() && link.direction != recipient {
+        return Ok(());
+    }
+    let io = link.proposal.sides(recipient).0.unit_io_uuid;
     sqlx::query("INSERT INTO notifications(uuid,create_datetime,type,data,user_uuid,is_processed,is_read)
         SELECT gen_random_uuid(),now() AT TIME ZONE 'UTC',$1,
             jsonb_build_object('proposal_uuid',$2::uuid,'status',$3::text,'unit_io_uuid',$4::uuid),io.creator_uuid,false,false FROM units_io io
@@ -304,9 +308,7 @@ impl LinkStore for PostgresStore {
         .await?
         .rows_affected() == 1;
         if created {
-            if internal || link.direction == Direction::Input {
-                notify(&mut tx, link).await?;
-            }
+            notify(&mut tx, link).await?;
             tx.commit().await?;
             return Ok(link.clone());
         }
@@ -342,14 +344,13 @@ impl LinkStore for PostgresStore {
         if existing.status == LinkStatus::Active {
             ensure!(existing.contract == link.contract, "ProposalConflict");
         } else {
-            sqlx::query("UPDATE links SET contract=$1, status='Active' WHERE uuid=$2")
+            sqlx::query("UPDATE links SET contract=$1, output_declaration=$2, status='Active' WHERE uuid=$3")
                 .bind(Json(&link.contract))
+                .bind(Json(&link.output_declaration))
                 .bind(link.uuid)
                 .execute(&mut *tx)
                 .await?;
-            if link.proposal.internal() || link.direction == Direction::Output {
-                notify(&mut tx, link).await?;
-            }
+            notify(&mut tx, link).await?;
         }
         tx.commit().await?;
         Ok(existing.status == LinkStatus::Pending)
@@ -386,17 +387,21 @@ impl LinkStore for PostgresStore {
     }
 
     async fn owner_key(&self, hash: &str) -> Result<Option<String>> {
-        let mut keys:Vec<String>=sqlx::query_scalar(
+        let mut keys: Vec<String> = sqlx::query_scalar(
             "SELECT public_key FROM users WHERE hash_public_key=$1
              UNION
              SELECT contract->>'output_public_key' FROM links
                WHERE remote_instance_key_hash IS NOT NULL AND status IN ('Pending','Active')
-                 AND contract->>'payload' IS NOT NULL
+                 AND contract->>'output_public_key' <> ''
                  AND (contract->>'payload')::jsonb->'output'->>'owner_key_hash'=$1
              UNION
              SELECT contract->>'input_public_key' FROM links
-               WHERE status='Active' AND (contract->>'payload')::jsonb->'input'->>'owner_key_hash'=$1 LIMIT 2")
-            .bind(hash).fetch_all(&self.pool).await?;
+               WHERE status IN ('Pending','Active') AND contract->>'input_public_key' <> ''
+                 AND (contract->>'payload')::jsonb->'input'->>'owner_key_hash'=$1 LIMIT 2",
+        )
+        .bind(hash)
+        .fetch_all(&self.pool)
+        .await?;
         ensure!(keys.len() <= 1, "OwnerVerificationFailed");
         Ok(keys.pop())
     }

@@ -5344,6 +5344,7 @@
                 "DataPipeAlert",
                 "FirmwareUpdateFailed",
                 "FederationLink",
+                "FederationPending",
                 "FederationKeyMismatch",
                 "IntegrationTests",
                 "ScanAllPeers",
@@ -6761,7 +6762,7 @@
           "I/O links"
         ],
         "operationId": "proposeLink",
-        "summary": "Submit a proposal signed by the output owner",
+        "summary": "Submit a proposal signed by the initiating endpoint owner",
         "security": [
           {
             "APIKeyHeader": []
@@ -6850,7 +6851,7 @@
           "I/O links"
         ],
         "operationId": "acceptLink",
-        "summary": "Accept a proposal with the input owner signature",
+        "summary": "Accept a proposal with the other endpoint owner signature",
         "security": [
           {
             "APIKeyHeader": []
@@ -10296,6 +10297,7 @@
           "DataPipeAlert",
           "FirmwareUpdateFailed",
           "FederationLink",
+          "FederationPending",
           "FederationKeyMismatch",
           "IntegrationTests",
           "ScanAllPeers",
@@ -12973,20 +12975,43 @@
         }
       },
       "PrepareLink": {
-        "type": "object",
-        "required": [
-          "output_uuid",
-          "input"
-        ],
-        "properties": {
-          "output_uuid": {
-            "type": "string",
-            "format": "uuid"
+        "description": "Choose one local endpoint you own. A local input can request a remote output on a trusted instance. A local output can propose to a remote input or to a different owner on the same instance.",
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "output_uuid",
+              "input"
+            ],
+            "properties": {
+              "output_uuid": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "input": {
+                "$ref": "#/components/schemas/LinkEndpoint"
+              }
+            }
           },
-          "input": {
-            "$ref": "#/components/schemas/LinkEndpoint"
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "input_uuid",
+              "output"
+            ],
+            "properties": {
+              "input_uuid": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "output": {
+                "$ref": "#/components/schemas/LinkEndpoint"
+              }
+            }
           }
-        }
+        ]
       },
       "PreparedLink": {
         "type": "object",
@@ -12996,7 +13021,7 @@
         "properties": {
           "payload": {
             "type": "string",
-            "description": "JSON text containing proposal_uuid, output and input. Both owners sign this string without reformatting it."
+            "description": "JSON text containing proposal_uuid, output and input. A remote output request also includes initiator set to Input. Both owners sign the exact UTF-8 bytes."
           }
         }
       },
@@ -13009,7 +13034,7 @@
         "properties": {
           "payload": {
             "type": "string",
-            "description": "JSON text containing proposal_uuid, output and input. Both owners sign this string without reformatting it."
+            "description": "JSON text containing proposal_uuid, output and input. A remote output request also includes initiator set to Input. Both owners sign the exact UTF-8 bytes."
           },
           "signature": {
             "type": "string",
@@ -13083,7 +13108,7 @@
           },
           "payload": {
             "type": "string",
-            "description": "JSON text containing proposal_uuid, output and input. Both owners sign this string without reformatting it."
+            "description": "JSON text containing proposal_uuid, output and input. A remote output request also includes initiator set to Input. Both owners sign the exact UTF-8 bytes."
           },
           "output_public_key": {
             "type": "string"
@@ -13106,7 +13131,7 @@
             ]
           }
         },
-        "description": "Local connections with one owner have only the required fields. Signed connections include the local direction, proposal, status and output proof. Active contracts include both proofs."
+        "description": "Local connections with one owner have only the required fields. Direction identifies the local endpoint. Pending proposals contain the proof of the initiating owner. For a request from the input, output_public_key and output_signature are empty until the output owner accepts. Active contracts include both proofs."
       },
       "ConnectionListItem": {
         "description": "Current local Unit and topic names are separate from the signed payload. Unavailable names on remote endpoints are null.",

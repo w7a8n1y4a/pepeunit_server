@@ -35,9 +35,37 @@ pub struct Proposal {
     pub proposal_uuid: Uuid,
     pub output: Endpoint,
     pub input: Endpoint,
+    #[serde(
+        default = "Proposal::default_initiator",
+        deserialize_with = "Proposal::input_initiator",
+        skip_serializing_if = "Proposal::from_output"
+    )]
+    pub initiator: Direction,
 }
 
 impl Proposal {
+    fn default_initiator() -> Direction {
+        Direction::Output
+    }
+
+    fn input_initiator<'de, D: serde::Deserializer<'de>>(source: D) -> Result<Direction, D::Error> {
+        match Direction::deserialize(source)? {
+            Direction::Input => Ok(Direction::Input),
+            Direction::Output => Err(serde::de::Error::custom("Unexpected initiator")),
+        }
+    }
+
+    fn from_output(initiator: &Direction) -> bool {
+        *initiator == Direction::Output
+    }
+
+    pub fn recipient(&self) -> Direction {
+        match self.initiator {
+            Direction::Input => Direction::Output,
+            Direction::Output => Direction::Input,
+        }
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         ensure!(text.len() <= 4096, "InvalidFrame");
         let value: Self =
@@ -46,7 +74,9 @@ impl Proposal {
             !value.proposal_uuid.is_nil()
                 && value.output.valid()
                 && value.input.valid()
-                && (!value.internal() || value.output.owner_key_hash != value.input.owner_key_hash),
+                && (!value.internal()
+                    || (value.initiator == Direction::Output
+                        && value.output.owner_key_hash != value.input.owner_key_hash)),
             "InvalidUnitIo"
         );
         Ok(value)
@@ -77,6 +107,31 @@ pub struct Contract {
     pub input_signature: Option<String>,
 }
 
+impl Contract {
+    pub fn proof(&self, side: Direction) -> Option<(&str, &str)> {
+        match side {
+            Direction::Output => Some((&self.output_public_key, &self.output_signature)),
+            Direction::Input => Some((
+                self.input_public_key.as_deref()?,
+                self.input_signature.as_deref()?,
+            )),
+        }
+    }
+
+    pub fn sign_side(&mut self, side: Direction, key: String, signature: String) {
+        match side {
+            Direction::Input => {
+                self.input_public_key = Some(key);
+                self.input_signature = Some(signature);
+            }
+            Direction::Output => {
+                self.output_public_key = key;
+                self.output_signature = signature;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
 pub enum LinkStatus {
     Pending,
@@ -105,6 +160,17 @@ pub struct SignedLink {
 }
 
 impl SignedLink {
+    pub fn can_send(&self) -> bool {
+        (self.direction == self.proposal.initiator) == (self.status == LinkStatus::Pending)
+    }
+
+    pub fn waiting_for_output(&self) -> bool {
+        self.direction == Direction::Input
+            && self.proposal.initiator == Direction::Input
+            && self.status == LinkStatus::Pending
+            && self.output_declaration.is_null()
+    }
+
     pub fn local(&self) -> &Endpoint {
         self.proposal.sides(self.direction).0
     }
@@ -114,12 +180,14 @@ impl SignedLink {
     }
 
     pub fn matches_proposal(&self, other: &Self) -> bool {
+        let initiator = self.proposal.initiator;
         self.direction == other.direction
             && self.creator_uuid == other.creator_uuid
             && self.contract.payload == other.contract.payload
-            && self.contract.output_signature == other.contract.output_signature
-            && self.contract.output_public_key == other.contract.output_public_key
-            && self.output_declaration == other.output_declaration
+            && self.contract.proof(initiator) == other.contract.proof(initiator)
+            && (self.output_declaration == other.output_declaration
+                || self.waiting_for_output()
+                || other.waiting_for_output())
     }
 }
 
@@ -129,6 +197,16 @@ pub enum LinkRequest {
     Proposal {
         output_declaration: Value,
         contract: Contract,
+    },
+    InputProposal {
+        input_declaration: Value,
+        contract: Contract,
+    },
+    OutputContract {
+        proposal_uuid: Uuid,
+        output_public_key: Option<String>,
+        output_signature: String,
+        output_declaration: Value,
     },
     Contract {
         proposal_uuid: Uuid,

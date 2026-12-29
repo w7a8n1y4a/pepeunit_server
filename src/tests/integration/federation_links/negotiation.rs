@@ -435,7 +435,101 @@ async fn federation_known_owner_key_is_omitted_and_retried_only_once_per_side() 
     Ok(())
 }
 
+async fn input_proposals_require_compatible_signed_endpoints_and_cannot_reopen_deleted_links()
+-> Result<()> {
+    let f = fixture(false).await?;
+    let a = f.source.transport.fingerprint();
+    let b = f.target.transport.fingerprint();
+    let draft = f
+        .target
+        .execute(
+            &f.recipient,
+            Action::PrepareInput {
+                input_uuid: f.input.unit_io_uuid,
+                output: Proposal::parse(&f.prepare().await?)?.output,
+            },
+        )
+        .await?;
+    let payload = draft["payload"].as_str().context("missing payload")?;
+    let proposal = Proposal::parse(payload)?;
+    let id = proposal.proposal_uuid;
+    let offer = f
+        .target
+        .execute(
+            &f.recipient,
+            Action::Propose {
+                payload: payload.into(),
+                signature: signature(&f.in_key, payload.as_bytes())?,
+            },
+        )
+        .await?;
+    let request = f.target.transport.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(request["stage"], "InputProposal");
+    let mut invalid = request.clone();
+    invalid["contract"]["input_signature"] = json!("invalid");
+    assert!(f.source.negotiate(b, invalid).await.is_err());
+    let mut invalid = request.clone();
+    invalid["input_declaration"] = json!({"codec":"raw", "type":"bytes"});
+    assert!(f.source.negotiate(b, invalid).await.is_err());
+    assert!(f.db.store.proposal(b, id).await?.is_none());
+    for _ in 0..2 {
+        assert_eq!(
+            f.source.negotiate(b, request.clone()).await?["status"],
+            "Pending"
+        );
+    }
+    let original = f.db.store.proposal(b, id).await?.unwrap();
+    f.source
+        .execute(
+            &f.author,
+            Action::Accept {
+                uuid: original.uuid,
+                signature: signature(&f.out_key, payload.as_bytes())?,
+            },
+        )
+        .await?;
+    let response = f.source.transport.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(response["stage"], "OutputContract");
+    for (field, invalid) in [
+        ("output_signature", json!("invalid")),
+        ("output_declaration", Value::Null),
+        ("output_declaration", json!({"codec":"raw", "type":"bytes"})),
+    ] {
+        let mut bad = response.clone();
+        bad[field] = invalid;
+        assert!(f.target.negotiate(a, bad).await.is_err());
+        assert_eq!(
+            f.db.store.proposal(a, id).await?.unwrap().status,
+            LinkStatus::Pending
+        );
+    }
+    let recipients: Vec<Uuid> = sqlx::query_scalar("SELECT user_uuid FROM notifications WHERE type='FederationLink' AND data->>'proposal_uuid'=$1")
+        .bind(id.to_string()).fetch_all(&f.db.sql).await?;
+    assert_eq!(recipients, [original.creator_uuid]);
+    f.target
+        .execute(
+            &f.recipient,
+            Action::Delete(serde_json::from_value(offer["uuid"].clone())?),
+        )
+        .await?;
+    assert_eq!(
+        f.target
+            .negotiate(a, response)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "ProposalNotFound"
+    );
+    f.source
+        .execute(&f.author, Action::Delete(original.uuid))
+        .await?;
+    assert!(f.source.negotiate(b, request).await.is_err());
+    assert_deleted(&f.db, id, 2).await?;
+    Ok(())
+}
+
 cases! {
+    async input_proposals_require_compatible_signed_endpoints_and_cannot_reopen_deleted_links,
     async link_search_filters_visible_unit_names_before_pagination,
     async federation_proposals_validate_owners_endpoints_signatures_and_compatibility,
     async federation_offer_timeout_preserves_pending_until_rejected_or_deleted,

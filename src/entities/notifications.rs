@@ -22,6 +22,7 @@ pub enum ActivityNotice {
     DataPipeAlert,
     FirmwareUpdateFailed,
     FederationLink,
+    FederationPending,
     FederationKeyMismatch,
 }
 
@@ -116,13 +117,14 @@ impl NotificationKind {
 }
 
 impl ActivityNotice {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::InstanceDailyState,
         Self::InstanceResourceLimit,
         Self::UnitDailySummary,
         Self::DataPipeAlert,
         Self::FirmwareUpdateFailed,
         Self::FederationLink,
+        Self::FederationPending,
         Self::FederationKeyMismatch,
     ];
 
@@ -134,6 +136,7 @@ impl ActivityNotice {
             Self::DataPipeAlert => "DataPipeAlert",
             Self::FirmwareUpdateFailed => "FirmwareUpdateFailed",
             Self::FederationLink => "FederationLink",
+            Self::FederationPending => "FederationPending",
             Self::FederationKeyMismatch => "FederationKeyMismatch",
         }
     }

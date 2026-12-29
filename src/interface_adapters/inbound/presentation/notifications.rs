@@ -16,7 +16,10 @@ use crate::entities::{
     operations::{OperationKind, OperationStatus, integration_tests::IntegrationTestsStats},
     telemetry::data_pipe::{ListMode, Threshold},
 };
-use crate::use_cases::notifications::delivery::{NotificationRenderer, NotificationText};
+use crate::use_cases::{
+    federation::protocol::fingerprint_valid,
+    notifications::delivery::{NotificationRenderer, NotificationText},
+};
 
 pub struct RenderNotification;
 
@@ -45,6 +48,28 @@ impl NotificationRenderer for RenderNotification {
             NotificationKind::Activity(ActivityNotice::DataPipeAlert) => {
                 let alert = DataPipeAlert::deserialize(payload)?;
                 alert.render(limit, lang, title)
+            }
+            NotificationKind::Activity(ActivityNotice::FederationPending) => {
+                let hash = payload["instance_key_hash"]
+                    .as_str()
+                    .filter(|value| fingerprint_valid(value))
+                    .context("Invalid instance fingerprint")?;
+                let mark = format!("{}…{}", &hash[..7], &hash[hash.len() - 7..]);
+                let summary = format!("{title} {mark}");
+                let action = lang.federation_pending_action();
+                Ok(NotificationText {
+                    small: short_line(&summary, limit),
+                    table: MonospaceTable::render(
+                        &[
+                            row(lang.text("Fingerprint", "Отпечаток"), mark),
+                            row(lang.text("Action", "Действие"), action),
+                        ],
+                        title,
+                        Self::DAILY_WIDTHS,
+                    ),
+                    body: None,
+                    telegram: Some(format!("{summary}. {action}")),
+                })
             }
             NotificationKind::Activity(ActivityNotice::FederationKeyMismatch) => {
                 let url = payload["url"].as_str().unwrap_or_default();

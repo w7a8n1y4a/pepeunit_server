@@ -147,11 +147,18 @@ impl TestNode {
             .await?;
         self.peer(remote).await
     }
-    async fn join(&self, global: &Self, client: FederationClient<Channel>) -> Result<()> {
+    async fn register_peer(&self, global: &Self) -> Result<EndpointPeer> {
         let peer = RegisterPeer(self.db.store.clone())
             .execute(&self.owner, global.node.own_address().unwrap())
             .await?;
-        let endpoint = self.db.store.endpoint_by_uuid(peer.uuid).await?.unwrap();
+        self.db
+            .store
+            .endpoint_by_uuid(peer.uuid)
+            .await?
+            .context("Missing registered peer")
+    }
+    async fn join(&self, global: &Self, client: FederationClient<Channel>) -> Result<()> {
+        let endpoint = self.register_peer(global).await?;
         self.node
             .probe(&endpoint, async { Ok(client.clone()) })
             .await?;
@@ -169,6 +176,76 @@ impl TestNode {
         self.node.open(&peer, client).await?;
         Ok(())
     }
+}
+
+async fn first_peer_verification_notifies_only_the_active_owner_once() -> Result<()> {
+    use super::{AssignInstanceOwner, Uuid};
+
+    async fn notices(node: &TestNode) -> Result<Vec<(Uuid, serde_json::Value)>> {
+        Ok(sqlx::query_as(
+            "SELECT user_uuid, data FROM notifications WHERE type = 'FederationPending'",
+        )
+        .fetch_all(&node.db.sql)
+        .await?)
+    }
+
+    let gateway = TestNode::new(Some("https://gateway.test")).await?;
+    let local = TestNode::new(None).await?;
+    let owner_uuid = |node: &TestNode| match node.owner {
+        Agent::User(owner) => owner.uuid,
+        _ => unreachable!(),
+    };
+    for node in [&gateway, &local] {
+        AssignInstanceOwner(node.db.store.clone())
+            .execute(owner_uuid(node))
+            .await?;
+    }
+    let admin = gateway.db.register(&TestDatabase::key()?).await?;
+    sqlx::query("UPDATE users SET role = 'Admin' WHERE uuid = $1")
+        .bind(admin.uuid)
+        .execute(&gateway.db.sql)
+        .await?;
+    gateway.db.register(&TestDatabase::key()?).await?;
+
+    let client = gateway.serve().await?;
+    let endpoint = local.register_peer(&gateway).await?;
+    assert_eq!(endpoint.trust_status, "New");
+    assert!(notices(&local).await?.is_empty());
+    sqlx::query(
+        "ALTER TABLE notifications ADD CONSTRAINT reject_pending CHECK (type <> 'FederationPending')",
+    )
+    .execute(&gateway.db.sql)
+    .await?;
+    let probe = || local.node.probe(&endpoint, async { Ok(client.clone()) });
+    assert!(probe().await.is_err());
+    assert_eq!(gateway.peer(&local).await?.trust_status, "New");
+    assert!(notices(&gateway).await?.is_empty());
+    sqlx::query("ALTER TABLE notifications DROP CONSTRAINT reject_pending")
+        .execute(&gateway.db.sql)
+        .await?;
+    tokio::try_join!(probe(), probe())?;
+    for (node, remote) in [(&gateway, &local), (&local, &gateway)] {
+        let expected = vec![(
+            owner_uuid(node),
+            json!({"instance_key_hash": remote.node.fingerprint()}),
+        )];
+        assert_eq!(notices(node).await?, expected);
+        let trusted = node.trust(remote).await?;
+        ChangePeerTrust(node.db.store.clone())
+            .execute(&node.owner, trusted.uuid, PeerTrust::Pending, None, None)
+            .await?;
+        assert_eq!(notices(node).await?, expected);
+    }
+
+    sqlx::query("UPDATE users SET status = 'Blocked' WHERE role = 'Owner'")
+        .execute(&gateway.db.sql)
+        .await?;
+    let other = TestNode::new(None).await?;
+    let candidate = other.register_peer(&gateway).await?;
+    other.node.probe(&candidate, async { Ok(client) }).await?;
+    assert_eq!(gateway.peer(&other).await?.trust_status, "Pending");
+    assert_eq!(notices(&gateway).await?.len(), 1);
+    Ok(())
 }
 
 async fn grpc_exchanges_cards_lists_and_signed_search_across_a_gateway() -> Result<()> {
@@ -587,6 +664,7 @@ async fn federation_summary_counts_the_current_instance_once() -> Result<()> {
     Ok(())
 }
 cases! {
+    async first_peer_verification_notifies_only_the_active_owner_once,
     async peer_batches_keep_trust_and_clean_up_only_expired_routes,
     async federation_summary_counts_the_current_instance_once,
     async local_instances_exchange_through_two_gateways_with_neighbor_trust,

@@ -23,6 +23,7 @@ impl Language {
                     self.text("Firmware update failed", "Ошибка обновления прошивки")
                 }
                 FederationLink => self.text("Federation link", "Связь аппаратов"),
+                FederationPending => self.text("New instance detected", "Обнаружен новый инстанс"),
                 FederationKeyMismatch => {
                     self.text("Federation key mismatch", "Изменился ключ инстанса")
                 }
@@ -41,6 +42,13 @@ impl Language {
                 RebootInstance => self.text("Reboot Instance", "Перезапуск инстанса"),
             },
         }
+    }
+
+    pub fn federation_pending_action(self) -> &'static str {
+        self.text(
+            "Open Moderation, verify the fingerprint and decide whether to trust this instance.",
+            "Откройте раздел «Модерация», сверьте отпечаток и решите, доверять ли инстансу.",
+        )
     }
 
     pub fn operation_status(self, status: OperationStatus) -> &'static str {

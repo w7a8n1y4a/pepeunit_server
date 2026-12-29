@@ -136,7 +136,31 @@ fn notices_use_the_recipient_language_and_preserve_machine_output() -> Result<()
     Ok(())
 }
 
+fn pending_instance_notice_uses_a_fingerprint_without_a_link() -> Result<()> {
+    let kind = NotificationKind::from_wire("FederationPending").unwrap();
+    let hash = format!("abcdef0{}7654321", "1".repeat(50));
+    let data = json!({"instance_key_hash":hash,"url":"https://peer.example"});
+    for (lang, title, action) in [
+        (Language::En, "New instance detected", "Moderation"),
+        (Language::Ru, "Обнаружен новый инстанс", "Модерация"),
+    ] {
+        let text = RenderNotification.render(lang, kind, &data, 48)?;
+        assert_eq!(text.small, format!("{title} abcdef0…7654321"));
+        for content in [text.table, text.telegram.unwrap()] {
+            assert!(content.contains(action) && content.contains("abcdef0…7654321"));
+            assert!(!content.contains("peer.example"));
+        }
+        assert!(text.body.is_none());
+        assert!(
+            crate::entities::notifications::NotificationContext::from_payload(kind, &data)
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
 unit_cases! {
+    sync pending_instance_notice_uses_a_fingerprint_without_a_link,
     sync notices_use_the_recipient_language_and_preserve_machine_output,
     sync telegram_alerts_command_is_available_to_every_active_account,
     sync account_export_key_is_one_complete_result_without_a_body,

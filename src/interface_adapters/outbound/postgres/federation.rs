@@ -1,4 +1,5 @@
 use super::PostgresStore;
+use crate::entities::{federation::PeerTrust, notifications::ActivityNotice};
 use crate::use_cases::federation::management::PeerCandidate;
 use crate::use_cases::federation::protocol::{Command, Search, Timing};
 use anyhow::{Context, Result, ensure};
@@ -145,6 +146,18 @@ impl PostgresStore {
                 next_poll_datetime=CASE WHEN trust_status='Trust' THEN next_poll_datetime ELSE now()+interval '1 day' * (0.5+random()/2) END
                 WHERE uuid=$1").bind(old.uuid).bind(hash).bind(key).bind(&peer.url).bind(&peer.relay_instance_key_hashes)
                 .bind(&peer.supported_protocol_versions).bind(deprecated).bind(ping).execute(&mut *tx).await?;
+        if old.trust_status == PeerTrust::New.as_wire() {
+            sqlx::query(
+                "INSERT INTO notifications(uuid, create_datetime, type, data, user_uuid, is_processed, is_read)
+                 SELECT gen_random_uuid(), now() AT TIME ZONE 'UTC', $1,
+                        jsonb_build_object('instance_key_hash', $2::text), uuid, false, false
+                 FROM users WHERE role = 'Owner' AND status = 'Active'",
+            )
+            .bind(ActivityNotice::FederationPending.as_wire())
+            .bind(hash)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(())
     }

@@ -191,6 +191,7 @@ pub struct Links<R, T, V, D, N> {
 
 pub enum Action {
     Prepare { output_uuid: Uuid, input: Endpoint },
+    PrepareInput { input_uuid: Uuid, output: Endpoint },
     Propose { payload: String, signature: String },
     Accept { uuid: Uuid, signature: String },
     Send(Uuid),
@@ -243,8 +244,29 @@ pub async fn verify_owner<V: VerifyIdentitySignature + IdentityEnrollment>(
     Ok(())
 }
 
-pub fn output_schema(value: &Value) -> Result<Declaration> {
+fn prepared(output: Endpoint, input: Endpoint, initiator: Direction) -> Result<Value> {
+    let payload = serde_json::to_string(&Proposal {
+        proposal_uuid: Uuid::new_v4(),
+        output,
+        input,
+        initiator,
+    })?;
+    Ok(json!({"payload":payload}))
+}
+
+fn encoded_declaration(field: &Declaration) -> Result<Value> {
+    let value = serde_json::to_value(field)?;
+    validate_declaration_size(&value)?;
+    Ok(value)
+}
+
+fn validate_declaration_size(value: &Value) -> Result<()> {
     ensure!(value.to_string().len() <= 64 * 1024, "InvalidFrame");
+    Ok(())
+}
+
+pub fn output_schema(value: &Value) -> Result<Declaration> {
+    validate_declaration_size(value)?;
     serde_json::from_value(value.clone()).map_err(|_| anyhow!("UnitYamlIncompatible"))
 }
 
@@ -332,7 +354,7 @@ where
         Ok(())
     }
 
-    async fn validate(&self, link: &SignedLink) -> Result<String> {
+    async fn validate(&self, link: &SignedLink) -> Result<(String, Arc<Declaration>)> {
         if link.proposal.internal() {
             let (_, endpoint, key, field) = self
                 .local(link.proposal.output.unit_io_uuid, Direction::Output, None)
@@ -356,30 +378,90 @@ where
             )
             .await?;
         ensure!(&endpoint == link.local(), "OwnerVerificationFailed");
-        let contract = &link.contract;
+        let initiator = link.proposal.initiator;
+        let (owner_key, proof) = link
+            .contract
+            .proof(initiator)
+            .ok_or_else(|| anyhow!("InvalidSignature"))?;
         verify_owner(
             &self.signatures,
-            &link.proposal.output.owner_key_hash,
-            &contract.output_public_key,
-            &contract.payload,
-            &contract.output_signature,
+            &link.proposal.sides(initiator).0.owner_key_hash,
+            owner_key,
+            &link.contract.payload,
+            proof,
         )
         .await?;
-        if link.direction == Direction::Input {
-            let from = output_schema(&link.output_declaration)?;
-            self.schemas.compatible(&from, &declaration).await?;
-        } else {
-            ensure!(contract.output_public_key == key, "OwnerVerificationFailed");
-            ensure!(
+        if link.direction == initiator {
+            ensure!(owner_key == key, "OwnerVerificationFailed");
+        }
+        match link.direction {
+            Direction::Input if !link.waiting_for_output() => {
+                let from = output_schema(&link.output_declaration)?;
+                self.schemas.compatible(&from, &declaration).await?;
+            }
+            Direction::Output => ensure!(
                 serde_json::to_value(&declaration)? == link.output_declaration,
                 "UnitYamlIncompatible"
-            );
+            ),
+            Direction::Input => {}
         }
-        Ok(key)
+        Ok((key, declaration))
+    }
+
+    async fn propose(
+        &self,
+        user: Uuid,
+        payload: String,
+        signature: String,
+    ) -> Result<(SignedLink, Arc<Declaration>)> {
+        let mut proposal = Proposal::parse(&payload)?;
+        let direction = proposal.initiator;
+        let initiator = proposal.sides(direction).0;
+        let (_, endpoint, key, field) = self
+            .local(initiator.unit_io_uuid, direction, Some(user))
+            .await?;
+        ensure!(endpoint == *initiator, "OwnerVerificationFailed");
+        let output_declaration = match direction {
+            Direction::Output => {
+                self.check_input(&field, &mut proposal.input, false).await?;
+                encoded_declaration(&field)?
+            }
+            Direction::Input => {
+                self.trusted(&proposal.output.instance_key_hash).await?;
+                Value::Null
+            }
+        };
+        verify_owner(
+            &self.signatures,
+            &endpoint.owner_key_hash,
+            &key,
+            &payload,
+            &signature,
+        )
+        .await?;
+        let mut contract = Contract {
+            payload,
+            output_public_key: String::new(),
+            output_signature: String::new(),
+            input_public_key: None,
+            input_signature: None,
+        };
+        contract.sign_side(direction, key, signature);
+        let link = SignedLink {
+            uuid: Uuid::new_v4(),
+            creator_uuid: user,
+            direction,
+            proposal,
+            contract,
+            status: LinkStatus::Pending,
+            output_declaration,
+            last_delivery_error: None,
+        };
+        Ok((link, field))
     }
 
     async fn manage(&self, user: Uuid, action: Action) -> Result<Value> {
-        let link = match action {
+        let (link, field) = match action {
             Action::Prepare {
                 output_uuid,
                 mut input,
@@ -393,59 +475,33 @@ where
                         || output.owner_key_hash != input.owner_key_hash,
                     "InvalidUnitIo"
                 );
-                let payload = serde_json::to_string(&Proposal {
-                    proposal_uuid: Uuid::new_v4(),
-                    output,
-                    input,
-                })?;
-                return Ok(json!({"payload":payload}));
+                return prepared(output, input, Direction::Output);
+            }
+            Action::PrepareInput { input_uuid, output } => {
+                let (_, input, _, _) = self.local(input_uuid, Direction::Input, Some(user)).await?;
+                ensure!(output.valid(), "InvalidUnitIo");
+                self.trusted(&output.instance_key_hash).await?;
+                return prepared(output, input, Direction::Input);
             }
             Action::Propose { payload, signature } => {
-                let mut proposal = Proposal::parse(&payload)?;
-                let (_, output, output_public_key, field) = self
-                    .local(proposal.output.unit_io_uuid, Direction::Output, Some(user))
-                    .await?;
-                ensure!(output == proposal.output, "OwnerVerificationFailed");
-                self.check_input(&field, &mut proposal.input, false).await?;
-                verify_owner(
-                    &self.signatures,
-                    &output.owner_key_hash,
-                    &output_public_key,
-                    &payload,
-                    &signature,
-                )
-                .await?;
-                let link = SignedLink {
-                    uuid: Uuid::new_v4(),
-                    creator_uuid: user,
-                    direction: Direction::Output,
-                    proposal,
-                    contract: Contract {
-                        payload,
-                        output_public_key,
-                        output_signature: signature,
-                        input_public_key: None,
-                        input_signature: None,
-                    },
-                    status: LinkStatus::Pending,
-                    output_declaration: serde_json::to_value(field)?,
-                    last_delivery_error: None,
-                };
-                output_schema(&link.output_declaration)?;
+                let (link, field) = self.propose(user, payload, signature).await?;
                 let saved = self.store.remember(&link).await?;
                 if saved.uuid != link.uuid {
                     return Ok(serde_json::to_value(LinkCard::from(saved))?);
                 }
-                saved
+                (saved, field)
             }
             Action::Accept { uuid, signature } => {
                 let mut link = self.owned(user, uuid).await?;
-                ensure!(link.direction == Direction::Input, "ProposalConflict");
-                let key = self.validate(&link).await?;
+                ensure!(
+                    link.direction == link.proposal.recipient(),
+                    "ProposalConflict"
+                );
+                let (key, field) = self.validate(&link).await?;
                 if !self.activate(&mut link, key, signature).await? {
                     return Ok(serde_json::to_value(LinkCard::from(link))?);
                 }
-                link
+                (link, field)
             }
             Action::Delete(uuid) => {
                 ensure!(
@@ -457,17 +513,28 @@ where
             }
             Action::Send(uuid) => {
                 let link = self.owned(user, uuid).await?;
-                ensure!(!link.proposal.internal(), "ProposalConflict");
-                self.validate(&link).await?;
-                link
+                ensure!(
+                    !link.proposal.internal() && link.can_send(),
+                    "ProposalConflict"
+                );
+                let (_, field) = self.validate(&link).await?;
+                (link, field)
             }
         };
         if link.proposal.internal() {
             return Ok(serde_json::to_value(LinkCard::from(link))?);
         }
+        self.send(user, link, &field).await
+    }
+
+    async fn send(&self, user: Uuid, link: SignedLink, field: &Declaration) -> Result<Value> {
         let request = match (link.direction, link.status) {
             (Direction::Output, LinkStatus::Pending) => LinkRequest::Proposal {
                 output_declaration: link.output_declaration.clone(),
+                contract: link.contract.clone(),
+            },
+            (Direction::Input, LinkStatus::Pending) => LinkRequest::InputProposal {
+                input_declaration: encoded_declaration(field)?,
                 contract: link.contract.clone(),
             },
             (Direction::Input, LinkStatus::Active) => LinkRequest::Contract {
@@ -479,7 +546,12 @@ where
                     .clone()
                     .ok_or_else(|| anyhow!("InvalidSignature"))?,
             },
-            _ => return Err(anyhow!("ProposalConflict")),
+            (Direction::Output, LinkStatus::Active) => LinkRequest::OutputContract {
+                proposal_uuid: link.proposal.proposal_uuid,
+                output_public_key: Some(link.contract.output_public_key.clone()),
+                output_signature: link.contract.output_signature.clone(),
+                output_declaration: link.output_declaration.clone(),
+            },
         };
         let peer = &link.remote().instance_key_hash;
         let known = self
@@ -488,9 +560,14 @@ where
             .await?;
         let mut body = serde_json::to_value(&request)?;
         if known {
-            let (container, key) = match link.direction {
-                Direction::Input => (&mut body, "input_public_key"),
-                Direction::Output => (&mut body["contract"], "output_public_key"),
+            let container = if link.status == LinkStatus::Pending {
+                &mut body["contract"]
+            } else {
+                &mut body
+            };
+            let key = match link.direction {
+                Direction::Input => "input_public_key",
+                Direction::Output => "output_public_key",
             };
             container
                 .as_object_mut()
@@ -513,13 +590,12 @@ where
                 let status = body.get("status").and_then(Value::as_str);
                 ensure!(
                     status == Some("Active")
-                        || (link.direction == Direction::Output && status == Some("Pending")),
+                        || (link.status == LinkStatus::Pending && status == Some("Pending")),
                     "InvalidResponse"
                 );
             }
             Err(error) => {
-                if link.direction == Direction::Output
-                    && error.to_string() == "UnitYamlIncompatible"
+                if link.status == LinkStatus::Pending && error.to_string() == "UnitYamlIncompatible"
                 {
                     self.store.remove(user, link.uuid, true).await?;
                 }
@@ -544,9 +620,11 @@ where
         key: String,
         signature: String,
     ) -> Result<bool> {
+        let side = link.proposal.recipient();
+        let recipient = link.proposal.sides(side).0;
         verify_owner(
             &self.signatures,
-            &link.proposal.input.owner_key_hash,
+            &recipient.owner_key_hash,
             &key,
             &link.contract.payload,
             &signature,
@@ -554,14 +632,12 @@ where
         .await?;
         if link.status == LinkStatus::Active {
             ensure!(
-                link.contract.input_signature.as_ref() == Some(&signature)
-                    && link.contract.input_public_key.as_ref() == Some(&key),
+                link.contract.proof(side) == Some((key.as_str(), signature.as_str())),
                 "ProposalConflict"
             );
             return Ok(false);
         }
-        link.contract.input_public_key = Some(key);
-        link.contract.input_signature = Some(signature);
+        link.contract.sign_side(side, key, signature);
         link.status = LinkStatus::Active;
         if !self.store.activate(link).await? {
             return Ok(false);
@@ -583,6 +659,119 @@ where
         }
     }
 
+    async fn receive_proposal(
+        &self,
+        source: &str,
+        initiator: Direction,
+        mut contract: Contract,
+        declaration: Value,
+    ) -> Result<LinkStatus> {
+        let proposal = Proposal::parse(&contract.payload)?;
+        let (sender, receiver) = proposal.sides(initiator);
+        ensure!(
+            proposal.initiator == initiator
+                && sender.instance_key_hash == source
+                && receiver.instance_key_hash == self.transport.fingerprint(),
+            "InvalidFrame"
+        );
+        match initiator {
+            Direction::Output => {
+                ensure!(
+                    contract.input_public_key.is_none() && contract.input_signature.is_none(),
+                    "ProposalConflict"
+                );
+                contract.output_public_key = self
+                    .owner_key(Some(contract.output_public_key), &sender.owner_key_hash)
+                    .await?;
+            }
+            Direction::Input => {
+                ensure!(
+                    contract.output_public_key.is_empty() && contract.output_signature.is_empty(),
+                    "ProposalConflict"
+                );
+                contract.input_public_key = Some(
+                    self.owner_key(contract.input_public_key, &sender.owner_key_hash)
+                        .await?,
+                );
+            }
+        }
+        let direction = proposal.recipient();
+        let (creator_uuid, endpoint, _, field) =
+            self.local(receiver.unit_io_uuid, direction, None).await?;
+        ensure!(endpoint == *receiver, "OwnerVerificationFailed");
+        let (key, proof) = contract
+            .proof(initiator)
+            .ok_or_else(|| anyhow!("InvalidSignature"))?;
+        verify_owner(
+            &self.signatures,
+            &sender.owner_key_hash,
+            key,
+            &contract.payload,
+            proof,
+        )
+        .await?;
+        let remote = output_schema(&declaration)?;
+        let output_declaration = match direction {
+            Direction::Input => {
+                self.schemas.compatible(&remote, &field).await?;
+                declaration
+            }
+            Direction::Output => {
+                self.schemas.compatible(&field, &remote).await?;
+                encoded_declaration(&field)?
+            }
+        };
+        let link = SignedLink {
+            uuid: Uuid::new_v4(),
+            creator_uuid,
+            direction,
+            status: LinkStatus::Pending,
+            proposal,
+            contract,
+            output_declaration,
+            last_delivery_error: None,
+        };
+        Ok(self.store.remember(&link).await?.status)
+    }
+
+    async fn receive_contract(
+        &self,
+        source: &str,
+        proposal_uuid: Uuid,
+        public_key: Option<String>,
+        signature: String,
+        output: Option<Value>,
+    ) -> Result<LinkStatus> {
+        let mut link = self
+            .store
+            .proposal(source, proposal_uuid)
+            .await?
+            .ok_or_else(|| anyhow!("ProposalNotFound"))?;
+        let side = if output.is_some() {
+            Direction::Input
+        } else {
+            Direction::Output
+        };
+        ensure!(
+            link.direction == side && link.proposal.initiator == side,
+            "InvalidFrame"
+        );
+        if let Some(declaration) = output {
+            ensure!(
+                link.waiting_for_output() || declaration == link.output_declaration,
+                "ProposalConflict"
+            );
+            ensure!(!declaration.is_null(), "UnitYamlIncompatible");
+            link.output_declaration = declaration;
+        }
+        self.validate(&link).await?;
+        let key = self
+            .owner_key(public_key, &link.remote().owner_key_hash)
+            .await?;
+        self.activate(&mut link, key, signature).await?;
+        Ok(link.status)
+    }
+
     pub async fn negotiate(&self, source: &str, body: Value) -> Result<Value> {
         self.trusted(source).await?;
         let command: LinkRequest =
@@ -590,68 +779,46 @@ where
         let status = match command {
             LinkRequest::Proposal {
                 output_declaration,
-                mut contract,
+                contract,
             } => {
-                let proposal = Proposal::parse(&contract.payload)?;
-                ensure!(
-                    proposal.output.instance_key_hash == source
-                        && proposal.input.instance_key_hash == self.transport.fingerprint(),
-                    "InvalidFrame"
-                );
-                ensure!(
-                    contract.input_public_key.is_none() && contract.input_signature.is_none(),
-                    "ProposalConflict"
-                );
-                contract.output_public_key = self
-                    .owner_key(
-                        Some(contract.output_public_key),
-                        &proposal.output.owner_key_hash,
-                    )
-                    .await?;
-                let (creator_uuid, endpoint, _, field) = self
-                    .local(proposal.input.unit_io_uuid, Direction::Input, None)
-                    .await?;
-                ensure!(endpoint == proposal.input, "OwnerVerificationFailed");
-                verify_owner(
-                    &self.signatures,
-                    &proposal.output.owner_key_hash,
-                    &contract.output_public_key,
-                    &contract.payload,
-                    &contract.output_signature,
-                )
-                .await?;
-                self.schemas
-                    .compatible(&output_schema(&output_declaration)?, &field)
-                    .await?;
-                let link = SignedLink {
-                    uuid: Uuid::new_v4(),
-                    creator_uuid,
-                    direction: Direction::Input,
-                    status: LinkStatus::Pending,
-                    proposal,
-                    contract,
-                    output_declaration,
-                    last_delivery_error: None,
-                };
-                self.store.remember(&link).await?.status
+                self.receive_proposal(source, Direction::Output, contract, output_declaration)
+                    .await?
+            }
+            LinkRequest::InputProposal {
+                input_declaration,
+                contract,
+            } => {
+                self.receive_proposal(source, Direction::Input, contract, input_declaration)
+                    .await?
             }
             LinkRequest::Contract {
                 proposal_uuid,
                 input_public_key,
                 input_signature,
             } => {
-                let mut link = self
-                    .store
-                    .proposal(source, proposal_uuid)
-                    .await?
-                    .ok_or_else(|| anyhow!("ProposalNotFound"))?;
-                ensure!(link.direction == Direction::Output, "InvalidFrame");
-                self.validate(&link).await?;
-                let key = self
-                    .owner_key(input_public_key, &link.proposal.input.owner_key_hash)
-                    .await?;
-                self.activate(&mut link, key, input_signature).await?;
-                link.status
+                self.receive_contract(
+                    source,
+                    proposal_uuid,
+                    input_public_key,
+                    input_signature,
+                    None,
+                )
+                .await?
+            }
+            LinkRequest::OutputContract {
+                proposal_uuid,
+                output_public_key,
+                output_signature,
+                output_declaration,
+            } => {
+                self.receive_contract(
+                    source,
+                    proposal_uuid,
+                    output_public_key,
+                    output_signature,
+                    Some(output_declaration),
+                )
+                .await?
             }
         };
         Ok(json!({"status":status}))

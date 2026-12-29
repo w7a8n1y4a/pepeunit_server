@@ -30,10 +30,10 @@ pub struct FederatedLinksApi {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Prepare {
-    output_uuid: Uuid,
-    input: Endpoint,
+#[serde(untagged, deny_unknown_fields)]
+enum Prepare {
+    Output { output_uuid: Uuid, input: Endpoint },
+    Input { input_uuid: Uuid, output: Endpoint },
 }
 
 #[derive(Deserialize)]
@@ -77,9 +77,11 @@ impl FederatedLinksApi {
         headers: SessionHeaders,
         body: Bytes,
     ) -> Result<Json<Value>, ApiError> {
-        let Prepare { output_uuid, input } = Self::body(&headers, &body)?;
-        api.operation(&headers, Action::Prepare { output_uuid, input })
-            .await
+        let action = match Self::body(&headers, &body)? {
+            Prepare::Output { output_uuid, input } => Action::Prepare { output_uuid, input },
+            Prepare::Input { input_uuid, output } => Action::PrepareInput { input_uuid, output },
+        };
+        api.operation(&headers, action).await
     }
 
     async fn propose(

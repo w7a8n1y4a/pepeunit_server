@@ -86,7 +86,7 @@ impl LinkTransport for Transport {
     }
     async fn request(&self, target: &str, body: Value) -> Result<Value> {
         assert_ne!(target, self.own);
-        let status = if body["stage"] == "Proposal" {
+        let status = if matches!(body["stage"].as_str(), Some("Proposal" | "InputProposal")) {
             "Pending"
         } else {
             "Active"
@@ -521,10 +521,19 @@ pub(super) async fn across_gateway(
         .await?
         .context("lost contract")?;
     assert_eq!(delivered.last_delivery_error, None);
-    let broker = receiving.publisher.0.lock().unwrap();
-    assert_eq!(broker.len(), 1);
-    assert_eq!(broker[0].wire, "true");
-    assert_eq!(broker[0].qos, 1);
-    assert_eq!(broker[0].unit_io_uuid, input_id);
-    Ok(())
+    {
+        let broker = receiving.publisher.0.lock().unwrap();
+        assert_eq!(broker.len(), 1);
+        assert_eq!(broker[0].wire, "true");
+        assert_eq!(broker[0].qos, 1);
+        assert_eq!(broker[0].unit_io_uuid, input_id);
+    }
+    signed::reverse_across_gateway(
+        &sending,
+        &receiving,
+        (&author, &out_key, active.uuid),
+        (&recipient, &in_key, received.uuid),
+        &active.proposal,
+    )
+    .await
 }

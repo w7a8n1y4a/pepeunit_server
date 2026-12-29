@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::entities::{
-    devices::{payload::Payload, routing::UnitConversions},
+    devices::{payload::Payload, routing::UnitConversions, topics::Direction},
     federation::links::{DeliveryStatus, Endpoint, LinkRequest, Message, Packet, Proposal},
     shared::error_code::ErrorCode,
 };
@@ -38,6 +38,7 @@ async fn federation_link_signature_binds_both_endpoints_and_exact_payload_bytes(
     let public = STANDARD.encode(key.raw_public_key()?);
     let hash = Mldsa87.canonical_key(&public)?.digest;
     let proposal = Proposal {
+        initiator: Direction::Output,
         proposal_uuid: Uuid::new_v4(),
         output: endpoint("a", &hash),
         input: endpoint("b", &"d".repeat(64)),
@@ -106,11 +107,22 @@ async fn federation_link_signature_binds_both_endpoints_and_exact_payload_bytes(
 fn federation_proposal_rejects_malformed_identifiers_unknown_fields_and_oversize_payloads()
 -> Result<()> {
     let proposal = Proposal {
+        initiator: Direction::Output,
         proposal_uuid: Uuid::new_v4(),
         output: endpoint("a", &"c".repeat(64)),
         input: endpoint("b", &"d".repeat(64)),
     };
     let value = serde_json::to_value(&proposal)?;
+    assert!(value.get("initiator").is_none());
+    let mut reverse = value.clone();
+    reverse["initiator"] = json!("Output");
+    assert!(Proposal::parse(&reverse.to_string()).is_err());
+    reverse["initiator"] = json!("Input");
+    let parsed = Proposal::parse(&reverse.to_string())?;
+    assert_eq!(parsed.initiator, Direction::Input);
+    assert_eq!(parsed.recipient(), Direction::Output);
+    reverse["output"]["instance_key_hash"] = reverse["input"]["instance_key_hash"].clone();
+    assert!(Proposal::parse(&reverse.to_string()).is_err());
     for side in ["input", "output"] {
         for field in ["unit_uuid", "unit_io_uuid"] {
             let mut bad = value.clone();

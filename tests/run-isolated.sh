@@ -43,6 +43,10 @@ compose=(docker compose --project-name "$project" --env-file /dev/null --file te
 case "$suite" in
     ci|api-e2e|load) compose+=(--profile api-e2e) ;;
 esac
+# Reproduce the deployment proxy in API E2E. MQTT load setup shares this proxy.
+if [[ "$suite" = ci || "$suite" = api-e2e ]]; then
+    compose+=(--file tests/api-limits.yaml)
+fi
 network_file=
 compose_started=false
 owned_image=

@@ -1,4 +1,4 @@
-use std::{env, fmt::Write, future::Future, sync::LazyLock, time::Duration};
+use std::{cell::Cell, env, fmt::Write, future::Future, sync::LazyLock, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -11,7 +11,7 @@ use openssl::{
 };
 use reqwest::{
     Client, Method, RequestBuilder, Response, StatusCode,
-    header::{CONTENT_TYPE, RETRY_AFTER},
+    header::{CONTENT_TYPE, RETRY_AFTER, SERVER},
     multipart,
 };
 use serde_json::{Value, json};
@@ -22,6 +22,10 @@ use uuid::Uuid;
 use crate::interface_adapters::inbound::http::{
     API_V1_PATH, REQUEST_ID_HEADER, rate_limit::MODE_HEADER,
 };
+
+tokio::task_local! {
+    static NEXT_REQUEST: Cell<Instant>;
+}
 
 #[derive(Clone)]
 pub(crate) struct Api {
@@ -64,6 +68,24 @@ impl Api {
     pub const INSTANCE: &str = "/instance";
     pub const EVENT_TIMEOUT: Duration = Duration::from_secs(35);
     const POLL_INTERVAL: Duration = Duration::from_millis(500);
+    const REQUEST_SPACING: Duration = Duration::from_millis(50);
+    const PROXY_RETRIES: u8 = 3;
+
+    pub(crate) async fn paced<T>(suite: impl Future<Output = T>) -> T {
+        NEXT_REQUEST.scope(Cell::new(Instant::now()), suite).await
+    }
+
+    async fn wait_for_slot() {
+        let now = Instant::now();
+        if let Ok(at) = NEXT_REQUEST.try_with(|next| {
+            let at = next.get().max(now);
+            next.set(at + Self::REQUEST_SPACING);
+            at
+        }) && at > now
+        {
+            sleep_until(at).await;
+        }
+    }
 
     pub fn from_env() -> Result<Self> {
         if let Ok(url) = env::var("PU_TEST_API_E2E_BASE_URL") {
@@ -148,34 +170,56 @@ impl Api {
             .body(body))
     }
 
+    fn retry_delay(response: &Response, proxy_retries: &mut u8) -> Option<Duration> {
+        let headers = response.headers();
+        if let Some(mode) = headers.get(MODE_HEADER) {
+            if mode != "enforce" {
+                return None;
+            }
+        } else {
+            if NEXT_REQUEST.try_with(|_| ()).is_err()
+                || headers.contains_key(REQUEST_ID_HEADER)
+                || !headers.get(SERVER)?.as_bytes().starts_with(b"nginx")
+                || !headers
+                    .get(CONTENT_TYPE)?
+                    .as_bytes()
+                    .starts_with(b"text/html")
+            {
+                return None;
+            }
+            *proxy_retries = proxy_retries.checked_sub(1)?;
+            if !headers.contains_key(RETRY_AFTER) {
+                return Some(Duration::from_secs(1));
+            }
+        }
+        let seconds = headers
+            .get(RETRY_AFTER)?
+            .to_str()
+            .ok()?
+            .parse::<u64>()
+            .ok()?;
+        (seconds > 0).then(|| Duration::from_secs(seconds))
+    }
+
     async fn send(request: RequestBuilder, expected: StatusCode) -> Result<(String, Response)> {
         let (client, request) = request.build_split();
         let mut request = request?;
         let operation = format!("{} {}", request.method(), request.url().path());
         let deadline = Instant::now() + Self::EVENT_TIMEOUT;
+        let mut proxy_retries = Self::PROXY_RETRIES;
         loop {
+            Self::wait_for_slot().await;
             let retry = request.try_clone();
             let response = client
                 .execute(request)
                 .await
                 .map_err(reqwest::Error::without_url)
                 .with_context(|| operation.clone())?;
-            if response.status() != StatusCode::TOO_MANY_REQUESTS
-                || response.status() == expected
-                || response
-                    .headers()
-                    .get(MODE_HEADER)
-                    .is_none_or(|mode| mode != "enforce")
-            {
+            if response.status() != StatusCode::TOO_MANY_REQUESTS || response.status() == expected {
                 return Ok((operation, response));
             }
-            let retry_at = response
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<u64>().ok())
-                .filter(|&seconds| seconds > 0)
-                .and_then(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)))
+            let retry_at = Self::retry_delay(&response, &mut proxy_retries)
+                .and_then(|delay| Instant::now().checked_add(delay))
                 .filter(|&retry_at| retry_at <= deadline);
             let (Some(next), Some(retry_at)) = (retry, retry_at) else {
                 return Ok((operation, response));

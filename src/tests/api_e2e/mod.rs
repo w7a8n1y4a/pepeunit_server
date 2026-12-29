@@ -113,6 +113,10 @@ enum Outcome {
 
 impl Suite {
     pub async fn execute(args: Vec<OsString>) -> Result<i32> {
+        Api::paced(Self::run(args)).await
+    }
+
+    async fn run(args: Vec<OsString>) -> Result<i32> {
         let options = Options::parse(&args)?;
         let api = Api::from_env()?;
         let available: &[Case] = if options.isolated

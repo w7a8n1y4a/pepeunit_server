@@ -159,7 +159,78 @@ async fn api_e2e_replays_multipart_after_a_rate_limit() -> Result<()> {
     Ok(())
 }
 
+async fn api_e2e_handles_nginx_limits_without_hiding_http_errors() -> Result<()> {
+    use axum::response::IntoResponse;
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let attempts = seen.clone();
+    let router = Router::new().fallback(move |method: Method, body: Bytes| {
+        let attempts = attempts.clone();
+        async move {
+            let mut attempts = attempts.lock().unwrap();
+            attempts.push(body);
+            if attempts.len() == 2 {
+                match method {
+                    Method::DELETE => return StatusCode::NO_CONTENT.into_response(),
+                    Method::POST => return StatusCode::NOT_FOUND.into_response(),
+                    _ => {}
+                }
+            }
+            let content_type = if method == Method::PUT {
+                "application/json"
+            } else {
+                "text/html"
+            };
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [
+                    (header::SERVER, "nginx"),
+                    (header::CONTENT_TYPE, content_type),
+                ],
+            )
+                .into_response()
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let api = Api::new(format!("http://{}", listener.local_addr()?))?;
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    for (method, path, expected, attempts, success) in [
+        (
+            Method::DELETE,
+            "/units/test",
+            StatusCode::NO_CONTENT,
+            2,
+            true,
+        ),
+        (Method::POST, "/permissions", StatusCode::NOT_FOUND, 2, true),
+        (
+            Method::GET,
+            "/expected",
+            StatusCode::TOO_MANY_REQUESTS,
+            1,
+            true,
+        ),
+        (Method::PUT, "/json", StatusCode::OK, 1, false),
+        (Method::GET, "/persistent", StatusCode::OK, 4, false),
+    ] {
+        seen.lock().unwrap().clear();
+        let request = api.request(method, path, None).body("test");
+        let result = Api::paced(Api::expect(request, expected)).await;
+        if success {
+            result?;
+        } else {
+            assert!(result.unwrap_err().to_string().contains("429"));
+        }
+        let bodies = seen.lock().unwrap();
+        assert_eq!(bodies.len(), attempts, "{path}");
+        assert!(bodies.iter().all(|body| body == "test"));
+    }
+    server.abort();
+    Ok(())
+}
+
 cases! {
     async api_e2e_requires_pre_run_cleanup_when_post_run_cleanup_is_disabled,
     async api_e2e_replays_multipart_after_a_rate_limit,
+    async api_e2e_handles_nginx_limits_without_hiding_http_errors,
 }

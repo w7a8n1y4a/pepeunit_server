@@ -101,6 +101,9 @@ async fn billing_closes_once_and_uses_a_single_user_limit() -> Result<()> {
         assert!(change.execute(&owner, patch(invalid)).await.is_err());
     }
     change.execute(&owner, patch(billing)).await?;
+    let initial = store.instance_settings().await?;
+    assert_eq!(initial.billing_daily_bonus_wei.as_deref(), Some("7"));
+    assert!(initial.billing_message_price_wei.is_none());
     assert!(
         matches!(db.register(&TestDatabase::key()?).await,Err(ApplicationError::Fault(e)) if e.code==ErrorCode::RegistrationClosed)
     );
@@ -142,6 +145,7 @@ async fn billing_closes_once_and_uses_a_single_user_limit() -> Result<()> {
     assert!(prices.is_billing_initialized);
     assert_eq!(prices.billing_message_price_wei.as_deref(), Some("10"));
     assert_eq!(prices.billing_storage_price_wei.as_deref(), Some("100"));
+    assert_eq!(prices.billing_daily_bonus_wei.as_deref(), Some("7"));
     let next = hour + TimeDelta::hours(1);
     store.open_hour(next).await?;
     store.settle(next, usage(id), minutes()).await?;
@@ -236,6 +240,7 @@ async fn billing_closes_once_and_uses_a_single_user_limit() -> Result<()> {
     let archive = store.instance_settings().await?;
     assert!(archive.is_billing_initialized);
     assert!(!archive.flags.pu_ff_billing_enable);
+    assert!(archive.billing_daily_bonus_wei.is_none());
     assert!(
         archive.billing_message_price_wei.is_none() && archive.billing_storage_price_wei.is_none()
     );

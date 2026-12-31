@@ -7,6 +7,9 @@
   },
   "tags": [
     {
+      "name": "Billing"
+    },
+    {
       "name": "Instance"
     },
     {
@@ -69,6 +72,148 @@
     }
   ],
   "paths": {
+    "/api/v1/billing/wallet/challenge": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "operationId": "createWalletChallenge",
+        "summary": "Request a message to sign with the new Ethereum wallet",
+        "description": "Requires enabled billing. The single-use message expires after five minutes and identifies the account, the requested address and any address being replaced.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "eth_address"
+                ],
+                "properties": {
+                  "eth_address": {
+                    "type": "string",
+                    "pattern": "^0x[0-9a-fA-F]{40}$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Wallet challenge",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "message",
+                    "expires_at"
+                  ],
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Invalid account, expired challenge or invalid signature"
+          },
+          "405": {
+            "description": "Billing disabled"
+          },
+          "422": {
+            "description": "Invalid address, wallet already linked or binding changed"
+          }
+        }
+      }
+    },
+    "/api/v1/billing/wallet/bind": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "operationId": "bindWallet",
+        "summary": "Link or replace the active Ethereum deposit wallet",
+        "description": "Sign the exact challenge with personal_sign using the new address. Only one active wallet is allowed. Deposits use the wallet binding at the block timestamp. Existing credits remain on the original account.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "eth_address",
+                  "signature"
+                ],
+                "properties": {
+                  "eth_address": {
+                    "type": "string",
+                    "pattern": "^0x[0-9a-fA-F]{40}$"
+                  },
+                  "signature": {
+                    "type": "string",
+                    "pattern": "^0x[0-9a-fA-F]{130}$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Active deposit wallet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "eth_address",
+                    "eth_bound_at"
+                  ],
+                  "properties": {
+                    "eth_address": {
+                      "type": "string",
+                      "pattern": "^0x[0-9a-fA-F]{40}$"
+                    },
+                    "eth_bound_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Invalid account, expired challenge or invalid signature"
+          },
+          "405": {
+            "description": "Billing disabled"
+          },
+          "422": {
+            "description": "Invalid address, wallet already linked or binding changed"
+          }
+        }
+      }
+    },
     "/api/v1/metrics": {
       "get": {
         "tags": [
@@ -219,6 +364,9 @@
                           "user_count",
                           "unit_count",
                           "repo_count",
+                          "billing_message_price_wei",
+                          "billing_storage_price_wei",
+                          "billing_daily_bonus_wei",
                           "flags"
                         ],
                         "additionalProperties": false,
@@ -275,10 +423,25 @@
                             ],
                             "minimum": 0
                           },
+                          "billing_message_price_wei": {
+                            "$ref": "#/components/schemas/PublishedMessagePriceWei"
+                          },
+                          "billing_storage_price_wei": {
+                            "$ref": "#/components/schemas/PublishedStoragePriceWei"
+                          },
+                          "billing_daily_bonus_wei": {
+                            "$ref": "#/components/schemas/PublishedDailyBonusWei"
+                          },
                           "flags": {
                             "type": "object",
                             "additionalProperties": false,
                             "properties": {
+                              "pu_ff_billing_enable": {
+                                "type": "boolean"
+                              },
+                              "pu_ff_registration_enable": {
+                                "type": "boolean"
+                              },
                               "pu_ff_datapipe_enable": {
                                 "type": "boolean"
                               },
@@ -7648,8 +7811,35 @@
         ],
         "title": "CurrentInstanceSchemaV1"
       },
+      "PublishedMessagePriceWei": {
+        "type": ["string", "null"],
+        "pattern": "^[0-9]+(?:[.][0-9]+)?$",
+        "description": "Price of 3,600 local messages in wei for the last completed billing hour. Null when unavailable or billing is disabled."
+      },
+      "PublishedStoragePriceWei": {
+        "type": ["string", "null"],
+        "pattern": "^[0-9]+(?:[.][0-9]+)?$",
+        "description": "Price of storing 1 GB for one hour in wei for the last completed billing hour. Null when unavailable or billing is disabled."
+      },
+      "PublishedDailyBonusWei": {
+        "type": ["string", "null"],
+        "pattern": "^(0|[1-9][0-9]{0,77})$",
+        "description": "Daily bonus balance offered to each account in whole wei, available before the first hour closes. Null when unavailable or billing is disabled."
+      },
       "CurrentInstanceSettingsV1": {
         "properties": {
+          "is_billing_initialized": {
+            "type": "boolean"
+          },
+          "billing_message_price_wei": {
+            "$ref": "#/components/schemas/PublishedMessagePriceWei"
+          },
+          "billing_storage_price_wei": {
+            "$ref": "#/components/schemas/PublishedStoragePriceWei"
+          },
+          "billing_daily_bonus_wei": {
+            "$ref": "#/components/schemas/PublishedDailyBonusWei"
+          },
           "pu_datapipe_default_last_value_enable": {
             "type": "boolean",
             "title": "Pu Datapipe Default Last Value Enable"
@@ -8234,6 +8424,12 @@
       },
       "FeatureFlags": {
         "properties": {
+          "pu_ff_billing_enable": {
+            "type": "boolean"
+          },
+          "pu_ff_registration_enable": {
+            "type": "boolean"
+          },
           "pu_ff_datapipe_enable": {
             "type": "boolean",
             "title": "Pu Ff Datapipe Enable"
@@ -10520,9 +10716,30 @@
             "title": "Last Collection Error"
           },
           "state": {
-            "description": "Latest stored instance card, or null until received. The card's state contains only that instance's counters. Its instance.feature_flags contains the peer's feature flags.",
+            "description": "Latest stored instance card, or null until received. The card's state contains only that instance's counters. Its instance.feature_flags contains the peer's feature flags. Older peers can omit billing fields in instance.settings.",
             "anyOf": [
               {
+                "properties": {
+                  "instance": {
+                    "type": "object",
+                    "properties": {
+                      "settings": {
+                        "type": "object",
+                        "properties": {
+                          "billing_message_price_wei": {
+                            "$ref": "#/components/schemas/PublishedMessagePriceWei"
+                          },
+                          "billing_storage_price_wei": {
+                            "$ref": "#/components/schemas/PublishedStoragePriceWei"
+                          },
+                          "billing_daily_bonus_wei": {
+                            "$ref": "#/components/schemas/PublishedDailyBonusWei"
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
                 "additionalProperties": {
                   "$ref": "#/components/schemas/JsonValue"
                 },

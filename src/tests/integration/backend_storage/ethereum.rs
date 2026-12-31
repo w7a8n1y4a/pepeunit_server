@@ -7,7 +7,10 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use super::TestDatabase;
+use crate::entities::ethereum::{BlockRef, DepositBlock, Transfer};
 use crate::interface_adapters::outbound::ethereum::EthereumRpc;
+use crate::use_cases::billing::Accounts;
+use crate::use_cases::ethereum::DepositLedger;
 use crate::use_cases::ethereum::{SyncDeposits, WalletAccounts};
 
 const ADDRESS: &str = "0x1111111111111111111111111111111111111111";
@@ -83,19 +86,32 @@ async fn ethereum_ingestion_keeps_credits_with_the_historical_payer() -> Result<
     .bind(&endpoints)
     .execute(&db.sql)
     .await?;
-    db.store
-        .bind_wallet(owner.uuid, &owner.hash_public_key, WALLET)
+    let unbound = db
+        .store
+        .wallet_account(owner.uuid)
+        .await?
+        .0
+        .context("Owner")?;
+    let second = db
+        .store
+        .wallet_account(other.uuid)
+        .await?
+        .0
+        .context("Second user")?;
+    let first_at = db
+        .store
+        .bind_wallet(owner.uuid, &unbound, WALLET)
         .await?
         .context("First wallet binding")?;
     assert!(
         db.store
-            .bind_wallet(other.uuid, &other.hash_public_key, WALLET)
+            .bind_wallet(other.uuid, &second, WALLET)
             .await?
             .is_none()
     );
     assert!(
         db.store
-            .bind_wallet(owner.uuid, &owner.hash_public_key, ADDRESS)
+            .bind_wallet(owner.uuid, &unbound, ADDRESS)
             .await?
             .is_none()
     );
@@ -154,6 +170,85 @@ async fn ethereum_ingestion_keeps_credits_with_the_historical_payer() -> Result<
             (3, Some(owner.uuid), "1000000000000000001".into())
         ],
     );
+    const NEW: &str = "0x3333333333333333333333333333333333333333";
+    let prior = db
+        .store
+        .wallet_account(owner.uuid)
+        .await?
+        .0
+        .context("Linked account")?;
+    let before = db.store.balance(owner.uuid).await?;
+    let changed_at = db
+        .store
+        .bind_wallet(owner.uuid, &prior, NEW)
+        .await?
+        .context("Replace wallet")?;
+    let after = db.store.balance(owner.uuid).await?;
+    assert_eq!(before.main_balance_wei, after.main_balance_wei);
+    assert_eq!(after.eth_address.as_deref(), Some(NEW));
+    assert_eq!(after.eth_bound_at, Some(changed_at));
+    assert!(
+        db.store
+            .bind_wallet(owner.uuid, &prior, WALLET)
+            .await?
+            .is_none()
+    );
+    let current = db
+        .store
+        .wallet_account(owner.uuid)
+        .await?
+        .0
+        .context("Replaced wallet")?;
+    let reused_at = db
+        .store
+        .bind_wallet(other.uuid, &second, WALLET)
+        .await?
+        .context("Reuse released address")?;
+    assert!(
+        db.store
+            .bind_wallet(owner.uuid, &current, WALLET)
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        db.store.balance(owner.uuid).await?.eth_address.as_deref(),
+        Some(NEW)
+    );
+
+    for (number, timestamp, sender, expected) in [
+        (4, first_at, WALLET, Some(owner.uuid)),
+        (5, changed_at, WALLET, None),
+        (6, changed_at, NEW, Some(owner.uuid)),
+        (7, reused_at, WALLET, Some(other.uuid)),
+    ] {
+        let cursor = db.store.scan_settings().await?.context("Deposit scan")?;
+        let block = DepositBlock {
+            block: BlockRef {
+                number,
+                hash: hash(number as u64),
+            },
+            parent_hash: hash(number as u64 - 1),
+            timestamp,
+            transfers: vec![Transfer {
+                tx_hash: hash(number as u64 * 10),
+                from_address: sender.to_owned(),
+                amount_wei: 1u32.into(),
+            }],
+        };
+        db.store.save_block(&cursor, &block).await?;
+        let credited: Option<Uuid> = sqlx::query_scalar(
+            "SELECT user_uuid FROM billing_eth_deposits WHERE block_number = $1",
+        )
+        .bind(number)
+        .fetch_one(&db.sql)
+        .await?;
+        assert_eq!(credited, expected);
+    }
+    assert_eq!(
+        db.store.balance(owner.uuid).await?.main_balance_wei,
+        "1000000000000000003"
+    );
+    assert_eq!(db.store.balance(other.uuid).await?.main_balance_wei, "1");
     Ok(())
 }
 

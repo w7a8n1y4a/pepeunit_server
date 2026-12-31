@@ -15,13 +15,13 @@ use crate::interface_adapters::outbound::ethereum::WalletProofs;
 use crate::use_cases::billing::BillingAvailability;
 use crate::use_cases::errors::ApplicationError;
 use crate::use_cases::ethereum::{
-    DepositLedger, EthereumChain, EthereumWallet, FinalizedHead, SyncDeposits, WalletAccounts,
-    WalletRequest, WalletResponse,
+    DepositLedger, EthereumChain, EthereumWallet, FinalizedHead, SyncDeposits, WalletAccount,
+    WalletAccounts, WalletRequest, WalletResponse,
 };
 
 const ADDRESS: &str = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
 
-struct Accounts(bool);
+struct Accounts(bool, Option<String>);
 
 impl BillingAvailability for Accounts {
     async fn billing_enabled(&self) -> Result<bool> {
@@ -32,19 +32,30 @@ impl BillingAvailability for Accounts {
 impl WalletAccounts for Accounts {
     type ChallengeGuard = ();
 
-    async fn unbound_key(&self, _: Uuid) -> Result<(Option<String>, ()), ApplicationError> {
+    async fn wallet_account(
+        &self,
+        _: Uuid,
+    ) -> Result<(Option<WalletAccount>, ()), ApplicationError> {
         assert!(self.0);
-        Ok((Some("account-key".into()), ()))
+        Ok((
+            Some(WalletAccount {
+                hash: "account-key".into(),
+                address: self.1.clone(),
+                bound_at: self.1.as_ref().map(|_| Utc::now()),
+            }),
+            (),
+        ))
     }
 
     async fn bind_wallet(
         &self,
         _: Uuid,
-        key: &str,
+        account: &WalletAccount,
         address: &str,
     ) -> Result<Option<DateTime<Utc>>, ApplicationError> {
         assert!(self.0);
-        assert_eq!(key, "account-key");
+        assert_eq!(account.hash, "account-key");
+        assert_eq!(account.address, self.1);
         assert_eq!(address, ADDRESS);
         Ok(Some(Utc::now()))
     }
@@ -79,7 +90,7 @@ fn canonical_wallet_addresses() {
 
 async fn wallet_proof_binds_one_account_and_expires_on_use() -> Result<()> {
     let mut wallet = EthereumWallet {
-        accounts: Accounts(true),
+        accounts: Accounts(true, None),
         proofs: WalletProofs::default(),
         domain: "test.invalid".into(),
     };
@@ -154,6 +165,38 @@ async fn wallet_proof_binds_one_account_and_expires_on_use() -> Result<()> {
         old.error_code(),
         Some(ErrorCode::AccessSignatureMismatch.number())
     );
+    wallet.accounts.1 = Some(ADDRESS.into());
+    let same = wallet
+        .execute(&user, ADDRESS, WalletRequest::Challenge)
+        .await
+        .err()
+        .context("Same wallet")?;
+    assert_eq!(
+        same.error_code(),
+        Some(ErrorCode::UserEthereumAlreadyBound.number())
+    );
+    let previous = "0x2222222222222222222222222222222222222222";
+    wallet.accounts.1 = Some(previous.into());
+    let WalletResponse::Challenge(change) = wallet
+        .execute(&user, ADDRESS, WalletRequest::Challenge)
+        .await?
+    else {
+        anyhow::bail!("Expected replacement proof")
+    };
+    assert!(change.message.contains(previous) && change.message.contains(ADDRESS));
+    let replacement = sign(&change.message)?;
+    assert!(matches!(
+        wallet
+            .execute(
+                &user,
+                ADDRESS,
+                WalletRequest::Bind {
+                    signature: &replacement
+                }
+            )
+            .await?,
+        WalletResponse::Bound { .. }
+    ));
     Ok(())
 }
 

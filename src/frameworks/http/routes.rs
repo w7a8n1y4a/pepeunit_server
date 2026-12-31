@@ -289,6 +289,7 @@ impl HttpRoutes<'_> {
         .merge(
             InstanceOwnerApi {
                 network: federation_jobs.node,
+                publication_requested: self.publication_requested.clone(),
                 identity: self.identity(),
                 settings: ReadInstanceSettings(self.postgres.clone()),
                 change: ChangeInstanceSettings {

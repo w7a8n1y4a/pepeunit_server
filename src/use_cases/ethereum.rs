@@ -15,17 +15,26 @@ use crate::use_cases::{
     identity::authorization::Authorization,
 };
 
+#[derive(Clone)]
+pub struct WalletAccount {
+    pub hash: String,
+    pub address: Option<String>,
+    pub bound_at: Option<DateTime<Utc>>,
+}
+
 pub trait WalletAccounts: BillingAvailability {
     type ChallengeGuard: Send;
 
-    fn unbound_key(
+    fn wallet_account(
         &self,
         user: Uuid,
-    ) -> impl Future<Output = Result<(Option<String>, Self::ChallengeGuard), ApplicationError>> + Send;
+    ) -> impl Future<
+        Output = Result<(Option<WalletAccount>, Self::ChallengeGuard), ApplicationError>,
+    > + Send;
     fn bind_wallet(
         &self,
         user: Uuid,
-        account_hash: &str,
+        account: &WalletAccount,
         address: &str,
     ) -> impl Future<Output = Result<Option<DateTime<Utc>>, ApplicationError>> + Send;
 }
@@ -35,7 +44,7 @@ pub struct WalletChallenge {
     pub message: String,
     pub expires_at: DateTime<Utc>,
     pub address: String,
-    pub account_hash: String,
+    pub account: WalletAccount,
 }
 
 impl WalletChallenge {
@@ -70,7 +79,7 @@ pub enum WalletResponse {
 fn already_bound() -> Fault {
     Fault::user_invalid(
         ErrorCode::UserEthereumAlreadyBound,
-        "Wallet or account is already linked",
+        "Wallet already linked or current address changed. Refresh your balance.",
     )
 }
 
@@ -91,12 +100,21 @@ impl<A: WalletAccounts, S: WalletSignatures> EthereumWallet<A, S> {
         })?;
         match request {
             WalletRequest::Challenge => {
-                let (account_hash, _guard) = self.accounts.unbound_key(user).await?;
-                let account_hash = account_hash.ok_or_else(already_bound)?;
+                let (account, _guard) = self.accounts.wallet_account(user).await?;
+                let account = account
+                    .filter(|a| a.address.as_deref() != Some(&address))
+                    .ok_or_else(already_bound)?;
+                let action = match &account.address {
+                    Some(old) => {
+                        format!("replace my Ethereum deposit wallet {old} for this account.")
+                    }
+                    None => "link my Ethereum wallet to this account for deposits.".to_string(),
+                };
+                let account_hash = &account.hash;
                 let expires_at =
                     Utc::now() + TimeDelta::seconds(WalletChallenge::TTL_SECONDS as i64);
                 let message = format!(
-                    "Pepeunit: permanently link my Ethereum wallet to this account for deposits.\nInstance: {}\nAccount: {user}\nAccount key hash: {account_hash}\nWallet: {address}\nChain ID: {MAINNET}\nNonce: {}\nExpires: {}",
+                    "Pepeunit: {action}\nInstance: {}\nAccount: {user}\nAccount key hash: {account_hash}\nWallet: {address}\nChain ID: {MAINNET}\nNonce: {}\nExpires: {}",
                     self.domain,
                     Uuid::new_v4().simple(),
                     expires_at.to_rfc3339_opts(SecondsFormat::Nanos, true)
@@ -105,7 +123,7 @@ impl<A: WalletAccounts, S: WalletSignatures> EthereumWallet<A, S> {
                     message,
                     expires_at,
                     address,
-                    account_hash,
+                    account,
                 };
                 self.proofs.issue(user, challenge.clone());
                 Ok(WalletResponse::Challenge(challenge))
@@ -130,7 +148,7 @@ impl<A: WalletAccounts, S: WalletSignatures> EthereumWallet<A, S> {
                 }
                 let bound_at = self
                     .accounts
-                    .bind_wallet(user, &challenge.account_hash, &address)
+                    .bind_wallet(user, &challenge.account, &address)
                     .await?
                     .ok_or_else(already_bound)?;
                 Ok(WalletResponse::Bound { address, bound_at })

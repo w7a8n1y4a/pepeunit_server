@@ -262,6 +262,13 @@ impl Run {
             "Disabled billing changed an account"
         );
         self.enable_test_billing().await?;
+        Api::wait(
+            Api::EVENT_TIMEOUT,
+            "The instance did not publish its daily bonus to users",
+            || self.api.get(Api::INSTANCE, Some(&user.token)),
+            |instance| instance["settings"]["billing_daily_bonus_wei"] == ALLOWANCE,
+        )
+        .await?;
         let enabled = read().await?;
         ensure!(
             enabled["is_billing_enabled"] == true,

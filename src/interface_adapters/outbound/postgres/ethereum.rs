@@ -8,50 +8,76 @@ use crate::entities::{
     identity::UserStatus,
 };
 use crate::use_cases::errors::ApplicationError;
-use crate::use_cases::ethereum::{DepositLedger, WalletAccounts};
+use crate::use_cases::ethereum::{DepositLedger, WalletAccount, WalletAccounts};
 
 impl WalletAccounts for PostgresStore {
     type ChallengeGuard = sqlx::Transaction<'static, sqlx::Postgres>;
 
-    async fn unbound_key(
+    async fn wallet_account(
         &self,
         user: Uuid,
-    ) -> Result<(Option<String>, Self::ChallengeGuard), ApplicationError> {
+    ) -> Result<(Option<WalletAccount>, Self::ChallengeGuard), ApplicationError> {
         let mut tx = self.billing_write().await?;
-        let key = sqlx::query_scalar(
-            "SELECT hash_public_key FROM users
-             WHERE uuid = $1 AND status = $2 AND eth_address IS NULL",
+        let row = sqlx::query_as::<_, (String, Option<String>, Option<DateTime<Utc>>)>(
+            "SELECT hash_public_key, eth_address, eth_bound_at FROM users
+             WHERE uuid = $1 AND status = $2",
         )
         .bind(user)
         .bind(UserStatus::Active.as_wire())
         .fetch_optional(&mut *tx)
         .await
-        .context("Read the unbound account key")?;
-        Ok((key, tx))
+        .context("Read account and current wallet")?;
+        Ok((
+            row.map(|(hash, address, bound_at)| WalletAccount {
+                hash,
+                address,
+                bound_at,
+            }),
+            tx,
+        ))
     }
 
     async fn bind_wallet(
         &self,
         user: Uuid,
-        account_hash: &str,
+        account: &WalletAccount,
         address: &str,
     ) -> Result<Option<DateTime<Utc>>, ApplicationError> {
         let mut tx = self.billing_write().await?;
         let binding = sqlx::query_scalar(
             "UPDATE users SET eth_address = $3, eth_bound_at = clock_timestamp()
-             WHERE uuid = $1 AND hash_public_key = $2 AND eth_address IS NULL AND status = $4
+             WHERE uuid = $1 AND hash_public_key = $2 AND status = $4
+               AND eth_address IS NOT DISTINCT FROM $5 AND eth_bound_at IS NOT DISTINCT FROM $6
+               AND NOT EXISTS (SELECT 1 FROM users WHERE eth_address = $3)
              RETURNING eth_bound_at",
         )
         .bind(user)
-        .bind(account_hash)
+        .bind(&account.hash)
         .bind(address)
         .bind(UserStatus::Active.as_wire())
+        .bind(&account.address)
+        .bind(account.bound_at)
         .fetch_optional(&mut *tx)
         .await;
         let bound_at = match binding {
             Err(sqlx::Error::Database(error)) if error.is_unique_violation() => return Ok(None),
             other => other.context("Link an Ethereum wallet")?,
         };
+        if let (Some(previous), Some(start), Some(end)) =
+            (&account.address, account.bound_at, bound_at)
+        {
+            sqlx::query(
+                "INSERT INTO billing_eth_wallet_history (eth_address, user_uuid, bound_at, replaced_at)
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(previous)
+            .bind(user)
+            .bind(start)
+            .bind(end)
+            .execute(&mut *tx)
+            .await
+            .context("Archive previous wallet binding")?;
+        }
         tx.commit().await.context("Commit wallet binding")?;
         Ok(bound_at)
     }
@@ -124,7 +150,10 @@ impl DepositLedger for PostgresStore {
                     amount_wei, confirmed_at, user_uuid
                  ) VALUES (
                     $1, $2, $3, $4, $5, $6, $7::text::numeric, $8,
-                    (SELECT uuid FROM users WHERE eth_address = $5 AND eth_bound_at <= $8)
+                    (SELECT uuid FROM users WHERE eth_address = $5 AND eth_bound_at <= $8
+                     UNION ALL
+                     SELECT user_uuid FROM billing_eth_wallet_history
+                     WHERE eth_address = $5 AND bound_at <= $8 AND replaced_at > $8)
                  ) ON CONFLICT (chain_id, tx_hash) DO NOTHING",
             )
             .bind(MAINNET)

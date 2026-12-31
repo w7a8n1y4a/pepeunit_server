@@ -70,6 +70,8 @@ pub struct PublicSettings {
     pub billing_message_price_wei: Option<String>,
     #[serde(default)]
     pub billing_storage_price_wei: Option<String>,
+    #[serde(default)]
+    pub billing_daily_bonus_wei: Option<String>,
     #[serde(flatten)]
     pub instance: RuntimePublicSettings,
     pub pu_mqtt_host: String,

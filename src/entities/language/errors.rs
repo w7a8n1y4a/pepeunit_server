@@ -442,7 +442,9 @@ impl Language {
             ErrorCode::UserTimeZoneInvalid => "Выберите часовой пояс из списка в профиле.",
             ErrorCode::UserFontInvalid => "Выберите шрифт из списка в профиле.",
             ErrorCode::UserEthereumAddressInvalid => "Укажите действительный адрес Ethereum.",
-            ErrorCode::UserEthereumAlreadyBound => "У кошелька или аккаунта уже есть привязка.",
+            ErrorCode::UserEthereumAlreadyBound => {
+                "Кошелёк уже привязан или текущий адрес изменился. Обновите баланс."
+            }
         }
     }
 }

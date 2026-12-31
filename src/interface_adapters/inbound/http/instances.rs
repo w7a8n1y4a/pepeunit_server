@@ -10,6 +10,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{Map, Number, Value};
+use tokio::sync::Notify;
 
 use super::{
     ApiError, Query, SessionHeaders, ValidationIssue, ValidationResponse, get_only, private_json,
@@ -56,6 +57,7 @@ impl<H: PublicResourceHistory + 'static> PublicInstanceResourcesApi<H> {
 
 pub struct InstanceOwnerApi<S, T, H, P, N> {
     pub network: crate::interface_adapters::federation::Federation,
+    pub publication_requested: Arc<Notify>,
     pub identity: ResolveAgent<T, S>,
     pub settings: ReadInstanceSettings<S>,
     pub history: ReadInstanceResources<H>,
@@ -201,6 +203,7 @@ where
             .change
             .execute(&identity.agent, InstanceSettingsChanges(changes))
             .await?;
+        api.publication_requested.notify_one();
         api.network.refresh().await?;
         api.network.wake();
         Ok(private_json(updated))

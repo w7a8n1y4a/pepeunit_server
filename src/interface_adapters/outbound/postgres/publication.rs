@@ -25,6 +25,7 @@ struct PublicationRow {
     is_billing_initialized: bool,
     billing_message_price_wei: Option<String>,
     billing_storage_price_wei: Option<String>,
+    billing_daily_bonus_wei: Option<String>,
     telegram_bot: String,
     feature_flags: Json<FeatureFlags>,
     settings: Json<RuntimePublicSettings>,
@@ -258,6 +259,7 @@ impl PublicationStore for PostgresStore {
              SELECT pu_ff_billing_enable OR EXISTS (SELECT FROM billing_schedule WHERE last_bonus_day IS NOT NULL) AS is_billing_initialized,
                     CASE WHEN pu_ff_billing_enable THEN (SELECT trim_scale(numerator/(24::numeric*calibrated_ops_per_second))::text FROM latest) END AS billing_message_price_wei,
                     CASE WHEN pu_ff_billing_enable THEN (SELECT trim_scale(numerator*1000000000/(24::numeric*storage_capacity_bytes))::text FROM latest) END AS billing_storage_price_wei,
+                    CASE WHEN pu_ff_billing_enable THEN pu_billing_daily_bonus_credits::text END AS billing_daily_bonus_wei,
                     pu_telegram_bot_link AS telegram_bot, pu_instance_owner_email AS email,
                     pu_instance_owner_tg AS telegram, icon_uuid, icons.image_bin, pu_instance_lat AS latitude, pu_instance_lon AS longitude,
                     (SELECT to_jsonb(flags) FROM (SELECT
@@ -281,6 +283,7 @@ impl PublicationStore for PostgresStore {
             is_billing_initialized: row.is_billing_initialized,
             billing_message_price_wei: row.billing_message_price_wei,
             billing_storage_price_wei: row.billing_storage_price_wei,
+            billing_daily_bonus_wei: row.billing_daily_bonus_wei,
             telegram_bot: row.telegram_bot,
             flags: row.feature_flags.0,
             settings: row.settings.0,

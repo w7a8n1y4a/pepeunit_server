@@ -238,7 +238,37 @@ fn federation_instance_cards_validate_versions_counters_and_clock_skew() -> Resu
     Ok(())
 }
 
+fn dashboard_preserves_only_valid_daily_bonuses_from_billing_peers() {
+    use crate::entities::federation::{Peer, PeerTrust};
+    use crate::use_cases::instances::public_dashboard::DashboardInstance;
+
+    for (enabled, bonus, expected) in [
+        (
+            true,
+            json!("12345678901234567890"),
+            Some("12345678901234567890"),
+        ),
+        (true, json!("0"), Some("0")),
+        (false, json!("25"), None),
+        (true, json!("1.5"), None),
+        (true, json!("9".repeat(79)), None),
+        (true, Value::Null, None),
+    ] {
+        let mut peer = Peer::new("https://example.test".into(), PeerTrust::Trust, Utc::now());
+        peer.state = Some(serde_json::Map::from_iter([(
+            "instance".into(),
+            json!({
+                "feature_flags": {"pu_ff_billing_enable": enabled},
+                "settings": {"billing_daily_bonus_wei": bonus}
+            }),
+        )]));
+        let row = DashboardInstance::from(peer);
+        assert_eq!(row.billing_daily_bonus_wei.as_deref(), expected);
+    }
+}
+
 unit_cases! {
+    sync dashboard_preserves_only_valid_daily_bonuses_from_billing_peers,
     sync federation_key_requires_explicit_creation_and_preserves_existing_files,
     sync federation_invites_are_single_use_per_issuer_until_expiry,
     sync federation_invites_exclude_the_restart_window,

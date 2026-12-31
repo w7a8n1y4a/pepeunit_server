@@ -38,6 +38,19 @@ impl Run {
             self.instance["settings"]["is_billing_initialized"].is_boolean(),
             "Missing billing initialization state"
         );
+        let bonus = self.instance["settings"]
+            .get("billing_daily_bonus_wei")
+            .context("Missing published daily bonus")?;
+        ensure!(
+            if self.feature("pu_ff_billing_enable") {
+                bonus
+                    .as_str()
+                    .is_some_and(crate::entities::billing::valid_wei)
+            } else {
+                bonus.is_null()
+            },
+            "Unexpected published daily bonus"
+        );
         ensure!(
             ["grafana", "name", "description", "telegram_bot"]
                 .iter()
@@ -113,6 +126,7 @@ impl Run {
             "flags",
             "billing_message_price_wei",
             "billing_storage_price_wei",
+            "billing_daily_bonus_wei",
         ];
         for row in instances {
             let row = row.as_object().context("Invalid public dashboard row")?;
@@ -133,6 +147,7 @@ impl Run {
             local["version"] == self.instance["version"]
                 && local["is_up"] == true
                 && local["flags"] == self.instance["feature_flags"]
+                && local["billing_daily_bonus_wei"] == *bonus
                 && ["user_count", "repo_count", "unit_count"]
                     .iter()
                     .all(|count| local[*count].as_u64().is_some()),

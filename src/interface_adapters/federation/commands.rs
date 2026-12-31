@@ -64,6 +64,9 @@ impl Federation {
         instance["deprecated_protocol_versions"] = json!([]);
         instance["feature_flags"] = json!(data.feature_flags);
         instance["settings"] = json!({
+            "billing_message_price_wei": data.settings.billing_message_price_wei,
+            "billing_storage_price_wei": data.settings.billing_storage_price_wei,
+            "billing_daily_bonus_wei": data.settings.billing_daily_bonus_wei,
             "pu_instance_grpc_timeout": timing.grpc_timeout,
             "pu_instance_unit_io_ttl": timing.unit_io_ttl,
             "pu_instance_ntp_tolerance": timing.ntp_tolerance

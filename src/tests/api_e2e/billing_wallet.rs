@@ -120,6 +120,58 @@ impl Run {
             "USER_ETHEREUM_ALREADY_BOUND",
         )
         .await?;
+        rand_bytes(&mut bytes)?;
+        let replacement_key = SecretKey::from_byte_array(bytes)?;
+        let public = replacement_key
+            .public_key(&Secp256k1::new())
+            .serialize_uncompressed();
+        let replacement = format!("0x{}", hex::encode(&Keccak256::digest(&public[1..])[12..]));
+        let replace = |signature: &str| {
+            self.api
+                .request(Method::POST, BIND, Some(&account.token))
+                .json(&json!({"eth_address": replacement, "signature": signature}))
+        };
+        let before = self.api.get("/billing", Some(&account.token)).await?;
+        let request = Api::json(
+            challenge(Some(&account.token), &replacement),
+            StatusCode::OK,
+        )
+        .await?;
+        let message = Api::field(&request, "message")?;
+        ensure!(
+            message.contains(&address) && message.contains(&replacement),
+            "Wallet change must name both addresses"
+        );
+        Api::expect_error(
+            replace(&sign(&key, message)),
+            StatusCode::FORBIDDEN,
+            "ACCESS_SIGNATURE_MISMATCH",
+        )
+        .await?;
+        ensure!(
+            self.api.get("/billing", Some(&account.token)).await?["eth_address"] == address,
+            "Failed proof changed the wallet"
+        );
+        let request = Api::json(
+            challenge(Some(&account.token), &replacement),
+            StatusCode::OK,
+        )
+        .await?;
+        let signature = sign(&replacement_key, Api::field(&request, "message")?);
+        let changed = Api::json(replace(&signature), StatusCode::OK).await?;
+        let after = self.api.get("/billing", Some(&account.token)).await?;
+        ensure!(
+            changed["eth_address"] == replacement
+                && after["eth_address"] == replacement
+                && before["main_balance_wei"] == after["main_balance_wei"],
+            "Replacement changed the account balance or failed"
+        );
+        Api::expect_error(
+            replace(&signature),
+            StatusCode::FORBIDDEN,
+            "ACCESS_CHALLENGE_USED_OR_EXPIRED",
+        )
+        .await?;
         Ok(())
     }
 }

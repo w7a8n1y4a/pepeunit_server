@@ -50,12 +50,19 @@ impl Drop for TestNode {
 }
 impl TestNode {
     async fn new(url: Option<&str>) -> Result<Self> {
+        Self::with_publication(url, |_| {}).await
+    }
+
+    async fn with_publication(
+        url: Option<&str>,
+        configure: impl FnOnce(&mut crate::entities::instances::CurrentInstance),
+    ) -> Result<Self> {
         let db = TestDatabase::new().await?;
         let creator = db.register(&TestDatabase::key()?).await?.uuid;
         sqlx::query("UPDATE instance_settings SET pu_ff_federation_enable=true")
             .execute(&db.sql)
             .await?;
-        let snapshot = PublishInstance::new(
+        let mut snapshot = PublishInstance::new(
             db.store.clone(),
             InstanceDescriptor {
                 version: "1.7.0",
@@ -69,6 +76,7 @@ impl TestNode {
         )
         .execute()
         .await?;
+        configure(&mut snapshot.instance);
         let published = Arc::new(PublishedView::new(snapshot, 50)?);
         let shutdown = CancellationToken::new();
         let config = Configuration {
@@ -252,7 +260,13 @@ async fn grpc_exchanges_cards_lists_and_signed_search_across_a_gateway() -> Resu
     let gateway = TestNode::new(Some("https://gateway.test")).await?;
     let client = gateway.serve().await?;
     let a = TestNode::new(Some("https://a.test")).await?;
-    let c = TestNode::new(None).await?;
+    let c = TestNode::with_publication(None, |instance| {
+        instance.feature_flags.pu_ff_billing_enable = true;
+        instance.settings.billing_daily_bonus_wei = Some("12345678901234567890".into());
+        instance.settings.billing_message_price_wei = Some("12.34".into());
+        instance.settings.billing_storage_price_wei = Some("0.0000001".into());
+    })
+    .await?;
     a.join(&gateway, client.clone()).await?;
     c.join(&gateway, client).await?;
     let a_hash = a.node.fingerprint();
@@ -338,6 +352,11 @@ async fn grpc_exchanges_cards_lists_and_signed_search_across_a_gateway() -> Resu
     let card = a.node.card().await?;
     let response = a.node.request(c_hash, "GetInstance", card.clone()).await?;
     assert_eq!(response["state"]["unit_count"], 1);
+    let settings = &response["instance"]["settings"];
+    assert_eq!(settings["billing_daily_bonus_wei"], "12345678901234567890");
+    assert_eq!(settings["billing_message_price_wei"], "12.34");
+    assert_eq!(settings["billing_storage_price_wei"], "0.0000001");
+    assert!(card["instance"]["settings"]["billing_daily_bonus_wei"].is_null());
     assert!(
         response["instance"]["settings"]
             .get("pu_instance_federation_publication_interval")

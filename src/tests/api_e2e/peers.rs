@@ -148,6 +148,30 @@ impl Run {
             page["total_count"].as_u64().is_some_and(|count| count > 0),
             "Peer scan did not reach the administrator list"
         );
+        let domain = peer_url.trim_start_matches("https://");
+        Api::wait(
+            Api::EVENT_TIMEOUT,
+            "Peer scan notification did not identify the instance",
+            || {
+                self.api
+                    .get("/notifications?type=ScanPeer", Some(&admin.token))
+            },
+            |page| {
+                page["notifications"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        row["data"]["peer_uuid"] == id
+                            && row["data"]["url"] == peer_url
+                            && row["table_text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains(domain))
+                            && row["small_text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains("api-e2e-"))
+                    })
+                })
+            },
+        )
+        .await?;
         let path = format!("/peers/{id}");
         let block = json!({"trust_status":"Blocked","block_reason":"Other"});
         Api::expect_error(

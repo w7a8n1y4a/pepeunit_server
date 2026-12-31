@@ -79,7 +79,8 @@ impl PostgresStore {
                 operation,
                 report.notification(),
                 at.naive_utc(),
-                Some(&details)
+                Some(&details),
+                Default::default()
             )
             .await?,
             "Calibration is no longer running"

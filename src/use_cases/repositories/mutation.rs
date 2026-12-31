@@ -16,6 +16,7 @@ use crate::entities::devices::manifest::{Manifest, ManifestSearch};
 use crate::entities::identity::icons::IconContent;
 use crate::entities::identity::{Agent, AgentType, UserRole};
 use crate::entities::instances::PublicRepository;
+use crate::entities::operations::OperationTargets;
 use crate::entities::repositories::{
     CredentialStatus, FirmwareAsset, GitCredentials, GitPlatform, RepoStatus, Repository,
     RepositoryAddress, RepositoryCredential, RepositoryCredentials, RepositoryReleaseSummary,
@@ -146,7 +147,7 @@ pub trait RepositoryMutations: RepositoryCatalog {
         update: Option<RepositorySyncUpdate>,
         error: Option<String>,
     ) -> impl Future<Output = Result<bool>> + Send;
-    fn repository_ids(&self) -> impl Future<Output = Result<Vec<Uuid>>> + Send;
+    fn repository_addresses(&self) -> impl Future<Output = Result<Vec<(Uuid, String)>>> + Send;
 }
 
 pub trait GitHosting: Send + Sync {
@@ -170,9 +171,12 @@ pub trait TaggedManifestReader: Send + Sync {
     ) -> impl Future<Output = Result<Manifest, ApplicationError>> + Send;
 }
 
-#[derive(Clone, Copy)]
 pub enum RepositoryJob {
-    One { uuid: Uuid, requester: Option<Uuid> },
+    One {
+        uuid: Uuid,
+        requester: Option<Uuid>,
+        repository_url: String,
+    },
     Fleet,
 }
 
@@ -244,6 +248,7 @@ impl<
                 RepositoryJob::One {
                     uuid: repository.uuid,
                     requester: Some(creator),
+                    repository_url: repository.repository_url.clone(),
                 },
             )
             .await?;
@@ -431,6 +436,7 @@ impl<R: RepositoryCatalog, V: RepositoryCredentialVault, D: RepositoryScheduler>
                 RepositoryJob::One {
                     uuid,
                     requester: Some(user.uuid),
+                    repository_url: repo.repository_url,
                 },
             )
             .await
@@ -452,9 +458,18 @@ where
     M: TaggedManifestReader,
     N: ProcessorNotifier,
 {
-    pub async fn run_job(&self, job: RepositoryJob) -> Result<String, ApplicationError> {
+    pub async fn run_job(
+        &self,
+        job: RepositoryJob,
+        targets: &mut OperationTargets,
+    ) -> Result<String, ApplicationError> {
         match job {
-            RepositoryJob::One { uuid, requester } => {
+            RepositoryJob::One {
+                uuid,
+                requester,
+                repository_url,
+            } => {
+                targets.repository(uuid, repository_url);
                 if self.execute(uuid, requester).await? == RepoStatus::Error {
                     let repo = CatalogRow::found(self.store.find(uuid).await?)?.repository;
                     let error = repo.sync_error.unwrap_or_else(|| "Repo sync failed".into());
@@ -462,32 +477,35 @@ where
                 }
                 Ok("Repo updated".into())
             }
-            RepositoryJob::Fleet => self.sync_fleet().await,
+            RepositoryJob::Fleet => self.sync_fleet(targets).await,
         }
     }
 
-    pub async fn sync_fleet(&self) -> Result<String, ApplicationError> {
-        let uuids = self.store.repository_ids().await?;
+    pub async fn sync_fleet(
+        &self,
+        targets: &mut OperationTargets,
+    ) -> Result<String, ApplicationError> {
+        let repositories = self.store.repository_addresses().await?;
+        let total = repositories.len();
         let minimum_seconds = self.store.minimum_sync_interval().await?;
         let mut synced = 0;
-        let mut failed = 0;
         let mut skipped = 0;
-        for &uuid in &uuids {
+        for (uuid, url) in repositories {
             match self.sync(uuid, None, minimum_seconds).await {
-                Ok(RepoStatus::Error) => failed += 1,
+                Ok(RepoStatus::Error) => targets.repository(uuid, url),
                 Ok(_) => synced += 1,
                 Err(ApplicationError::Fault(fault)) if fault.code == ErrorCode::RepoNotFound => {
                     skipped += 1
                 }
                 Err(error) => {
                     tracing::warn!(error_code = error.error_code(), %uuid, %error, "Repository sync failed");
-                    failed += 1;
+                    targets.repository(uuid, url);
                 }
             }
         }
         Ok(format!(
-            "Synced {synced} of {} repos, failed {failed}, skipped {skipped}",
-            uuids.len()
+            "Synced {synced} of {total} repos, failed {}, skipped {skipped}",
+            targets.count
         ))
     }
 

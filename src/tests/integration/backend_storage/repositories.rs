@@ -690,18 +690,23 @@ async fn repository_sync_failure_persists_the_error_and_terminal_notice() -> Res
     let task = CreateOperation(database.store.clone())
         .execute(user.uuid, kind)
         .await?;
+    let mut targets = crate::entities::operations::OperationTargets::default();
     let outcome = refresh
-        .run_job(RepositoryJob::One {
-            uuid: repo.uuid,
-            requester: Some(user.uuid),
-        })
+        .run_job(
+            RepositoryJob::One {
+                uuid: repo.uuid,
+                requester: Some(user.uuid),
+                repository_url: repo.repository_url,
+            },
+            &mut targets,
+        )
         .await;
     assert!(matches!(
         &outcome,
         Err(ApplicationError::Fault(fault)) if fault.code == ErrorCode::RepoSyncFailed
     ));
     FinishOperation(database.store.clone())
-        .execute(task, outcome)
+        .execute_with_targets(task, outcome, targets)
         .await?;
 
     let (status, error): (String, String) =
@@ -730,8 +735,8 @@ async fn repository_sync_failure_persists_the_error_and_terminal_notice() -> Res
         .context("Existing tag")?;
     assert_eq!(saved.unit_yml_file, b"retained manifest");
     assert_eq!(saved.assets[0].url, "https://example.test/v2/linux");
-    let notice: String = sqlx::query_scalar(
-        "SELECT data->>'result' FROM notifications
+    let notice: serde_json::Value = sqlx::query_scalar(
+        "SELECT data FROM notifications
          WHERE user_uuid = $1 AND type = $2 AND data->>'status' = $3",
     )
     .bind(user.uuid)
@@ -739,7 +744,12 @@ async fn repository_sync_failure_persists_the_error_and_terminal_notice() -> Res
     .bind(OperationStatus::Error.as_wire())
     .fetch_one(&database.sql)
     .await?;
-    assert_eq!(notice, error);
+    assert_eq!(notice["result"], error);
+    assert_eq!(notice["targets"]["items"][0]["repository_url"], URL);
+    assert_eq!(
+        notice["targets"]["items"][0]["repository_uuid"],
+        repo.uuid.to_string()
+    );
     Ok(())
 }
 

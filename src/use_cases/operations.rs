@@ -4,7 +4,10 @@ use anyhow::Result;
 use chrono::{NaiveDateTime, Utc};
 use uuid::Uuid;
 
-use crate::entities::{operations::OperationKind, shared::error_code::ErrorCode};
+use crate::entities::{
+    operations::{OperationKind, OperationTargets},
+    shared::error_code::ErrorCode,
+};
 use crate::use_cases::errors::{ApplicationError, Fault};
 
 pub trait OperationJournal: Send + Sync {
@@ -19,6 +22,15 @@ pub trait OperationJournal: Send + Sync {
         uuid: Uuid,
         outcome: Result<String, String>,
         time: NaiveDateTime,
+    ) -> impl Future<Output = Result<()>> + Send {
+        self.finish_with_targets(uuid, outcome, time, OperationTargets::default())
+    }
+    fn finish_with_targets(
+        &self,
+        uuid: Uuid,
+        outcome: Result<String, String>,
+        time: NaiveDateTime,
+        targets: OperationTargets,
     ) -> impl Future<Output = Result<()>> + Send;
 }
 
@@ -86,11 +98,22 @@ impl<R: OperationJournal> FinishOperation<R> {
         uuid: Uuid,
         outcome: Result<String, ApplicationError>,
     ) -> Result<()> {
+        self.execute_with_targets(uuid, outcome, OperationTargets::default())
+            .await
+    }
+
+    pub async fn execute_with_targets(
+        &self,
+        uuid: Uuid,
+        outcome: Result<String, ApplicationError>,
+        targets: OperationTargets,
+    ) -> Result<()> {
         self.0
-            .finish_operation(
+            .finish_with_targets(
                 uuid,
                 outcome.map_err(|error| error.to_string()),
                 Utc::now().naive_utc(),
+                targets,
             )
             .await
     }

@@ -42,7 +42,7 @@ struct SettingsRow {
 impl MessageRow {
     const COLUMNS: &str = "uuid, user_uuid, create_datetime, type AS kind, small_text, table_text,
         big_text, is_read, read_datetime, data->'unit' AS unit,
-        CASE WHEN type IN ('FederationLink', 'FederationKeyMismatch') THEN data END AS context_data";
+        CASE WHEN type IN ('FederationLink', 'FederationKeyMismatch', 'ScanPeer', 'UpdateRepo') THEN data END AS context_data";
 
     fn where_visible(query: &mut QueryBuilder<Postgres>, filter: Option<&NotificationFilter>) {
         let kinds: Vec<_> = NotificationKind::wire_names()

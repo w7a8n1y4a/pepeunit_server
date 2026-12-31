@@ -1,6 +1,7 @@
 use super::*;
+use crate::entities::operations::{OperationTarget, OperationTargets};
 use crate::use_cases::{errors::ApplicationError, federation::management::PeerScan};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{StreamExt, stream};
 use std::collections::hash_map::Entry;
 
 struct PeerRoute {
@@ -234,7 +235,16 @@ impl Federation {
             .await;
         Ok(())
     }
-    pub(crate) async fn scan(&self, scan: PeerScan) -> Result<String, ApplicationError> {
+    pub(crate) async fn scan(
+        &self,
+        scan: PeerScan,
+        targets: &mut OperationTargets,
+    ) -> Result<String, ApplicationError> {
+        let target = |peer: &EndpointPeer| OperationTarget::Peer {
+            peer_uuid: peer.uuid,
+            url: peer.url.clone(),
+            instance_key_hash: peer.instance_key_hash.clone().unwrap_or_default(),
+        };
         match scan {
             PeerScan::One(id) => {
                 let peer = self
@@ -242,23 +252,23 @@ impl Federation {
                     .endpoint_by_uuid(id)
                     .await?
                     .context("Unknown peer")?;
+                targets.add(target(&peer));
                 self.scan_peer(&peer, true).await?;
             }
             PeerScan::All => {
                 let peers = self.store().endpoints().await?;
-                stream::iter(
-                    peers
-                        .into_iter()
-                        .filter(EndpointPeer::trusted)
-                        .map(Ok::<_, anyhow::Error>),
-                )
-                .try_for_each_concurrent(8, |p| async move {
-                    if let Err(error) = self.scan_peer(&p, true).await {
+                let mut scans = stream::iter(peers.into_iter().filter(EndpointPeer::trusted))
+                    .map(|peer| async move {
+                        let outcome = self.scan_peer(&peer, true).await;
+                        (peer, outcome)
+                    })
+                    .buffer_unordered(8);
+                while let Some((peer, outcome)) = scans.next().await {
+                    if let Err(error) = outcome {
                         tracing::debug!(%error,"Manual peer scan failed");
+                        targets.add(target(&peer));
                     }
-                    Ok(())
-                })
-                .await?;
+                }
             }
         }
         Ok("Federation scan complete".to_owned())

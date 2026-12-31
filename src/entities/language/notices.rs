@@ -65,7 +65,42 @@ impl Language {
         }
     }
 
+    pub fn target_result(self, kind: OperationKind, status: OperationStatus) -> &'static str {
+        match (kind, status) {
+            (OperationKind::ScanPeer, OperationStatus::Success) => {
+                self.text("Scan complete", "Опрос завершён")
+            }
+            (OperationKind::ScanPeer, OperationStatus::Error) => {
+                self.text("Scan failed", "Опрос не завершён")
+            }
+            (OperationKind::UpdateRepo, OperationStatus::Success) => {
+                self.text("Repository synced", "Синхронизация завершена")
+            }
+            (OperationKind::UpdateRepo, OperationStatus::Error) => {
+                self.text("Sync failed", "Ошибка синхронизации")
+            }
+            _ => self.operation_status(status),
+        }
+    }
+
     pub fn operation_result(self, kind: OperationKind, result: &str) -> String {
+        if matches!(kind, OperationKind::ScanPeer | OperationKind::ScanAllPeers) {
+            let text = match result {
+                "PeerTrustRequired" => self.text(
+                    "Mutual trust is required",
+                    "Требуется доверие между инстансами",
+                ),
+                "Unknown peer" => self.text("Instance not found", "Инстанс не найден"),
+                "PeerKeyMismatch" => self.text("Instance key changed", "Изменился ключ инстанса"),
+                "RequestTimeout" | "Background operation deadline exceeded" => {
+                    self.text("Scan timed out", "Истекло время ожидания ответа")
+                }
+                "Connection refused" => self.text("Connection refused", "В соединении отказано"),
+                "Federation scan complete" => self.text("Scan complete", "Опрос завершён"),
+                _ => self.text("Could not complete the scan", "Не удалось завершить опрос"),
+            };
+            return text.into();
+        }
         if matches!(
             kind,
             OperationKind::ImportAccount | OperationKind::ExportAccount
@@ -150,10 +185,7 @@ impl Language {
         match result {
             "Instance started" => "Инстанс запущен".into(),
             "Repo updated" => "Репозиторий обновлён".into(),
-            "Federation scan complete" => "Опрос завершён".into(),
             "Instance shutdown" => "Инстанс остановлен".into(),
-            "Unknown peer" => "Инстанс не найден".into(),
-            "PeerTrustRequired" => "Требуется доверие между инстансами".into(),
             _ => self.diagnostic(result),
         }
     }

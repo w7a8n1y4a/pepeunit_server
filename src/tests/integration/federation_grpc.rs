@@ -227,7 +227,7 @@ async fn first_peer_verification_notifies_only_the_active_owner_once() -> Result
     for (node, remote) in [(&gateway, &local), (&local, &gateway)] {
         let expected = vec![(
             owner_uuid(node),
-            json!({"instance_key_hash": remote.node.fingerprint()}),
+            json!({"instance_key_hash": remote.node.fingerprint(), "url": remote.node.own_address().unwrap_or_default()}),
         )];
         assert_eq!(notices(node).await?, expected);
         let trusted = node.trust(remote).await?;
@@ -350,6 +350,29 @@ async fn grpc_exchanges_cards_lists_and_signed_search_across_a_gateway() -> Resu
         .request(c_hash, "SearchUsers", json!({"limit":10,"offset":0}))
         .await?;
     assert_eq!(response["users"][0]["uuid"], owner.uuid.to_string());
+    let hash = response["users"][0]["hash_public_key"]
+        .as_str()
+        .context("Missing public key hash")?
+        .to_ascii_uppercase();
+    let search_users = async |query: &str| {
+        a.node
+            .request(
+                c_hash,
+                "SearchUsers",
+                json!({"limit":1,"offset":0,"search_string":query}),
+            )
+            .await
+    };
+    for query in [
+        hash[15..31].to_owned(),
+        format!("{}-{}", &hash[..6], &hash[hash.len() - 6..]),
+        format!("{}…{}", &hash[..7], &hash[hash.len() - 7..]),
+    ] {
+        let found = search_users(&query).await?;
+        assert_eq!(found["count"], 1);
+        assert_eq!(found["users"][0]["uuid"], owner.uuid.to_string());
+    }
+    assert_eq!(search_users("%").await?["count"], 0);
     let response = a
         .node
         .request(

@@ -1517,6 +1517,7 @@
           "Users"
         ],
         "summary": "List users",
+        "description": "Each word in search_string must match part of the login or public key hash, ignoring case. A shortened hash such as abcdef-012345 or abcdef0…f012345 matches both ends of the hash.",
         "operationId": "listUsers",
         "security": [
           {
@@ -7015,7 +7016,8 @@
                 "type": "object",
                 "properties": {
                   "search_string": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "Case-insensitive substring of the login or public key hash, up to 256 bytes. A shortened hash such as abcdef-012345 or abcdef0…f012345 matches both ends of the hash."
                   },
                   "uuids": {
                     "type": "array",
@@ -7035,6 +7037,7 @@
                   },
                   "hash_public_key": {
                     "type": "string",
+                    "description": "Exact public key hash. Use search_string for a partial hash.",
                     "pattern": "^[0-9a-f]{64}$"
                   }
                 },
@@ -10111,7 +10114,7 @@
             "description": "Device that originated the notification"
           },
           "data": {
-            "description": "Language-independent metadata for federation notices only.",
+            "description": "Optional context for federation and repository notices. ScanPeer includes peer_uuid. An instance without a public address has an empty url. Its fingerprint may be empty before verification. UpdateRepo identifies the repository that was synchronized.",
             "oneOf": [
               {
                 "type": "object",
@@ -10131,6 +10134,10 @@
               {
                 "type": "object",
                 "properties": {
+                  "peer_uuid": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
                   "url": {
                     "type": "string"
                   },
@@ -10141,6 +10148,22 @@
                 "required": [
                   "url",
                   "instance_key_hash"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "repository_uuid": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "repository_url": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repository_uuid",
+                  "repository_url"
                 ]
               }
             ]

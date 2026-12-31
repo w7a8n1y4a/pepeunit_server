@@ -7,7 +7,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use self::telegram_alerts::{AlertDelivery, TelegramAlertQueue};
 use super::lifecycle;
 use crate::interface_adapters::{
-    inbound::presentation::notifications::RenderNotification,
+    inbound::presentation::notifications::InstanceNotifications,
     outbound::{
         postgres::PostgresStore, redis::notifications::RedisNotifications, telegram::TelegramApi,
     },
@@ -26,13 +26,14 @@ impl NotificationJobs {
         store: PostgresStore,
         publisher: RedisNotifications,
         bot: TelegramApi<PostgresStore>,
+        domain: String,
         shutdown: CancellationToken,
     ) -> Self {
         let tasks = TaskTracker::new();
         let (telegram, alerts) = TelegramAlertQueue::new(shutdown.clone());
         let deliver = DeliverPendingNotifications {
             store: store.clone(),
-            renderer: RenderNotification,
+            renderer: InstanceNotifications { domain },
             publisher,
             telegram,
         };

@@ -175,7 +175,7 @@ fn notices_use_the_recipient_language_and_preserve_machine_output() -> Result<()
     Ok(())
 }
 
-fn pending_instance_notice_uses_a_fingerprint_without_a_link() -> Result<()> {
+fn pending_instance_notice_identifies_public_and_local_peers() -> Result<()> {
     let kind = NotificationKind::from_wire("FederationPending").unwrap();
     let hash = format!("abcdef0{}7654321", "1".repeat(50));
     let data = json!({"instance_key_hash":hash,"url":"https://peer.example"});
@@ -184,10 +184,18 @@ fn pending_instance_notice_uses_a_fingerprint_without_a_link() -> Result<()> {
         (Language::Ru, "Обнаружен новый инстанс", "Модерация"),
     ] {
         let text = RenderNotification.render(lang, kind, &data, 48)?;
-        assert_eq!(text.small, format!("{title} abcdef0…7654321"));
+        assert_eq!(text.small, format!("peer.example · {title}"));
         for content in [text.table, text.telegram.unwrap()] {
             assert!(content.contains(action) && content.contains("abcdef0…7654321"));
-            assert!(!content.contains("peer.example"));
+            assert!(content.contains("peer.example"));
+        }
+        for local in [
+            json!({"instance_key_hash":hash}),
+            json!({"instance_key_hash":hash, "url":""}),
+        ] {
+            let text = RenderNotification.render(lang, kind, &local, 48)?;
+            assert_eq!(text.small, format!("{title} abcdef0…7654321"));
+            assert!(text.table.contains(action));
         }
         assert!(text.body.is_none());
         assert!(
@@ -198,9 +206,122 @@ fn pending_instance_notice_uses_a_fingerprint_without_a_link() -> Result<()> {
     Ok(())
 }
 
+fn operation_notices_identify_the_target_in_both_languages() -> Result<()> {
+    use crate::entities::{
+        notifications::NotificationContext,
+        operations::{OperationTarget, OperationTargets},
+    };
+    use uuid::Uuid;
+    let uuid = Uuid::new_v4();
+    let full = "https://git.example/namespace/team/sensor.git";
+    let mut repo = OperationTargets::default();
+    repo.repository(
+        uuid,
+        "https://private:secret@git.example/namespace/team/sensor.git?token=private#ref".into(),
+    );
+    let hash = "abc12345".repeat(8);
+    for lang in [Language::Ru, Language::En] {
+        let kind = NotificationKind::Operation(OperationKind::UpdateRepo);
+        for status in ["Success", "Error"] {
+            let data = json!({"targets":repo, "status":status, "result":if status == "Success" {"Repo updated"} else {"Repo sync failed"}});
+            let text = RenderNotification.render(lang, kind, &data, 48)?;
+            assert!(text.small.contains("team/sensor"));
+            assert!(text.table.contains(full));
+            assert!(text.telegram.unwrap().contains(full));
+            let context = serde_json::to_value(NotificationContext::from_payload(kind, &data))?;
+            assert_eq!(
+                context,
+                json!({"repository_uuid":uuid,"repository_url":full})
+            );
+            assert!(!data.to_string().contains("secret"));
+        }
+        let kind = NotificationKind::Operation(OperationKind::ScanPeer);
+        for (url, label) in [
+            ("https://gateway.test:9443", "gateway.test:9443"),
+            ("", "abc1234…bc12345"),
+        ] {
+            let mut peers = OperationTargets::default();
+            peers.add(OperationTarget::Peer {
+                peer_uuid: uuid,
+                url: url.into(),
+                instance_key_hash: hash.clone(),
+            });
+            let data = json!({"targets":peers, "status":"Error", "result":"RequestTimeout"});
+            let text = RenderNotification.render(lang, kind, &data, 48)?;
+            assert!(text.small.contains(label) && text.small.chars().count() <= 48);
+            assert!(
+                text.small
+                    .contains(lang.text("Scan failed", "Опрос не завершён"))
+            );
+            let detail = if url.is_empty() { &hash } else { label };
+            assert!(text.table.contains(detail) && text.telegram.unwrap().contains(detail));
+            let context = serde_json::to_value(NotificationContext::from_payload(kind, &data))?;
+            assert_eq!(
+                context,
+                json!({"peer_uuid":uuid,"url":url,"instance_key_hash":hash})
+            );
+            let other = NotificationKind::Operation(OperationKind::UpdateRepo);
+            assert!(NotificationContext::from_payload(other, &data).is_none());
+        }
+        let old = json!({"status":"Error","result":"Unknown peer"});
+        let text = RenderNotification.render(lang, kind, &old, 48)?;
+        assert!(
+            text.table
+                .contains(lang.text("Instance not found", "Инстанс не найден"))
+        );
+        assert!(NotificationContext::from_payload(kind, &old).is_none());
+    }
+    Ok(())
+}
+
+fn failed_batch_lists_bounded_targets_and_local_alerts_use_the_origin() -> Result<()> {
+    use crate::entities::operations::OperationTargets;
+    use crate::interface_adapters::inbound::presentation::notifications::InstanceNotifications;
+    let renderer = InstanceNotifications {
+        domain: "home.example:8000".into(),
+    };
+    let mut failures = OperationTargets::default();
+    for i in 0..12 {
+        failures.repository(
+            uuid::Uuid::new_v4(),
+            format!("https://git.test/org/repo{i}.git"),
+        );
+    }
+    let kind = NotificationKind::Operation(OperationKind::UpdateAllRepos);
+    let data = json!({"targets":failures,"status":"Success","result":"Synced 2 of 14 repos, failed 12, skipped 0"});
+    let text = renderer.render(Language::En, kind, &data, 48)?;
+    assert!(text.small.contains("12") && text.small.contains("repo0"));
+    for content in [text.table, text.telegram.unwrap()] {
+        assert!(
+            content.contains("2 more")
+                && content.contains("repo9.git")
+                && !content.contains("repo10.git")
+        );
+    }
+    let kind = NotificationKind::from_wire("InstanceResourceLimit").unwrap();
+    let alert = renderer.render(Language::Ru, kind, &json!({"metrics":{"CPU":95}}), 48)?;
+    assert!(alert.small.contains("CPU") && alert.small.chars().count() <= 48);
+    for content in [alert.small, alert.table, alert.telegram.unwrap()] {
+        assert!(content.contains("home.example:8000"));
+    }
+    let mismatch = NotificationKind::from_wire("FederationKeyMismatch").unwrap();
+    let text = renderer.render(
+        Language::Ru,
+        mismatch,
+        &json!({"url":"https://remote.test:4433","instance_key_hash":"c".repeat(64)}),
+        48,
+    )?;
+    for content in [text.small, text.table, text.telegram.unwrap()] {
+        assert!(content.contains("remote.test:4433") && !content.contains("home.example"));
+    }
+    Ok(())
+}
+
 unit_cases! {
+    sync operation_notices_identify_the_target_in_both_languages,
+    sync failed_batch_lists_bounded_targets_and_local_alerts_use_the_origin,
     sync calibration_failures_explain_the_stage_in_the_recipient_language,
-    sync pending_instance_notice_uses_a_fingerprint_without_a_link,
+    sync pending_instance_notice_identifies_public_and_local_peers,
     sync notices_use_the_recipient_language_and_preserve_machine_output,
     sync telegram_alerts_command_is_available_to_every_active_account,
     sync account_export_key_is_one_complete_result_without_a_body,

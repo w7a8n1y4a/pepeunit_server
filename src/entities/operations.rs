@@ -1,4 +1,45 @@
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::repositories::RepositoryAddress;
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum OperationTarget {
+    Repository {
+        repository_uuid: Uuid,
+        repository_url: String,
+    },
+    Peer {
+        peer_uuid: Uuid,
+        url: String,
+        instance_key_hash: String,
+    },
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct OperationTargets {
+    pub count: usize,
+    pub items: Vec<OperationTarget>,
+}
+
+impl OperationTargets {
+    const MAX_ITEMS: usize = 10;
+
+    pub fn add(&mut self, target: OperationTarget) {
+        self.count += 1;
+        if self.items.len() < Self::MAX_ITEMS {
+            self.items.push(target);
+        }
+    }
+
+    pub fn repository(&mut self, uuid: Uuid, url: String) {
+        self.add(OperationTarget::Repository {
+            repository_uuid: uuid,
+            repository_url: RepositoryAddress::published(url).unwrap_or_default(),
+        });
+    }
+}
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub enum OperationStatus {

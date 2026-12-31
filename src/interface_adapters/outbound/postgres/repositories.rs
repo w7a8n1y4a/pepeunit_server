@@ -303,11 +303,11 @@ impl RepositoryMutations for PostgresStore {
         Ok(reload)
     }
 
-    async fn repository_ids(&self) -> Result<Vec<Uuid>> {
-        sqlx::query_scalar("SELECT uuid FROM repo ORDER BY uuid")
+    async fn repository_addresses(&self) -> Result<Vec<(Uuid, String)>> {
+        sqlx::query_as("SELECT uuid, repository_url FROM repo ORDER BY uuid")
             .fetch_all(&self.pool)
             .await
-            .context("Read repository IDs")
+            .context("Read repository addresses")
     }
 }
 

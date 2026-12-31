@@ -7,13 +7,16 @@ use super::{
     job_limits::{Job, JobLimits},
     lifecycle,
 };
-use crate::entities::operations::OperationKind;
+use crate::entities::{
+    operations::{OperationKind, OperationTargets},
+    shared::error_code::ErrorCode,
+};
 use crate::interface_adapters::outbound::{
     documents::unit_manifest::UnitManifestRepository, git::hosting::HostingApi,
     postgres::PostgresStore, redis::ProcessorReload,
     security::repository_vault::EncryptedRepositoryVault,
 };
-use crate::use_cases::errors::ApplicationError;
+use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::operations::{CreateOperation, FinishOperation};
 use crate::use_cases::repositories::mutation::{
     RefreshRepository, RepositoryJob, RepositoryScheduler,
@@ -64,7 +67,7 @@ impl RepositoryJobs {
                 let limits = limits.clone();
                 async move {
                     let Ok(permit) = limits.enter(Job::Repository(None)) else { return };
-                    match permit.execute(refresh.sync_fleet()).await {
+                    match permit.execute(refresh.sync_fleet(&mut OperationTargets::default())).await {
                         Ok(summary) => tracing::info!("{summary}"),
                         Err(error) => {
                             tracing::warn!(error_code = error.error_code(), %error, "Scheduled repository synchronization failed")
@@ -95,14 +98,19 @@ impl RepositoryScheduler for RepositoryJobs {
         let finish = FinishOperation(self.storage.clone());
         let shutdown = self.shutdown.clone();
         drop(self.tasks.spawn(async move {
+            let mut targets = OperationTargets::default();
             let outcome = tokio::select! {
                 () = shutdown.cancelled() => return,
-                outcome = permit.execute(worker.run_job(job)) => outcome,
+                outcome = permit.execute(worker.run_job(job, &mut targets)) => outcome,
             };
             if let Err(error) = &outcome {
                 tracing::warn!(error_code = error.error_code(), %uuid, %error, "Repository operation failed");
             }
-            if let Err(error) = finish.execute(uuid, outcome).await {
+            let outcome = outcome.map_err(|error| match error {
+                ApplicationError::Internal(_) => Fault::repo_invalid(ErrorCode::RepoSyncFailed, "Repo sync failed").into(),
+                fault => fault,
+            });
+            if let Err(error) = finish.execute_with_targets(uuid, outcome, targets).await {
                 tracing::error!(%uuid, %error, "Cannot record repository operation result");
             }
         }));

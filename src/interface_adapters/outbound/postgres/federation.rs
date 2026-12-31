@@ -1,4 +1,4 @@
-use super::PostgresStore;
+use super::{PostgresStore, users::user_hash_pattern};
 use crate::entities::{federation::PeerTrust, notifications::ActivityNotice};
 use crate::use_cases::federation::management::PeerCandidate;
 use crate::use_cases::federation::protocol::{Command, Search, Timing};
@@ -150,11 +150,12 @@ impl PostgresStore {
             sqlx::query(
                 "INSERT INTO notifications(uuid, create_datetime, type, data, user_uuid, is_processed, is_read)
                  SELECT gen_random_uuid(), now() AT TIME ZONE 'UTC', $1,
-                        jsonb_build_object('instance_key_hash', $2::text), uuid, false, false
+                        jsonb_build_object('instance_key_hash', $2::text, 'url', $3::text), uuid, false, false
                  FROM users WHERE role = 'Owner' AND status = 'Active'",
             )
             .bind(ActivityNotice::FederationPending.as_wire())
             .bind(hash)
+            .bind(&peer.url)
             .execute(&mut *tx)
             .await?;
         }
@@ -368,7 +369,8 @@ impl PostgresStore {
     pub(crate) async fn federation_search(&self, command: Command, s: Search) -> Result<Value> {
         let mut tx = self.read_snapshot().await?;
         let (table, source): (&str, &str) = if command == Command::SearchUsers {
-            ("users"," FROM users u WHERE u.status='Active' AND ($1::text IS NULL OR strpos(lower(u.login),lower($1))>0)
+            ("users"," FROM users u WHERE u.status='Active'
+             AND ($1::text IS NULL OR strpos(lower(u.login),lower($1))>0 OR u.hash_public_key ILIKE $4)
              AND ($2::uuid[] IS NULL OR u.uuid=ANY($2)) AND ($3::text IS NULL OR u.hash_public_key=$3)")
         } else {
             ("units"," FROM units u JOIN repo r ON u.repo_uuid=r.uuid WHERE
@@ -387,7 +389,7 @@ impl PostgresStore {
                 'image_bin',replace(encode((SELECT image_bin FROM icons WHERE uuid=u.icon_uuid),'base64'),chr(10),'')))"
         };
         let order = if command == Command::SearchUsers {
-            " ORDER BY u.uuid LIMIT $4 OFFSET $5"
+            " ORDER BY u.uuid LIMIT $5 OFFSET $6"
         } else {
             " ORDER BY u.uuid LIMIT $6 OFFSET $7"
         };
@@ -400,8 +402,9 @@ impl PostgresStore {
                 .bind(&s.search_string)
                 .bind(&s.uuids);
         if command == Command::SearchUsers {
-            count = count.bind(&s.hash_public_key);
-            list = list.bind(&s.hash_public_key);
+            let pattern = s.search_string.as_deref().and_then(user_hash_pattern);
+            count = count.bind(&s.hash_public_key).bind(pattern.clone());
+            list = list.bind(&s.hash_public_key).bind(pattern);
         } else {
             count = count
                 .bind(&s.repository_url)

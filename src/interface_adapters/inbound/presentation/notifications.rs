@@ -13,7 +13,10 @@ use crate::entities::{
         ActivityNotice, NotificationKind, NotificationUnit,
         activity::{InstanceDailySummary, ResourceLimitReport, UnitDailySummary},
     },
-    operations::{OperationKind, OperationStatus, integration_tests::IntegrationTestsStats},
+    operations::{
+        OperationKind, OperationStatus, OperationTarget, OperationTargets,
+        integration_tests::IntegrationTestsStats,
+    },
     telemetry::data_pipe::{ListMode, Threshold},
 };
 use crate::use_cases::{
@@ -22,6 +25,41 @@ use crate::use_cases::{
 };
 
 pub struct RenderNotification;
+
+pub struct InstanceNotifications {
+    pub domain: String,
+}
+
+impl NotificationRenderer for InstanceNotifications {
+    fn render(
+        &self,
+        lang: Language,
+        kind: NotificationKind,
+        payload: &Value,
+        limit: usize,
+    ) -> Result<NotificationText> {
+        let mut text = RenderNotification.render(lang, kind, payload, limit)?;
+        if matches!(
+            kind,
+            NotificationKind::Activity(
+                ActivityNotice::InstanceDailyState
+                    | ActivityNotice::InstanceResourceLimit
+                    | ActivityNotice::OwnerAnnouncement
+            ) | NotificationKind::Operation(
+                OperationKind::RebootInstance
+                    | OperationKind::Calibration
+                    | OperationKind::IntegrationTests
+            )
+        ) {
+            let domain = &self.domain;
+            let message = text.telegram.as_ref().unwrap_or(&text.small);
+            text.telegram = Some(format!("{domain} · {message}"));
+            text.small = short_line(&format!("{domain} · {}", text.small), limit);
+            text.table = format!("{domain}\n{}", text.table);
+        }
+        Ok(text)
+    }
+}
 
 impl NotificationRenderer for RenderNotification {
     fn render(
@@ -65,35 +103,60 @@ impl NotificationRenderer for RenderNotification {
                     .as_str()
                     .filter(|value| fingerprint_valid(value))
                     .context("Invalid instance fingerprint")?;
-                let mark = format!("{}…{}", &hash[..7], &hash[hash.len() - 7..]);
-                let summary = format!("{title} {mark}");
+                let mark = short_fingerprint(hash);
+                let domain = peer_domain(payload["url"].as_str().unwrap_or_default());
                 let action = lang.federation_pending_action();
+                let mut rows = Vec::new();
+                if !domain.is_empty() {
+                    rows.push(row(lang.text("Instance", "Инстанс"), domain));
+                }
+                rows.push(row(lang.text("Fingerprint", "Отпечаток"), &mark));
+                rows.push(row(lang.text("Action", "Действие"), action));
+                let (summary, telegram) = if domain.is_empty() {
+                    (
+                        format!("{title} {mark}"),
+                        format!("{title} {mark}. {action}"),
+                    )
+                } else {
+                    (
+                        format!("{domain} · {title}"),
+                        format!("{domain} · {title} {mark}. {action}"),
+                    )
+                };
                 Ok(NotificationText {
                     small: short_line(&summary, limit),
-                    table: MonospaceTable::render(
-                        &[
-                            row(lang.text("Fingerprint", "Отпечаток"), mark),
-                            row(lang.text("Action", "Действие"), action),
-                        ],
-                        title,
-                        Self::DAILY_WIDTHS,
-                    ),
+                    table: MonospaceTable::render(&rows, title, [Some(18), Some(80)]),
                     body: None,
-                    telegram: Some(format!("{summary}. {action}")),
+                    telegram: Some(telegram),
                 })
             }
             NotificationKind::Activity(ActivityNotice::FederationKeyMismatch) => {
                 let url = payload["url"].as_str().unwrap_or_default();
                 let hash = payload["instance_key_hash"].as_str().unwrap_or_default();
+                let domain = peer_domain(url);
+                let mark = short_fingerprint(hash);
+                let label = if domain.is_empty() { &mark } else { domain };
+                let action = lang.text(
+                    "Verify the fingerprint with the instance owner.",
+                    "Сверьте отпечаток с владельцем инстанса.",
+                );
+                let summary = format!(
+                    "{label} · {}",
+                    lang.text("Instance key changed", "Ключ инстанса изменился")
+                );
                 Ok(NotificationText {
-                    small: short_line(lang.text("Federation key mismatch. Verify the fingerprint with the instance owner.", "Ключ инстанса изменился. Сверьте отпечаток с владельцем."), limit),
+                    small: short_line(&summary, limit),
                     table: MonospaceTable::render(
-                        &[row("URL", url), row(lang.text("Fingerprint","Отпечаток"), hash)],
+                        &[
+                            row("URL", url),
+                            row(lang.text("Fingerprint", "Отпечаток"), hash),
+                            row(lang.text("Action", "Действие"), action),
+                        ],
                         title,
                         Self::NO_WIDTHS,
                     ),
                     body: None,
-                    telegram:None,
+                    telegram: Some(format!("{summary}. {action}")),
                 })
             }
             NotificationKind::Activity(ActivityNotice::FederationLink) => {
@@ -423,6 +486,8 @@ struct OperationAlert {
     start_datetime: Option<DisplayTime>,
     finish_datetime: Option<DisplayTime>,
     result: Option<String>,
+    #[serde(default)]
+    targets: OperationTargets,
 }
 
 #[derive(Deserialize)]
@@ -443,7 +508,18 @@ impl OperationAlert {
         title: &str,
     ) -> NotificationText {
         let name = lang.text(operation.as_wire(), title);
-        let status = lang.operation_status(self.status);
+        let batch = matches!(
+            operation,
+            OperationKind::ScanAllPeers | OperationKind::UpdateAllRepos
+        );
+        let status = if batch
+            && !self.targets.items.is_empty()
+            && matches!(self.status, OperationStatus::Success)
+        {
+            lang.text("Completed with errors", "Завершено с ошибками")
+        } else {
+            lang.operation_status(self.status)
+        };
         let result_label = lang.text("Result", "Результат");
         let mut rows = vec![
             row(lang.text("Status", "Статус"), status),
@@ -495,14 +571,126 @@ impl OperationAlert {
                 }
             }
         }
+        let mut summary = format!("{name}: {}", brief.as_deref().unwrap_or(status));
+        if !self.targets.items.is_empty() {
+            let caption = if batch {
+                format!("{} {}", lang.text("Failed", "Ошибок"), self.targets.count)
+            } else {
+                lang.target_result(operation, self.status).to_owned()
+            };
+            let prefix = if !batch && caption.chars().count() + 10 > limit {
+                status
+            } else {
+                &caption
+            };
+            let room = limit.saturating_sub(prefix.chars().count() + 3);
+            let mut lines = vec![if batch {
+                format!("{title} · {caption}")
+            } else {
+                caption.clone()
+            }];
+            let remaining = self.targets.count.saturating_sub(self.targets.items.len());
+            for (index, target) in self.targets.items.into_iter().enumerate() {
+                let display = TargetText::new(target, lang, room);
+                if index == 0 {
+                    summary = format!("{prefix} · {}", display.short);
+                }
+                rows.push(row(display.label, &display.full));
+                lines.push(display.full);
+            }
+            if remaining > 0 {
+                let line = match lang {
+                    Language::En => format!("{remaining} more"),
+                    Language::Ru => format!("Ещё {remaining}"),
+                };
+                rows.push(row("", &line));
+                lines.push(line);
+            }
+            if matches!(self.status, OperationStatus::Error)
+                && let Some(reason) = brief
+            {
+                lines.push(reason);
+            }
+            widths = RenderNotification::NO_WIDTHS;
+            telegram = Some(lines.join("\n"));
+        }
         NotificationText {
-            small: short_line(
-                &format!("{name}: {}", brief.as_deref().unwrap_or(status)),
-                limit,
-            ),
+            small: short_line(&summary, limit),
             table: MonospaceTable::render(&rows, title, widths),
             body,
             telegram,
+        }
+    }
+}
+
+fn peer_domain(url: &str) -> &str {
+    url.split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .split('/')
+        .next()
+        .unwrap_or_default()
+}
+
+fn short_fingerprint(hash: &str) -> String {
+    if fingerprint_valid(hash) {
+        format!("{}…{}", &hash[..7], &hash[hash.len() - 7..])
+    } else {
+        String::new()
+    }
+}
+
+struct TargetText {
+    label: &'static str,
+    short: String,
+    full: String,
+}
+
+impl TargetText {
+    fn new(target: OperationTarget, lang: Language, room: usize) -> Self {
+        match target {
+            OperationTarget::Repository {
+                repository_uuid,
+                repository_url,
+            } => {
+                let full = if repository_url.is_empty() {
+                    repository_uuid.to_string()
+                } else {
+                    repository_url
+                };
+                let name = full.strip_suffix(".git").unwrap_or(&full);
+                let mut parts = name.rsplit('/');
+                let repo = parts.next().unwrap_or(name);
+                let short = match parts.next() {
+                    Some(owner) if owner.chars().count() + repo.chars().count() < room => {
+                        format!("{owner}/{repo}")
+                    }
+                    _ => repo.to_owned(),
+                };
+                Self {
+                    label: lang.text("Repository", "Репозиторий"),
+                    short,
+                    full,
+                }
+            }
+            OperationTarget::Peer {
+                peer_uuid,
+                url,
+                instance_key_hash,
+            } => {
+                let domain = peer_domain(&url);
+                let (short, full) = if !domain.is_empty() {
+                    (domain.to_owned(), domain.to_owned())
+                } else if fingerprint_valid(&instance_key_hash) {
+                    (short_fingerprint(&instance_key_hash), instance_key_hash)
+                } else {
+                    (peer_uuid.to_string(), peer_uuid.to_string())
+                };
+                Self {
+                    label: lang.text("Instance", "Инстанс"),
+                    short,
+                    full,
+                }
+            }
         }
     }
 }

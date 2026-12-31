@@ -142,6 +142,29 @@ impl Run {
                 && self.api.get(&member, Some(&user.token)).await? == cleared,
             "An empty login should clear the login and save the other profile fields"
         );
+        let hash = user.key.hash.to_ascii_uppercase();
+        for search in [
+            hash[15..31].to_owned(),
+            format!("{}-{}", &hash[..6], &hash[hash.len() - 6..]),
+            format!("{}…{}", &hash[..7], &hash[hash.len() - 7..]),
+        ] {
+            let page = Api::json(
+                self.api
+                    .request(Method::GET, "/users", Some(&other.token))
+                    .query(&[
+                        ("uuids", user.uuid.as_str()),
+                        ("uuids", other.uuid.as_str()),
+                        ("search_string", search.as_str()),
+                        ("limit", "1"),
+                    ]),
+                StatusCode::OK,
+            )
+            .await?;
+            ensure!(
+                page["count"] == 1 && page["users"][0]["uuid"] == user.uuid,
+                "User search did not match the public key hash without a login"
+            );
+        }
         let legacy = Api::json(patch(json!({"login":user.login})), StatusCode::OK).await?;
         ensure!(
             legacy["login"] == user.login

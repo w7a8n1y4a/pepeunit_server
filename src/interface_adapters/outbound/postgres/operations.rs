@@ -7,7 +7,7 @@ use sqlx::{Postgres, Transaction, types::Json};
 use uuid::Uuid;
 
 use super::PostgresStore;
-use crate::entities::operations::{OperationKind, OperationStatus};
+use crate::entities::operations::{OperationKind, OperationStatus, OperationTargets};
 use crate::use_cases::errors::ApplicationError;
 use crate::use_cases::operations::restart::RestartJournal;
 use crate::use_cases::operations::{CooledOperationJournal, OperationCooldown, OperationJournal};
@@ -25,6 +25,8 @@ struct OperationReport<'a> {
     start_datetime: Option<String>,
     finish_datetime: String,
     result: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    targets: Option<OperationTargets>,
 }
 
 impl OperationJournal for PostgresStore {
@@ -37,14 +39,15 @@ impl OperationJournal for PostgresStore {
         Self::stage_operation_start(&self.pool, creator, kind, time).await
     }
 
-    async fn finish_operation(
+    async fn finish_with_targets(
         &self,
         uuid: Uuid,
         outcome: Result<String, String>,
         time: NaiveDateTime,
+        targets: OperationTargets,
     ) -> Result<()> {
         let mut transaction = self.pool.begin().await?;
-        Self::stage_operation_finish(&mut transaction, uuid, outcome, time).await?;
+        Self::stage_operation_result(&mut transaction, uuid, outcome, time, None, targets).await?;
         transaction
             .commit()
             .await
@@ -134,7 +137,15 @@ impl PostgresStore {
         outcome: Result<String, String>,
         time: NaiveDateTime,
     ) -> Result<bool> {
-        Self::stage_operation_result(transaction, uuid, outcome, time, None).await
+        Self::stage_operation_result(
+            transaction,
+            uuid,
+            outcome,
+            time,
+            None,
+            OperationTargets::default(),
+        )
+        .await
     }
 
     pub(super) async fn stage_operation_result(
@@ -143,6 +154,7 @@ impl PostgresStore {
         outcome: Result<String, String>,
         time: NaiveDateTime,
         details: Option<&str>,
+        targets: OperationTargets,
     ) -> Result<bool> {
         let (status, message) = match outcome {
             Ok(message) => (OperationStatus::Success, message),
@@ -173,6 +185,7 @@ impl PostgresStore {
             start_datetime: task.start_datetime.map(iso_time),
             finish_datetime: iso_time(time),
             result,
+            targets: (!targets.items.is_empty()).then_some(targets),
         };
         let private_key = matches!(
             (kind, status),

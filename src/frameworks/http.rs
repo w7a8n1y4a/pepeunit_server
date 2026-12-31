@@ -558,6 +558,7 @@ impl HttpServer {
             self.postgres.clone(),
             redis_notifications,
             telegram,
+            domain,
             shutdown.clone(),
         );
         let bot_task = bot_job.map(|job| job.spawn(shutdown.clone()));

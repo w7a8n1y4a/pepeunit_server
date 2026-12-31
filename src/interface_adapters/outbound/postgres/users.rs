@@ -24,6 +24,25 @@ use crate::use_cases::identity::registration::{
 use crate::use_cases::identity::telegram::{TelegramAccounts, TelegramRuntime, TelegramSettings};
 use crate::use_cases::pagination::{Page, Paged};
 
+pub(super) fn user_hash_pattern(term: &str) -> Option<String> {
+    if !term.is_empty() && term.len() <= 64 && term.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!("%{term}%"));
+    }
+    for (separator, width) in [('-', 6), ('…', 7)] {
+        if let Some((start, end)) = term.split_once(separator)
+            && start.len() == width
+            && end.len() == width
+            && start
+                .bytes()
+                .chain(end.bytes())
+                .all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(format!("{start}%{end}"));
+        }
+    }
+    None
+}
+
 impl OwnerAccount for PostgresStore {
     async fn owner_uuid(&self) -> Result<Option<Uuid>> {
         sqlx::query_scalar("SELECT uuid FROM users WHERE role = $1 AND status <> $2 LIMIT 1")
@@ -110,7 +129,12 @@ impl UserRow {
         "uuid, icon_uuid, role, status, login, language, time_zone, font, telegram_chat_id,
          public_key, hash_public_key, create_datetime";
 
-    fn filter_list(query: &mut QueryBuilder<Postgres>, filter: &UserFilter, search: &[String]) {
+    fn filter_list(
+        query: &mut QueryBuilder<Postgres>,
+        filter: &UserFilter,
+        search: &[String],
+        hashes: &[Option<String>],
+    ) {
         query
             .push(" WHERE role = ANY(")
             .push_bind(&filter.roles)
@@ -126,9 +150,11 @@ impl UserRow {
         query
             .push(" AND NOT EXISTS (SELECT 1 FROM unnest(")
             .push_bind(search)
+            .push("::text[], ")
+            .push_bind(hashes)
             .push(
-                "::text[]) AS term(pattern)
-                 WHERE (login ILIKE term.pattern OR hash_public_key ILIKE term.pattern) IS NOT TRUE)",
+                "::text[]) AS term(pattern, hash_pattern)
+                 WHERE (login ILIKE term.pattern OR hash_public_key ILIKE coalesce(term.hash_pattern, term.pattern)) IS NOT TRUE)",
             );
     }
 
@@ -161,9 +187,14 @@ impl UserProfiles for PostgresStore {
 
     async fn list(&self, filters: &UserFilter, page: Page) -> Result<Paged<UserProfile>> {
         let search = search_patterns(&filters.search);
+        let hashes: Vec<_> = filters
+            .search
+            .split_whitespace()
+            .map(user_hash_pattern)
+            .collect();
         let mut transaction = self.read_snapshot().await?;
         let mut count = QueryBuilder::new("SELECT count(*) FROM users");
-        UserRow::filter_list(&mut count, filters, &search);
+        UserRow::filter_list(&mut count, filters, &search, &hashes);
         let total_count = count
             .build_query_scalar()
             .fetch_one(&mut *transaction)
@@ -172,7 +203,7 @@ impl UserProfiles for PostgresStore {
 
         let mut query = QueryBuilder::new("SELECT ");
         query.push(UserRow::COLUMNS).push(" FROM users");
-        UserRow::filter_list(&mut query, filters, &search);
+        UserRow::filter_list(&mut query, filters, &search, &hashes);
         query
             .push(" ORDER BY create_datetime ")
             .push(sort_direction(filters.order));

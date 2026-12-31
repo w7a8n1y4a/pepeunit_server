@@ -5,7 +5,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::operations::OperationKind;
+use super::operations::{OperationKind, OperationTarget};
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(untagged)]
@@ -36,6 +36,7 @@ pub struct NotificationUnit {
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum NotificationContext {
+    Target(OperationTarget),
     Link {
         status: super::federation::links::LinkStatus,
     },
@@ -48,6 +49,20 @@ pub enum NotificationContext {
 impl NotificationContext {
     pub fn from_payload(kind: NotificationKind, payload: &serde_json::Value) -> Option<Self> {
         match kind {
+            NotificationKind::Operation(
+                operation @ (OperationKind::ScanPeer | OperationKind::UpdateRepo),
+            ) => {
+                let target =
+                    OperationTarget::deserialize(payload.get("targets")?.get("items")?.get(0)?)
+                        .ok()?;
+                match (operation, &target) {
+                    (OperationKind::ScanPeer, OperationTarget::Peer { .. })
+                    | (OperationKind::UpdateRepo, OperationTarget::Repository { .. }) => {
+                        Some(Self::Target(target))
+                    }
+                    _ => None,
+                }
+            }
             NotificationKind::Activity(ActivityNotice::FederationLink) => Some(Self::Link {
                 status: super::federation::links::LinkStatus::deserialize(&payload["status"])
                     .ok()?,

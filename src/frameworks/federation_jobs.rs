@@ -1,4 +1,5 @@
 use super::job_limits::{Job, JobLimits};
+use crate::entities::operations::OperationTargets;
 use crate::interface_adapters::{federation::Federation, outbound::postgres::PostgresStore};
 use crate::use_cases::{
     errors::ApplicationError,
@@ -67,11 +68,15 @@ impl FederationScheduler for FederationJobs {
         let shutdown = self.shutdown.clone();
         let worker = self.node.clone();
         let job = self.tasks.spawn(async move {
+            let mut targets = OperationTargets::default();
             let outcome = tokio::select! {
                 () = shutdown.cancelled() => return,
-                outcome = permit.execute(worker.scan(scan)) => outcome,
+                outcome = permit.execute(worker.scan(scan, &mut targets)) => outcome,
             };
-            if let Err(error) = FinishOperation(store).execute(uuid, outcome).await {
+            if let Err(error) = FinishOperation(store)
+                .execute_with_targets(uuid, outcome, targets)
+                .await
+            {
                 tracing::error!(%uuid, %error, "Cannot record federation operation result");
             }
         });

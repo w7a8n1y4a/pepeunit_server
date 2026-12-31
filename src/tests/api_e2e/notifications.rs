@@ -88,9 +88,13 @@ impl Run {
             .await
             .context("Missing repository synchronization event")??;
             let notice = notices.last().context("Missing terminal notice")?;
+            let address = Api::field(&notice["data"], "repository_url")?;
             ensure!(
                 notices.len() == expected
                     && notice["user_uuid"] == user.uuid
+                    && notice["data"]["repository_uuid"] == repo.uuid
+                    && address.ends_with(".git")
+                    && Api::field(notice, "table_text")?.contains(address)
                     && !Api::field(notice, "small_text")?.is_empty()
                     && Api::field(notice, "table_text")?.contains(if expected == 1 {
                         "Success"
@@ -104,7 +108,9 @@ impl Run {
                 page["count"] == expected as u64
                     && page["notifications"]
                         .as_array()
-                        .is_some_and(|rows| rows.len() == 1 && rows[0]["uuid"] == notice["uuid"]),
+                        .is_some_and(|rows| rows.len() == 1
+                            && rows[0]["uuid"] == notice["uuid"]
+                            && rows[0]["data"] == notice["data"]),
                 "Expected only the latest synchronization report on the first page"
             );
         }

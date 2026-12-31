@@ -2,9 +2,12 @@ use super::Case;
 use super::api_e2e::mqtt_load;
 
 mod account_migration;
+mod billing;
 mod dashboards;
 mod data_pipe;
 mod datapipe_writer;
+mod ethereum;
+mod ethereum_rpc;
 mod federation;
 mod federation_links;
 mod firmware_environment;
@@ -16,6 +19,9 @@ mod public_contracts;
 
 pub(super) const SUITES: &[&[Case]] = &[
     account_migration::CASES,
+    billing::CASES,
+    ethereum::CASES,
+    ethereum_rpc::CASES,
     dashboards::CASES,
     data_pipe::CASES,
     datapipe_writer::CASES,

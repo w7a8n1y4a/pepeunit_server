@@ -134,6 +134,16 @@ impl PostgresStore {
         outcome: Result<String, String>,
         time: NaiveDateTime,
     ) -> Result<bool> {
+        Self::stage_operation_result(transaction, uuid, outcome, time, None).await
+    }
+
+    pub(super) async fn stage_operation_result(
+        transaction: &mut Transaction<'_, Postgres>,
+        uuid: Uuid,
+        outcome: Result<String, String>,
+        time: NaiveDateTime,
+        details: Option<&str>,
+    ) -> Result<bool> {
         let (status, message) = match outcome {
             Ok(message) => (OperationStatus::Success, message),
             Err(message) => (OperationStatus::Error, message),
@@ -146,7 +156,7 @@ impl PostgresStore {
         )
         .bind(uuid)
         .bind(status.as_wire())
-        .bind(result)
+        .bind(details.or(result))
         .bind(time)
         .bind(OperationStatus::Running.as_wire())
         .bind(OperationKind::ExportAccount.as_wire())

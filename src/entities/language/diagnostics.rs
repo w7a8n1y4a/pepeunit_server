@@ -48,6 +48,8 @@ impl Language {
             return Some(format!("PUER{id}: {}", Self::russian_error(code)));
         }
         let fixed = match message {
+            "Request a new wallet challenge" => "Запросите новое сообщение для привязки кошелька.",
+            "The Ethereum wallet signature is invalid" => "Подпись кошелька Ethereum неверна.",
             "Federation time synchronization failed: NTP sample unavailable" => {
                 "Не удалось синхронизировать время федерации по NTP"
             }

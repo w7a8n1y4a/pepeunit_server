@@ -51,12 +51,8 @@ struct SuiteExecution {
 
 impl SuiteExecution {
     fn new(owner: String, backend: String) -> Result<Self> {
-        let mut command =
-            Command::new(env::current_exe().context("Find the running pepeunit executable")?);
-        command
-            .arg("test-api-e2e-run")
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
+        let mut command = super::lifecycle::child_command()?;
+        command.arg("test-api-e2e-run").stdin(Stdio::null());
         Ok(Self {
             command,
             owner,
@@ -146,7 +142,14 @@ impl ApiE2eJobs {
         }
         println!("[setup] Getting the instance Owner for the test run");
         let owner = Self::owner_uuid(&dsn).await?;
-        runner.command(owner)?.print(args).await
+        let mut execution = runner.command(owner)?;
+        if args.iter().any(|arg| arg == "--isolated-instance")
+            && runner.environment.domain == ApiE2eEnvironment::ISOLATED_DOMAIN
+            && DatabaseEnvironment::isolated_postgres(&dsn)
+        {
+            execution.command.env(DatabaseEnvironment::POSTGRES, dsn);
+        }
+        execution.print(args).await
     }
 
     async fn owner_uuid(dsn: &str) -> Result<Uuid> {

@@ -15,6 +15,7 @@ pub enum SettingKind {
     Integer(i64, i64),
     Decimal(f64, f64),
     Boolean,
+    RpcUrls,
     Text(usize, TextRule),
     Choice(&'static [&'static str]),
 }
@@ -78,6 +79,15 @@ impl SettingsDocuments {
             return Ok(());
         }
         match field.kind {
+            SettingKind::RpcUrls => value
+                .as_array()
+                .filter(|a| {
+                    a.len() <= 32
+                        && a.iter()
+                            .all(|v| v.as_str().is_some_and(|s| s.len() <= 2048))
+                })
+                .map(|_| ())
+                .ok_or_else(|| invalid("Expected a list of RPC URLs".into())),
             SettingKind::Integer(min, max) => {
                 let parsed = value
                     .as_number()
@@ -245,6 +255,21 @@ impl SettingField {
         ),
         Self::required("pu_ff_datapipe_enable", SettingKind::Boolean),
         Self::required("pu_ff_federation_enable", SettingKind::Boolean),
+        Self::required("pu_ff_billing_enable", SettingKind::Boolean),
+        Self::required("pu_ff_registration_enable", SettingKind::Boolean),
+        Self::required(
+            "pu_billing_resource_price",
+            SettingKind::Text(78, TextRule::Plain),
+        ),
+        Self::required(
+            "pu_billing_daily_bonus_credits",
+            SettingKind::Text(78, TextRule::Plain),
+        ),
+        Self::nullable(
+            "pu_billing_eth_address",
+            SettingKind::Text(42, TextRule::Plain),
+        ),
+        Self::required("pu_billing_eth_rpc_urls", SettingKind::RpcUrls),
         Self::required("pu_ff_telegram_bot_enable", SettingKind::Boolean),
         Self::required(
             "pu_instance_pg_size_limit",

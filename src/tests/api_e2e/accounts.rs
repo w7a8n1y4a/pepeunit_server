@@ -40,8 +40,9 @@ impl Run {
         ensure!(
             profile["login"] == user.login
                 && profile["language"].is_null()
-                && profile["time_zone"].is_null(),
-            "An invalid change replaced the login or the instance supplied local defaults"
+                && profile["time_zone"].is_null()
+                && profile["font"] == "gost_type_b",
+            "Unexpected preferences on a new profile"
         );
         let patch = |body: Value| {
             self.api
@@ -50,12 +51,15 @@ impl Run {
         };
         let name = self.name('p');
         let changed = Api::json(
-            patch(json!({"login":name,"language":"ru","time_zone":345})),
+            patch(json!({"login":name,"language":"ru","time_zone":345,"font":"open_sans"})),
             StatusCode::OK,
         )
         .await?;
         ensure!(
-            changed["login"] == name && changed["language"] == "ru" && changed["time_zone"] == 345,
+            changed["login"] == name
+                && changed["language"] == "ru"
+                && changed["time_zone"] == 345
+                && changed["font"] == "open_sans",
             "A profile update did not return the saved preferences"
         );
         let invalid_language = || patch(json!({"language":"unknown"}));
@@ -73,6 +77,11 @@ impl Run {
                 json!({"time_zone":15,"language":"en"}),
                 "USER_TIME_ZONE_INVALID",
             ),
+            (
+                json!({"font":"Open Sans","language":"en"}),
+                "USER_FONT_INVALID",
+            ),
+            (json!({"font":""}), "USER_FONT_INVALID"),
         ] {
             Api::expect_error(patch(fields), StatusCode::UNPROCESSABLE_ENTITY, code).await?;
         }
@@ -83,10 +92,17 @@ impl Run {
             )
             .await?;
         }
+        for invalid in [json!(42), json!(false), json!(["inter"])] {
+            Api::expect(
+                patch(json!({"font":invalid})),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            )
+            .await?;
+        }
         Api::expect_error(
             self.api
                 .request(Method::PATCH, &member, Some(&other.token))
-                .json(&json!({"login":"","language":"en"})),
+                .json(&json!({"login":"","language":"en","font":"inter"})),
             StatusCode::FORBIDDEN,
             "ACCESS_NOT_CREATOR",
         )
@@ -97,19 +113,22 @@ impl Run {
         );
         let public = self.api.get(&member, Some(&other.token)).await?;
         ensure!(
-            public.get("language").is_none() && public.get("time_zone").is_none(),
+            public.get("language").is_none()
+                && public.get("time_zone").is_none()
+                && public.get("font").is_none(),
             "Another user could read private preferences"
         );
         let preserved = Api::json(
-            patch(json!({"login":null,"language":"en","time_zone":-570})),
+            patch(json!({"login":null,"language":"en","time_zone":-570,"font":null})),
             StatusCode::OK,
         )
         .await?;
         ensure!(
             preserved["login"] == name
                 && preserved["language"] == "en"
-                && preserved["time_zone"] == -570,
-            "A null login should preserve the current login"
+                && preserved["time_zone"] == -570
+                && preserved["font"] == "open_sans",
+            "Null fields should preserve the current login and font"
         );
         let cleared = Api::json(
             patch(json!({"login":"","language":"ru","time_zone":345})),
@@ -127,7 +146,8 @@ impl Run {
         ensure!(
             legacy["login"] == user.login
                 && legacy["language"] == "ru"
-                && legacy["time_zone"] == 345,
+                && legacy["time_zone"] == 345
+                && legacy["font"] == "open_sans",
             "A login-only update overwrote preferences"
         );
         Api::json(patch(json!({"language":"en"})), StatusCode::OK).await?;
@@ -148,6 +168,28 @@ impl Run {
                 && updated["language"] == "en"
                 && updated["time_zone"] == 0,
             "Partial preference updates did not preserve the other profile fields"
+        );
+        for font in [
+            "gost_type_a",
+            "gost_type_b",
+            "fira_code",
+            "lato",
+            "open_sans",
+            "roboto",
+            "inter",
+        ] {
+            let saved = Api::json(patch(json!({"font":font})), StatusCode::OK).await?;
+            ensure!(
+                saved["font"] == font
+                    && saved["language"] == "en"
+                    && saved["time_zone"] == 0
+                    && saved["login"] == user.login,
+                "A font-only update failed or overwrote other fields"
+            );
+        }
+        ensure!(
+            self.api.get(&member, Some(&user.token)).await?["font"] == "inter",
+            "The user's font was not persisted"
         );
         let malformed = "0".repeat(64);
         for (digest, code) in [
@@ -249,7 +291,9 @@ impl Run {
             );
             for user in users {
                 ensure!(
-                    user.get("language").is_none() && user.get("time_zone").is_none(),
+                    user.get("language").is_none()
+                        && user.get("time_zone").is_none()
+                        && user.get("font").is_none(),
                     "The user list exposed private preferences"
                 );
                 seen.insert(Api::field(user, "uuid")?.to_owned());

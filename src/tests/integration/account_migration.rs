@@ -250,6 +250,7 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     let destination = read.execute(&target, recipient).await?;
     assert_ne!(profile.hash_public_key, destination.hash_public_key);
     assert_eq!((profile.language, profile.time_zone), (None, None));
+    assert_eq!(profile.font.as_deref(), Some("gost_type_b"));
     change
         .execute(
             &source,
@@ -258,11 +259,15 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
                 login: Some("transfer-user".into()),
                 language: Some("ru".into()),
                 time_zone: Some(-570),
+                font: Some("fira_code".into()),
             },
         )
         .await?;
     let other = read.execute(&target, owner).await?;
-    assert_eq!((other.language, other.time_zone), (None, None));
+    assert_eq!(
+        (other.language, other.time_zone, other.font),
+        (None, None, None)
+    );
     let dashboard = CreateDashboard(db.store.clone())
         .execute(&source, "readings".into())
         .await?;
@@ -416,6 +421,7 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     let mut snapshot = AccountDocuments::decode(&file, &key)?;
     assert_eq!(snapshot.profile.language.as_deref(), Some("ru"));
     assert_eq!(snapshot.profile.time_zone, Some(-570));
+    assert_eq!(snapshot.profile.font.as_deref(), Some("fira_code"));
     assert!(!snapshot.profile.scheduled);
     assert!(!snapshot.profile.data_pipe_alert);
     assert!(!snapshot.profile.telegram_alert);
@@ -505,6 +511,7 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
         ("/profile/schedule", json!("27:93")),
         ("/profile/language", json!("RU")),
         ("/profile/time_zone", json!(15)),
+        ("/profile/font", json!("unsupported")),
         ("/repositories/0/tags/0/name", json!("missing")),
         ("/repositories/0/tags/0/name", json!("")),
         ("/repositories/0/tags/0/name", json!("v2")),
@@ -580,6 +587,7 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     assert_eq!(restored.public_key, destination.public_key);
     assert_eq!(restored.language.as_deref(), Some("ru"));
     assert_eq!(restored.time_zone, Some(-570));
+    assert_eq!(restored.font.as_deref(), Some("fira_code"));
     let (new, storage): (Uuid, String) = sqlx::query_as(
         "SELECT uuid,cipher_state_storage FROM units WHERE creator_uuid=$1 AND name='source'",
     )
@@ -699,6 +707,7 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     snapshot.dashboards.clear();
     snapshot.profile.language = None;
     snapshot.profile.time_zone = None;
+    snapshot.profile.font = None;
     snapshot.units[0].name = "private".into();
     let private = AccountDocuments::encode(&snapshot)?;
     let private_task = start.execute(&slot, OperationKind::ImportAccount).await?;
@@ -708,6 +717,7 @@ async fn account_migration_restores_private_settings_links_and_a_one_time_enviro
     let profile = read.execute(&target, recipient).await?;
     assert_eq!(profile.language.as_deref(), Some("ru"));
     assert_eq!(profile.time_zone, Some(-570));
+    assert_eq!(profile.font.as_deref(), Some("fira_code"));
     let private_cipher:String=sqlx::query_scalar("SELECT cipher_credentials_private_repository FROM repo WHERE repository_url=$1 AND creator_uuid=$2")
         .bind(&snapshot.repositories[0].url).bind(recipient).fetch_one(&db.sql).await?;
     assert!(!private_cipher.contains("sample-token"));

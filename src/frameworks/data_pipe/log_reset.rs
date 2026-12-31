@@ -28,6 +28,7 @@ pub(crate) struct DeviceLogHistory {
 pub(crate) enum WriteRequest {
     Persist(TelemetryWrite),
     ClearLogs(LogResetRequest),
+    Flush(oneshot::Sender<()>),
 }
 
 type ClearHistory = Box<dyn FnOnce() -> BoxFuture<'static, Result<()>> + Send + Sync>;
@@ -93,7 +94,7 @@ pub(super) struct LogCutoffs(HashMap<Uuid, DateTime<Utc>>);
 
 impl LogCutoffs {
     pub fn accepts(&self, write: &TelemetryWrite) -> bool {
-        let TelemetryWrite::Sample(uuid, sample) = write else {
+        let TelemetryWrite::Sample(uuid, _, sample) = write else {
             return true;
         };
         let Some(cutoff) = self.0.get(uuid) else {
@@ -117,5 +118,26 @@ impl LogCutoffs {
             self.0.insert(request.uuid, Utc::now());
         }
         let _ = request.completed.send(result);
+    }
+}
+
+impl crate::use_cases::telemetry::resources::FlushDataPipe for LogHistoryWriter {
+    fn flush(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let writer = self
+                .0
+                .lock()
+                .unwrap()
+                .clone()
+                .context("DataPipe writer is not running")?;
+            let (completed, result) = oneshot::channel();
+            writer
+                .send(WriteRequest::Flush(completed))
+                .await
+                .context("DataPipe writer stopped before flush")?;
+            result
+                .await
+                .context("DataPipe writer stopped while flushing")
+        })
     }
 }

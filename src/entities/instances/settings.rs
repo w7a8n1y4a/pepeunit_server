@@ -7,6 +7,15 @@ use crate::entities::shared::error_code::ErrorCode;
 #[derive(Deserialize, Serialize)]
 pub struct InstanceSettings {
     icon_uuid: Uuid,
+    #[serde(default = "zero_wei")]
+    pu_billing_resource_price: String,
+    #[serde(default = "zero_wei")]
+    pu_billing_daily_bonus_credits: String,
+    pu_billing_eth_address: Option<String>,
+    #[serde(default)]
+    pu_billing_eth_rpc_urls: Vec<String>,
+    pu_billing_calibrated_ops_per_second: Option<i64>,
+    pu_billing_calibrated_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(flatten)]
     feature_flags: FeatureFlags,
     #[serde(flatten)]
@@ -53,7 +62,24 @@ pub struct InstanceSettings {
     pu_telegram_token: String,
 }
 
+fn zero_wei() -> String {
+    "0".into()
+}
+
 impl InstanceSettings {
+    pub fn billing_enabled(&self) -> bool {
+        self.feature_flags.pu_ff_billing_enable
+    }
+    pub fn billing_terms_worsen(&self, before: &Self) -> bool {
+        let n = |s: &str| s.parse::<num_bigint::BigUint>().unwrap_or_default();
+        let capacity =
+            |s: &Self| s.pu_instance_pg_size_limit as u128 + s.pu_instance_cc_size_limit as u128;
+        n(&self.pu_billing_daily_bonus_credits) < n(&before.pu_billing_daily_bonus_credits)
+            || n(&self.pu_billing_resource_price) > n(&before.pu_billing_resource_price)
+            || n(&self.pu_billing_resource_price) * capacity(before)
+                > n(&before.pu_billing_resource_price) * capacity(self)
+    }
+
     pub const NETWORK_INTERFACES_MAX_LENGTH: usize = 512;
 
     pub fn http_limits(&self) -> &HttpLimits {
@@ -68,6 +94,64 @@ impl InstanceSettings {
         const HTTP: &[&str] = &["http", "https"];
         const PROXY: &[&str] = &["http", "https", "socks5", "socks5h"];
 
+        let invalid = |msg: &str| (ErrorCode::InstanceSettingsInvalid, msg.to_owned());
+        for v in [
+            &self.pu_billing_resource_price,
+            &self.pu_billing_daily_bonus_credits,
+        ] {
+            if !crate::entities::billing::valid_wei(v) {
+                return Err(invalid("Expected a non-negative integer amount in wei"));
+            }
+        }
+        if let Some(address) = &self.pu_billing_eth_address {
+            self.pu_billing_eth_address = Some(
+                crate::entities::ethereum::normalize_address(address)
+                    .ok_or_else(|| invalid("Invalid instance Ethereum address"))?,
+            );
+        }
+        let mut rpc_hosts = std::collections::HashSet::new();
+        for address in &mut self.pu_billing_eth_rpc_urls {
+            *address = address.trim().to_owned();
+            Self::require_url(address, HTTP, "pu_billing_eth_rpc_urls")?;
+            if address.contains(char::is_whitespace) {
+                return Err(invalid("Expected one Ethereum RPC URL per entry"));
+            }
+            rpc_hosts.insert(
+                crate::entities::ethereum::rpc_host(address)
+                    .ok_or_else(|| invalid("Invalid Ethereum RPC host"))?,
+            );
+        }
+        if self.billing_enabled() && rpc_hosts.len() < 2 {
+            return Err(invalid(
+                "Billing requires at least two distinct Ethereum RPC hosts",
+            ));
+        }
+        if self
+            .pu_instance_pg_size_limit
+            .checked_add(self.pu_instance_cc_size_limit)
+            .is_none()
+        {
+            return Err(invalid(
+                "Combined database capacity exceeds the supported range",
+            ));
+        }
+        if self.billing_enabled()
+            && (self.pu_billing_resource_price == "0"
+                || self
+                    .pu_billing_calibrated_ops_per_second
+                    .unwrap_or_default()
+                    <= 0
+                || self.pu_billing_calibrated_at.is_none()
+                || self.pu_billing_eth_address.is_none()
+                || self.pu_instance_pg_size_limit <= 0
+                || self.pu_instance_cc_size_limit <= 0
+                || self.pu_instance_network_monthly_traffic_limit <= 0
+                || self.pu_instance_network_speed_limit <= 0)
+        {
+            return Err(invalid(
+                "Billing requires calibration, positive price and capacities, an Ethereum address and RPC endpoints",
+            ));
+        }
         if self.feature_flags.pu_ff_telegram_bot_enable {
             Self::require_url(&self.pu_telegram_bot_link, HTTP, "pu_telegram_bot_link")?;
             if !self.pu_telegram_proxy_url.is_empty() {

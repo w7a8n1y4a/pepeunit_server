@@ -33,6 +33,17 @@ impl NotificationRenderer for RenderNotification {
     ) -> Result<NotificationText> {
         let title = lang.notice_name(kind);
         match kind {
+            NotificationKind::Activity(ActivityNotice::OwnerAnnouncement) => {
+                let message = payload["message"]
+                    .as_str()
+                    .context("Missing announcement")?;
+                Ok(NotificationText {
+                    small: short_line(message, limit),
+                    table: title.to_owned(),
+                    body: Some(message.into()),
+                    telegram: Some(message.into()),
+                })
+            }
             NotificationKind::Activity(ActivityNotice::InstanceDailyState) => {
                 let summary = InstanceDailySummary::deserialize(payload)?;
                 Ok(Self::instance_summary(summary, lang, title))

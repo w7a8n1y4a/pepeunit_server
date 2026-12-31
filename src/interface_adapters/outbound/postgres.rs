@@ -60,15 +60,19 @@ macro_rules! queue_firmware_failure {
 
 mod account_migration;
 mod agents;
+pub mod billing;
+mod calibration;
 mod device_visibility;
 mod e2e_cleanup;
 mod environments;
+pub mod ethereum;
 mod federation;
 mod federation_links;
 mod icons;
 mod input_signals;
 mod links;
 mod listing;
+pub(crate) mod metering;
 mod notifications;
 mod operations;
 pub(crate) use federation::EndpointPeer;
@@ -110,6 +114,8 @@ use crate::use_cases::telemetry::process_message::UnitState;
 #[derive(Clone)]
 pub struct PostgresStore {
     pool: PgPool,
+    pub(crate) billing: Arc<crate::entities::billing::Access>,
+    pub(crate) resources: crate::use_cases::telemetry::resources::ResourceMeter,
 }
 
 #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -174,7 +180,11 @@ impl PostgresStore {
             .connect(dsn)
             .await
             .context("Connect to PostgreSQL")?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            billing: Default::default(),
+            resources: Default::default(),
+        })
     }
 
     pub async fn wait_until_ready(dsn: &str, maximum_connections: u32) -> Result<Self> {
@@ -189,7 +199,13 @@ impl PostgresStore {
                 .connect_with(options.clone())
                 .await
             {
-                Ok(pool) => return Ok(Self { pool }),
+                Ok(pool) => {
+                    return Ok(Self {
+                        pool,
+                        billing: Default::default(),
+                        resources: Default::default(),
+                    });
+                }
                 Err(sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut) => {}
                 Err(sqlx::Error::Database(error))
                     if error
@@ -212,7 +228,11 @@ impl PostgresStore {
             .connect_with(options)
             .await
             .context("Connect to PostgreSQL with runtime timeouts")?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            billing: Default::default(),
+            resources: Default::default(),
+        })
     }
 
     pub(crate) async fn lock_clickhouse_migrations(&self) -> Result<PoolConnection<Postgres>> {

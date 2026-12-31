@@ -11,6 +11,9 @@ impl Language {
         use OperationKind::*;
         match kind {
             NotificationKind::Activity(notice) => match notice {
+                OwnerAnnouncement => {
+                    self.text("Instance announcement", "Объявление владельца инстанса")
+                }
                 InstanceDailyState => {
                     self.text("Instance daily summary", "Сводка инстанса за сутки")
                 }
@@ -31,6 +34,9 @@ impl Language {
             NotificationKind::Operation(operation) => match operation {
                 ExportAccount => self.text("Export Account", "Экспорт аккаунта"),
                 ImportAccount => self.text("Import Account", "Импорт аккаунта"),
+                Calibration => {
+                    self.text("Performance calibration", "Калибровка производительности")
+                }
                 IntegrationTests => self.text("Integration Tests", "Интеграционные тесты"),
                 ScanPeer => self.text("Scan Peer", "Опрос инстанса"),
                 ScanAllPeers => self.text("Scan All Peers", "Опрос доверенных инстансов"),
@@ -68,6 +74,66 @@ impl Language {
         }
         if self == Self::En || matches!(kind, OperationKind::IntegrationTests) {
             return result.into();
+        }
+        if matches!(kind, OperationKind::Calibration) {
+            let (capacity, reason) = if let Some((q, reason)) = result
+                .strip_prefix("Q = ")
+                .and_then(|s| s.split_once(" UnitIO/s. "))
+            {
+                (Some(q), reason.trim_end_matches('.'))
+            } else if let Some(reason) = result
+                .strip_suffix(". Calibration value unchanged.")
+                .or_else(|| result.strip_suffix(". Previous capacity retained."))
+            {
+                (None, reason)
+            } else {
+                return result.into();
+            };
+            let reason = match reason {
+                "CPU usage exceeded the target" => "Превышен порог загрузки CPU",
+                "RAM usage exceeded the target" => "Превышен порог загрузки RAM",
+                "Network usage exceeded the target" => "Превышен порог загрузки сети",
+                "The message loop fell behind the target rate" => {
+                    "Маршрут сообщения не выдержал заданный темп"
+                }
+                "MQTT delivery fell behind" => "Доставка MQTT не успевала за отправкой",
+                "DataPipe could not save calibration messages" => {
+                    "DataPipe не смог сохранить сообщения"
+                }
+                "All test rates passed" => "Пройдены все этапы, предел не найден",
+                "Calibration interrupted" => "Калибровка прервана",
+                "Could not read instance resource limits" => "Не удалось прочитать лимиты инстанса",
+                "Could not measure CPU, memory or network usage" => {
+                    "Не удалось измерить нагрузку на процессор, память или сеть"
+                }
+                "Could not start the calibration worker" => {
+                    "Не удалось запустить процесс калибровки"
+                }
+                "The calibration worker could not complete the MQTT test" => {
+                    "Не удалось выполнить проверку MQTT"
+                }
+                "The MQTT test timed out" => "Истекло время проверки MQTT",
+                "MQTT delivery was too slow at the first step" => {
+                    "На первом этапе сообщения MQTT доставлялись слишком медленно"
+                }
+                "UnitIO did not confirm all messages in time" => {
+                    "UnitIO не подтвердил обработку всех сообщений вовремя"
+                }
+                "DataPipe did not confirm all calibration writes in time" => {
+                    "DataPipe не подтвердил запись всех сообщений вовремя"
+                }
+                "Resource usage exceeded 70% at the first step" => {
+                    "Уже на первом этапе нагрузка превысила 70%"
+                }
+                "Could not save the calibration result" => {
+                    "Не удалось сохранить результат калибровки"
+                }
+                _ => "Ошибка калибровки",
+            };
+            return match capacity {
+                Some(q) => format!("Q = {q} UnitIO/s. {reason}."),
+                None => format!("{reason}. Значение Q не изменено."),
+            };
         }
         if let Some(counts) = result.strip_prefix("Synced ")
             && let Some((synced, rest)) = counts.split_once(" of ")

@@ -84,6 +84,8 @@ pub struct Profile {
     pub language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_zone: Option<i16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
     pub icon: String,
     pub scheduled: bool,
     pub schedule: String,

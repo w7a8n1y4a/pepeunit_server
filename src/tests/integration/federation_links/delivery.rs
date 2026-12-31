@@ -10,6 +10,7 @@ struct PendingBroker {
 impl InputPublisher for PendingBroker {
     async fn publish(&self, message: OutgoingMessage) -> Result<()> {
         assert_eq!(message.qos, 1);
+        assert!(message.is_external);
         self.calls.fetch_add(1, Ordering::Relaxed);
         self.started.notify_one();
         self.confirm.notified().await;

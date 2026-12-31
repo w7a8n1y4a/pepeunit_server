@@ -124,7 +124,9 @@ pub(super) mod firmware_regression;
 pub(super) mod telegram_language;
 
 pub(in crate::tests::integration) mod accounts;
+pub(in crate::tests::integration) mod billing;
 pub(in crate::tests::integration) mod dashboards;
+pub(in crate::tests::integration) mod ethereum;
 pub(in crate::tests::integration) mod notifications;
 pub(in crate::tests::integration) mod publication;
 pub(in crate::tests::integration) mod reports;

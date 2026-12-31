@@ -638,6 +638,14 @@ impl<
         }
         if archive
             .profile
+            .font
+            .as_deref()
+            .is_some_and(|font| !UserProfile::FONTS.contains(&font))
+        {
+            return Err(invalid("Unsupported font in the archived profile").into());
+        }
+        if archive
+            .profile
             .login
             .as_deref()
             .is_some_and(|login| !NamePolicy::allows(login))

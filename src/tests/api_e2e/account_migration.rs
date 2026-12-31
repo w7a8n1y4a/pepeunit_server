@@ -348,6 +348,7 @@ impl Run {
         ensure!(
             source.key.hash != target.key.hash
                 && profile["login"] == source.login
+                && profile["font"] == "roboto"
                 && profile["uuid"] == target.uuid
                 && profile["public_key"] == target.key.public_key
                 && profile["hash_public_key"] == target.key.hash
@@ -536,6 +537,17 @@ impl Run {
 
     pub(super) async fn check_account_migration(&self) -> Result<()> {
         let source = self.account('s').await?;
+        Api::json(
+            self.api
+                .request(
+                    Method::PATCH,
+                    &format!("/users/{}", source.uuid),
+                    Some(&source.token),
+                )
+                .json(&json!({"font":"roboto"})),
+            StatusCode::OK,
+        )
+        .await?;
         let repo = self.universal(&source.token).await?;
         let unit = self.unit(&source, &repo, "Private").await?;
         let source_id = Api::field(&unit, "uuid")?;

@@ -1,3 +1,6 @@
+fn registration_default() -> bool {
+    true
+}
 pub mod dashboard;
 pub mod http_limits;
 pub mod monitoring;
@@ -18,6 +21,10 @@ pub enum SchemaVersion {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct FeatureFlags {
+    #[serde(default)]
+    pub pu_ff_billing_enable: bool,
+    #[serde(default = "registration_default")]
+    pub pu_ff_registration_enable: bool,
     pub pu_ff_datapipe_enable: bool,
     pub pu_ff_federation_enable: bool,
     pub pu_ff_telegram_bot_enable: bool,
@@ -51,11 +58,18 @@ pub struct RuntimePublicSettings {
 }
 
 impl RuntimePublicSettings {
+    pub const MQTT_MAX_INFLIGHT: u16 = 32;
     pub const MAX_MQTT_CLIENTS: i64 = 65_536;
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct PublicSettings {
+    #[serde(default)]
+    pub is_billing_initialized: bool,
+    #[serde(default)]
+    pub billing_message_price_wei: Option<String>,
+    #[serde(default)]
+    pub billing_storage_price_wei: Option<String>,
     #[serde(flatten)]
     pub instance: RuntimePublicSettings,
     pub pu_mqtt_host: String,

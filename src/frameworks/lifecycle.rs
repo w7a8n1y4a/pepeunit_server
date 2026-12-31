@@ -2,10 +2,21 @@ use std::future::Future;
 use std::time::Duration;
 
 use anyhow::Result;
+use tokio::process::Command;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::use_cases::operations::restart::InstanceRestart;
+
+pub(super) fn child_command() -> std::io::Result<Command> {
+    let mut command = if cfg!(target_os = "linux") {
+        Command::new("/proc/self/exe")
+    } else {
+        Command::new(std::env::current_exe()?)
+    };
+    command.kill_on_drop(true);
+    Ok(command)
+}
 
 #[derive(Clone, Default)]
 pub struct RestartRequest(CancellationToken);

@@ -3,7 +3,7 @@ use chrono::{DateTime, Datelike, Months, NaiveDate, Utc};
 use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub struct InstanceResourceSample {
     pub create_datetime: DateTime<Utc>,
     pub cpu_percent: f64,
@@ -12,6 +12,15 @@ pub struct InstanceResourceSample {
     pub pu_instance_network_speed_limit: u64,
     pub pg_disk_percent: f64,
     pub cc_disk_percent: f64,
+    pub network_rx_bytes_per_second: f64,
+    pub network_tx_bytes_per_second: f64,
+    pub pu_instance_network_monthly_traffic_limit: u64,
+    pub pu_instance_network_traffic_reset_day: u8,
+    pub pg_used_bytes: u64,
+    pub cc_used_bytes: u64,
+    pub pu_instance_pg_size_limit: u64,
+    pub pu_instance_cc_size_limit: u64,
+    pub is_calibration: bool,
 }
 
 #[derive(Serialize)]

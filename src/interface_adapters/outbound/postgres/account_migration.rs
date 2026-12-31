@@ -30,6 +30,7 @@ struct UserRow {
     login: Option<String>,
     language: Option<String>,
     time_zone: Option<i16>,
+    font: String,
     image_bin: Vec<u8>,
     scheduled: bool,
     schedule: String,
@@ -130,7 +131,7 @@ async fn snapshot(
 ) -> Result<ExportSnapshot, ApplicationError> {
     let mut budget = AccountArchive::MAX_BYTES;
     let user=sqlx::query_as::<_,UserRow>(
-        "SELECT u.login,u.language,u.time_zone,i.image_bin,n.is_scheduled_alert_enable AS scheduled,
+        "SELECT u.login,u.language,u.time_zone,u.font,i.image_bin,n.is_scheduled_alert_enable AS scheduled,
             n.scheduled_notification_time AS schedule,n.is_data_pipe_alert_enable AS data_pipe_alert,
             n.is_telegram_alert_enable AS telegram_alert
          FROM users u JOIN icons i ON u.icon_uuid=i.uuid JOIN notification_settings n ON n.user_uuid=u.uuid
@@ -141,6 +142,7 @@ async fn snapshot(
         login: user.login,
         language: user.language,
         time_zone: user.time_zone,
+        font: Some(user.font),
         icon: STANDARD.encode(user.image_bin),
         scheduled: user.scheduled,
         schedule: user.schedule,
@@ -374,7 +376,8 @@ impl MigrationStore for PostgresStore {
         let icon = stage_icon(&mut tx, plan.icon, now).await?;
         let previous: Uuid = sqlx::query_scalar(
             "UPDATE users SET login = COALESCE($2, login), icon_uuid = $3,
-                language = COALESCE($4, language), time_zone = COALESCE($5, time_zone)
+                language = COALESCE($4, language), time_zone = COALESCE($5, time_zone),
+                font = COALESCE($6, font)
              WHERE uuid = $1 AND status = 'Active' RETURNING OLD.icon_uuid",
         )
         .bind(creator)
@@ -382,6 +385,7 @@ impl MigrationStore for PostgresStore {
         .bind(icon.uuid)
         .bind(profile.language)
         .bind(profile.time_zone)
+        .bind(profile.font)
         .fetch_optional(&mut *tx)
         .await
         .context("Restore profile")?

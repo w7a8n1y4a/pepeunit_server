@@ -25,8 +25,8 @@ pub(crate) use self::log_reset::{
 
 use crate::entities::devices::payload::Rejection;
 use crate::entities::telemetry::data_pipe::Alert;
+use crate::frameworks::lifecycle;
 use crate::frameworks::settings::{DataPipeEnvironment, PipeRuntimeSettings};
-use crate::frameworks::{lifecycle, resource_meter::ResourceMeter};
 use crate::interface_adapters::inbound::mqtt::{
     BrokerSettings, MqttPublisher, QueuedMessage, metrics::MqttMetrics,
 };
@@ -45,7 +45,7 @@ use crate::use_cases::telemetry::configuration::{
 use crate::use_cases::telemetry::process_message::{
     MessageEffect, MessagePorts, OutgoingMessage, ProcessMessage, UnitState,
 };
-use crate::use_cases::telemetry::resources::RecordTraffic;
+use crate::use_cases::telemetry::resources::{RecordTraffic, ResourceMeter};
 
 pub struct DataPipe {
     pub(crate) external_links: crate::frameworks::link_jobs::LinkQueue,
@@ -104,9 +104,13 @@ impl DataPipe {
         }
     }
 
-    async fn run_session(&self, shutdown: CancellationToken) -> Result<()> {
+    pub(crate) fn worker_count() -> usize {
         let scheduler_threads = std::thread::available_parallelism().map_or(1, usize::from);
-        let shards = (scheduler_threads * Self::SHARDS_PER_RUNTIME_THREAD).min(Self::MAX_SHARDS);
+        (scheduler_threads * Self::SHARDS_PER_RUNTIME_THREAD).min(Self::MAX_SHARDS)
+    }
+
+    async fn run_session(&self, shutdown: CancellationToken) -> Result<()> {
+        let shards = Self::worker_count();
         let inbox_capacity =
             (shards * Self::INBOX_CAPACITY_PER_SHARD).min(Self::MAX_INBOX_CAPACITY);
         let (clickhouse, settings, signals, refresh, configuration) = tokio::select! {
@@ -127,7 +131,7 @@ impl DataPipe {
         let (subscriber, publisher, publish_connection) = broker.connections()?;
         let publisher_shutdown = CancellationToken::new();
         let resource_shutdown = CancellationToken::new();
-        let resources = ResourceMeter::new();
+        let resources = postgres.resources.clone();
         let storage = Storage {
             postgres: postgres.clone(),
             records: clickhouse,
@@ -138,6 +142,7 @@ impl DataPipe {
         let maintenance_storage = ClickHouseStore::new(&self.environment.clickhouse_dsn)?;
         let (effects, effect_inbox) = mpsc::channel(Self::EFFECT_CAPACITY);
         self.log_writer.set_writer(Some(effects.clone()));
+        resources.set_writer(Some(Arc::new(self.log_writer.clone())));
         let io = Arc::new(ProcessorIo {
             external_links: self.external_links.clone(),
             postgres: postgres.clone(),
@@ -242,6 +247,7 @@ impl DataPipe {
             }
         };
 
+        self.postgres.resources.set_writer(None);
         self.log_writer.set_writer(None);
         shutdown.cancel();
         if timeout(Self::SHUTDOWN_TIMEOUT, async {
@@ -314,12 +320,27 @@ impl DataPipe {
         runtime: Arc<PipeRuntimeSettings>,
     ) -> Result<()> {
         let mut processor = ProcessMessage::new(io.as_ref(), &runtime.processing);
+        let mut active_probe = std::sync::Weak::new();
+        let mut calibration = ProcessMessage::new(io.as_ref(), &runtime.processing);
         let mut batch = Vec::with_capacity(Self::RECEIVE_BATCH_SIZE);
         while inbox.recv_many(&mut batch, Self::RECEIVE_BATCH_SIZE).await != 0 {
             for queued in batch.drain(..) {
                 let mut message = queued.into_message();
                 if let Some(timing) = &mut message.routing_timestamp {
                     timing.processing_started = Instant::now();
+                }
+                if let Some(probe) = io.resources.probe(message.unit_io_uuid) {
+                    if active_probe.as_ptr() != Arc::as_ptr(&probe) {
+                        active_probe = Arc::downgrade(&probe);
+                        calibration = ProcessMessage::new(io.as_ref(), &runtime.processing);
+                    }
+                    if let Err(error) = calibration
+                        .execute(&probe.snapshot, Some(&probe.pipes), message)
+                        .await
+                    {
+                        tracing::debug!(%error, "Cannot process calibration sample");
+                    }
+                    continue;
                 }
                 let snapshot = configuration.snapshot.load_full();
                 let pipes = configuration
@@ -370,6 +391,12 @@ impl DataPipe {
                         flush.pending.add(write);
                     }
                     WriteRequest::Persist(_) => {}
+                    WriteRequest::Flush(completed) => {
+                        if flush.pending.prepare(FlushMode::Periodic) {
+                            Self::flush_pending(&mut flush).await;
+                        }
+                        let _ = completed.send(());
+                    }
                     WriteRequest::ClearLogs(reset) => {
                         log_cutoffs.clear(reset, &mut flush.pending).await;
                     }
@@ -563,6 +590,9 @@ impl DataPipe {
 }
 
 impl MessagePorts for ProcessorIo {
+    fn billing_allows(&self, user_uuid: Uuid) -> bool {
+        self.postgres.billing_allows(user_uuid)
+    }
     async fn external(
         &self,
         delivery: crate::use_cases::federation::delivery::Dispatch,

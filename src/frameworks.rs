@@ -1,6 +1,8 @@
 mod api_e2e_jobs;
 pub mod application;
+mod calibration;
 pub mod data_pipe;
+pub mod ethereum;
 mod federation_jobs;
 mod firmware_jobs;
 mod http;

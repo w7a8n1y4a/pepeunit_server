@@ -155,6 +155,7 @@ output:
 
     fn message(&self, topic: &str, wire: impl Into<Bytes>) -> IncomingMessage {
         IncomingMessage {
+            is_external: false,
             unit_io_uuid: self.topics[topic],
             wire: wire.into(),
             received_at: DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
@@ -165,6 +166,7 @@ output:
 
 #[derive(Default)]
 struct RecordedMessages {
+    paused: HashSet<Uuid>,
     external: Mutex<Vec<Dispatch>>,
     effects: Mutex<Vec<MessageEffect>>,
     publications: Mutex<Vec<OutgoingMessage>>,
@@ -175,6 +177,9 @@ struct RecordedMessages {
 }
 
 impl MessagePorts for RecordedMessages {
+    fn billing_allows(&self, user_uuid: Uuid) -> bool {
+        !self.paused.contains(&user_uuid)
+    }
     async fn external(&self, message: Dispatch) -> Result<()> {
         self.external.lock().unwrap().push(message);
         Ok(())
@@ -336,7 +341,7 @@ async fn mqtt_processing_persists_transformed_samples_independently_of_alerts() 
     });
     for value in ["4.0", "6.0"] {
         assert!(
-            matches!(writes.next(), Some(TelemetryWrite::Sample(io, Sample::LastValue { value: stored, .. }))
+            matches!(writes.next(), Some(TelemetryWrite::Sample(io, _, Sample::LastValue { value: stored, .. }))
             if *io == output && stored == value)
         );
     }
@@ -441,7 +446,7 @@ async fn mqtt_state_confirms_the_selected_tag_and_log_batches_normalize_event_ti
         MessageEffect::Persist(write) => Some(write),
         MessageEffect::Resource(_) => None,
     });
-    let Some(TelemetryWrite::Sample(io, Sample::Window { point, expires_at })) = samples.next()
+    let Some(TelemetryWrite::Sample(io, _, Sample::Window { point, expires_at })) = samples.next()
     else {
         anyhow::bail!("Expected a stored log batch");
     };
@@ -571,7 +576,246 @@ async fn mqtt_federation_forwards_only_matching_destinations_and_keeps_local_rou
     Ok(())
 }
 
+async fn billing_classifies_inputs_outputs_and_drops_paused_endpoints() -> Result<()> {
+    use crate::use_cases::telemetry::resources::MessageCounts;
+    let mut fixture = ProcessorFixture::new().await?;
+    let paused = Uuid::new_v4();
+    let ports = RecordedMessages {
+        paused: HashSet::from([paused]),
+        ..Default::default()
+    };
+    let options = options();
+    let mut process = ProcessMessage::new(&ports, &options);
+    let output = fixture.topics["broadcast"];
+    let send = || fixture.message("broadcast", "2");
+    process.execute(&fixture.snapshot, None, send()).await?;
+    fixture
+        .snapshot
+        .nodes
+        .get_mut(&fixture.topics["a"])
+        .unwrap()
+        .unit_io
+        .creator_uuid = paused;
+    process
+        .execute(&fixture.snapshot, None, fixture.message("broadcast", "2"))
+        .await?;
+    process
+        .execute(&fixture.snapshot, None, fixture.message("a", "2"))
+        .await?;
+    let mut incoming = fixture.message("b", "2");
+    incoming.is_external = true;
+    process.execute(&fixture.snapshot, None, incoming).await?;
+    process
+        .execute(&fixture.snapshot, None, fixture.message("b", "2"))
+        .await?;
+    fixture.snapshot.links.remove(&output);
+    process
+        .execute(&fixture.snapshot, None, fixture.message("broadcast", "2"))
+        .await?;
+    fixture
+        .snapshot
+        .nodes
+        .get_mut(&output)
+        .unwrap()
+        .unit_io
+        .creator_uuid = paused;
+    process
+        .execute(&fixture.snapshot, None, fixture.message("broadcast", "2"))
+        .await?;
+    assert_eq!(ports.publications.lock().unwrap().len(), 3);
+    let effects = ports.effects.lock().unwrap();
+    let messages: Vec<_> = effects
+        .iter()
+        .map(|effect| {
+            let MessageEffect::Resource(increment) = effect else {
+                panic!("Unexpected persisted message")
+            };
+            assert_eq!(increment.user_uuid, fixture.creator_uuid);
+            increment.messages
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            MessageCounts {
+                local_out: 2,
+                ..Default::default()
+            },
+            MessageCounts {
+                local_out: 1,
+                ..Default::default()
+            },
+            MessageCounts {
+                external_in: 1,
+                ..Default::default()
+            },
+            MessageCounts {
+                local_in: 1,
+                ..Default::default()
+            },
+            MessageCounts {
+                local_out: 1,
+                ..Default::default()
+            },
+        ]
+    );
+    Ok(())
+}
+
+fn calibration_uses_distinct_workers_and_isolated_routes() -> Result<()> {
+    use crate::use_cases::telemetry::configuration::{Probe, processing_worker};
+
+    let creator = Uuid::new_v4();
+    assert!(Probe::new(creator, 0, 1).is_err());
+    assert!(Probe::new(creator, 1, 0).is_err());
+    for (workers, limit, count) in [
+        (1, 4, 1),
+        (3, 8, 3),
+        (8, 3, 3),
+        (17, 17, 17),
+        (64, 64, 64),
+        (128, 96, 64),
+    ] {
+        let probe = Probe::new(creator, workers, limit)?;
+        assert_eq!(probe.routes.len(), count);
+        assert_eq!(probe.snapshot.nodes.len(), count * 2);
+        assert_eq!(probe.snapshot.links.len(), count);
+        assert_eq!(probe.pipes.len(), count);
+        let mut assigned = HashSet::new();
+        let mut units = HashSet::new();
+        for route in &probe.routes {
+            assert!(assigned.insert(processing_worker(route.output, workers)));
+            assert_eq!(
+                probe.snapshot.links[&route.output],
+                HashSet::from([route.input])
+            );
+            let output = &probe.snapshot.nodes[&route.output].unit_io;
+            let input = &probe.snapshot.nodes[&route.input].unit_io;
+            assert!(units.insert(output.unit_uuid));
+            assert_eq!(output.unit_uuid, input.unit_uuid);
+            assert_eq!(output.direction, Direction::Output);
+            assert_eq!(input.direction, Direction::Input);
+            let target = &probe.pipes[&route.output].target;
+            assert_eq!(target.unit_io_uuid, route.output);
+            assert_eq!(target.unit_uuid, output.unit_uuid);
+            assert_eq!(target.creator_uuid, creator);
+        }
+    }
+    Ok(())
+}
+
+async fn calibration_routes_and_persists_without_incrementing_user_usage() -> Result<()> {
+    use crate::use_cases::telemetry::{
+        configuration::Probe,
+        resources::{RecordTraffic, ResourceBatch, ResourceIncrement, ResourceMeter, WriteTraffic},
+    };
+    let meter = ResourceMeter::default();
+    let creator = meter.probe_user();
+    let probe = Arc::new(Probe::new(creator, 4, 8)?);
+    meter.set_probe(Some(probe.clone()));
+    assert!(meter.probe(Uuid::new_v4()).is_none());
+    let ports = RecordedMessages::default();
+    let options = options();
+    let mut processor = ProcessMessage::new(&ports, &options);
+    for (i, route) in probe.routes.iter().enumerate() {
+        for unit_io_uuid in [route.output, route.input] {
+            assert!(meter.probe(unit_io_uuid).is_some());
+            processor
+                .execute(
+                    &probe.snapshot,
+                    Some(&probe.pipes),
+                    IncomingMessage {
+                        unit_io_uuid,
+                        wire: Bytes::from(i.to_string()),
+                        received_at: Utc::now(),
+                        routing_timestamp: None,
+                        is_external: false,
+                    },
+                )
+                .await?;
+        }
+    }
+    let publications = ports.publications.into_inner().unwrap();
+    assert_eq!(publications.len(), probe.routes.len());
+    for (i, message) in publications.iter().enumerate() {
+        assert_eq!(message.unit_io_uuid, probe.routes[i].input);
+        assert_eq!(message.qos, 1);
+        assert_eq!(message.wire, i.to_string());
+    }
+    let mut writes = HashSet::new();
+    for event in ports.effects.into_inner().unwrap() {
+        match event {
+            MessageEffect::Resource(increment) => meter.record(increment),
+            MessageEffect::Persist(TelemetryWrite::Sample(
+                io,
+                _,
+                Sample::Window { point, expires_at },
+            )) => {
+                assert!(writes.insert(io));
+                assert_eq!(expires_at - point.at, Duration::minutes(1));
+            }
+            _ => anyhow::bail!("Unexpected calibration write"),
+        }
+    }
+    assert_eq!(writes, probe.pipes.keys().copied().collect());
+    assert_eq!(probe.counts(), (4, 4, 0));
+    let confirm = || {
+        for &unit_io_uuid in &writes {
+            meter.record(ResourceIncrement {
+                unit_io_uuid,
+                user_uuid: creator,
+                written_samples: 1,
+                ..Default::default()
+            });
+        }
+    };
+    confirm();
+    assert_eq!(probe.counts(), (4, 4, 4));
+    meter.set_probe(None);
+    assert!(meter.recently_calibrated());
+    for &uuid in probe.snapshot.nodes.keys() {
+        assert!(meter.probe(uuid).is_none());
+    }
+    confirm();
+    let next = Arc::new(Probe::new(meter.probe_user(), 4, 2)?);
+    meter.set_probe(Some(next.clone()));
+    confirm();
+    assert_eq!(next.counts(), (0, 0, 0));
+    meter.set_probe(None);
+    struct NoUserTraffic;
+    impl WriteTraffic for NoUserTraffic {
+        async fn write_traffic(&self, _: &ResourceBatch) -> Result<()> {
+            anyhow::bail!("Calibration traffic entered a user billing window")
+        }
+    }
+    meter.flush(&NoUserTraffic).await?;
+    Ok(())
+}
+
+fn mqtt_repeated_publish_skips_only_known_retransmissions() {
+    use crate::interface_adapters::inbound::mqtt::PublishReceipts;
+    use rumqttc::{Publish, QoS};
+    let mut receipts = PublishReceipts::default();
+    let mut packet = Publish::new("instance/output", QoS::AtLeastOnce, "42", None);
+    packet.pkid = 5;
+    assert!(!receipts.repeated(&packet));
+    assert!(!receipts.repeated(&packet));
+    packet.dup = true;
+    assert!(receipts.repeated(&packet));
+    packet.payload = Bytes::from_static(b"43");
+    assert!(!receipts.repeated(&packet));
+    packet.pkid = 6;
+    assert!(!receipts.repeated(&packet));
+    packet.pkid = 0;
+    assert!(!receipts.repeated(&packet));
+    assert!(!receipts.repeated(&packet));
+}
+
 unit_cases! {
+    sync mqtt_repeated_publish_skips_only_known_retransmissions,
+    async billing_classifies_inputs_outputs_and_drops_paused_endpoints,
+    sync calibration_uses_distinct_workers_and_isolated_routes,
+    async calibration_routes_and_persists_without_incrementing_user_usage,
     async mqtt_federation_forwards_only_matching_destinations_and_keeps_local_routes,
     async mqtt_processing_preserves_payload_qos_and_the_selected_recipient,
     async mqtt_processing_persists_transformed_samples_independently_of_alerts,

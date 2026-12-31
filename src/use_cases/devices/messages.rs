@@ -243,6 +243,11 @@ where
     }
 
     async fn send(&self, io: &UnitIo, message: InputMessage) -> Result<(), ApplicationError> {
+        if !self.inspect.store.billing_allows(io.creator_uuid) {
+            return Err(
+                Fault::forbidden(ErrorCode::BillingPaused, "UnitIO processing is paused").into(),
+            );
+        }
         let topic = format!("{}/{}", self.domain, message.io_uuid);
         if io.topic_name == BackendCommand::LogSync.topic() {
             self.publisher.check_connected(&topic)?;

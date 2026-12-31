@@ -56,6 +56,7 @@ pub struct ProfileChanges {
     pub login: Option<String>,
     pub language: Option<String>,
     pub time_zone: Option<i16>,
+    pub font: Option<String>,
 }
 
 impl<R: UserProfiles> ReadUser<R> {
@@ -69,6 +70,7 @@ impl<R: UserProfiles> ReadUser<R> {
         if reader.uuid != uuid {
             profile.language = None;
             profile.time_zone = None;
+            profile.font = None;
         }
         Ok(profile)
     }
@@ -128,13 +130,22 @@ impl<R: UserProfiles> ChangeProfile<R> {
             )
             .into());
         }
-        let profile =
-            if changes.login.is_none() && changes.language.is_none() && changes.time_zone.is_none()
-            {
-                self.0.find(uuid).await?
-            } else {
-                self.0.update_profile(uuid, changes).await?
-            };
+        if changes
+            .font
+            .as_deref()
+            .is_some_and(|font| !UserProfile::FONTS.contains(&font))
+        {
+            return Err(Fault::user_invalid(ErrorCode::UserFontInvalid, "Unsupported font").into());
+        }
+        let profile = if changes.login.is_none()
+            && changes.language.is_none()
+            && changes.time_zone.is_none()
+            && changes.font.is_none()
+        {
+            self.0.find(uuid).await?
+        } else {
+            self.0.update_profile(uuid, changes).await?
+        };
         profile.ok_or_else(|| user_not_found().into())
     }
 }

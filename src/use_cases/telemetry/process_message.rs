@@ -15,10 +15,11 @@ use crate::entities::telemetry::data_pipe::{Alert, PipeState, Sample};
 use crate::entities::telemetry::logs::LogOutput;
 use crate::use_cases::federation::delivery::{Dispatch, outgoing_value};
 use crate::use_cases::telemetry::configuration::{Node, PipeConfigurations, Snapshot};
-use crate::use_cases::telemetry::resources::ResourceIncrement;
+use crate::use_cases::telemetry::resources::{MessageCounts, ResourceIncrement};
 use crate::use_cases::telemetry::routing_timing::RoutingTimestamp;
 
 pub struct IncomingMessage {
+    pub is_external: bool,
     pub unit_io_uuid: Uuid,
     pub wire: Bytes,
     pub received_at: DateTime<Utc>,
@@ -26,6 +27,7 @@ pub struct IncomingMessage {
 }
 
 pub struct OutgoingMessage {
+    pub is_external: bool,
     pub unit_io_uuid: Uuid,
     pub wire: Bytes,
     pub qos: u8,
@@ -49,11 +51,12 @@ pub enum MessageEffect {
 
 #[derive(Debug)]
 pub enum TelemetryWrite {
-    Sample(Uuid, Sample),
+    Sample(Uuid, Uuid, Sample),
     Alert(Alert),
 }
 
 pub trait MessagePorts: Send + Sync {
+    fn billing_allows(&self, user_uuid: Uuid) -> bool;
     fn external(&self, message: Dispatch) -> impl Future<Output = Result<()>> + Send;
     fn effect(&self, event: MessageEffect) -> impl Future<Output = Result<()>> + Send;
     fn publish(&self, message: OutgoingMessage) -> impl Future<Output = Result<()>> + Send;
@@ -96,25 +99,46 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
         pipes: Option<&PipeConfigurations>,
         message: IncomingMessage,
     ) -> Result<()> {
+        let source = snapshot
+            .nodes
+            .get(&message.unit_io_uuid)
+            .context("UnitIO has no loaded manifest definition")?;
+        let user_uuid = source.unit_io.creator_uuid;
+        if !self.ports.billing_allows(user_uuid) {
+            return Ok(());
+        }
+        let mut increment = ResourceIncrement {
+            unit_io_uuid: message.unit_io_uuid,
+            at: message.received_at,
+            requests: 1,
+            bytes: message.wire.len() as u64,
+            user_uuid,
+            ..Default::default()
+        };
+        let outcome = self
+            .process(snapshot, pipes, source, message, &mut increment.messages)
+            .await;
+        self.ports
+            .effect(MessageEffect::Resource(increment))
+            .await?;
+        outcome
+    }
+
+    async fn process(
+        &mut self,
+        snapshot: &Snapshot,
+        pipes: Option<&PipeConfigurations>,
+        source: &Node,
+        message: IncomingMessage,
+        counts: &mut MessageCounts,
+    ) -> Result<()> {
         let IncomingMessage {
             unit_io_uuid,
             wire,
             received_at,
             routing_timestamp,
+            is_external,
         } = message;
-        let source = snapshot
-            .nodes
-            .get(&unit_io_uuid)
-            .context("UnitIO has no loaded manifest definition")?;
-        self.ports
-            .effect(MessageEffect::Resource(ResourceIncrement {
-                unit_io_uuid,
-                at: received_at,
-                requests: 1,
-                bytes: wire.len() as u64,
-                data_pipe_bytes: 0,
-            }))
-            .await?;
         let value = match source.declaration.decode(&wire) {
             Ok(value) => value,
             Err(reason) => return Err(self.reject(source, reason).await),
@@ -124,6 +148,18 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
         if source.unit_io.direction == Direction::Output {
             self.standard_output(source, &value, &wire, received_at)
                 .await?;
+            if source.declaration.routing != Some(Routing::SelectedLink)
+                && snapshot
+                    .links
+                    .get(&unit_io_uuid)
+                    .is_none_or(|destinations| destinations.is_empty())
+                && snapshot
+                    .external
+                    .get(&unit_io_uuid)
+                    .is_none_or(Vec::is_empty)
+            {
+                counts.local_out = 1;
+            }
             let selected_remote = if let Some(destinations) = snapshot.external.get(&unit_io_uuid) {
                 let selected = match (&value, source.declaration.routing) {
                     (Payload::Json(json), Some(Routing::SelectedLink)) => json[SelectedLink::INPUT]
@@ -163,6 +199,9 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
                         let started = Instant::now();
                         for input in inputs {
                             let target = &snapshot.nodes[input];
+                            if !self.ports.billing_allows(target.unit_io.creator_uuid) {
+                                continue;
+                            }
                             let converted = snapshot.conversions.convert(
                                 &value,
                                 &source.declaration.field,
@@ -173,6 +212,8 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
                             {
                                 tracing::debug!(output = %unit_io_uuid, %input, %error, "Cannot forward UnitIO message");
                                 routing_error = Some(error);
+                            } else {
+                                counts.local_out += 1;
                             }
                         }
                         self.ports
@@ -191,15 +232,22 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
                         .conversions
                         .convert_json(data, Some(field), &target.declaration.field)
                         .map(Payload::Json);
-                    routing_error = self
-                        .forward(target, converted, routing_timestamp)
-                        .await
-                        .err();
-                    self.ports
-                        .record_forwarding(started.elapsed(), routing_error.is_none());
+                    if self.ports.billing_allows(target.unit_io.creator_uuid) {
+                        routing_error = self
+                            .forward(target, converted, routing_timestamp)
+                            .await
+                            .err();
+                        counts.local_out = u64::from(routing_error.is_none());
+                        self.ports
+                            .record_forwarding(started.elapsed(), routing_error.is_none());
+                    }
                 }
                 None => {}
             }
+        } else if is_external {
+            counts.external_in = 1;
+        } else {
+            counts.local_in = 1;
         }
         if let Some(pipe) = pipes.and_then(|pipes| pipes.get(&unit_io_uuid)) {
             let (wire, at) =
@@ -223,6 +271,7 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
                 self.ports
                     .effect(MessageEffect::Persist(TelemetryWrite::Sample(
                         unit_io_uuid,
+                        source.unit_io.creator_uuid,
                         result.sample,
                     )))
                     .await?;
@@ -289,6 +338,7 @@ impl<'a, P: MessagePorts> ProcessMessage<'a, P> {
         };
         self.ports
             .publish(OutgoingMessage {
+                is_external: false,
                 unit_io_uuid: target.unit_io.uuid,
                 wire,
                 qos,

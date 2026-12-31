@@ -175,6 +175,10 @@ impl HttpServer {
             .pu_mqtt_keepalive
             .try_into()
             .context("Invalid MQTT keepalive")?;
+        let calibration_limits =
+            crate::entities::operations::calibration::CalibrationLimits::from_settings(
+                &first.instance.settings.instance,
+            );
         let published = Arc::new(PublishedView::new(first, maximum)?);
         let pending = RedisChallenges::new(&self.redis_dsn)?;
         let resources = ClickHouseStore::new(&self.clickhouse_dsn)?;
@@ -435,8 +439,34 @@ impl HttpServer {
             notifier: &notifier,
         };
         let migration_jobs = tokio_util::task::TaskTracker::new();
+        let calibration = super::calibration::CalibrationJobs {
+            limits: calibration_limits,
+            emqx: self.environment.emqx.management.clone(),
+            routing_meter: self.routing_meter.clone(),
+            active: Default::default(),
+            store: self.postgres.clone(),
+            tokens: self.tokens.clone(),
+            tasks: migration_jobs.clone(),
+            shutdown: shutdown.clone(),
+            endpoint: mqtt_endpoint,
+            domain: domain.clone(),
+            proc_root: self.environment.monitoring.host_proc_root.clone(),
+        };
         let router = routes
             .instances(federation_jobs.clone(), cleanup, &e2e_jobs, self.restart)?
+            .merge(
+                crate::interface_adapters::inbound::http::billing::BillingApi {
+                    identity: crate::use_cases::identity::ResolveAgent {
+                        accounts: self.postgres.clone(),
+                        tokens: self.tokens.clone(),
+                    },
+                    published: published.clone(),
+                    accounts: self.postgres.clone(),
+                    history: resources.clone(),
+                    calibration,
+                }
+                .router(crate::interface_adapters::inbound::http::API_V1_PATH),
+            )
             .merge(federation_links)
             .merge(routes.public_dashboard(instance_address.clone()))
             .merge(ApiDocumentation::router()?)
@@ -531,6 +561,10 @@ impl HttpServer {
             shutdown.clone(),
         );
         let bot_task = bot_job.map(|job| job.spawn(shutdown.clone()));
+        let ethereum_jobs = crate::frameworks::ethereum::EthereumJobs::start(
+            self.postgres.clone(),
+            shutdown.clone(),
+        )?;
         let monitoring_jobs = MonitoringJobs::start(
             self.environment.monitoring,
             self.postgres.clone(),
@@ -575,6 +609,7 @@ impl HttpServer {
             federation_jobs.drain(),
             notification_jobs.drain(),
             monitoring_jobs.drain(),
+            ethereum_jobs.drain(),
         );
         mqtt_loop.await.context("Join HTTP MQTT publisher")??;
         refresh.await.context("Join the publication refresh task")?;

@@ -1,7 +1,9 @@
 pub mod account_migration;
+pub mod billing;
 pub mod dashboards;
 pub mod devices;
 pub mod errors;
+pub mod ethereum;
 pub mod federation;
 pub mod identity;
 pub mod instances;

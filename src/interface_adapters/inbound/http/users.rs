@@ -41,6 +41,8 @@ pub(super) struct UserResponse {
     language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     time_zone: Option<i16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    font: Option<String>,
     public_key: String,
     hash_public_key: String,
     create_datetime: String,
@@ -57,6 +59,7 @@ impl From<UserProfile> for UserResponse {
         Self {
             language: None,
             time_zone: None,
+            font: None,
             ..Self::details(profile)
         }
     }
@@ -72,6 +75,7 @@ impl UserResponse {
             login: profile.login,
             language: profile.language,
             time_zone: profile.time_zone,
+            font: profile.font,
             public_key: profile.public_key,
             hash_public_key: profile.hash_public_key,
             create_datetime: utc_timestamp(profile.create_datetime),
@@ -154,6 +158,8 @@ impl<R: UserProfiles + AgentAccounts + 'static, T: AgentTokens + 'static> UsersA
             language: ValidationIssue::optional_text(&fields, "language")
                 .map_err(ValidationIssue::into_request)?,
             time_zone,
+            font: ValidationIssue::optional_text(&fields, "font")
+                .map_err(ValidationIssue::into_request)?,
         };
         let profile = api
             .change_profile

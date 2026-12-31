@@ -20,6 +20,7 @@ use crate::interface_adapters::outbound::{
 };
 use crate::use_cases::{
     devices::{
+        access::MqttTopics,
         unit_io::{ChangeUnitIoSettings, ReadUnitIo, UnitIoSettings},
         unit_management::ReadSelectedManifest,
     },
@@ -129,7 +130,9 @@ async fn default_last_value_persists_json_within_its_character_and_rate_limits()
         )?;
         assert_eq!(result.is_some(), accepted);
         if let Some(result) = result {
-            flush.pending.add(TelemetryWrite::Sample(io, result.sample));
+            flush
+                .pending
+                .add(TelemetryWrite::Sample(io, creator, result.sample));
             assert!(!flush.pending.prepare(FlushMode::Batch(100)));
             assert!(flush.pending.prepare(FlushMode::Periodic));
             flush.execute().await?;
@@ -364,7 +367,297 @@ output:
     Ok(())
 }
 
+async fn meter_hour_captures_payer_and_storage_once_and_replays_missing_minutes() -> Result<()> {
+    use crate::entities::instances::monitoring::InstanceResourceSample;
+    use crate::entities::telemetry::data_pipe::{
+        AggregatedPoint, Aggregation, StatePoint, ValueType,
+    };
+    use crate::use_cases::instances::{
+        metering::{MeterHour, MeteredHistory, ReadLoad},
+        monitoring::collection::WriteResourceHistory,
+    };
+    use crate::use_cases::telemetry::resources::{MessageCounts, ResourceWindow};
+    use chrono::DurationRound;
+
+    let database = TestDatabase::new().await?;
+    let creator = database.register(&TestDatabase::key()?).await?.uuid;
+    let previous = database.register(&TestDatabase::key()?).await?.uuid;
+    let repo = database.local_repo(creator).await?;
+    let unit = database
+        .local_unit(creator, repo, "metering", Visibility::Private)
+        .await?;
+    let output = database
+        .local_io(unit, "reading", Direction::Output, Visibility::Private, 0)
+        .await?;
+    let input = database
+        .local_io(unit, "standby", Direction::Input, Visibility::Private, 0)
+        .await?;
+    sqlx::query("UPDATE units_io SET state = '☃' WHERE uuid=$1")
+        .bind(input)
+        .execute(&database.sql)
+        .await?;
+    let mut url = url::Url::parse(&env::var("PEPEUNIT_TEST_CLICKHOUSE_URL")?)?;
+    anyhow::ensure!(
+        url.host_str() == Some("clickhouse") && url.path() == "/pepeunit_test",
+        "Use isolated ClickHouse"
+    );
+    let admin = ClickHouseStore::new(url.as_str())?
+        .open_native_client()
+        .await?;
+    let name = format!("pepeunit_meter_{}", Uuid::new_v4().simple());
+    url.set_path(&name);
+    let result = async {
+        let history = ClickHouseStore::new(url.as_str())?;
+        history.upgrade_schema().await?;
+        let today = Utc::now().duration_trunc(TimeDelta::days(1))?;
+        let start = today - TimeDelta::hours(2);
+        let point = |value| StatePoint {
+            value: Bytes::from_static(value),
+            kind: ValueType::Number,
+            at: start,
+        };
+        history
+            .insert_records(
+                Uuid::new_v4(),
+                &[Record {
+                    user_uuid: creator,
+                    unit_io_uuid: output,
+                    point: point(b"42"),
+                    max_count: 10,
+                }],
+            )
+            .await?;
+        history
+            .insert_window(
+                Uuid::new_v4(),
+                &[WindowRecord {
+                    user_uuid: creator,
+                    unit_io_uuid: output,
+                    point: point(b"2345"),
+                    expires_at: today + TimeDelta::days(1),
+                }],
+            )
+            .await?;
+        history
+            .insert_aggregation(
+                Uuid::new_v4(),
+                &[AggregationRecord {
+                    user_uuid: creator,
+                    unit_io_uuid: output,
+                    point: AggregatedPoint {
+                        start,
+                        end: start + TimeDelta::minutes(1),
+                        calculated_at: start + TimeDelta::minutes(2),
+                        value: 2.5,
+                        seconds: 60,
+                        function: Aggregation::Avg,
+                    },
+                }],
+            )
+            .await?;
+        for (minute, cpu_percent, is_calibration) in [
+            (-1, 60.0, false),
+            (0, 100.0, false),
+            (1, 100.0, true),
+            (10, 95.0, false),
+        ] {
+            history
+                .append_resource_sample(InstanceResourceSample {
+                    create_datetime: start + TimeDelta::minutes(minute),
+                    cpu_percent,
+                    pu_instance_network_speed_limit: 1000,
+                    pu_instance_network_monthly_traffic_limit: 1_000_000_000,
+                    pu_instance_network_traffic_reset_day: 1,
+                    pu_instance_pg_size_limit: 100,
+                    pu_instance_cc_size_limit: 200,
+                    is_calibration,
+                    ..Default::default()
+                })
+                .await?;
+        }
+        let rows = [ResourceWindow {
+            unit_io_uuid: output,
+            start,
+            user_uuid: previous,
+            messages: MessageCounts {
+                local_in: 1,
+                local_out: 2,
+                external_in: 3,
+                external_out: 4,
+            },
+            ..Default::default()
+        }];
+        let token = Uuid::new_v4();
+        history.insert_resources(token, &rows).await?;
+        history.insert_resources(token, &rows).await?;
+        database.store.resources.record(ResourceIncrement {
+            user_uuid: creator,
+            unit_io_uuid: output,
+            at: start + TimeDelta::minutes(4),
+            messages: MessageCounts {
+                local_out: 3,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let meter = MeterHour {
+            store: database.store.clone(),
+            history: history.clone(),
+        };
+        let usage = meter.execute(start).await?;
+        assert_eq!(usage.users.len(), 2);
+        let old = usage
+            .users
+            .iter()
+            .find(|row| row.user_uuid == previous)
+            .context("Old owner")?;
+        assert_eq!((old.weighted_messages, old.stored_bytes), (17, 0));
+        let current = usage
+            .users
+            .iter()
+            .find(|row| row.user_uuid == creator)
+            .context("Current owner")?;
+        assert_eq!((current.weighted_messages, current.stored_bytes), (3, 17));
+        assert_eq!(usage.minute_multipliers.iter().flatten().count(), 2);
+        assert_eq!(usage.minute_multipliers[0], Some(32_f64.powf(0.25)));
+        assert_eq!(usage.minute_multipliers[1], None);
+        assert_eq!(usage.minute_multipliers[10], Some(32.0));
+        assert_eq!(history.storage_snapshot(start).await?.len(), 2);
+        sqlx::query("DELETE FROM units_io WHERE uuid=$1")
+            .bind(output)
+            .execute(&database.sql)
+            .await?;
+        let replay = meter.execute(start).await?;
+        assert_eq!(
+            replay
+                .users
+                .iter()
+                .map(|user| user.stored_bytes)
+                .sum::<u64>(),
+            17
+        );
+        let idle = meter.execute(start + TimeDelta::hours(1)).await?;
+        assert!(idle.minute_multipliers.iter().all(Option::is_none));
+        assert_eq!(idle.users.len(), 1);
+        assert_eq!(
+            (idle.users[0].weighted_messages, idle.users[0].stored_bytes),
+            (0, 3)
+        );
+        let preview = ReadLoad { history }.preview(today).await?;
+        assert_eq!(preview.len(), 3);
+        assert_eq!(
+            preview
+                .iter()
+                .map(|usage| usage.weighted_messages)
+                .sum::<u64>(),
+            20
+        );
+        assert_eq!(
+            preview.iter().map(|usage| usage.stored_bytes).sum::<u64>(),
+            20
+        );
+        assert_eq!(preview[2].multiplier, 0.0);
+        let mut probe = database.store.start_probe(8, 4)?;
+        assert!(!database.store.billing_allows(creator));
+        assert!(database.store.start_probe(8, 4).is_err());
+        let routes = probe.routes().to_vec();
+        assert_eq!(routes.len(), 4);
+        for route in &routes {
+            assert!(database.store.calibration_topic(route.output));
+            assert!(database.store.calibration_topic(route.input));
+        }
+        assert!(!database.store.calibration_topic(output));
+        let record = |unit_io_uuid| {
+            database.store.resources.record(ResourceIncrement {
+                unit_io_uuid,
+                user_uuid: database.store.resources.probe_user(),
+                messages: MessageCounts {
+                    local_out: 1,
+                    ..Default::default()
+                },
+                written_samples: 1,
+                ..Default::default()
+            });
+        };
+        record(routes[0].output);
+        assert_eq!(probe.counts(), (0, 1, 1));
+        probe.renew()?;
+        assert!(!database.store.billing_allows(creator));
+        assert!(database.store.start_probe(8, 4).is_err());
+        assert_eq!(probe.routes().len(), 4);
+        for route in &routes {
+            assert!(!database.store.calibration_topic(route.output));
+            assert!(!database.store.calibration_topic(route.input));
+            record(route.output);
+        }
+        assert_eq!(probe.counts(), (0, 0, 0));
+        let renewed = probe.routes().to_vec();
+        for route in &renewed {
+            assert!(database.store.calibration_topic(route.output));
+            assert!(database.store.calibration_topic(route.input));
+            record(route.output);
+        }
+        assert_eq!(probe.counts(), (0, 4, 4));
+        drop(probe);
+        assert!(database.store.billing_allows(creator));
+        for route in &renewed {
+            assert!(!database.store.calibration_topic(route.output));
+            assert!(!database.store.calibration_topic(route.input));
+        }
+
+        use crate::use_cases::billing::{Accounts,CloseHour,Ledger,RecordMinute};
+        sqlx::raw_sql(
+            "UPDATE instance_settings SET pu_ff_billing_enable=true,pu_billing_resource_price=2400,
+             pu_billing_daily_bonus_credits=3,pu_billing_calibrated_ops_per_second=1,pu_billing_calibrated_at=now(),
+             pu_billing_eth_address='0x1111111111111111111111111111111111111111',
+             pu_billing_eth_rpc_urls=ARRAY['http://127.0.0.1:1','http://127.0.0.2:1'],
+             pu_instance_pg_size_limit=5000,pu_instance_cc_size_limit=5000;
+             UPDATE users SET is_billing_initialized=true, bonus_balance_wei=3,
+                 billing_daily_limit_wei=100, is_billing_bonus_only=false;"
+        ).execute(&database.sql).await?;
+        sqlx::query("UPDATE billing_schedule SET next_hour=$1,last_bonus_day=($1 AT TIME ZONE 'UTC')::date")
+            .bind(start).execute(&database.sql).await?;
+        sqlx::query("INSERT INTO billing_eth_deposits VALUES(1,'credit',1,'hash','from','to',100,now(),$1)")
+            .bind(creator).execute(&database.sql).await?;
+        let yesterday=today-TimeDelta::hours(1);
+        for at in [yesterday,today] {
+            database.store.open_hour(at).await?;
+            meter.history.append_resource_sample(InstanceResourceSample {
+                create_datetime:at,cpu_percent:50.,
+                pu_instance_network_speed_limit:1000,pu_instance_network_monthly_traffic_limit:1_000_000_000,
+                pu_instance_network_traffic_reset_day:1,
+                pu_instance_pg_size_limit:5000,pu_instance_cc_size_limit:5000,
+                ..Default::default()
+            }).await?;
+            RecordMinute{ledger:database.store.clone(),load:ReadLoad{history:meter.history.clone()}}.execute(at).await?;
+        }
+        sqlx::query("UPDATE instance_settings SET pu_billing_daily_bonus_credits=0")
+            .execute(&database.sql).await?;
+        let recovery=CloseHour{ledger:database.store.clone(),meter};
+        for _ in 0..2 {
+            recovery.execute(today+TimeDelta::hours(1),false).await?;
+            let balance=database.store.balance(creator).await?;
+            assert_eq!(balance.bonus_balance_wei,"0");
+            assert_eq!(balance.spent_today_wei,"3");
+            assert_eq!(balance.main_balance_wei,"100");
+        }
+        let debits:Vec<(String,String)>=sqlx::query_as(
+            "SELECT bonus_debit_wei::text,main_debit_wei::text FROM billing_user_hours WHERE user_uuid=$1 ORDER BY hour_utc"
+        ).bind(creator).fetch_all(&database.sql).await?;
+        assert_eq!(debits,vec![("3".into(),"0".into());2]);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let cleanup = admin
+        .execute(format!("DROP DATABASE IF EXISTS {name} SYNC"))
+        .await;
+    result?;
+    cleanup?;
+    Ok(())
+}
+
 cases! {
+    async meter_hour_captures_payer_and_storage_once_and_replays_missing_minutes,
     async default_last_value_persists_json_within_its_character_and_rate_limits,
     async invalid_data_pipe_config_and_csv_keep_the_previous_configuration_and_history,
 }

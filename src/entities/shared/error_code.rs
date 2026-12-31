@@ -160,6 +160,7 @@ error_catalog! {
     InstanceSettingsTelegramTokenInvalid => ("INSTANCE_SETTINGS_TELEGRAM_TOKEN_INVALID", 495_121),
     InstanceSettingsCountRateInvalid => ("INSTANCE_SETTINGS_COUNT_RATE_INVALID", 495_122),
     InstanceSettingsBytesRateInvalid => ("INSTANCE_SETTINGS_BYTES_RATE_INVALID", 495_123),
+    BillingPaused => ("BILLING_PAUSED", 495_126),
     InstanceSettingsGithubTokenPair => ("INSTANCE_SETTINGS_GITHUB_TOKEN_PAIR", 495_125),
     LinkNotFound => ("LINK_NOT_FOUND", 509_100),
     LinkExists => ("LINK_EXISTS", 509_101),
@@ -249,6 +250,7 @@ error_catalog! {
     UserLoginInvalid => ("USER_LOGIN_INVALID", 933_101),
     UserTelegramAlreadyLinked => ("USER_TELEGRAM_ALREADY_LINKED", 933_102),
     UserPublicKeyNotUnique => ("USER_PUBLIC_KEY_NOT_UNIQUE", 933_103),
+    RegistrationClosed => ("REGISTRATION_CLOSED", 933_113),
     UserCountLimit => ("USER_COUNT_LIMIT", 933_104),
     UserPublicKeyInvalid => ("USER_PUBLIC_KEY_INVALID", 933_105),
     UserPublicKeyHashInvalid => ("USER_PUBLIC_KEY_HASH_INVALID", 933_106),
@@ -256,4 +258,7 @@ error_catalog! {
     UserUuidInvalid => ("USER_UUID_INVALID", 933_110),
     UserLanguageInvalid => ("USER_LANGUAGE_INVALID", 933_111),
     UserTimeZoneInvalid => ("USER_TIME_ZONE_INVALID", 933_112),
+    UserEthereumAddressInvalid => ("USER_ETHEREUM_ADDRESS_INVALID", 933_114),
+    UserEthereumAlreadyBound => ("USER_ETHEREUM_ALREADY_BOUND", 933_115),
+    UserFontInvalid => ("USER_FONT_INVALID", 933_116),
 }

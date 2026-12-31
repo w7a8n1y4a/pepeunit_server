@@ -22,16 +22,22 @@ impl Run {
     }
 
     pub(super) async fn check_instance(&self, isolated: bool) -> Result<()> {
-        const FEATURE_FLAGS: [&str; 3] = [
+        const FEATURE_FLAGS: [&str; 5] = [
             "pu_ff_datapipe_enable",
             "pu_ff_federation_enable",
             "pu_ff_telegram_bot_enable",
+            "pu_ff_registration_enable",
+            "pu_ff_billing_enable",
         ];
         ensure!(
             self.instance["schema_version"] == "v1",
             "Unexpected instance schema version"
         );
         Api::field(&self.instance, "version")?;
+        ensure!(
+            self.instance["settings"]["is_billing_initialized"].is_boolean(),
+            "Missing billing initialization state"
+        );
         ensure!(
             ["grafana", "name", "description", "telegram_bot"]
                 .iter()
@@ -105,6 +111,8 @@ impl Run {
             "unit_count",
             "repo_count",
             "flags",
+            "billing_message_price_wei",
+            "billing_storage_price_wei",
         ];
         for row in instances {
             let row = row.as_object().context("Invalid public dashboard row")?;

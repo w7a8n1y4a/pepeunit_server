@@ -147,6 +147,7 @@ async fn writes_other_policies_while_one_commit_waits_and_only_retries_failed_ro
     flush.pending.add(window);
     flush.pending.add(TelemetryWrite::Sample(
         io,
+        Uuid::nil(),
         Sample::Records {
             point: StatePoint {
                 value: Bytes::from_static(b"2"),
@@ -231,6 +232,7 @@ async fn clearing_logs_discards_buffered_and_delayed_samples_only_for_that_outpu
 fn window_write(io: Uuid, at: DateTime<Utc>, value: &'static [u8]) -> WriteRequest {
     WriteRequest::Persist(TelemetryWrite::Sample(
         io,
+        Uuid::nil(),
         Sample::Window {
             point: StatePoint {
                 value: Bytes::from_static(value),
@@ -252,6 +254,7 @@ fn resource_batches_count_distinct_unit_io_hours() -> Result<()> {
         requests: 1,
         bytes: 10,
         data_pipe_bytes: 0,
+        ..Default::default()
     };
     for _ in 0..3 {
         windows.add(increment(at));
@@ -269,7 +272,61 @@ fn resource_batches_count_distinct_unit_io_hours() -> Result<()> {
     Ok(())
 }
 
+async fn billing_flush_retries_same_token_without_merging_distinct_payers() -> Result<()> {
+    use crate::use_cases::telemetry::resources::{
+        MessageCounts, ResourceBatch, ResourceMeter, WriteTraffic,
+    };
+    type Attempt = (Uuid, Vec<(Uuid, u64)>);
+    #[derive(Default)]
+    struct Sink(Mutex<Vec<Attempt>>);
+    impl WriteTraffic for Sink {
+        async fn write_traffic(&self, batch: &ResourceBatch) -> Result<()> {
+            let mut rows = batch
+                .windows
+                .iter()
+                .map(|row| (row.user_uuid, row.messages.external_out))
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            let mut writes = self.0.lock().unwrap();
+            writes.push((batch.token, rows));
+            if writes.len() == 1 {
+                bail!("Lost acknowledgement");
+            }
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let meter = ResourceMeter::default();
+    let unit_io_uuid = Uuid::new_v4();
+    let old = Uuid::from_u128(1);
+    let new = Uuid::from_u128(2);
+    let incr = |user_uuid| ResourceIncrement {
+        unit_io_uuid,
+        user_uuid,
+        messages: MessageCounts {
+            external_out: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    meter.record(incr(old));
+    meter.record(incr(new));
+    meter.record(incr(old));
+    assert!(meter.flush(&sink).await.is_err());
+    meter.record(incr(new));
+    meter.flush(&sink).await?;
+    meter.flush(&sink).await?;
+    let writes = sink.0.lock().unwrap();
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[0], writes[1]);
+    assert_eq!(writes[0].1, [(old, 2), (new, 1)]);
+    assert_ne!(writes[0].0, writes[2].0);
+    assert_eq!(writes[2].1, [(new, 1)]);
+    Ok(())
+}
+
 unit_cases! {
+    async billing_flush_retries_same_token_without_merging_distinct_payers,
     async retries_the_same_batch_with_a_bounded_queue_and_drains_on_close,
     async writes_other_policies_while_one_commit_waits_and_only_retries_failed_rows,
     async clearing_logs_discards_buffered_and_delayed_samples_only_for_that_output,

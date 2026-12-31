@@ -1,5 +1,7 @@
 pub mod metrics;
 
+use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +10,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use rumqttc::{
     AsyncClient, Broker, Event, EventLoop, Incoming, MqttOptions, NetworkOptions, Outgoing,
-    Publish, PublishOptions, QoS, SubscribeReasonCode,
+    Publish, PublishOptions, PublishProperties, QoS, SubscribeReasonCode,
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
@@ -22,10 +24,12 @@ use crate::entities::devices::topics::MqttQos;
 use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::devices::messages::SendDeviceMessage;
 use crate::use_cases::errors::Fault;
+use crate::use_cases::telemetry::configuration::processing_worker;
 use crate::use_cases::telemetry::process_message::{IncomingMessage, OutgoingMessage};
 use crate::use_cases::telemetry::routing_timing::RoutingTimestamp;
 
 pub const ROUTING_RUN_PROPERTY: &str = "pepeunit-routing-run";
+const EXTERNAL_INPUT_PROPERTY: &str = "pepeunit-external-input";
 
 pub struct BrokerSettings<'a> {
     pub domain: &'a str,
@@ -33,6 +37,19 @@ pub struct BrokerSettings<'a> {
     pub port: u16,
     pub keep_alive: u16,
     pub token: &'a str,
+}
+
+#[derive(Default)]
+pub(crate) struct PublishReceipts(HashMap<u16, u64>);
+
+impl PublishReceipts {
+    pub(crate) fn repeated(&mut self, packet: &Publish) -> bool {
+        if packet.pkid == 0 {
+            return false;
+        }
+        let fingerprint = self.0.hasher().hash_one((&packet.topic, &packet.payload));
+        self.0.insert(packet.pkid, fingerprint) == Some(fingerprint) && packet.dup
+    }
 }
 
 pub struct MqttSubscriber {
@@ -102,6 +119,19 @@ impl BrokerSettings<'_> {
         self.publisher_with_batch(1)
     }
 
+    pub(crate) fn calibration_client(&self) -> Result<(AsyncClient, EventLoop)> {
+        let mut options = self.options(Uuid::new_v4().simple().to_string());
+        options
+            .set_outgoing_inflight_upper_limit(
+                crate::entities::instances::RuntimePublicSettings::MQTT_MAX_INFLIGHT,
+            )
+            .set_max_request_batch(Self::ROUTING_REQUEST_BATCH)
+            .set_read_batch_size(Self::READ_BATCH_SIZE);
+        Ok(AsyncClient::builder(options)
+            .capacity(Self::REQUEST_CAPACITY)
+            .try_build()?)
+    }
+
     fn publisher_with_batch(&self, batch: usize) -> Result<(MqttPublisher, PublishConnection)> {
         let mut publish = self.options(Uuid::new_v4().simple().to_string());
         publish.set_max_request_batch(batch);
@@ -156,6 +186,7 @@ impl MqttSubscriber {
         let mut subscribe_by = None;
         let mut retry_delay = BrokerSettings::INITIAL_RECONNECT_DELAY;
         let mut queue_full = 0_u64;
+        let mut receipts = PublishReceipts::default();
         let mut report_at = Instant::now();
         loop {
             let event = tokio::select! {
@@ -174,6 +205,9 @@ impl MqttSubscriber {
             match event {
                 Ok(Event::Incoming(Incoming::ConnAck(ack))) => {
                     tracing::info!(%filter, session_present = ack.session_present, "Connected MQTT subscriber");
+                    if !ack.session_present {
+                        receipts.0.clear();
+                    }
                     self.connection.options.set_clean_start(false);
                     self.client
                         .try_subscribe(filter.clone(), QoS::AtLeastOnce)?;
@@ -194,9 +228,11 @@ impl MqttSubscriber {
                 }
                 Ok(Event::Incoming(Incoming::Publish(packet))) => {
                     metrics.received();
+                    if receipts.repeated(&packet) {
+                        continue;
+                    }
                     if let Some(message) = self.decode(packet) {
-                        let key = message.unit_io_uuid.as_u128();
-                        let index = ((key ^ (key >> u64::BITS)) % workers.len() as u128) as usize;
+                        let index = processing_worker(message.unit_io_uuid, workers.len());
                         let slot = match Arc::clone(&slots).try_acquire_owned() {
                             Ok(slot) => slot,
                             Err(_) => {
@@ -262,7 +298,14 @@ impl MqttSubscriber {
         {
             return None;
         }
+        let is_external = packet.properties.as_ref().is_some_and(|properties| {
+            properties
+                .user_properties
+                .iter()
+                .any(|(key, value)| key == EXTERNAL_INPUT_PROPERTY && value == "1")
+        });
         Some(IncomingMessage {
+            is_external,
             unit_io_uuid,
             wire: packet.payload,
             received_at: Utc::now(),
@@ -308,6 +351,14 @@ impl MqttPublisher {
             0 => PublishOptions::at_most_once(),
             1 => PublishOptions::at_least_once(),
             _ => bail!("invalid Input QoS"),
+        };
+        let qos = if message.is_external {
+            qos.properties(PublishProperties {
+                user_properties: vec![(EXTERNAL_INPUT_PROPERTY.into(), "1".into())],
+                ..Default::default()
+            })
+        } else {
+            qos
         };
         let topic = format!("{}/{}", self.domain, message.unit_io_uuid);
         timeout(BrokerSettings::REQUEST_TIMEOUT, async {

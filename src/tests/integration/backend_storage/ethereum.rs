@@ -1,0 +1,162 @@
+use anyhow::{Context, Result};
+use axum::{Json, Router, extract::Path, routing::post};
+use chrono::{TimeDelta, Utc};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::task::JoinSet;
+use uuid::Uuid;
+
+use super::TestDatabase;
+use crate::interface_adapters::outbound::ethereum::EthereumRpc;
+use crate::use_cases::ethereum::{SyncDeposits, WalletAccounts};
+
+const ADDRESS: &str = "0x1111111111111111111111111111111111111111";
+const WALLET: &str = "0x2222222222222222222222222222222222222222";
+
+fn hash(number: u64) -> String {
+    format!("0x{number:064x}")
+}
+
+fn rpc(request: Value, node: &str, now: i64) -> Json<Value> {
+    let params = &request["params"];
+    let result = match request["method"].as_str() {
+        Some("eth_chainId") => json!(if node == "wrong" { "0x5" } else { "0x1" }),
+        Some("eth_getBlockByNumber") => {
+            let number = match params[0].as_str() {
+                Some("0x1") => 1,
+                Some("0x2") => 2,
+                _ => 3,
+            };
+            let at = now + (number as i64 - 3) * 12 + 1;
+            let amount = if node == "false_amount" {
+                "0x999"
+            } else {
+                "0xde0b6b3a7640001"
+            };
+            json!({
+                "number": format!("{number:#x}"), "timestamp": format!("{at:#x}"),
+                "hash": hash(number), "parentHash": hash(number - 1),
+                "transactions": [
+                    {"from": WALLET, "to": ADDRESS, "hash": hash(number * 10), "value": amount},
+                    {"from": WALLET, "to": ADDRESS, "hash": hash(number * 10 + 1), "value": "0x1"},
+                    {"from": WALLET, "to": ADDRESS, "hash": hash(number * 10 + 2), "value": "0x0"},
+                    {"from": ADDRESS, "to": WALLET, "hash": hash(number * 10 + 3), "value": "0x2"}
+                ]
+            })
+        }
+        Some("eth_getTransactionReceipt") => {
+            let tx = params[0].as_str().unwrap();
+            let id = u64::from_str_radix(&tx[2..], 16).unwrap();
+            let number = id / 10;
+            json!({
+                "status": if id.is_multiple_of(10) { "0x1" } else { "0x0" },
+                "transactionHash": tx,
+                "blockHash": hash(number),
+                "blockNumber": format!("{number:#x}"),
+                "to": ADDRESS, "from": WALLET,
+            })
+        }
+        _ => Value::Null,
+    };
+    Json(json!({"result":result, "jsonrpc":"2.0", "id":1}))
+}
+
+async fn ethereum_ingestion_keeps_credits_with_the_historical_payer() -> Result<()> {
+    let db = TestDatabase::new().await?;
+    let owner = db.register(&TestDatabase::key()?).await?;
+    let other = db.register(&TestDatabase::key()?).await?;
+    let mut listeners = Vec::new();
+    let mut endpoints = Vec::new();
+    for (i, node) in ["one", "false_amount", "wrong"].iter().enumerate() {
+        let listener = TcpListener::bind(format!("127.0.0.{}:0", i + 1)).await?;
+        endpoints.push(format!("http://{}/{node}", listener.local_addr()?));
+        listeners.push(listener);
+    }
+    sqlx::query(
+        "UPDATE instance_settings SET pu_ff_billing_enable = true,
+         pu_billing_resource_price = 1, pu_billing_calibrated_ops_per_second = 1,
+         pu_billing_calibrated_at = now(), pu_billing_eth_address = $1,
+         pu_billing_eth_rpc_urls = $2, pu_instance_pg_size_limit = 1000000000,
+         pu_instance_cc_size_limit = 1000000000",
+    )
+    .bind(ADDRESS)
+    .bind(&endpoints)
+    .execute(&db.sql)
+    .await?;
+    db.store
+        .bind_wallet(owner.uuid, &owner.hash_public_key, WALLET)
+        .await?
+        .context("First wallet binding")?;
+    assert!(
+        db.store
+            .bind_wallet(other.uuid, &other.hash_public_key, WALLET)
+            .await?
+            .is_none()
+    );
+    assert!(
+        db.store
+            .bind_wallet(owner.uuid, &owner.hash_public_key, ADDRESS)
+            .await?
+            .is_none()
+    );
+
+    let now = Utc::now();
+    let at = now.timestamp();
+    let mut servers = JoinSet::new();
+    for listener in listeners {
+        let router = Router::new().route(
+            "/{node}",
+            post(
+                move |Path(node): Path<String>, Json(request): Json<Value>| async move {
+                    rpc(request, &node, at)
+                },
+            ),
+        );
+        servers.spawn(async move { axum::serve(listener, router).await });
+    }
+    sqlx::query(
+        "INSERT INTO billing_eth_cursors (chain_id, to_address, started_at) VALUES (1,$1,$2)",
+    )
+    .bind(ADDRESS)
+    .bind(now - TimeDelta::seconds(15))
+    .execute(&db.sql)
+    .await?;
+    let scan = SyncDeposits {
+        ledger: db.store.clone(),
+        chain: EthereumRpc::new()?,
+    };
+    assert!(scan.execute().await.is_err());
+    let previous: i64 = sqlx::query_scalar("SELECT block_number FROM billing_eth_cursors")
+        .fetch_one(&db.sql)
+        .await?;
+    assert_eq!(previous, -1);
+    endpoints[2] = endpoints[2].replace("/wrong", "/two");
+    sqlx::query("UPDATE instance_settings SET pu_billing_eth_rpc_urls = $1")
+        .bind(endpoints)
+        .execute(&db.sql)
+        .await?;
+    let scan = SyncDeposits {
+        ledger: db.store.clone(),
+        chain: EthereumRpc::new()?,
+    };
+    assert!(!scan.execute().await?);
+    assert!(!scan.execute().await?);
+    servers.shutdown().await;
+    let rows: Vec<(i64, Option<Uuid>, String)> = sqlx::query_as(
+        "SELECT block_number, user_uuid, amount_wei::text FROM billing_eth_deposits ORDER BY block_number",
+    )
+    .fetch_all(&db.sql)
+    .await?;
+    assert_eq!(
+        rows,
+        vec![
+            (2, None, "1000000000000000001".into()),
+            (3, Some(owner.uuid), "1000000000000000001".into())
+        ],
+    );
+    Ok(())
+}
+
+cases! {
+    async ethereum_ingestion_keeps_credits_with_the_historical_payer,
+}

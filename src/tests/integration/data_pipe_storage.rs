@@ -132,7 +132,7 @@ async fn recovers_a_data_pipe_batch_after_storage_failure_and_a_lost_acknowledge
         let io = Uuid::new_v4();
         let at = Utc::now();
         for (index, value) in [b"42", b"43"].into_iter().enumerate() {
-            flush.pending.add(TelemetryWrite::Sample(io, Sample::Window {
+            flush.pending.add(TelemetryWrite::Sample(io, Uuid::nil(), Sample::Window {
                 point: StatePoint {
                     value: Bytes::from_static(value),
                     kind: ValueType::Number,
@@ -191,6 +191,7 @@ async fn dense_dashboard_history_retains_early_and_late_time_buckets() -> Result
         .with_nanosecond(0)
         .context("Chart start")?;
     let sources = [-2, 0, 5, 75, 90, 105].map(|seconds| WindowRecord {
+        user_uuid: Uuid::nil(),
         unit_io_uuid: uuid,
         point: StatePoint {
             value: Bytes::from(seconds.to_string()),
@@ -244,6 +245,15 @@ async fn stores_instance_resources_and_reads_network_traffic() -> Result<()> {
             pu_instance_network_speed_limit: 4096,
             pg_disk_percent: 1.0,
             cc_disk_percent: 2.0,
+            network_rx_bytes_per_second: 384.0,
+            network_tx_bytes_per_second: 128.0,
+            pu_instance_network_monthly_traffic_limit: 1_000_000_000,
+            pu_instance_network_traffic_reset_day: 2,
+            pg_used_bytes: 10,
+            cc_used_bytes: 40,
+            pu_instance_pg_size_limit: 1000,
+            pu_instance_cc_size_limit: 2000,
+            is_calibration: false,
         })
         .await?;
     let history = store.samples(at, at + TimeDelta::minutes(1)).await?;
@@ -251,6 +261,19 @@ async fn stores_instance_resources_and_reads_network_traffic() -> Result<()> {
     let sample = &history[0];
     assert_eq!(sample.create_datetime, at);
     assert_eq!(sample.network_width_percent, 12.5);
+    assert_eq!(sample.network_rx_bytes_per_second, 384.0);
+    assert_eq!(sample.network_tx_bytes_per_second, 128.0);
+    assert_eq!(
+        sample.pu_instance_network_monthly_traffic_limit,
+        1_000_000_000
+    );
+    assert_eq!(sample.pu_instance_network_traffic_reset_day, 2);
+    assert_eq!(sample.pg_used_bytes + sample.cc_used_bytes, 50);
+    assert_eq!(
+        sample.pu_instance_pg_size_limit + sample.pu_instance_cc_size_limit,
+        3000
+    );
+    assert!(!sample.is_calibration);
     assert_eq!(sample.pu_instance_network_speed_limit, 4096);
     assert_eq!(
         store
@@ -289,6 +312,7 @@ async fn public_instance_resources_sum_all_activity_and_preserve_gaps() -> Resul
                     pu_instance_network_speed_limit: 4096,
                     pg_disk_percent: 25.0,
                     cc_disk_percent: 30.0,
+                    ..Default::default()
                 })
                 .await?;
         }
@@ -328,6 +352,7 @@ async fn public_instance_resources_sum_all_activity_and_preserve_gaps() -> Resul
             requests,
             bytes: requests * 10,
             data_pipe_bytes: requests * 20,
+            ..Default::default()
         })
         .collect();
         history.insert_resources(Uuid::new_v4(), &rows).await?;
@@ -429,6 +454,7 @@ async fn writes_records_and_windows_in_the_existing_schema() -> Result<()> {
         let window_io = Uuid::new_v4();
         let now = Utc::now().with_nanosecond(0).context("Second precision")?;
         store.insert_records(Uuid::new_v4(), &[Record {
+            user_uuid: Uuid::nil(),
             unit_io_uuid: record_io,
             point: StatePoint { value: Bytes::from_static(b"42"), kind: ValueType::Number, at: now },
             max_count: 10,
@@ -447,6 +473,7 @@ async fn writes_records_and_windows_in_the_existing_schema() -> Result<()> {
         let wire = Bytes::from_static(b"test\xff");
         let expiration = now + TimeDelta::hours(1);
         store.insert_window(Uuid::new_v4(), &[WindowRecord {
+            user_uuid: Uuid::nil(),
             unit_io_uuid: window_io,
             point: StatePoint { value: wire.clone(), kind: ValueType::Text, at: now },
             expires_at: expiration,
@@ -473,6 +500,7 @@ async fn reads_data_pipe_samples_after_the_cached_clickhouse_connection_closes()
         .insert_window(
             Uuid::new_v4(),
             &[WindowRecord {
+                user_uuid: Uuid::nil(),
                 unit_io_uuid,
                 point: StatePoint {
                     value: Bytes::from_static(b"42"),
@@ -548,6 +576,7 @@ async fn stores_aggregation_and_idempotent_resource_writes() -> Result<()> {
         let now = Utc::now().with_nanosecond(0).context("Second precision")?;
         let start = now - TimeDelta::minutes(1);
         store.insert_aggregation(Uuid::new_v4(), &[AggregationRecord {
+            user_uuid: Uuid::nil(),
             unit_io_uuid: io,
             point: AggregatedPoint {
                 start, end: now, calculated_at: now, value: 61.5, seconds: 60, function: Aggregation::Avg,
@@ -564,7 +593,7 @@ async fn stores_aggregation_and_idempotent_resource_writes() -> Result<()> {
         assert_eq!(rows[0].end, now);
 
         let start = now.with_minute(0).and_then(|time| time.with_second(0)).context("Hour boundary")?;
-        let window = ResourceWindow { unit_io_uuid: io, start, requests: 10, bytes: 25, data_pipe_bytes: 53 };
+        let window = ResourceWindow { unit_io_uuid: io, start, requests: 10, bytes: 25, data_pipe_bytes: 53, ..Default::default() };
         let token = Uuid::new_v4();
         store.insert_resources(token, &[window]).await?;
         store.insert_resources(token, &[window]).await?;
@@ -598,6 +627,7 @@ async fn unit_logs_project_retained_batches_before_filtering_and_pagination() ->
         at,
     };
     let window = |at, expires_at| WindowRecord {
+        user_uuid: Uuid::nil(),
         unit_io_uuid,
         point: point(at),
         expires_at,
@@ -673,6 +703,7 @@ async fn unit_logs_project_retained_batches_before_filtering_and_pagination() ->
     let another_io = Uuid::new_v4();
     let another_unit = Uuid::new_v4();
     let records = [unit_io_uuid, another_io].map(|unit_io_uuid| Record {
+        user_uuid: Uuid::nil(),
         unit_io_uuid,
         point: point(now),
         max_count: 2,

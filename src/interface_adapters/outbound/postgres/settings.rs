@@ -39,7 +39,7 @@ impl PostgresStore {
 impl InstanceSettingsStore for PostgresStore {
     async fn settings(&self) -> Result<Option<InstanceSettings>> {
         let stored: Option<Json<InstanceSettings>> = sqlx::query_scalar(
-            "SELECT to_jsonb(settings) FROM instance_settings AS settings WHERE uuid = $1",
+            "SELECT to_jsonb(settings) || jsonb_build_object('pu_billing_resource_price',pu_billing_resource_price::text,'pu_billing_daily_bonus_credits',pu_billing_daily_bonus_credits::text) FROM instance_settings AS settings WHERE uuid = $1",
         )
         .bind(Self::SETTINGS_UUID)
         .fetch_optional(&self.pool)
@@ -65,6 +65,7 @@ impl InstanceSettingsStore for PostgresStore {
 }
 
 pub struct LockedPostgresSettings {
+    store: PostgresStore,
     transaction: Transaction<'static, Postgres>,
     settings: InstanceSettings,
 }
@@ -79,11 +80,12 @@ impl InstanceSettingsWrites for PostgresStore {
             .await
             .context("Begin changing instance settings")?;
         let stored: Option<Json<InstanceSettings>> = sqlx::query_scalar(
-            "SELECT to_jsonb(settings) FROM instance_settings AS settings WHERE uuid = $1 FOR UPDATE",
+            "SELECT to_jsonb(settings) || jsonb_build_object('pu_billing_resource_price',pu_billing_resource_price::text,'pu_billing_daily_bonus_credits',pu_billing_daily_bonus_credits::text) FROM instance_settings AS settings WHERE uuid = $1 FOR UPDATE",
         ).bind(Self::SETTINGS_UUID).fetch_optional(&mut *transaction).await.context("Lock instance settings")?;
         Ok(stored.map(|row| LockedPostgresSettings {
             transaction,
             settings: row.0,
+            store: self.clone(),
         }))
     }
 }
@@ -119,6 +121,8 @@ impl LockedInstanceSettings for LockedPostgresSettings {
                 .await
                 .context("Store instance settings")?;
         }
+        PostgresStore::billing_settings_changed(&mut self.transaction, &self.settings, &settings)
+            .await?;
         if fill_empty_pipes {
             fill_missing_pipes(&mut self.transaction).await?;
         }
@@ -126,6 +130,7 @@ impl LockedInstanceSettings for LockedPostgresSettings {
             .commit()
             .await
             .context("Commit instance settings")?;
+        self.store.billing_changed().await;
         Ok(settings)
     }
 }
@@ -261,18 +266,26 @@ use crate::use_cases::instances::monitoring::collection::{
 
 impl ResourceQuotasStore for PostgresStore {
     async fn resource_quotas(&self) -> anyhow::Result<ResourceQuotas> {
-        let (postgres, clickhouse, network, interfaces): (i64, i64, i64, String) = sqlx::query_as(
+        let (postgres, clickhouse, network, interfaces, monthly_traffic, reset_day): (i64, i64, i64, String, i64, i32) = sqlx::query_as(
             "SELECT pu_instance_pg_size_limit, pu_instance_cc_size_limit, pu_instance_network_speed_limit,
-                    pu_instance_network_interfaces FROM instance_settings WHERE uuid = $1",
+                    pu_instance_network_interfaces, pu_instance_network_monthly_traffic_limit,
+                    pu_instance_network_traffic_reset_day FROM instance_settings WHERE uuid = $1",
         ).bind(Self::SETTINGS_UUID).fetch_one(&self.pool).await.context("Read resource settings")?;
         anyhow::ensure!(
-            postgres > 0 && clickhouse > 0 && network > 0,
+            postgres > 0
+                && clickhouse > 0
+                && network > 0
+                && monthly_traffic > 0
+                && (1..=31).contains(&reset_day),
             "Resource limits must be positive"
         );
         Ok(ResourceQuotas {
             postgres_bytes: postgres as u64,
             clickhouse_bytes: clickhouse as u64,
             network_bytes_per_second: network as u64,
+            monthly_traffic_bytes: monthly_traffic as u64,
+            traffic_reset_day: reset_day as u8,
+            is_calibration: self.is_calibration() || self.resources.recently_calibrated(),
             network_interfaces: parse_network_interfaces(&interfaces)
                 .map_err(anyhow::Error::msg)?
                 .into_iter()

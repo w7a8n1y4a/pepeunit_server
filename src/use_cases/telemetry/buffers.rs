@@ -20,18 +20,21 @@ pub struct LastValue {
 
 pub struct Record {
     pub unit_io_uuid: Uuid,
+    pub user_uuid: Uuid,
     pub point: StatePoint,
     pub max_count: u32,
 }
 
 pub struct WindowRecord {
     pub unit_io_uuid: Uuid,
+    pub user_uuid: Uuid,
     pub point: StatePoint,
     pub expires_at: DateTime<Utc>,
 }
 
 pub struct AggregationRecord {
     pub unit_io_uuid: Uuid,
+    pub user_uuid: Uuid,
     pub point: AggregatedPoint,
 }
 
@@ -114,7 +117,7 @@ pub struct PendingTelemetry {
     values: HashMap<Uuid, LastValue>,
     records: PendingBatch<Record>,
     window: PendingBatch<WindowRecord>,
-    aggregates: BTreeMap<(DateTime<Utc>, Uuid), Aggregate>,
+    aggregates: BTreeMap<(DateTime<Utc>, Uuid, Uuid), Aggregate>,
     aggregation: PendingBatch<AggregationRecord>,
     alerts: Vec<Alert>,
     mode: Option<FlushMode>,
@@ -125,36 +128,42 @@ impl PendingTelemetry {
         self.values.remove(&uuid);
         self.records.rows.retain(|row| row.unit_io_uuid != uuid);
         self.window.rows.retain(|row| row.unit_io_uuid != uuid);
-        self.aggregates.retain(|(_, io), _| *io != uuid);
+        self.aggregates.retain(|(_, io, _), _| *io != uuid);
         self.aggregation.rows.retain(|row| row.unit_io_uuid != uuid);
     }
 
     pub fn add(&mut self, effect: TelemetryWrite) {
         match effect {
             TelemetryWrite::Alert(alert) => self.alerts.push(alert),
-            TelemetryWrite::Sample(unit_io_uuid, sample) => match sample {
+            TelemetryWrite::Sample(unit_io_uuid, user_uuid, sample) => match sample {
                 Sample::LastValue { value, at } => {
                     self.values.insert(unit_io_uuid, LastValue { value, at });
                 }
                 Sample::Records { point, max_count } => self.records.rows.push(Record {
                     unit_io_uuid,
+                    user_uuid,
                     point,
                     max_count,
                 }),
                 Sample::Window { point, expires_at } => self.window.rows.push(WindowRecord {
                     unit_io_uuid,
+                    user_uuid,
                     point,
                     expires_at,
                 }),
-                Sample::Aggregate(observation) => match self
-                    .aggregates
-                    .entry((observation.start, unit_io_uuid))
-                {
-                    Entry::Occupied(mut aggregate) => aggregate.get_mut().add(observation.value),
-                    Entry::Vacant(aggregate) => {
-                        aggregate.insert(Aggregate::new(observation));
+                Sample::Aggregate(observation) => {
+                    match self
+                        .aggregates
+                        .entry((observation.start, unit_io_uuid, user_uuid))
+                    {
+                        Entry::Occupied(mut aggregate) => {
+                            aggregate.get_mut().add(observation.value)
+                        }
+                        Entry::Vacant(aggregate) => {
+                            aggregate.insert(Aggregate::new(observation));
+                        }
                     }
-                },
+                }
             },
         }
     }
@@ -197,6 +206,7 @@ impl PendingTelemetry {
                     .remove(&key)
                     .map(|aggregate| AggregationRecord {
                         unit_io_uuid: key.1,
+                        user_uuid: key.2,
                         point: aggregate.finish(at),
                     })
             })
@@ -240,7 +250,7 @@ impl<S: TelemetryStorage, M: RecordTraffic> FlushTelemetry<S, M> {
                     traffic,
                     Self::AGGREGATION_RECORD_BYTES,
                     "Aggregation",
-                    |row| row.unit_io_uuid,
+                    |row| (row.unit_io_uuid, row.user_uuid),
                 ))
             },
             async {
@@ -273,7 +283,7 @@ impl<S: TelemetryStorage, M: RecordTraffic> FlushTelemetry<S, M> {
                     traffic,
                     ResourceIncrement::DATA_PIPE_SAMPLE_BYTES,
                     "NRecords",
-                    |row| row.unit_io_uuid,
+                    |row| (row.unit_io_uuid, row.user_uuid),
                 ))
             },
             async {
@@ -290,7 +300,7 @@ impl<S: TelemetryStorage, M: RecordTraffic> FlushTelemetry<S, M> {
                     traffic,
                     ResourceIncrement::DATA_PIPE_SAMPLE_BYTES,
                     "TimeWindow",
-                    |row| row.unit_io_uuid,
+                    |row| (row.unit_io_uuid, row.user_uuid),
                 ))
             },
         );
@@ -333,10 +343,10 @@ impl<S: TelemetryStorage, M: RecordTraffic> FlushTelemetry<S, M> {
         traffic: &M,
         row_size: u64,
         buffer: &str,
-        unit_io_uuid: impl Fn(&T) -> Uuid,
+        payer: impl Fn(&T) -> (Uuid, Uuid),
     ) -> usize {
         let rows = batch.rows.len();
-        Self::record_writes(traffic, batch.rows.iter().map(unit_io_uuid), row_size);
+        Self::record_writes(traffic, batch.rows.iter().map(payer), row_size);
         tracing::debug!(buffer, rows, "Flushed DataPipe buffer");
         batch.clear();
         rows
@@ -356,19 +366,26 @@ impl<S: TelemetryStorage, M: RecordTraffic> FlushTelemetry<S, M> {
         }
     }
 
-    fn record_writes(traffic: &M, unit_io_ids: impl IntoIterator<Item = Uuid>, row_size: u64) {
+    fn record_writes(
+        traffic: &M,
+        unit_io_ids: impl IntoIterator<Item = (Uuid, Uuid)>,
+        row_size: u64,
+    ) {
         let mut totals = HashMap::<_, u64>::new();
         let at = Utc::now();
         for id in unit_io_ids {
-            *totals.entry(id).or_default() += row_size;
+            *totals.entry(id).or_default() += 1;
         }
-        for (unit_io_uuid, total) in totals {
+        for ((unit_io_uuid, user_uuid), total) in totals {
             traffic.record(ResourceIncrement {
                 unit_io_uuid,
+                user_uuid,
                 at,
                 requests: 0,
                 bytes: 0,
-                data_pipe_bytes: total,
+                data_pipe_bytes: total * row_size,
+                written_samples: total,
+                ..Default::default()
             });
         }
     }

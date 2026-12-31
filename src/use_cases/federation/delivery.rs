@@ -289,6 +289,9 @@ where
                 && link.remote().unit_io_uuid == dispatch.destination.input,
             "InvalidFrame"
         );
+        if !self.links.store.billing_allows(link.creator_uuid) {
+            return Ok(());
+        }
         let status = self.deliver(&link, dispatch).await.unwrap_or_else(|error| {
             tracing::debug!(%error, %proposal, "Federation delivery failed");
             match error.to_string().as_str() {
@@ -298,6 +301,11 @@ where
                 _ => Status::RouteUnavailable,
             }
         });
+        if status == Status::Success {
+            self.links
+                .store
+                .delivered_external_output(link.creator_uuid, link.local().unit_io_uuid);
+        }
         let result = serde_json::to_value(status)?;
         self.links
             .store
@@ -550,7 +558,11 @@ where
             return Ok(Status::LinkDeleted);
         }
         ensure!(self.links.transport.now() < deadline, "PacketExpired");
+        if !store.billing_allows(io.creator_uuid) {
+            return Ok(Status::MqttPublishFailed);
+        }
         let message = OutgoingMessage {
+            is_external: true,
             unit_io_uuid: io.uuid,
             wire,
             qos: 1,

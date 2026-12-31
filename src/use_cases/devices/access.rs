@@ -25,6 +25,9 @@ pub struct MqttPermit {
 }
 
 pub trait MqttTopics: Send + Sync {
+    fn calibration_topic(&self, _uuid: Uuid) -> bool {
+        false
+    }
     fn topic_access(
         &self,
         uuid: Uuid,
@@ -76,6 +79,9 @@ impl<A: MqttTopics + AgentAccounts, T: AgentTokens> AuthorizeMqttTopic<A, T> {
                 let Some(uuid) = target? else {
                     return Ok(permit);
                 };
+                if unit.is_none() && self.topics.calibration_topic(uuid) {
+                    return Ok(permit);
+                }
                 (unit, permit, self.topics.topic_access(uuid, unit).await?)
             }
         };

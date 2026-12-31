@@ -22,6 +22,16 @@ impl LinuxResources {
         }
     }
 
+    pub(crate) async fn probe(&mut self, interfaces: &[String]) -> Result<Option<HostResources>> {
+        let current = self.snapshot(Utc::now(), interfaces).await?;
+        let usage = self
+            .previous
+            .as_ref()
+            .and_then(|previous| current.compare(previous));
+        self.previous = Some(current);
+        Ok(usage)
+    }
+
     async fn read(&self, name: &str, optional: bool) -> Result<String> {
         let path = self.proc_root.join(name);
         let value = tokio::fs::read_to_string(&path).await;
@@ -91,26 +101,34 @@ struct Snapshot {
 
 impl Snapshot {
     fn usage_since(&self, previous: &Self) -> Option<HostResources> {
-        if (self.at - previous.at).num_seconds() != InstanceResourceSample::INTERVAL_SECONDS
-            || self.network.keys().ne(previous.network.keys())
-        {
+        if (self.at - previous.at).num_seconds() != InstanceResourceSample::INTERVAL_SECONDS {
+            return None;
+        }
+        self.compare(previous)
+    }
+    fn compare(&self, previous: &Self) -> Option<HostResources> {
+        if self.network.keys().ne(previous.network.keys()) {
             return None;
         }
         let elapsed = self.observed.checked_duration_since(previous.observed)?;
         if elapsed.is_zero() {
             return None;
         }
-        let bytes = self
+        let (rx, tx) = self
             .network
             .values()
             .zip(previous.network.values())
-            .try_fold(0_u64, |total, (current, previous)| {
-                total.checked_add(current.increase(previous)?)
+            .try_fold((0_u64, 0_u64), |(rx, tx), (current, previous)| {
+                Some((
+                    rx.checked_add(current.rx.checked_sub(previous.rx)?)?,
+                    tx.checked_add(current.tx.checked_sub(previous.tx)?)?,
+                ))
             })?;
         Some(HostResources {
             cpu_percent: self.cpu.busy_percent(&previous.cpu)?,
             ram_percent: self.ram_percent,
-            network_bytes_per_second: bytes as f64 / elapsed.as_secs_f64(),
+            network_rx_bytes_per_second: rx as f64 / elapsed.as_secs_f64(),
+            network_tx_bytes_per_second: tx as f64 / elapsed.as_secs_f64(),
         })
     }
 }
@@ -205,12 +223,6 @@ impl NetworkBytes {
             .with_context(|| format!("Missing {direction} byte counter for {interface}"))?
             .parse()
             .with_context(|| format!("Invalid {direction} byte counter for {interface}"))
-    }
-
-    fn increase(&self, previous: &Self) -> Option<u64> {
-        self.rx
-            .checked_sub(previous.rx)?
-            .checked_add(self.tx.checked_sub(previous.tx)?)
     }
 }
 

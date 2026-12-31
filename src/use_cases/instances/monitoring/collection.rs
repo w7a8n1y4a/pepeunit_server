@@ -16,7 +16,8 @@ use crate::use_cases::{
 pub struct HostResources {
     pub cpu_percent: f64,
     pub ram_percent: f64,
-    pub network_bytes_per_second: f64,
+    pub network_rx_bytes_per_second: f64,
+    pub network_tx_bytes_per_second: f64,
 }
 
 pub struct ResourceQuotas {
@@ -24,6 +25,9 @@ pub struct ResourceQuotas {
     pub clickhouse_bytes: u64,
     pub network_bytes_per_second: u64,
     pub network_interfaces: Vec<String>,
+    pub monthly_traffic_bytes: u64,
+    pub traffic_reset_day: u8,
+    pub is_calibration: bool,
 }
 
 pub trait ResourceQuotasStore: Send + Sync {
@@ -79,9 +83,19 @@ where
             create_datetime: at,
             cpu_percent: usage.cpu_percent,
             ram_percent: usage.ram_percent,
-            network_width_percent: Self::PERCENT * usage.network_bytes_per_second
+            network_width_percent: Self::PERCENT
+                * (usage.network_rx_bytes_per_second + usage.network_tx_bytes_per_second)
                 / limits.network_bytes_per_second as f64,
             pu_instance_network_speed_limit: limits.network_bytes_per_second,
+            network_rx_bytes_per_second: usage.network_rx_bytes_per_second,
+            network_tx_bytes_per_second: usage.network_tx_bytes_per_second,
+            pu_instance_network_monthly_traffic_limit: limits.monthly_traffic_bytes,
+            pu_instance_network_traffic_reset_day: limits.traffic_reset_day,
+            pg_used_bytes: postgres_bytes,
+            cc_used_bytes: clickhouse_bytes,
+            pu_instance_pg_size_limit: limits.postgres_bytes,
+            pu_instance_cc_size_limit: limits.clickhouse_bytes,
+            is_calibration: limits.is_calibration,
             pg_disk_percent: Self::PERCENT * postgres_bytes as f64 / limits.postgres_bytes as f64,
             cc_disk_percent: Self::PERCENT * clickhouse_bytes as f64
                 / limits.clickhouse_bytes as f64,
@@ -94,6 +108,9 @@ where
             (ResourceMetric::ClickHouse, sample.cc_disk_percent),
         ];
         self.history.append_resource_sample(sample).await?;
+        if limits.is_calibration {
+            return Ok(());
+        }
         self.alerts
             .execute(
                 at,

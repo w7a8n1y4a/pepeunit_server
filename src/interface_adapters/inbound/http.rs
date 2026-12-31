@@ -1,6 +1,8 @@
 pub(crate) mod access_log;
+pub mod billing;
 pub mod dashboards;
 pub mod documentation;
+pub mod ethereum;
 pub mod federation_links;
 pub mod firmware_downloads;
 pub mod firmware_environment;

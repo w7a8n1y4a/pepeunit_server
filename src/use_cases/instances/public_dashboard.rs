@@ -47,6 +47,8 @@ impl DashboardStatistics {
 
 #[derive(Serialize)]
 pub struct DashboardInstance {
+    pub billing_message_price_wei: Option<String>,
+    pub billing_storage_price_wei: Option<String>,
     pub url: String,
     pub is_up: Option<bool>,
     pub version: Option<String>,
@@ -59,7 +61,9 @@ pub struct DashboardInstance {
 }
 
 impl DashboardInstance {
-    const FLAG_KEYS: [&str; 3] = [
+    const FLAG_KEYS: [&str; 5] = [
+        "pu_ff_billing_enable",
+        "pu_ff_registration_enable",
         "pu_ff_datapipe_enable",
         "pu_ff_federation_enable",
         "pu_ff_telegram_bot_enable",
@@ -94,7 +98,23 @@ impl From<Peer> for DashboardInstance {
                 .and_then(Value::as_i64)
                 .filter(|count| *count >= 0)
         };
+        let price = |key: &str| {
+            let state = peer.state.as_ref()?;
+            let value = state
+                .get("instance")
+                .and_then(Value::as_object)
+                .unwrap_or(state)
+                .get("settings")?
+                .get(key)?
+                .as_str()?;
+            (value.len() <= 128
+                && value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && value.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.))
+            .then(|| value.to_owned())
+        };
         Self {
+            billing_message_price_wei: price("billing_message_price_wei"),
+            billing_storage_price_wei: price("billing_storage_price_wei"),
             url: peer.url,
             is_up: peer
                 .last_collection_status
@@ -241,6 +261,8 @@ impl<P: PeerCollections + DashboardFederationStore> ReadPublicDashboard<P> {
         let local_peer = peers.iter().find(|peer| peer.url == self.local_address);
         let flags = serde_json::to_value(&instance.feature_flags)?;
         let local = DashboardInstance {
+            billing_message_price_wei: instance.settings.billing_message_price_wei.clone(),
+            billing_storage_price_wei: instance.settings.billing_storage_price_wei.clone(),
             url: self.local_address.clone(),
             is_up: Some(true),
             version: Some(instance.version.clone()),

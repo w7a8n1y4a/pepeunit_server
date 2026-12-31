@@ -120,7 +120,7 @@ impl DataPipeEnvironment {
 }
 
 impl DatabaseEnvironment {
-    const POSTGRES: &str = "PU_POSTGRES_DATABASE_URL";
+    pub(crate) const POSTGRES: &str = "PU_POSTGRES_DATABASE_URL";
     const CLICKHOUSE: &str = "PU_CLICKHOUSE_DATABASE_URL";
 
     pub fn load() -> Result<Self> {
@@ -132,6 +132,15 @@ impl DatabaseEnvironment {
 
     pub fn postgres_dsn() -> Result<String> {
         DataPipeEnvironment::required(Self::POSTGRES)
+    }
+
+    pub(crate) fn isolated_postgres(dsn: &str) -> bool {
+        url::Url::parse(dsn).is_ok_and(|url| {
+            url.scheme() == "postgresql"
+                && url.host_str() == Some("postgres")
+                && url.path() == "/pepeunit_test"
+                && url.query().is_none()
+        })
     }
 
     pub fn clickhouse_dsn() -> Result<String> {

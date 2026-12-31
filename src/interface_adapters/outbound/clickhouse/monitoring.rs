@@ -19,6 +19,15 @@ struct ResourceRow {
     pu_instance_network_speed_limit: u64,
     pg_disk_percent: f64,
     cc_disk_percent: f64,
+    network_rx_bytes_per_second: f64,
+    network_tx_bytes_per_second: f64,
+    pu_instance_network_monthly_traffic_limit: u64,
+    pu_instance_network_traffic_reset_day: u8,
+    pg_used_bytes: u64,
+    cc_used_bytes: u64,
+    pu_instance_pg_size_limit: u64,
+    pu_instance_cc_size_limit: u64,
+    is_calibration: u8,
 }
 
 #[derive(Row)]
@@ -57,6 +66,16 @@ impl TryFrom<ResourceRow> for InstanceResourceSample {
             pu_instance_network_speed_limit: row.pu_instance_network_speed_limit,
             pg_disk_percent: row.pg_disk_percent,
             cc_disk_percent: row.cc_disk_percent,
+            network_rx_bytes_per_second: row.network_rx_bytes_per_second,
+            network_tx_bytes_per_second: row.network_tx_bytes_per_second,
+            pu_instance_network_monthly_traffic_limit: row
+                .pu_instance_network_monthly_traffic_limit,
+            pu_instance_network_traffic_reset_day: row.pu_instance_network_traffic_reset_day,
+            pg_used_bytes: row.pg_used_bytes,
+            cc_used_bytes: row.cc_used_bytes,
+            pu_instance_pg_size_limit: row.pu_instance_pg_size_limit,
+            pu_instance_cc_size_limit: row.pu_instance_cc_size_limit,
+            is_calibration: row.is_calibration != 0,
         })
     }
 }
@@ -88,10 +107,25 @@ impl WriteResourceHistory for ClickHouseStore {
             pu_instance_network_speed_limit: sample.pu_instance_network_speed_limit,
             pg_disk_percent: sample.pg_disk_percent,
             cc_disk_percent: sample.cc_disk_percent,
+            network_rx_bytes_per_second: sample.network_rx_bytes_per_second,
+            network_tx_bytes_per_second: sample.network_tx_bytes_per_second,
+            pu_instance_network_monthly_traffic_limit: sample
+                .pu_instance_network_monthly_traffic_limit,
+            pu_instance_network_traffic_reset_day: sample.pu_instance_network_traffic_reset_day,
+            pg_used_bytes: sample.pg_used_bytes,
+            cc_used_bytes: sample.cc_used_bytes,
+            pu_instance_pg_size_limit: sample.pu_instance_pg_size_limit,
+            pu_instance_cc_size_limit: sample.pu_instance_cc_size_limit,
+            is_calibration: sample.is_calibration.into(),
         };
         self.insert(
             "INSERT INTO instance_resources_samples (create_datetime, cpu_percent, ram_percent,
-                network_width_percent, pu_instance_network_speed_limit, pg_disk_percent, cc_disk_percent) FORMAT Native",
+                network_width_percent, pu_instance_network_speed_limit, pg_disk_percent, cc_disk_percent,
+                    network_rx_bytes_per_second, network_tx_bytes_per_second,
+                    pu_instance_network_monthly_traffic_limit, pu_instance_network_traffic_reset_day,
+                    pg_used_bytes, cc_used_bytes,
+                    pu_instance_pg_size_limit, pu_instance_cc_size_limit,
+                    is_calibration) FORMAT Native",
             vec![row], Self::RESOURCE_TIMEOUT,
         ).await
     }
@@ -109,7 +143,12 @@ impl InstanceResourceHistory for ClickHouseStore {
         let end = ceil_seconds(end);
         let sql = format!(
             "SELECT create_datetime, cpu_percent, ram_percent,
-                    network_width_percent, pu_instance_network_speed_limit, pg_disk_percent, cc_disk_percent
+                    network_width_percent, pu_instance_network_speed_limit, pg_disk_percent, cc_disk_percent,
+                    network_rx_bytes_per_second, network_tx_bytes_per_second,
+                    pu_instance_network_monthly_traffic_limit, pu_instance_network_traffic_reset_day,
+                    pg_used_bytes, cc_used_bytes,
+                    pu_instance_pg_size_limit, pu_instance_cc_size_limit,
+                    is_calibration
              FROM instance_resources_samples FINAL
              WHERE create_datetime >= toDateTime({start}, 'UTC') AND create_datetime < toDateTime({end}, 'UTC')
              ORDER BY create_datetime"
@@ -136,9 +175,11 @@ impl InstanceResourceHistory for ClickHouseStore {
         let interval = InstanceResourceSample::INTERVAL_SECONDS;
         let sql = format!(
             "SELECT count() AS sampled_minutes,
-                    sum(network_width_percent * pu_instance_network_speed_limit * {interval} / 100) AS bytes
+                    sum(if(pu_instance_network_monthly_traffic_limit = 0,
+                        network_width_percent * pu_instance_network_speed_limit / 100,
+                        network_rx_bytes_per_second + network_tx_bytes_per_second) * {interval}) AS bytes
              FROM instance_resources_samples FINAL
-             WHERE create_datetime > toDateTime({start}, 'UTC') AND create_datetime <= toDateTime({end}, 'UTC')"
+             WHERE is_calibration = 0 AND create_datetime > toDateTime({start}, 'UTC') AND create_datetime <= toDateTime({end}, 'UTC')"
         );
         let row: TrafficTotal = self
             .connection
@@ -170,7 +211,7 @@ impl PublicResourceHistory for ClickHouseStore {
                                     avgIf(pg_disk_percent, isFinite(pg_disk_percent) AND pg_disk_percent >= 0) AS pg_average,
                                     avgIf(cc_disk_percent, isFinite(cc_disk_percent) AND cc_disk_percent >= 0) AS cc_average
                              FROM instance_resources_samples FINAL
-                             WHERE create_datetime >= toDateTime($1, 'UTC')
+                             WHERE is_calibration = 0 AND create_datetime >= toDateTime($1, 'UTC')
                                AND create_datetime <= toDateTime($2, 'UTC')
                              GROUP BY timestamp ORDER BY timestamp",
                         )

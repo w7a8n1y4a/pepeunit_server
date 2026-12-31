@@ -1,3 +1,4 @@
+pub mod metering;
 pub mod monitoring;
 pub mod public_dashboard;
 pub mod public_resources;
@@ -50,6 +51,9 @@ impl<T> PublicReadCache<T> {
 }
 
 pub struct PublicationSettings {
+    pub is_billing_initialized: bool,
+    pub billing_message_price_wei: Option<String>,
+    pub billing_storage_price_wei: Option<String>,
     pub telegram_bot: String,
     pub flags: FeatureFlags,
     pub settings: RuntimePublicSettings,
@@ -138,6 +142,9 @@ impl<R: PublicationStore> PublishInstance<R> {
             telegram_bot: data.telegram_bot,
             feature_flags: data.flags,
             settings: PublicSettings {
+                is_billing_initialized: data.is_billing_initialized,
+                billing_message_price_wei: data.billing_message_price_wei,
+                billing_storage_price_wei: data.billing_storage_price_wei,
                 instance: data.settings,
                 pu_mqtt_host: descriptor.mqtt_host.clone(),
                 pu_mqtt_port: descriptor.mqtt_port.into(),

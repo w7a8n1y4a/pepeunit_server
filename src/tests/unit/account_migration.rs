@@ -27,6 +27,7 @@ fn sample() -> AccountArchive {
             login: Some("test-user".into()),
             language: None,
             time_zone: None,
+            font: None,
             icon: String::new(),
             scheduled: false,
             schedule: "0 0 * * *".into(),
@@ -38,6 +39,19 @@ fn sample() -> AccountArchive {
         links: vec![],
         dashboards: vec![],
     }
+}
+
+fn account_archive_preserves_font_and_reads_legacy_profiles() -> Result<()> {
+    let mut source = sample();
+    let legacy = serde_json::to_value(&source)?;
+    assert!(legacy["profile"].get("font").is_none());
+    let restored: AccountArchive = serde_json::from_value(legacy)?;
+    assert_eq!(restored.profile.font, None);
+    source.profile.font = Some("gost_type_a".into());
+    let archive = AccountDocuments::encode(&source)?;
+    let restored = AccountDocuments::decode(&archive.file, &archive.key)?;
+    assert_eq!(restored.profile.font.as_deref(), Some("gost_type_a"));
+    Ok(())
 }
 
 fn account_migration_archive_authenticates_the_complete_document() -> Result<()> {
@@ -252,6 +266,7 @@ fn unit_environment_override_requires_a_complete_canonical_file() -> Result<()> 
 }
 
 unit_cases! {
+    sync account_archive_preserves_font_and_reads_legacy_profiles,
     sync account_migration_archive_authenticates_the_complete_document,
     sync account_migration_archive_limits_plaintext_and_ciphertext,
     sync account_migration_reports_safe_localized_details,

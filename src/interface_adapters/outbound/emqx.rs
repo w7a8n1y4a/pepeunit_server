@@ -334,7 +334,7 @@ impl EmqxProvisioning<'_> {
                 "clientid_override": "hash('sha256', concat([username, ':', clientid]))",
                 "peer_cert_as_clientid": "disabled",
                 "mqueue_default_priority": "lowest",
-                "max_inflight": 32,
+                "max_inflight": RuntimePublicSettings::MQTT_MAX_INFLIGHT,
                 "keepalive_multiplier": 1.5,
                 "shared_subscription_strategy": "round_robin",
                 "keepalive_check_interval": "30s",

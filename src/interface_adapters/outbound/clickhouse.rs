@@ -1,3 +1,4 @@
+mod metering;
 mod monitoring;
 mod samples;
 mod schema;
@@ -86,6 +87,11 @@ struct ResourcesRow {
     total_requests: u64,
     total_bytes: u64,
     total_datapipe_bytes_increment: u64,
+    user_uuid: Uuid,
+    local_in: u64,
+    local_out: u64,
+    external_in: u64,
+    external_out: u64,
 }
 
 #[derive(Row)]
@@ -269,12 +275,18 @@ impl ClickHouseStore {
                     total_requests: window.requests,
                     total_bytes: window.bytes,
                     total_datapipe_bytes_increment: window.data_pipe_bytes,
+                    user_uuid: window.user_uuid,
+                    local_in: window.messages.local_in,
+                    local_out: window.messages.local_out,
+                    external_in: window.messages.external_in,
+                    external_out: window.messages.external_out,
                 })
             })
             .collect::<Result<_>>()?;
         let query = format!(
             "INSERT INTO unit_io_resources_aggregation
-                (unit_io_uuid, start_window_datetime, total_requests, total_bytes, total_datapipe_bytes_increment)
+                (unit_io_uuid, start_window_datetime, total_requests, total_bytes, total_datapipe_bytes_increment,
+                 user_uuid, local_in, local_out, external_in, external_out)
              SETTINGS insert_deduplicate = 1, insert_deduplication_token = '{token}' FORMAT Native"
         );
         self.insert(&query, rows, Self::RESOURCE_TIMEOUT).await

@@ -46,6 +46,7 @@ enum Command {
     ApiE2eChild(Vec<OsString>),
     RestLoad(Vec<OsString>),
     MqttLoad,
+    CalibrationWorker,
     Help,
     Version,
 }
@@ -96,6 +97,7 @@ impl Application {
                 return Ok(());
             }
             Command::MigrationCreate(name, target) => return Migrations::create(&name, target),
+            Command::CalibrationWorker => return super::calibration::worker(),
             Command::ModuleTests => return Self::finish_test(tests::run_module()),
             Command::IntegrationTests => return Self::finish_test(tests::run_integration()),
             _ => {}
@@ -170,6 +172,7 @@ impl Application {
             let migrations = Migrations::upgrade_postgres(&postgres, Some(&network.domain)).await?;
             let postgres =
                 PostgresStore::connect_runtime(&network.postgres_dsn, connections).await?;
+            postgres.refresh_billing().await?;
             let logger = Logging::install(&postgres).await?;
             if !migrations.is_empty() {
                 tracing::info!(?migrations, "Applied PostgreSQL migrations");
@@ -338,6 +341,7 @@ impl Command {
     fn parse() -> Result<Self> {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         match args.as_slice() {
+            [command] if command == "calibration-worker" => Ok(Self::CalibrationWorker),
             [] => Self::parse_serve(&args),
             [command, options @ ..] if command == "serve" => Self::parse_serve(options),
             [command] if command == "federation-key" => Ok(Self::FederationKey(None)),

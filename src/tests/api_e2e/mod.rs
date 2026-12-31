@@ -19,6 +19,8 @@ use crate::interface_adapters::inbound::http::API_V1_PATH;
 
 mod account_migration;
 mod accounts;
+mod billing;
+mod billing_wallet;
 pub(crate) mod client;
 mod data_pipe;
 mod device_client;
@@ -79,6 +81,9 @@ struct Options {
 enum Case {
     Instance,
     Account,
+    Billing,
+    BillingWallet,
+    Calibration,
     Roles,
     Manifest,
     Repositories,
@@ -651,9 +656,12 @@ impl Run {
 }
 
 impl Case {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 29] = [
         Self::Instance,
         Self::Account,
+        Self::Billing,
+        Self::BillingWallet,
+        Self::Calibration,
         Self::Roles,
         Self::Manifest,
         Self::Repositories,
@@ -684,6 +692,9 @@ impl Case {
         match self {
             Self::Instance => "instance_portrait_openapi_and_error_catalog",
             Self::Account => "accounts_keys_challenges_and_pagination",
+            Self::Billing => "billing_owner_controls_balances_and_registration",
+            Self::BillingWallet => "billing_wallet_proof_and_replay",
+            Self::Calibration => "calibration_mqtt_delivery_and_storage",
             Self::Roles => "owner_controls_admin_role",
             Self::Manifest => "manifest_validation_and_readme",
             Self::Repositories => "git_repositories_tags_and_pagination",
@@ -716,6 +727,22 @@ impl Case {
         match self {
             Self::Instance => run.check_instance(options.isolated).await?,
             Self::Account => run.check_accounts().await?,
+            Self::Billing | Self::BillingWallet | Self::Calibration if !options.isolated => {
+                return Ok(Outcome::Skipped("requires a disposable instance"));
+            }
+            Self::Calibration
+                if !options
+                    .filters
+                    .iter()
+                    .any(|name| name.contains("calibration")) =>
+            {
+                return Ok(Outcome::Skipped(
+                    "run with --case calibration on a disposable instance",
+                ));
+            }
+            Self::Calibration => run.check_calibration().await?,
+            Self::Billing => run.check_billing().await?,
+            Self::BillingWallet => run.check_billing_wallet().await?,
             Self::Roles => run.check_roles().await?,
             Self::Manifest => run.check_manifest().await?,
             Self::Repositories => run.check_repositories().await?,

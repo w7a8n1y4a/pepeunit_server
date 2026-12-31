@@ -10,6 +10,45 @@ use crate::{
 
 const EXPORT: NotificationKind = NotificationKind::Operation(OperationKind::ExportAccount);
 
+fn calibration_failures_explain_the_stage_in_the_recipient_language() -> Result<()> {
+    let kind = NotificationKind::Operation(OperationKind::Calibration);
+    let result = "Could not start the calibration worker. Calibration value unchanged.";
+    let payload = json!({"status":"Error", "result":result});
+    for (language, reason, unchanged) in [
+        (
+            Language::Ru,
+            "Не удалось запустить процесс калибровки",
+            "Значение Q не изменено",
+        ),
+        (
+            Language::En,
+            "Could not start the calibration worker",
+            "Calibration value unchanged",
+        ),
+    ] {
+        let text = RenderNotification.render(language, kind, &payload, 128)?;
+        let cells = text
+            .table
+            .lines()
+            .filter_map(|line| line.split('|').nth(2))
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            cells.contains(reason) && cells.contains(unchanged),
+            "{cells}"
+        );
+    }
+    assert_eq!(
+        Language::Ru.operation_result(
+            OperationKind::Calibration,
+            "Calibration failed. Previous capacity retained."
+        ),
+        "Ошибка калибровки. Значение Q не изменено."
+    );
+    Ok(())
+}
+
 fn account_export_key_is_one_complete_result_without_a_body() -> Result<()> {
     let key = "0123456789abcdef".repeat(4);
     let payload = json!({
@@ -160,6 +199,7 @@ fn pending_instance_notice_uses_a_fingerprint_without_a_link() -> Result<()> {
 }
 
 unit_cases! {
+    sync calibration_failures_explain_the_stage_in_the_recipient_language,
     sync pending_instance_notice_uses_a_fingerprint_without_a_link,
     sync notices_use_the_recipient_language_and_preserve_machine_output,
     sync telegram_alerts_command_is_available_to_every_active_account,

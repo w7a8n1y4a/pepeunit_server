@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::entities::devices::manifest::Manifest;
@@ -246,5 +247,120 @@ impl Snapshot {
             }
         }
         pairs
+    }
+}
+
+pub(crate) fn processing_worker(uuid: Uuid, workers: usize) -> usize {
+    let key = uuid.as_u128();
+    ((key ^ (key >> u64::BITS)) % workers as u128) as usize
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct ProbeRoute {
+    pub output: Uuid,
+    pub input: Uuid,
+}
+
+pub(crate) struct Probe {
+    pub routes: Vec<ProbeRoute>,
+    pub snapshot: Snapshot,
+    pub pipes: PipeConfigurations,
+    delivered: std::sync::atomic::AtomicU64,
+    processed: std::sync::atomic::AtomicU64,
+    stored: std::sync::atomic::AtomicU64,
+}
+
+impl Probe {
+    const MAX_ROUTES: usize = 64;
+
+    pub(crate) fn new(creator_uuid: Uuid, workers: usize, route_limit: usize) -> Result<Self> {
+        ensure!(
+            workers > 0,
+            "Calibration requires at least one DataPipe worker"
+        );
+        ensure!(route_limit > 0, "Calibration requires at least one route");
+        let count = route_limit.min(workers).min(Self::MAX_ROUTES);
+        let mut routes = Vec::with_capacity(count);
+        let mut assigned = HashSet::with_capacity(count);
+        let mut snapshot = Snapshot::default();
+        let mut pipes = PipeConfigurations::with_capacity(count);
+        let incoming = Arc::new(serde_json::from_str::<Declaration>(
+            r#"{"type":"int","codec":"json","qos":1}"#,
+        )?);
+        let outgoing = Arc::new(serde_json::from_str::<Declaration>(
+            r#"{"type":"int","codec":"json","routing":"broadcast"}"#,
+        )?);
+        while routes.len() < count {
+            let output = Uuid::new_v4();
+            if !assigned.insert(processing_worker(output, workers)) {
+                continue;
+            }
+            let input = Uuid::new_v4();
+            let unit_uuid = Uuid::new_v4();
+            routes.push(ProbeRoute { output, input });
+            for (uuid, direction, topic_name, declaration) in [
+                (input, Direction::Input, "input", &incoming),
+                (output, Direction::Output, "output", &outgoing),
+            ] {
+                snapshot.nodes.insert(
+                    uuid,
+                    Node {
+                        unit_io: UnitIo {
+                            uuid,
+                            unit_uuid,
+                            creator_uuid,
+                            direction,
+                            topic_name: topic_name.into(),
+                        },
+                        declaration: Arc::clone(declaration),
+                        reserved_input: false,
+                    },
+                );
+            }
+            snapshot.links.insert(output, HashSet::from([input]));
+            let pipe = ConfiguredPipe {
+                config: serde_json::from_str(
+                    r#"{
+                    "active_period": {"type":"Permanent"},
+                    "filters": {"type_input_value":"Number","max_rate":0,"max_size":0},
+                    "processing_policy": {"policy_type":"TimeWindow","time_window_size":60}
+                }"#,
+                )?,
+                target: AlertTarget {
+                    unit_io_uuid: output,
+                    unit_uuid,
+                    creator_uuid,
+                    unit_name: "Calibration".into(),
+                    topic_name: "output".into(),
+                },
+            };
+            pipes.insert(output, Arc::new(pipe));
+        }
+        Ok(Self {
+            routes,
+            snapshot,
+            pipes,
+            delivered: Default::default(),
+            processed: Default::default(),
+            stored: Default::default(),
+        })
+    }
+
+    pub(crate) fn observe(&self, messages: super::resources::MessageCounts, stored: u64) {
+        use std::sync::atomic::Ordering;
+        self.delivered
+            .fetch_add(messages.local_in, Ordering::Relaxed);
+        self.processed
+            .fetch_add(messages.local_out, Ordering::Relaxed);
+        self.stored.fetch_add(stored, Ordering::Relaxed);
+    }
+
+    pub(crate) fn counts(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            self.delivered.load(Ordering::Relaxed),
+            self.processed.load(Ordering::Relaxed),
+            self.stored.load(Ordering::Relaxed),
+        )
     }
 }

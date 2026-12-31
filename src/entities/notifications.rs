@@ -16,6 +16,7 @@ pub enum NotificationKind {
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub enum ActivityNotice {
+    OwnerAnnouncement,
     InstanceDailyState,
     InstanceResourceLimit,
     UnitDailySummary,
@@ -117,7 +118,8 @@ impl NotificationKind {
 }
 
 impl ActivityNotice {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
+        Self::OwnerAnnouncement,
         Self::InstanceDailyState,
         Self::InstanceResourceLimit,
         Self::UnitDailySummary,
@@ -130,6 +132,7 @@ impl ActivityNotice {
 
     pub fn as_wire(self) -> &'static str {
         match self {
+            Self::OwnerAnnouncement => "OwnerAnnouncement",
             Self::InstanceDailyState => "InstanceDailyState",
             Self::InstanceResourceLimit => "InstanceResourceLimit",
             Self::UnitDailySummary => "UnitDailySummary",

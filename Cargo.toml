@@ -26,6 +26,7 @@ crc32fast = "1"
 csv = "1"
 dotenvy = "0.15"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hex = "0.4"
 hmac = "0.12"
 http-body = "1"
 http-body-util = "0.1"
@@ -45,10 +46,12 @@ redis = { version = "1", features = ["tokio-native-tls-comp", "streams"] }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "query", "gzip", "multipart", "stream", "socks"] }
 rumqttc = { package = "rumqttc-v5-next", version = "0.34", default-features = false, features = ["use-native-tls"] }
+secp256k1 = { version = "0.31", features = ["recovery"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["arbitrary_precision", "float_roundtrip", "preserve_order", "raw_value"] }
 serde_path_to_error = "0.1"
 sha2 = "0.10"
+sha3 = "0.10"
 speedate = "0.18"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "derive", "uuid", "chrono", "json"] }
 strum = "0.28"

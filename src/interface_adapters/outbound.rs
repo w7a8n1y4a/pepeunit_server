@@ -1,6 +1,7 @@
 pub mod clickhouse;
 pub mod documents;
 pub mod emqx;
+pub mod ethereum;
 pub mod git;
 pub(crate) mod http_budget;
 pub mod measurement;

@@ -232,6 +232,9 @@ impl TryFrom<UnitIoDetailsRow> for UnitIo {
 }
 
 impl MqttTopics for PostgresStore {
+    fn calibration_topic(&self, uuid: Uuid) -> bool {
+        self.resources.probe(uuid).is_some()
+    }
     async fn topic_access(&self, uuid: Uuid, unit: Option<Uuid>) -> Result<MqttTopicAccess> {
         let (unit_exists, owner_uuid, direction): (bool, Option<Uuid>, Option<String>) =
             sqlx::query_as(
@@ -258,6 +261,25 @@ impl MqttTopics for PostgresStore {
 }
 
 impl UnitIoStore for PostgresStore {
+    fn billing_allows(&self, user_uuid: Uuid) -> bool {
+        PostgresStore::billing_allows(self, user_uuid)
+    }
+
+    fn delivered_external_output(&self, user_uuid: Uuid, unit_io_uuid: Uuid) {
+        use crate::use_cases::telemetry::resources::{
+            MessageCounts, RecordTraffic, ResourceIncrement,
+        };
+        self.resources.record(ResourceIncrement {
+            user_uuid,
+            unit_io_uuid,
+            at: chrono::Utc::now(),
+            messages: MessageCounts {
+                external_out: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
     async fn unit_io(&self, uuid: Uuid) -> Result<Option<UnitIo>> {
         UnitIoDetailsRow::for_uuid(&self.pool, uuid).await
     }

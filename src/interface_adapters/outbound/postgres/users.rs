@@ -77,6 +77,7 @@ pub(super) struct UserRow {
     login: Option<String>,
     language: Option<String>,
     time_zone: Option<i16>,
+    font: String,
     telegram_chat_id: Option<String>,
     public_key: String,
     hash_public_key: String,
@@ -95,6 +96,7 @@ impl TryFrom<UserRow> for UserProfile {
             login: row.login,
             language: row.language,
             time_zone: row.time_zone,
+            font: Some(row.font),
             telegram_chat_id: row.telegram_chat_id,
             public_key: row.public_key,
             hash_public_key: row.hash_public_key,
@@ -105,7 +107,7 @@ impl TryFrom<UserRow> for UserProfile {
 
 impl UserRow {
     pub(super) const COLUMNS: &str =
-        "uuid, icon_uuid, role, status, login, language, time_zone, telegram_chat_id,
+        "uuid, icon_uuid, role, status, login, language, time_zone, font, telegram_chat_id,
          public_key, hash_public_key, create_datetime";
 
     fn filter_list(query: &mut QueryBuilder<Postgres>, filter: &UserFilter, search: &[String]) {
@@ -205,7 +207,9 @@ impl UserProfiles for PostgresStore {
             .push_bind(changes.language)
             .push(", language), time_zone = COALESCE(")
             .push_bind(changes.time_zone)
-            .push(", time_zone) WHERE uuid = ")
+            .push(", time_zone), font = COALESCE(")
+            .push_bind(changes.font)
+            .push(", font) WHERE uuid = ")
             .push_bind(uuid)
             .push(" RETURNING ")
             .push(UserRow::COLUMNS);
@@ -220,10 +224,14 @@ impl UserProfiles for PostgresStore {
 
 impl AccountRegistration for PostgresStore {
     async fn quota(&self) -> Result<UserQuota> {
-        let (count, limit) = sqlx::query_as(
-            "SELECT (SELECT count(*) FROM users), pu_instance_user_max_count FROM instance_settings WHERE uuid = $1",
+        let (count, limit, enabled) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM users), pu_instance_user_max_count, pu_ff_registration_enable FROM instance_settings WHERE uuid = $1",
         ).bind(Self::SETTINGS_UUID).fetch_one(&self.pool).await.context("Read registration quota")?;
-        Ok(UserQuota { count, limit })
+        Ok(UserQuota {
+            count,
+            limit,
+            enabled,
+        })
     }
 
     async fn register(
@@ -233,8 +241,8 @@ impl AccountRegistration for PostgresStore {
         at: NaiveDateTime,
     ) -> Result<UserProfile, ApplicationError> {
         let mut transaction = self.pool.begin().await.context("Begin user registration")?;
-        let limit = sqlx::query_scalar(
-            "SELECT pu_instance_user_max_count FROM instance_settings WHERE uuid = $1 FOR UPDATE",
+        let (limit, enabled) = sqlx::query_as(
+            "SELECT pu_instance_user_max_count, pu_ff_registration_enable FROM instance_settings WHERE uuid = $1 FOR UPDATE",
         )
         .bind(Self::SETTINGS_UUID)
         .fetch_one(&mut *transaction)
@@ -244,12 +252,17 @@ impl AccountRegistration for PostgresStore {
             .fetch_one(&mut *transaction)
             .await
             .context("Count registered users")?;
-        UserQuota { count, limit }.check()?;
+        UserQuota {
+            count,
+            limit,
+            enabled,
+        }
+        .check()?;
         let icon = stage_icon(&mut transaction, icon, at).await?;
         let profile = UserProfile::registered(key.key, key.digest, icon.uuid, at);
         let write = sqlx::query(
-            "INSERT INTO users (uuid, icon_uuid, role, status, public_key, hash_public_key, create_datetime)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO users (uuid, icon_uuid, role, status, public_key, hash_public_key, create_datetime, billing_daily_limit_wei, bonus_balance_wei,is_billing_initialized)
+             SELECT $1,$2,$3,$4,$5,$6,$7,pu_billing_daily_bonus_credits,pu_billing_daily_bonus_credits,pu_ff_billing_enable FROM instance_settings",
         )
         .bind(profile.uuid)
         .bind(profile.icon_uuid)
@@ -284,6 +297,7 @@ impl AccountRegistration for PostgresStore {
             .commit()
             .await
             .context("Commit user registration")?;
+        self.billing_changed().await;
         Ok(profile)
     }
 }

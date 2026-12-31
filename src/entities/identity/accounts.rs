@@ -32,6 +32,7 @@ pub struct UserProfile {
     pub login: Option<String>,
     pub language: Option<String>,
     pub time_zone: Option<i16>,
+    pub font: Option<String>,
     pub telegram_chat_id: Option<String>,
     pub public_key: String,
     pub hash_public_key: String,
@@ -40,6 +41,16 @@ pub struct UserProfile {
 
 impl UserProfile {
     pub const LANGUAGES: [&str; 2] = crate::entities::language::Language::CODES;
+    pub const DEFAULT_FONT: &str = "gost_type_b";
+    pub const FONTS: [&str; 7] = [
+        "gost_type_a",
+        Self::DEFAULT_FONT,
+        "fira_code",
+        "lato",
+        "open_sans",
+        "roboto",
+        "inter",
+    ];
     pub const TIME_ZONES: [i16; 36] = [
         -660, -600, -570, -540, -480, -420, -360, -300, -240, -210, -180, -120, -60, 0, 60, 120,
         180, 210, 240, 270, 300, 330, 345, 360, 390, 420, 480, 540, 570, 600, 630, 660, 720, 765,
@@ -60,6 +71,7 @@ impl UserProfile {
             login: None,
             language: None,
             time_zone: None,
+            font: Some(Self::DEFAULT_FONT.into()),
             telegram_chat_id: None,
             public_key,
             hash_public_key,

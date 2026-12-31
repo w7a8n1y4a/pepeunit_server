@@ -22,6 +22,9 @@ use crate::use_cases::instances::{PublicationSettings, PublicationStore, Publish
 
 #[derive(sqlx::FromRow)]
 struct PublicationRow {
+    is_billing_initialized: bool,
+    billing_message_price_wei: Option<String>,
+    billing_storage_price_wei: Option<String>,
     telegram_bot: String,
     feature_flags: Json<FeatureFlags>,
     settings: Json<RuntimePublicSettings>,
@@ -246,10 +249,19 @@ impl DashboardFederationStore for PostgresStore {
 impl PublicationStore for PostgresStore {
     async fn instance_settings(&self) -> Result<PublicationSettings> {
         let row: PublicationRow = sqlx::query_as(
-            "SELECT pu_telegram_bot_link AS telegram_bot, pu_instance_owner_email AS email,
+            "WITH latest AS (
+                 SELECT resource_price_wei*100*(SELECT avg(k) FROM unnest(minute_multipliers) k) AS numerator,
+                        calibrated_ops_per_second,storage_capacity_bytes
+                 FROM billing_rate_hours WHERE closed_at IS NOT NULL AND hour_utc<date_trunc('hour',now(),'UTC')
+                 ORDER BY hour_utc DESC LIMIT 1
+             )
+             SELECT pu_ff_billing_enable OR EXISTS (SELECT FROM billing_schedule WHERE last_bonus_day IS NOT NULL) AS is_billing_initialized,
+                    CASE WHEN pu_ff_billing_enable THEN (SELECT trim_scale(numerator/(24::numeric*calibrated_ops_per_second))::text FROM latest) END AS billing_message_price_wei,
+                    CASE WHEN pu_ff_billing_enable THEN (SELECT trim_scale(numerator*1000000000/(24::numeric*storage_capacity_bytes))::text FROM latest) END AS billing_storage_price_wei,
+                    pu_telegram_bot_link AS telegram_bot, pu_instance_owner_email AS email,
                     pu_instance_owner_tg AS telegram, icon_uuid, icons.image_bin, pu_instance_lat AS latitude, pu_instance_lon AS longitude,
                     (SELECT to_jsonb(flags) FROM (SELECT
-                        pu_ff_datapipe_enable, pu_ff_federation_enable, pu_ff_telegram_bot_enable
+                        pu_ff_datapipe_enable, pu_ff_federation_enable, pu_ff_telegram_bot_enable,pu_ff_billing_enable,pu_ff_registration_enable
                     ) AS flags) AS feature_flags,
                     (SELECT to_jsonb(settings) FROM (SELECT
                         pu_datapipe_default_last_value_enable, pu_datapipe_limit_unit_io_per_one_panel,
@@ -266,6 +278,9 @@ impl PublicationStore for PostgresStore {
              WHERE instance_settings.uuid = $1",
         ).bind(Self::SETTINGS_UUID).fetch_one(&self.pool).await.context("Read public instance settings")?;
         Ok(PublicationSettings {
+            is_billing_initialized: row.is_billing_initialized,
+            billing_message_price_wei: row.billing_message_price_wei,
+            billing_storage_price_wei: row.billing_storage_price_wei,
             telegram_bot: row.telegram_bot,
             flags: row.feature_flags.0,
             settings: row.settings.0,

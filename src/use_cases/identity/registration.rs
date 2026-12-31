@@ -23,12 +23,19 @@ pub struct PublicIdentity {
 }
 
 pub struct UserQuota {
+    pub enabled: bool,
     pub count: i64,
     pub limit: i32,
 }
 
 impl UserQuota {
     pub fn check(&self) -> Result<(), Fault> {
+        if !self.enabled {
+            return Err(Fault::forbidden(
+                ErrorCode::RegistrationClosed,
+                "Registration is closed",
+            ));
+        }
         if self.count < i64::from(self.limit) {
             return Ok(());
         }

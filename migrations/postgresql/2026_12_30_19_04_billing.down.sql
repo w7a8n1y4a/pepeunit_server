@@ -1,0 +1,19 @@
+DROP TABLE billing_schedule, billing_eth_cursors, billing_eth_deposits, billing_user_hours, billing_rate_hours;
+ALTER TABLE users
+    DROP CONSTRAINT billing_wallet_bound,
+    DROP COLUMN eth_address,
+    DROP COLUMN eth_bound_at,
+    DROP COLUMN bonus_balance_wei,
+    DROP COLUMN is_billing_bonus_only,
+    DROP COLUMN billing_daily_limit_wei,
+    DROP COLUMN is_billing_initialized;
+ALTER TABLE instance_settings
+    DROP CONSTRAINT billing_configuration,
+    DROP COLUMN pu_ff_billing_enable,
+    DROP COLUMN pu_ff_registration_enable,
+    DROP COLUMN pu_billing_resource_price,
+    DROP COLUMN pu_billing_daily_bonus_credits,
+    DROP COLUMN pu_billing_calibrated_ops_per_second,
+    DROP COLUMN pu_billing_calibrated_at,
+    DROP COLUMN pu_billing_eth_address,
+    DROP COLUMN pu_billing_eth_rpc_urls;

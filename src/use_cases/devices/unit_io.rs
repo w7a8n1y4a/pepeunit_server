@@ -29,6 +29,8 @@ pub struct UnitIoFilter {
 }
 
 pub trait UnitIoStore: Send + Sync {
+    fn billing_allows(&self, user_uuid: Uuid) -> bool;
+    fn delivered_external_output(&self, user_uuid: Uuid, unit_io_uuid: Uuid);
     fn unit_io(&self, uuid: Uuid) -> impl Future<Output = Result<Option<UnitIo>>> + Send;
     fn list_unit_ios(
         &self,

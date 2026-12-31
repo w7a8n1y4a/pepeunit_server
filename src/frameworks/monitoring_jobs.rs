@@ -22,6 +22,37 @@ impl MonitoringJobs {
         shutdown: CancellationToken,
     ) -> Self {
         let tasks = TaskTracker::new();
+        let closing = crate::use_cases::billing::CloseHour {
+            ledger: store.clone(),
+            meter: crate::use_cases::instances::metering::MeterHour {
+                store: store.clone(),
+                history: clickhouse.clone(),
+            },
+        };
+        let hourly_stop = shutdown.clone();
+        drop(tasks.spawn(async move {
+            let mut last_hour = None;
+            loop {
+                let now = Utc::now();
+                let hour = now.timestamp().div_euclid(3600);
+                if last_hour != Some(hour) {
+                    match closing.execute(now, last_hour.is_some()).await {
+                        Ok(()) => last_hour = Some(hour),
+                        Err(error) => tracing::error!(error = %format_args!("{error:#}"), "Cannot close billing hour"),
+                    }
+                }
+                tokio::select! {
+                    () = hourly_stop.cancelled() => return,
+                    () = tokio::time::sleep(lifecycle::until_next_minute()) => {}
+                }
+            }
+        }));
+        let minute = crate::use_cases::billing::RecordMinute {
+            ledger: store.clone(),
+            load: crate::use_cases::instances::metering::ReadLoad {
+                history: clickhouse.clone(),
+            },
+        };
         let mut collect = CollectInstanceResources {
             store: store.clone(),
             history: clickhouse.clone(),
@@ -35,8 +66,15 @@ impl MonitoringJobs {
                     () = collect_stop.cancelled() => return,
                     () = tokio::time::sleep(lifecycle::until_next_minute()) => {}
                 }
-                if let Err(error) = collect.execute(Utc::now()).await {
+                let now = Utc::now();
+                minute.ledger.retry_billing_access().await;
+                if let Err(error) = collect.execute(now).await {
                     tracing::warn!(error = %format_args!("{error:#}"), "Cannot collect instance resources");
+                }
+                if minute.ledger.billing.allowed.load().is_some()
+                    && let Err(error) = minute.execute(now).await
+                {
+                    tracing::warn!(%error,"Cannot record minute rate, will reconstruct when closing hour");
                 }
             }
         }));

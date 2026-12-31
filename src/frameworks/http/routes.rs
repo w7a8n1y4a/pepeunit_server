@@ -320,6 +320,18 @@ impl HttpRoutes<'_> {
     ) -> Router {
         Router::new()
             .merge(
+                crate::interface_adapters::inbound::http::ethereum::WalletApi {
+                    identity: self.identity(),
+                    wallet: crate::use_cases::ethereum::EthereumWallet {
+                        accounts: self.postgres.clone(),
+                        proofs:
+                            crate::interface_adapters::outbound::ethereum::WalletProofs::default(),
+                        domain: self.domain.to_owned(),
+                    },
+                }
+                .router(API_V1_PATH),
+            )
+            .merge(
                 IconsApi {
                     read: ReadIcon(self.postgres.clone()),
                     batch: ReadIcons(self.postgres.clone()),

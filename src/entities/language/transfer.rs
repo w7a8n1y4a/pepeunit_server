@@ -101,6 +101,7 @@ fn russian_reason(reason: &str) -> &str {
         "Unsupported time zone in the archived profile" => {
             "Часовой пояс профиля из архива не поддерживается"
         }
+        "Unsupported font in the archived profile" => "Шрифт профиля из архива не поддерживается",
         "Invalid login in the archived profile" => "Недопустимый логин в профиле из архива",
         "Invalid account image" => "Некорректное изображение в архиве",
         "Image exceeds the instance limit" => "Размер изображения превышает ограничение инстанса",

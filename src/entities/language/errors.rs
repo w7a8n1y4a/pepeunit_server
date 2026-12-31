@@ -427,6 +427,10 @@ impl Language {
             ErrorCode::UserPublicKeyNotUnique => {
                 "Пользователь с таким ключом уже есть. Войдите вместо регистрации."
             }
+            ErrorCode::BillingPaused => {
+                "Обработка сообщений приостановлена. Проверьте доступный баланс, суточный лимит и статус калибровки."
+            }
+            ErrorCode::RegistrationClosed => "Регистрация на этом инстансе закрыта.",
             ErrorCode::UserCountLimit => "На инстансе достигнут предел числа пользователей.",
             ErrorCode::UserPublicKeyInvalid => "Открытый ключ записан неверно.",
             ErrorCode::UserPublicKeyHashInvalid => "Хеш открытого ключа записан неверно.",
@@ -436,6 +440,9 @@ impl Language {
             ErrorCode::UserUuidInvalid => "Идентификатор пользователя записан неверно.",
             ErrorCode::UserLanguageInvalid => "Выберите русский или английский язык интерфейса.",
             ErrorCode::UserTimeZoneInvalid => "Выберите часовой пояс из списка в профиле.",
+            ErrorCode::UserFontInvalid => "Выберите шрифт из списка в профиле.",
+            ErrorCode::UserEthereumAddressInvalid => "Укажите действительный адрес Ethereum.",
+            ErrorCode::UserEthereumAlreadyBound => "У кошелька или аккаунта уже есть привязка.",
         }
     }
 }

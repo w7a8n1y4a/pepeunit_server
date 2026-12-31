@@ -7,6 +7,7 @@ pub enum OperationStatus {
     Error,
 }
 
+pub mod calibration;
 pub mod integration_tests;
 
 impl OperationStatus {
@@ -24,6 +25,7 @@ pub enum OperationKind {
     ExportAccount,
     ImportAccount,
     IntegrationTests,
+    Calibration,
     ScanAllPeers,
     ScanPeer,
     UpdateAllRepos,
@@ -33,10 +35,11 @@ pub enum OperationKind {
 }
 
 impl OperationKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::ExportAccount,
         Self::ImportAccount,
         Self::IntegrationTests,
+        Self::Calibration,
         Self::ScanAllPeers,
         Self::ScanPeer,
         Self::UpdateAllRepos,
@@ -49,6 +52,7 @@ impl OperationKind {
         match self {
             Self::ExportAccount => "ExportAccount",
             Self::ImportAccount => "ImportAccount",
+            Self::Calibration => "Calibration",
             Self::IntegrationTests => "IntegrationTests",
             Self::ScanAllPeers => "ScanAllPeers",
             Self::ScanPeer => "ScanPeer",

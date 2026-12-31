@@ -17,6 +17,8 @@ pub(super) const SUITES: &[&[Case]] = &[
     backend_storage::settings::CASES,
     backend_storage::dashboards::CASES,
     backend_storage::accounts::CASES,
+    backend_storage::billing::CASES,
+    backend_storage::ethereum::CASES,
     backend_storage::repositories::CASES,
     backend_storage::notifications::CASES,
     backend_storage::account_migration::CASES,

@@ -157,6 +157,7 @@ where
             };
             let parsed = match (field.kind, value) {
                 (_, Value::Null) => Ok(Value::Null),
+                (SettingKind::RpcUrls, _) => Ok(value.clone()),
                 (SettingKind::Boolean, _) => ValidationIssue::optional_boolean(&fields, name)
                     .map(|flag| flag.map_or(Value::Null, Value::Bool)),
                 (SettingKind::Text(_, _), _) => {

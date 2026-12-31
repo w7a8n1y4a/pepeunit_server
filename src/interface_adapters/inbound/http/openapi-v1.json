@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "pepeunit-backend",
-    "version": "1.7.0",
+    "version": "1.8.0",
     "description": "Pepeunit REST API v1. Use an account JWT in x-auth-token to read the local instance at /api/v1/instance."
   },
   "tags": [

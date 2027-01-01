@@ -8,10 +8,15 @@ use uuid::Uuid;
 
 use super::TestDatabase;
 use crate::entities::ethereum::{BlockRef, DepositBlock, Transfer};
+use crate::entities::identity::{Agent, UserAgent};
 use crate::interface_adapters::outbound::ethereum::EthereumRpc;
 use crate::use_cases::billing::Accounts;
+use crate::use_cases::billing::transactions::{
+    Details, GroupBy, ReadTransactions, SortBy, TransactionFilter, TransactionKind,
+};
 use crate::use_cases::ethereum::DepositLedger;
 use crate::use_cases::ethereum::{SyncDeposits, WalletAccounts};
+use crate::use_cases::pagination::{Page, SortOrder};
 
 const ADDRESS: &str = "0x1111111111111111111111111111111111111111";
 const WALLET: &str = "0x2222222222222222222222222222222222222222";
@@ -151,10 +156,6 @@ async fn ethereum_ingestion_keeps_credits_with_the_historical_payer() -> Result<
         .bind(endpoints)
         .execute(&db.sql)
         .await?;
-    let scan = SyncDeposits {
-        ledger: db.store.clone(),
-        chain: EthereumRpc::new()?,
-    };
     assert!(!scan.execute().await?);
     assert!(!scan.execute().await?);
     servers.shutdown().await;
@@ -249,9 +250,86 @@ async fn ethereum_ingestion_keeps_credits_with_the_historical_payer() -> Result<
         "1000000000000000003"
     );
     assert_eq!(db.store.balance(other.uuid).await?.main_balance_wei, "1");
+    let history = ReadTransactions(db.store.clone());
+    for (account, expected) in [(&owner, vec![3, 4]), (&other, vec![7])] {
+        let agent = Agent::User(UserAgent {
+            uuid: account.uuid,
+            role: account.role,
+        });
+        let entries = history
+            .execute(
+                &agent,
+                false,
+                TransactionFilter {
+                    kind: TransactionKind::Deposits,
+                    search: WALLET.to_ascii_uppercase(),
+                    group_by: GroupBy::None,
+                    group: None,
+                    sort: SortBy::Amount,
+                    order: SortOrder::Descending,
+                },
+                Page {
+                    limit: 10,
+                    offset: 0,
+                },
+            )
+            .await?;
+        assert_eq!(entries.total_count, expected.len() as i64);
+        let mut blocks = Vec::new();
+        for row in entries.items {
+            assert_eq!(row.user_uuid, Some(account.uuid));
+            let Some(Details::Deposit {
+                block_number,
+                from_address,
+                ..
+            }) = row.details
+            else {
+                anyhow::bail!("Missing deposit details")
+            };
+            assert_eq!(from_address, WALLET);
+            blocks.push(block_number);
+        }
+        assert_eq!(blocks, expected);
+    }
+    Ok(())
+}
+
+async fn ethereum_node_upgrade_preserves_custom_endpoints() -> Result<()> {
+    const REVISION: &str = "2027_01_01_13_34_ethereum_rpc_nodes";
+    let db = TestDatabase::new().await?;
+    let read = || {
+        sqlx::query_scalar::<_, Vec<String>>(
+            "SELECT pu_billing_eth_rpc_urls FROM instance_settings",
+        )
+        .fetch_one(&db.sql)
+    };
+    let defaults = read().await?;
+    assert_eq!(defaults.len(), 4);
+    let custom = vec![
+        "https://one.invalid/".to_owned(),
+        "https://two.invalid/".to_owned(),
+    ];
+    for (configured, previous_count) in [(defaults, 10), (custom, 2)] {
+        sqlx::query("UPDATE instance_settings SET pu_billing_eth_rpc_urls = $1")
+            .bind(&configured)
+            .execute(&db.sql)
+            .await?;
+        while db
+            .revision()
+            .await?
+            .as_deref()
+            .is_some_and(|id| id >= REVISION)
+        {
+            db.migrate("migration-rollback").await?;
+        }
+        assert_eq!(read().await?.len(), previous_count);
+        db.migrate("migration-upgrade").await?;
+        assert_eq!(read().await?, configured);
+    }
     Ok(())
 }
 
 cases! {
     async ethereum_ingestion_keeps_credits_with_the_historical_payer,
+    async ethereum_node_upgrade_preserves_custom_endpoints,
 }

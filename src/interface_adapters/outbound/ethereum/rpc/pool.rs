@@ -9,17 +9,16 @@ use crate::entities::ethereum::rpc_host;
 
 pub(crate) struct Pool {
     offset: usize,
-    turns: usize,
     failures: HashMap<String, (u32, Instant)>,
 }
 
 impl Pool {
+    const MAX_NODES: usize = 4;
     const COOLDOWN: Duration = Duration::from_secs(300);
 
     pub(crate) fn new(offset: usize) -> Self {
         Self {
             offset,
-            turns: 0,
             failures: HashMap::new(),
         }
     }
@@ -30,12 +29,12 @@ impl Pool {
         for url in endpoints {
             if let Some(host) = rpc_host(url)
                 && unique.insert(host.clone())
-                && self
+            {
+                let cooling = self
                     .failures
                     .get(&host)
-                    .is_none_or(|(_, retry)| now >= *retry)
-            {
-                nodes.push(url.clone());
+                    .is_some_and(|(_, retry)| *retry > now);
+                nodes.push((cooling, url.clone()));
             }
         }
         self.failures.retain(|host, _| unique.contains(host));
@@ -45,13 +44,13 @@ impl Pool {
         );
         let start = self.offset % nodes.len();
         nodes.rotate_left(start);
-        self.offset = start + 2;
-        self.turns += 1;
-        if self.turns >= nodes.len().div_ceil(2) {
-            self.offset += usize::from(nodes.len().is_multiple_of(2));
-            self.turns = 0;
-        }
-        Ok(nodes)
+        self.offset = start + 1;
+        nodes.sort_by_key(|(cooling, _)| *cooling);
+        Ok(nodes
+            .into_iter()
+            .take(Self::MAX_NODES)
+            .map(|(_, url)| url)
+            .collect())
     }
 
     pub(crate) fn failed(&mut self, url: &str, now: Instant) {
@@ -60,6 +59,12 @@ impl Pool {
             *retry = now + Self::COOLDOWN * (1 << *failures);
             *failures = (*failures + 1).min(3);
         }
+    }
+
+    pub(super) fn failed_once(&self, url: &str) -> bool {
+        rpc_host(url)
+            .and_then(|host| self.failures.get(&host))
+            .is_some_and(|(failures, _)| *failures == 1)
     }
 
     pub(crate) fn healthy(&mut self, url: &str) {

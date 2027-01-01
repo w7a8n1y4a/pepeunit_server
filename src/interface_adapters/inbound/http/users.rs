@@ -1,7 +1,7 @@
 use std::sync::{Arc, atomic::Ordering};
 
 use axum::{
-    Json, Router,
+    Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, RawQuery, State},
     response::Response,
@@ -17,7 +17,7 @@ use super::{
 };
 use crate::entities::identity::{UserRole, UserStatus, accounts::UserProfile};
 use crate::use_cases::identity::accounts::{
-    ChangeProfile, ListUsers, ProfileChanges, ReadUser, UserFilter, UserProfiles,
+    ChangeProfile, ListUsers, ListedBalance, ProfileChanges, ReadUser, UserFilter, UserProfiles,
 };
 use crate::use_cases::identity::{AgentAccounts, AgentTokens, ResolveAgent};
 use crate::use_cases::pagination::{PageRequest, SortOrder};
@@ -49,9 +49,17 @@ pub(super) struct UserResponse {
 }
 
 #[derive(Serialize)]
+struct ListedUserResponse {
+    #[serde(flatten)]
+    profile: UserResponse,
+    #[serde(flatten)]
+    balance: Option<ListedBalance>,
+}
+
+#[derive(Serialize)]
 struct UsersResponse {
     count: i64,
-    users: Vec<UserResponse>,
+    users: Vec<ListedUserResponse>,
 }
 
 impl From<UserProfile> for UserResponse {
@@ -110,7 +118,7 @@ impl<R: UserProfiles + AgentAccounts + 'static, T: AgentTokens + 'static> UsersA
         State(api): State<Arc<Self>>,
         headers: SessionHeaders,
         RawQuery(query): RawQuery,
-    ) -> Result<Json<UsersResponse>, ApiError> {
+    ) -> Result<Response, ApiError> {
         let identity = session(&api.identity, &headers).await?;
         let (filter, page) = UserQuery::parse(query.as_deref())?;
         let maximum = api.instance.page_limit.load(Ordering::Relaxed);
@@ -118,9 +126,16 @@ impl<R: UserProfiles + AgentAccounts + 'static, T: AgentTokens + 'static> UsersA
             .list
             .execute(&identity.agent, filter, page, maximum)
             .await?;
-        Ok(Json(UsersResponse {
+        Ok(private_json(UsersResponse {
             count: result.total_count,
-            users: result.items.into_iter().map(UserResponse::from).collect(),
+            users: result
+                .items
+                .into_iter()
+                .map(|item| ListedUserResponse {
+                    profile: item.profile.into(),
+                    balance: item.balance,
+                })
+                .collect(),
         }))
     }
 

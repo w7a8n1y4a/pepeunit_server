@@ -16,7 +16,7 @@ use crate::entities::shared::error_code::ErrorCode;
 use crate::use_cases::errors::{ApplicationError, Fault};
 use crate::use_cases::identity::OwnerAccount;
 use crate::use_cases::identity::accounts::{
-    InstanceOwnerStore, ProfileChanges, UserFilter, UserProfiles,
+    InstanceOwnerStore, ListedUser, ProfileChanges, UserFilter, UserProfiles,
 };
 use crate::use_cases::identity::registration::{
     AccountAccess, AccountRegistration, PublicIdentity, UserQuota,
@@ -185,7 +185,12 @@ impl UserProfiles for PostgresStore {
         UserRow::get(&self.pool, uuid, false).await
     }
 
-    async fn list(&self, filters: &UserFilter, page: Page) -> Result<Paged<UserProfile>> {
+    async fn list(
+        &self,
+        filters: &UserFilter,
+        page: Page,
+        balance_reader: Option<Uuid>,
+    ) -> Result<Paged<ListedUser>> {
         let search = search_patterns(&filters.search);
         let hashes: Vec<_> = filters
             .search
@@ -213,10 +218,21 @@ impl UserProfiles for PostgresStore {
             .fetch_all(&mut *transaction)
             .await
             .context("List user profiles")?;
+        let mut balances = if let Some(owner) = balance_reader.filter(|_| !rows.is_empty()) {
+            let ids = rows.iter().map(|row| row.uuid).collect::<Vec<_>>();
+            Self::listed_balances(&mut transaction, owner, &ids).await?
+        } else {
+            Default::default()
+        };
         transaction.commit().await?;
         let items = rows
             .into_iter()
-            .map(UserProfile::try_from)
+            .map(|row| {
+                Ok(ListedUser {
+                    balance: balances.remove(&row.uuid),
+                    profile: UserProfile::try_from(row)?,
+                })
+            })
             .collect::<Result<_>>()?;
         Ok(Paged { total_count, items })
     }

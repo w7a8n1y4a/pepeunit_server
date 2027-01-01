@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
+use futures_util::future::join_all;
 use num_bigint::BigUint;
 use num_traits::Zero;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -152,18 +153,8 @@ impl EthereumRpc {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Query<'a> {
-    Finalized(Option<&'a BlockRef>),
-    Block {
-        anchor: (i64, &'a str),
-        number: i64,
-        address: Option<&'a str>,
-    },
-}
-
 impl<T: Transport> EthereumRpc<T> {
-    const MAX_NODES: usize = 4;
+    const QUORUM: usize = 2;
     const INDIVIDUAL_RECEIPTS: usize = 4;
 
     pub(crate) fn with_transport(transport: T, offset: usize) -> Self {
@@ -258,107 +249,69 @@ impl<T: Transport> EthereumRpc<T> {
         Ok(result)
     }
 
-    async fn probe(&self, url: &str, query: Query<'_>, reserve: bool) -> Result<DepositBlock> {
-        let ((height, expected), number, address) = match query {
-            Query::Finalized(cursor) => {
-                let tip = self.tip(url).await?;
-                if let Some(cursor) = cursor {
-                    ensure!(
-                        tip.block.number > cursor.number || tip.block == *cursor,
-                        "Ethereum node is behind or conflicts with the stored cursor"
-                    );
-                }
-                return Ok(tip);
+    fn valid_replies(
+        &self,
+        replies: Vec<(String, Result<DepositBlock>)>,
+    ) -> Vec<(String, DepositBlock)> {
+        let mut pool = self.pool();
+        let mut valid = Vec::new();
+        for (url, reply) in replies {
+            if let Ok(block) = reply {
+                pool.healthy(&url);
+                valid.push((url, block));
+            } else {
+                pool.failed(&url, Instant::now());
             }
-            Query::Block {
-                anchor,
-                number,
-                address,
-            } => (anchor, number, address),
-        };
-        ensure!(number <= height, "Block is not finalized");
-        if reserve {
-            let mut tip = self.tip(url).await?;
-            ensure!(
-                tip.block.number >= height,
-                "Backup node is behind the finalized head"
-            );
-            if tip.block.number > height {
-                tip = self.header(url, Some(height)).await?;
-            }
-            ensure!(
-                tip.block.hash == expected,
-                "Backup node disagrees on the finalized head"
-            );
         }
-        let block = if let Some(address) = address {
-            self.read_block(url, address, number).await?
-        } else {
-            self.header(url, Some(number)).await?
-        };
-        ensure!(
-            number != height || block.block.hash == expected,
-            "Finalized block hash changed"
-        );
-        Ok(block)
+        valid
     }
 
-    async fn agree(&self, urls: &mut Vec<String>, query: Query<'_>) -> Result<DepositBlock> {
-        ensure!(
-            urls.len() >= 2,
-            "Two independent Ethereum nodes are required"
-        );
-        let (first, second) = tokio::join!(
-            self.probe(&urls[0], query, false),
-            self.probe(&urls[1], query, false),
-        );
-        let mut primary = [first, second].into_iter();
-        let mut replies: Vec<(usize, DepositBlock)> = Vec::new();
-        for index in 0..urls.len().min(Self::MAX_NODES) {
-            let candidate = match primary.next() {
-                Some(answer) => answer,
-                None => self.probe(&urls[index], query, true).await,
-            };
-            let Ok(mut value) = candidate else {
-                self.pool().failed(&urls[index], Instant::now());
-                continue;
-            };
-            if matches!(query, Query::Finalized(_)) && !replies.is_empty() {
-                let height = replies[0].1.block.number;
-                if value.block.number > height {
-                    let Ok(lower) = self.header(&urls[index], Some(height)).await else {
-                        self.pool().failed(&urls[index], Instant::now());
-                        continue;
-                    };
-                    value = lower;
-                } else if value.block.number < height {
-                    if replies.len() > 1 {
-                        continue;
-                    }
-                    let old = replies.remove(0).0;
-                    if let Ok(lower) = self.header(&urls[old], Some(value.block.number)).await {
-                        replies.push((old, lower));
-                    } else {
-                        self.pool().failed(&urls[old], Instant::now());
-                    }
-                }
+    fn agree(replies: Vec<(String, DepositBlock)>) -> Result<Option<(DepositBlock, Vec<String>)>> {
+        let mut groups: Vec<(DepositBlock, Vec<String>)> = Vec::new();
+        for (url, block) in replies {
+            if let Some((_, nodes)) = groups.iter_mut().find(|(vote, _)| *vote == block) {
+                nodes.push(url);
+            } else {
+                groups.push((block, vec![url]));
             }
-            if let Some((winner, _)) = replies.iter().find(|(_, vote)| *vote == value) {
-                let mut pool = self.pool();
-                for (other, _) in &replies {
-                    if other != winner {
-                        pool.failed(&urls[*other], Instant::now());
-                    }
-                }
-                pool.healthy(&urls[*winner]);
-                pool.healthy(&urls[index]);
-                urls.swap(0, *winner);
-                urls.drain(1..index);
-                return Ok(value);
-            }
-            replies.push((index, value));
         }
-        bail!("Ethereum nodes failed to agree on a finalized block")
+        let mut matches = groups
+            .into_iter()
+            .filter(|(_, nodes)| nodes.len() >= Self::QUORUM);
+        let winner = matches.next();
+        ensure!(matches.next().is_none(), "Conflicting Ethereum quorums");
+        Ok(winner)
+    }
+
+    async fn block(
+        &self,
+        head: &mut FinalizedHead,
+        number: i64,
+        address: Option<&str>,
+    ) -> Result<DepositBlock> {
+        ensure!(number <= head.number, "Block is not finalized");
+        let replies = join_all(head.endpoints.iter().map(|url| async move {
+            let block = if let Some(address) = address {
+                self.read_block(url, address, number).await
+            } else {
+                self.header(url, Some(number)).await
+            };
+            (url.clone(), block)
+        }))
+        .await;
+        let valid = self.valid_replies(replies);
+        let count = valid.len();
+        let (block, nodes) = Self::agree(valid)?.with_context(|| {
+            format!("No Ethereum quorum at block {number} ({count} valid replies)")
+        })?;
+        ensure!(
+            number != head.number || block.block.hash == head.hash,
+            "Finalized block hash changed"
+        );
+        let pool = self.pool();
+        head.endpoints
+            .retain(|url| nodes.contains(url) || pool.failed_once(url));
+        Ok(block)
     }
 }
 
@@ -368,27 +321,72 @@ impl<T: Transport> EthereumChain for EthereumRpc<T> {
         endpoints: &[String],
         cursor: Option<&BlockRef>,
     ) -> Result<FinalizedHead> {
-        let mut nodes = self.pool().rotate(endpoints, Instant::now())?;
-        let tip = self.agree(&mut nodes, Query::Finalized(cursor)).await?;
-        Ok(FinalizedHead {
-            number: tip.block.number,
-            hash: tip.block.hash,
-            endpoints: nodes,
-        })
+        let nodes = self.pool().rotate(endpoints, Instant::now())?;
+        let replies = join_all(nodes.into_iter().map(|url| async move {
+            let tip = self.tip(&url).await;
+            (url, tip)
+        }))
+        .await;
+        let mut tips = self.valid_replies(replies);
+        if let Some(cursor) = cursor {
+            let mut pool = self.pool();
+            let mut behind = 0;
+            let mut conflicts = 0;
+            tips.retain(|(url, tip)| {
+                if tip.block.number > cursor.number || tip.block == *cursor {
+                    return true;
+                }
+                pool.failed(url, Instant::now());
+                if tip.block.number < cursor.number {
+                    behind += 1;
+                } else {
+                    conflicts += 1;
+                }
+                false
+            });
+            ensure!(
+                tips.len() >= Self::QUORUM,
+                "No Ethereum quorum at cursor {} ({} current, {behind} behind, {conflicts} conflicting)",
+                cursor.number,
+                tips.len()
+            );
+        }
+        let mut heights: Vec<_> = tips.iter().map(|(_, tip)| tip.block.number).collect();
+        heights.sort_unstable_by(|a, b| b.cmp(a));
+        ensure!(
+            heights.len() >= Self::QUORUM,
+            "Fewer than two current Ethereum mainnet nodes"
+        );
+        heights.drain(..Self::QUORUM - 1);
+        heights.dedup();
+        for number in heights {
+            let eligible = tips.iter().filter(|(_, tip)| tip.block.number >= number);
+            let replies = join_all(eligible.map(|(url, tip)| async move {
+                let header = if tip.block.number == number {
+                    Ok(tip.clone())
+                } else {
+                    self.header(url, Some(number)).await
+                };
+                (url.clone(), header)
+            }))
+            .await;
+            if let Some((tip, endpoints)) = Self::agree(self.valid_replies(replies))? {
+                ensure!(
+                    cursor.is_none_or(|c| number > c.number || tip.block == *c),
+                    "Ethereum finality conflicts with the stored cursor"
+                );
+                return Ok(FinalizedHead {
+                    number,
+                    hash: tip.block.hash,
+                    endpoints,
+                });
+            }
+        }
+        bail!("Ethereum nodes failed to agree on a finalized block")
     }
 
     async fn timestamp(&self, head: &mut FinalizedHead, number: i64) -> Result<DateTime<Utc>> {
-        Ok(self
-            .agree(
-                &mut head.endpoints,
-                Query::Block {
-                    anchor: (head.number, &head.hash),
-                    number,
-                    address: None,
-                },
-            )
-            .await?
-            .timestamp)
+        Ok(self.block(head, number, None).await?.timestamp)
     }
 
     async fn deposits(
@@ -397,14 +395,6 @@ impl<T: Transport> EthereumChain for EthereumRpc<T> {
         address: &str,
         number: i64,
     ) -> Result<DepositBlock> {
-        self.agree(
-            &mut head.endpoints,
-            Query::Block {
-                anchor: (head.number, &head.hash),
-                number,
-                address: Some(address),
-            },
-        )
-        .await
+        self.block(head, number, Some(address)).await
     }
 }

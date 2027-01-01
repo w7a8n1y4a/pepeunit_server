@@ -129,6 +129,7 @@ impl Run {
         for path in [
             "/billing",
             "/billing/hours",
+            "/billing/history",
             "/billing/deposits",
             PREVIEW,
             CALIBRATION,
@@ -174,7 +175,7 @@ impl Run {
         );
         let user = self.account('b').await?;
         self.billing_authorization(&admin, &user).await?;
-        self.billing_limits(&user).await?;
+        self.billing_limits(&user, &admin).await?;
         self.closed_registration(&user).await?;
         Ok(())
     }
@@ -187,6 +188,19 @@ impl Run {
             "ACCESS_ROLE_NOT_ALLOWED",
         )
         .await?;
+        let instance_history = "/billing/history?instance=true&kind=deposits&group_by=wallet";
+        Api::expect_error(
+            self.api
+                .request(Method::GET, instance_history, Some(&user.token)),
+            StatusCode::FORBIDDEN,
+            "ACCESS_ROLE_NOT_ALLOWED",
+        )
+        .await?;
+        let empty = self.api.get(instance_history, Some(&admin.token)).await?;
+        ensure!(
+            empty == json!({"total_count":0,"items":[]}),
+            "Unexpected deposit history"
+        );
         let history = self.api.get(CALIBRATION, Some(&admin.token)).await?;
         ensure!(
             history["is_calibrating"] == false && history["runs"].is_array(),
@@ -229,7 +243,42 @@ impl Run {
         Ok(())
     }
 
-    async fn billing_limits(&self, user: &Account) -> Result<()> {
+    async fn listed_balance(
+        &self,
+        user: &Account,
+        token: &str,
+        expected: Option<&Value>,
+    ) -> Result<()> {
+        let response = Api::expect(
+            self.api
+                .request(Method::GET, "/users", Some(token))
+                .query(&[("uuids", &user.uuid)]),
+            StatusCode::OK,
+        )
+        .await?;
+        ensure!(
+            response
+                .headers()
+                .get("cache-control")
+                .is_some_and(|v| v == "private, no-store"),
+            "User list can be cached outside the account session"
+        );
+        let page: Value = response.json().await?;
+        let entry = &page["users"][0];
+        ensure!(
+            page["count"] == 1 && entry["uuid"] == user.uuid,
+            "Unexpected user in balance lookup"
+        );
+        for field in ["bonus_balance_wei", "main_balance_wei"] {
+            ensure!(
+                entry.get(field) == expected.map(|balance| &balance[field]),
+                "Unexpected {field} in user list"
+            );
+        }
+        Ok(())
+    }
+
+    async fn billing_limits(&self, user: &Account, admin: &Account) -> Result<()> {
         let read = || self.api.get("/billing", Some(&user.token));
         let initial = read().await?;
         ensure!(
@@ -240,6 +289,8 @@ impl Run {
                 && initial["billing_daily_limit_wei"] == ALLOWANCE
                 && initial["is_billing_bonus_only"] == true
                 && initial["is_billing_enabled"] == false
+                && initial.get("base_message_price_wei") == Some(&Value::Null)
+                && initial.get("base_storage_price_wei") == Some(&Value::Null)
                 && initial["eth_address"].is_null()
                 && initial["eth_bound_at"].is_null(),
             "New account did not inherit the daily allowance"
@@ -271,8 +322,10 @@ impl Run {
         .await?;
         let enabled = read().await?;
         ensure!(
-            enabled["is_billing_enabled"] == true,
-            "Account still sees billing disabled"
+            enabled["is_billing_enabled"] == true
+                && enabled["base_message_price_wei"].is_string()
+                && enabled["base_storage_price_wei"].is_string(),
+            "Account did not receive active billing and base prices"
         );
         for value in ["-1", "1e9", "2.5"] {
             Api::expect_error(
@@ -288,8 +341,11 @@ impl Run {
         );
         let zero = Api::json(limit("0"), StatusCode::OK).await?;
         ensure!(
-            zero["billing_daily_limit_wei"] == "0" && zero["is_billing_bonus_only"] == false,
-            "A zero spending limit was not saved"
+            zero["billing_daily_limit_wei"] == "0"
+                && zero["is_billing_bonus_only"] == false
+                && zero["base_message_price_wei"] == enabled["base_message_price_wei"]
+                && zero["base_storage_price_wei"] == enabled["base_storage_price_wei"],
+            "A zero spending limit was not saved or affected base prices"
         );
         Api::expect_error(
             grant(&user.uuid, "0"),
@@ -304,6 +360,21 @@ impl Run {
         )
         .await?;
         Api::json(grant(&user.uuid, "7"), StatusCode::OK).await?;
+        Api::json(grant(&user.uuid, "-8"), StatusCode::OK).await?;
+        let corrections = self
+            .api
+            .get(
+                "/billing/history?kind=bonuses&sort=amount&order=asc&limit=1",
+                Some(&user.token),
+            )
+            .await?;
+        ensure!(
+            corrections["total_count"] == 2
+                && corrections["items"][0]["amount_wei"] == "-8"
+                && corrections["items"][0]["user_uuid"] == user.uuid,
+            "Missing billing adjustment"
+        );
+        Api::json(grant(&user.uuid, "8"), StatusCode::OK).await?;
         let granted = read().await?;
         ensure!(
             granted["bonus_balance_wei"] == "1000000000000000008"
@@ -311,6 +382,18 @@ impl Run {
                 && granted["billing_daily_limit_wei"] == "0"
                 && granted["is_billing_bonus_only"] == false,
             "Grant changed spending permissions or did not reach the bonus balance"
+        );
+        self.listed_balance(user, &self.owner, Some(&granted))
+            .await?;
+        self.listed_balance(user, &admin.token, None).await?;
+        self.listed_balance(user, &user.token, None).await?;
+        let profile = self
+            .api
+            .get(&format!("/users/{}", user.uuid), Some(&self.owner))
+            .await?;
+        ensure!(
+            profile.get("bonus_balance_wei").is_none() && profile.get("main_balance_wei").is_none(),
+            "User profile exposed a balance"
         );
         Api::json(limit("100000000000000000000"), StatusCode::OK).await?;
         self.patch_billing_settings(json!({"pu_billing_daily_bonus_credits":"1"}))
@@ -324,6 +407,7 @@ impl Run {
         );
         self.patch_billing_settings(json!({"pu_ff_billing_enable":false}))
             .await?;
+        self.listed_balance(user, &self.owner, None).await?;
         for path in ["/billing/hours", "/billing/deposits"] {
             let history = self
                 .api

@@ -61,7 +61,9 @@ federation-key: build
 
 start: build
 	@$(MAKE) --no-print-directory stop
-	$(BINARY) serve
+	@set --; if [ -f tmp/serve.args ]; then \
+		while IFS= read -r arg; do set -- "$$@" "$$arg"; done < tmp/serve.args; \
+	fi; exec $(BINARY) serve "$$@"
 
 stop:
 	@local_server_running() { \

@@ -4,7 +4,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::time::Instant;
+use tokio::{
+    sync::Barrier,
+    time::{Instant, timeout},
+};
 
 use crate::entities::ethereum::{BlockRef, DepositBlock, DepositScan, rpc_host};
 use crate::frameworks::ethereum::Schedule;
@@ -36,11 +39,14 @@ fn receipt(n: u64, tx: u64) -> Value {
 }
 
 #[derive(Clone, Default)]
-struct Wire(Arc<Mutex<Vec<String>>>);
+struct Wire {
+    requests: Arc<Mutex<Vec<String>>>,
+    start: Option<Arc<Barrier>>,
+}
 
 impl Wire {
     fn calls(&self) -> Vec<String> {
-        self.0.lock().unwrap().clone()
+        self.requests.lock().unwrap().clone()
     }
 
     fn rpc(&self) -> EthereumRpc<Self> {
@@ -52,7 +58,12 @@ impl Transport for Wire {
     async fn send(&self, url: &str, method: &str, params: Value) -> Result<Vec<u8>> {
         let host = rpc_host(url).unwrap();
         let name = host.strip_suffix(".invalid").unwrap();
-        self.0.lock().unwrap().push(name.to_owned());
+        self.requests.lock().unwrap().push(name.to_owned());
+        if method == "eth_chainId"
+            && let Some(start) = &self.start
+        {
+            timeout(Duration::from_secs(2), start.wait()).await?;
+        }
         if name.starts_with("down") {
             bail!("Offline")
         }
@@ -61,12 +72,19 @@ impl Transport for Wire {
             "eth_getBlockByNumber" => {
                 let n = match params[0].as_str().unwrap() {
                     "finalized" if name == "ahead" => 11,
-                    "finalized" if name == "stale" => 9,
+                    "finalized" if name.starts_with("stale") => 9,
                     "finalized" => 10,
                     tag => u64::from_str_radix(&tag[2..], 16)?,
                 };
+                if name == format!("miss{n}") || (name == "tiponly" && n != 10) {
+                    bail!("Missing block");
+                }
                 let count = if name.starts_with("many") { 5 } else { 1 };
-                let value = if name == "fake" { "0x777" } else { "0x123" };
+                let value = if name.starts_with("fake") {
+                    "0x777"
+                } else {
+                    "0x123"
+                };
                 let transactions = (1..=count)
                     .map(|tx| {
                         json!({
@@ -76,7 +94,7 @@ impl Transport for Wire {
                     .collect::<Vec<_>>();
                 json!({
                     "number":format!("{n:#x}"), "timestamp":format!("{:#x}",n*12),
-                    "hash":hash(if name == "fork" { 999 } else { n }),
+                    "hash":hash(if name.starts_with("fork") { 999 } else { n }),
                     "parentHash":hash(n-1), "transactions":transactions
                 })
             }
@@ -90,20 +108,24 @@ impl Transport for Wire {
     }
 }
 
-async fn rpc_uses_two_hosts_then_rotates_without_fanout() -> Result<()> {
-    let wire = Wire::default();
+async fn rpc_contacts_four_hosts_in_parallel_and_rotates_larger_pools() -> Result<()> {
+    let wire = Wire {
+        start: Some(Arc::new(Barrier::new(4))),
+        ..Wire::default()
+    };
     let rpc = wire.rpc();
     let nodes = urls(&["a", "b", "c", "d", "e", "f"]);
     let mut head = rpc.finalized(&nodes, None).await?;
-    assert_eq!(wire.calls().len(), 4);
+    assert_eq!(head.endpoints, nodes[..4]);
     assert_eq!(rpc.timestamp(&mut head, 9).await?.timestamp(), 108);
     let block = rpc.deposits(&mut head, TARGET, 10).await?;
     assert_eq!(block.transfers.len(), 1);
-    assert_eq!(wire.calls().len(), 10);
-    assert!(wire.calls().iter().all(|h| h == "a" || h == "b"));
-    rpc.finalized(&nodes, None).await?;
-    assert_eq!(wire.calls().len(), 14);
-    assert!(wire.calls()[10..].iter().all(|h| h == "c" || h == "d"));
+    for host in ["a", "b", "c", "d"] {
+        assert_eq!(wire.calls().iter().filter(|h| *h == host).count(), 5);
+    }
+    assert_eq!(wire.calls().len(), 20);
+    assert_eq!(rpc.finalized(&nodes, None).await?.endpoints, nodes[1..5]);
+    assert_eq!(wire.calls().len(), 28);
     Ok(())
 }
 
@@ -128,34 +150,64 @@ async fn rpc_deduplicates_hosts_and_never_trusts_a_single_node() -> Result<()> {
     Ok(())
 }
 
-async fn rpc_reserves_must_confirm_the_chain_and_deposits() -> Result<()> {
+async fn rpc_requires_agreement_on_mainnet_and_confirmed_deposits() -> Result<()> {
     let wire = Wire::default();
     let rpc = wire.rpc();
     let mut head = rpc
         .finalized(&urls(&["fake", "b", "wrong", "c", "unused"]), None)
         .await?;
+    assert_eq!(head.endpoints, urls(&["fake", "b", "c"]));
     let block = rpc.deposits(&mut head, TARGET, 10).await?;
     assert_eq!(block.transfers[0].amount_wei.to_string(), "291");
     assert_eq!(wire.calls().len(), 13);
-    assert_eq!(&head.endpoints[..2], urls(&["b", "c"]));
+    assert_eq!(head.endpoints, urls(&["b", "c"]));
     rpc.timestamp(&mut head, 9).await?;
     assert_eq!(wire.calls().len(), 15);
     assert!(!wire.calls().iter().any(|node| node == "unused"));
 
-    let wire = Wire::default();
-    let rpc = wire.rpc();
-    let head = rpc
-        .finalized(&urls(&["fork", "a", "b", "unused"]), None)
+    let mut head = rpc
+        .finalized(&urls(&["down", "a", "b", "wrong"]), None)
         .await?;
-    assert_eq!(head.hash, hash(10));
-    assert_eq!(wire.calls().len(), 6);
+    assert_eq!(head.endpoints.len(), 2);
+    assert_eq!(
+        rpc.deposits(&mut head, TARGET, 10).await?.transfers.len(),
+        1
+    );
+    Ok(())
+}
+
+async fn rpc_rejects_conflicting_pairs_of_headers_or_transfers() -> Result<()> {
+    let rpc = Wire::default().rpc();
+    assert!(
+        rpc.finalized(&urls(&["fork", "a", "b", "fork2"]), None)
+            .await
+            .is_err()
+    );
+    let mut head = rpc
+        .finalized(&urls(&["fake", "a", "b", "fake2"]), None)
+        .await?;
+    assert!(rpc.deposits(&mut head, TARGET, 10).await.is_err());
+    Ok(())
+}
+
+async fn rpc_selects_highest_finalized_height_with_quorum() -> Result<()> {
     let wire = Wire::default();
     let head = wire
         .rpc()
-        .finalized(&urls(&["ahead", "a", "unused"]), None)
+        .finalized(&urls(&["stale", "ahead", "a"]), None)
         .await?;
     assert_eq!(head.number, 10);
-    assert_eq!(wire.calls().len(), 5);
+    assert_eq!(head.endpoints, urls(&["ahead", "a"]));
+    assert_eq!(wire.calls().len(), 7);
+
+    let wire = Wire::default();
+    let head = wire
+        .rpc()
+        .finalized(&urls(&["fork", "a", "stale"]), None)
+        .await?;
+    assert_eq!(head.number, 9);
+    assert_eq!(head.endpoints, urls(&["a", "stale"]));
+    assert_eq!(wire.calls().len(), 8);
     Ok(())
 }
 
@@ -170,7 +222,7 @@ async fn rpc_rejects_stale_or_conflicting_cursors_without_rechecking_matching_ti
         .finalized(&urls(&["a", "b", "unused"]), Some(&cursor))
         .await?;
     assert_eq!(head.hash, cursor.hash);
-    assert_eq!(wire.calls().len(), 4);
+    assert_eq!(wire.calls().len(), 6);
     let wire = Wire::default();
     let head = wire
         .rpc()
@@ -187,6 +239,37 @@ async fn rpc_rejects_stale_or_conflicting_cursors_without_rechecking_matching_ti
             .is_err()
     );
     assert_eq!(wire.calls().len(), 4);
+    Ok(())
+}
+
+async fn rpc_single_failures_do_not_accumulate_across_blocks() -> Result<()> {
+    let rpc = Wire::default().rpc();
+    let nodes = urls(&["a", "miss9", "miss8", "tiponly"]);
+    let mut head = rpc.finalized(&nodes, None).await?;
+    rpc.timestamp(&mut head, 9).await?;
+    assert_eq!(head.endpoints, nodes);
+    rpc.timestamp(&mut head, 8).await?;
+    assert_eq!(head.endpoints, nodes[..3]);
+    rpc.timestamp(&mut head, 7).await?;
+    assert_eq!(head.endpoints, nodes[..3]);
+    Ok(())
+}
+
+async fn rpc_recovers_when_stale_hosts_separate_healthy_ones() -> Result<()> {
+    let rpc = Wire::default().rpc();
+    let cursor = BlockRef {
+        number: 10,
+        hash: hash(10),
+    };
+    let nodes = urls(&[
+        "a", "stale1", "stale2", "fork", "b", "stale3", "stale4", "stale5",
+    ]);
+    let err = rpc.finalized(&nodes, Some(&cursor)).await.err().unwrap();
+    assert!(err.to_string().contains("2 behind, 1 conflicting"));
+    assert!(rpc.finalized(&nodes, Some(&cursor)).await.is_err());
+    let head = rpc.finalized(&nodes, Some(&cursor)).await?;
+    assert_eq!(head.endpoints.len(), 2);
+    assert_eq!(head.hash, cursor.hash);
     Ok(())
 }
 
@@ -207,58 +290,38 @@ async fn rpc_bounds_failures_and_bulk_receipt_requests() -> Result<()> {
         .await?;
     let block = rpc.deposits(&mut head, TARGET, 10).await?;
     assert_eq!(block.transfers.len(), 4);
-    assert_eq!(wire.calls().len(), 12);
+    assert_eq!(wire.calls().len(), 13);
     Ok(())
 }
 
-fn rpc_retries_only_after_endpoint_cooldown() -> Result<()> {
-    let nodes = urls(&["a", "b", "c"]);
-    let mut pool = Pool::new(1);
-    let now = Instant::now();
-    assert_eq!(pool.rotate(&nodes, now)?[0], nodes[1]);
-    pool.failed(&nodes[0], now);
-    assert!(
-        !pool
-            .rotate(&nodes, now + Duration::from_secs(299))?
-            .contains(&nodes[0])
-    );
-    let retry = now + Duration::from_secs(300);
-    assert!(pool.rotate(&nodes, retry)?.contains(&nodes[0]));
-    pool.failed(&nodes[0], retry);
-    assert!(
-        !pool
-            .rotate(&nodes, retry + Duration::from_secs(599))?
-            .contains(&nodes[0])
-    );
-    Ok(())
-}
-
-fn rpc_pairs_change_after_an_even_pool_rotation() -> Result<()> {
+fn rpc_failed_nodes_are_deprioritized_without_losing_quorum() -> Result<()> {
+    let nodes = urls(&["a", "b", "c", "d", "e"]);
     let mut pool = Pool::new(0);
-    let nodes = urls(&["a", "b", "c", "d"]);
-    for pair in [["a", "b"], ["c", "d"], ["b", "c"], ["d", "a"]] {
-        assert_eq!(&pool.rotate(&nodes, Instant::now())?[..2], urls(&pair));
+    let now = Instant::now();
+    pool.failed(&nodes[0], now);
+    assert_eq!(pool.rotate(&nodes, now)?, nodes[1..]);
+    for url in &nodes {
+        pool.failed(url, now);
     }
+    assert_eq!(pool.rotate(&nodes[..4], now)?.len(), 4);
+    assert_eq!(pool.rotate(&nodes[..2], now)?.len(), 2);
     Ok(())
 }
 
-fn ethereum_polling_is_jittered_paced_and_backs_off_on_errors() {
-    assert_eq!(Schedule::initial(1024).as_millis(), 1024);
-    assert!(Schedule::initial(u64::MAX) < Duration::from_secs(300));
-    let mut schedule = Schedule::default();
+fn ethereum_polling_runs_every_minute_even_after_an_error() {
     let elapsed = Duration::from_secs(34);
-    for jitter in [0, 30, 60] {
-        let rest = schedule.delay(&Ok(false), elapsed, jitter);
-        assert_eq!((rest + elapsed).as_secs(), 270 + jitter);
-    }
-    assert_eq!(schedule.delay(&Ok(true), elapsed, 0).as_secs(), 10);
-    assert_eq!(schedule.delay(&Ok(true), elapsed, 15).as_secs(), 25);
     let error = Err(anyhow::anyhow!("offline"));
-    for expected in [30, 60, 120, 240, 480, 480] {
-        assert_eq!(schedule.delay(&error, elapsed, 0).as_secs(), expected);
+    for result in [&Ok(false), &error] {
+        assert_eq!(
+            Schedule::delay(result, elapsed) + elapsed,
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            Schedule::delay(result, Duration::from_secs(70)),
+            Duration::from_secs(1)
+        );
     }
-    schedule.delay(&Ok(false), elapsed, 0);
-    assert_eq!(schedule.delay(&error, elapsed, 0).as_secs(), 30);
+    assert_eq!(Schedule::delay(&Ok(true), elapsed), Duration::from_secs(10));
 }
 
 struct Disabled;
@@ -285,13 +348,16 @@ async fn disabled_billing_never_polls_ethereum() -> Result<()> {
 }
 
 unit_cases!(
-    async rpc_uses_two_hosts_then_rotates_without_fanout,
+    async rpc_contacts_four_hosts_in_parallel_and_rotates_larger_pools,
     async rpc_deduplicates_hosts_and_never_trusts_a_single_node,
-    async rpc_reserves_must_confirm_the_chain_and_deposits,
+    async rpc_requires_agreement_on_mainnet_and_confirmed_deposits,
+    async rpc_rejects_conflicting_pairs_of_headers_or_transfers,
+    async rpc_selects_highest_finalized_height_with_quorum,
     async rpc_rejects_stale_or_conflicting_cursors_without_rechecking_matching_tips,
+    async rpc_single_failures_do_not_accumulate_across_blocks,
+    async rpc_recovers_when_stale_hosts_separate_healthy_ones,
     async rpc_bounds_failures_and_bulk_receipt_requests,
-    sync rpc_retries_only_after_endpoint_cooldown,
-    sync rpc_pairs_change_after_an_even_pool_rotation,
-    sync ethereum_polling_is_jittered_paced_and_backs_off_on_errors,
+    sync rpc_failed_nodes_are_deprioritized_without_losing_quorum,
+    sync ethereum_polling_runs_every_minute_even_after_an_error,
     async disabled_billing_never_polls_ethereum,
 );

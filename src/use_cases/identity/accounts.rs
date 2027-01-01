@@ -16,7 +16,8 @@ pub trait UserProfiles: Send + Sync {
         &self,
         filters: &UserFilter,
         page: Page,
-    ) -> impl Future<Output = Result<Paged<UserProfile>>> + Send;
+        balance_reader: Option<Uuid>,
+    ) -> impl Future<Output = Result<Paged<ListedUser>>> + Send;
     fn update_profile(
         &self,
         uuid: Uuid,
@@ -37,6 +38,17 @@ impl<R: InstanceOwnerStore> AssignInstanceOwner<R> {
             .await?
             .ok_or_else(|| user_not_found().into())
     }
+}
+
+pub struct ListedUser {
+    pub profile: UserProfile,
+    pub balance: Option<ListedBalance>,
+}
+
+#[derive(serde::Serialize)]
+pub struct ListedBalance {
+    pub bonus_balance_wei: String,
+    pub main_balance_wei: String,
 }
 
 pub struct UserFilter {
@@ -83,10 +95,11 @@ impl<R: UserProfiles> ListUsers<R> {
         filters: UserFilter,
         pagination: PageRequest,
         maximum: i32,
-    ) -> Result<Paged<UserProfile>, ApplicationError> {
+    ) -> Result<Paged<ListedUser>, ApplicationError> {
         let page = pagination.validate(maximum)?;
-        Authorization(agent).user(UserRole::User)?;
-        Ok(self.0.list(&filters, page).await?)
+        let reader = Authorization(agent).user(UserRole::User)?;
+        let balance_reader = (reader.role == UserRole::Owner).then_some(reader.uuid);
+        Ok(self.0.list(&filters, page, balance_reader).await?)
     }
 }
 

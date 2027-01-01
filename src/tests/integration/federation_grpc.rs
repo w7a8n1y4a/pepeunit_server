@@ -369,6 +369,13 @@ async fn grpc_exchanges_cards_lists_and_signed_search_across_a_gateway() -> Resu
         .request(c_hash, "SearchUsers", json!({"limit":10,"offset":0}))
         .await?;
     assert_eq!(response["users"][0]["uuid"], owner.uuid.to_string());
+    for user in response["users"]
+        .as_array()
+        .context("Expected peer users")?
+    {
+        assert!(user.get("bonus_balance_wei").is_none());
+        assert!(user.get("main_balance_wei").is_none());
+    }
     let hash = response["users"][0]["hash_public_key"]
         .as_str()
         .context("Missing public key hash")?

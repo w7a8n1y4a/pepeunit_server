@@ -258,7 +258,7 @@ impl<L: DepositLedger, C: EthereumChain> SyncDeposits<L, C> {
                         .cursor
                         .as_ref()
                         .is_none_or(|c| c.hash == block.parent_hash),
-                "Ethereum block does not extend the finalized chain"
+                "Ethereum block {number} does not extend the saved finalized chain"
             );
             if block.timestamp < scan.started_at {
                 block.transfers.clear();

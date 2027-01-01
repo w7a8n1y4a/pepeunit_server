@@ -1,19 +1,19 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use reqwest::{Client, redirect::Policy};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Mutex, Semaphore},
+    sync::Mutex,
     time::{Instant, sleep_until},
 };
 
 use super::Transport;
+use crate::entities::ethereum::rpc_host;
 
 pub struct Http {
     client: Client,
-    pending: Semaphore,
-    next: Mutex<Instant>,
+    next: Mutex<HashMap<String, Instant>>,
 }
 
 impl Http {
@@ -24,22 +24,24 @@ impl Http {
         Ok(Self {
             client: Client::builder()
                 .redirect(Policy::none())
+                .user_agent(concat!("Pepeunit/", env!("CARGO_PKG_VERSION")))
                 .timeout(Duration::from_secs(12))
-                .connect_timeout(Duration::from_secs(4))
+                .connect_timeout(Duration::from_secs(8))
                 .build()?,
-            pending: Semaphore::new(2),
-            next: Mutex::new(Instant::now()),
+            next: Mutex::new(HashMap::new()),
         })
     }
 }
 
 impl Transport for Http {
     async fn send(&self, url: &str, method: &str, params: Value) -> Result<Vec<u8>> {
-        let _request_slot = self.pending.acquire().await?;
+        let host = rpc_host(url).context("Invalid Ethereum RPC host")?;
         let due = {
             let mut next = self.next.lock().await;
-            let due = (*next).max(Instant::now());
-            *next = due + Self::SPACING;
+            let now = Instant::now();
+            next.retain(|_, deadline| *deadline > now);
+            let due = next.get(&host).copied().unwrap_or(now);
+            next.insert(host, due + Self::SPACING);
             due
         };
         sleep_until(due).await;

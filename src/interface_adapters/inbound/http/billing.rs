@@ -3,9 +3,10 @@ use super::{
     private_json, session,
 };
 use crate::use_cases::{
-    billing::*,
+    billing::{transactions::*, *},
     identity::{AgentAccounts, AgentTokens, ResolveAgent},
     instances::metering::{MeteredHistory, ReadLoad},
+    pagination::SortOrder,
 };
 use axum::{
     Router,
@@ -27,7 +28,7 @@ pub struct BillingApi<R, T, H, C> {
 
 impl<R, T, H, C> BillingApi<R, T, H, C>
 where
-    R: AgentAccounts + Accounts + Clone + 'static,
+    R: AgentAccounts + Accounts + Transactions + Clone + 'static,
     T: AgentTokens + 'static,
     H: MeteredHistory + Clone + 'static,
     C: Calibration + Clone + 'static,
@@ -37,6 +38,10 @@ where
             .route(
                 &format!("{prefix}/billing"),
                 get(Self::balance).patch(Self::preferences).head(get_only),
+            )
+            .route(
+                &format!("{prefix}/billing/history"),
+                get(Self::transactions).head(get_only),
             )
             .route(
                 &format!("{prefix}/billing/hours"),
@@ -95,6 +100,68 @@ where
             SavePreferences(api.accounts.clone())
                 .execute(&identity.agent, bonus, limit)
                 .await?,
+        ))
+    }
+
+    async fn transactions(
+        State(api): State<Arc<Self>>,
+        headers: SessionHeaders,
+        RawQuery(raw): RawQuery,
+    ) -> Result<Response, ApiError> {
+        let identity = session(&api.identity, &headers).await?;
+        let query = Query::new(raw.as_deref());
+        let mut detail = Vec::new();
+        let request = query.page(&mut detail);
+        let instance = query.boolean("instance", &mut detail).unwrap_or(false);
+        let order = query
+            .order("order", &mut detail)
+            .unwrap_or(SortOrder::Descending);
+        let invalid = |key, value: &str, expected: &str| {
+            ValidationIssue::enum_value(["query", key], value, expected.into()).into_request()
+        };
+        let kind = match query.one("kind").unwrap_or("hours") {
+            "hours" => TransactionKind::Hours,
+            "deposits" => TransactionKind::Deposits,
+            "bonuses" => TransactionKind::Bonuses,
+            other => return Err(invalid("kind", other, "'hours', 'deposits' or 'bonuses'")),
+        };
+        let group_by = match query.one("group_by").unwrap_or("none") {
+            "none" => GroupBy::None,
+            "day" => GroupBy::Day,
+            "user" => GroupBy::User,
+            "wallet" => GroupBy::Wallet,
+            other => {
+                return Err(invalid(
+                    "group_by",
+                    other,
+                    "'none', 'day', 'user' or 'wallet'",
+                ));
+            }
+        };
+        let sort = match query.one("sort").unwrap_or("time") {
+            "time" => SortBy::Time,
+            "amount" => SortBy::Amount,
+            other => return Err(invalid("sort", other, "'time' or 'amount'")),
+        };
+        if !detail.is_empty() {
+            return Err(ApiError::Request(ValidationResponse { detail }));
+        }
+        let page = request
+            .validate(api.published.page_limit.load(Ordering::Relaxed))
+            .map_err(crate::use_cases::errors::ApplicationError::from)?;
+        let filter = TransactionFilter {
+            kind,
+            order,
+            sort,
+            group_by,
+            group: query.one("group").map(str::to_owned),
+            search: query.one("search_string").unwrap_or_default().to_owned(),
+        };
+        let result = ReadTransactions(api.accounts.clone())
+            .execute(&identity.agent, instance, filter, page)
+            .await?;
+        Ok(private_json(
+            json!({"total_count":result.total_count, "items":result.items}),
         ))
     }
 

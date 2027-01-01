@@ -1,11 +1,15 @@
+mod transactions;
+
 use super::PostgresStore;
 use crate::entities::{
     billing::{Budget, Rate},
+    identity::{UserRole, UserStatus},
     instances::settings::InstanceSettings,
 };
 use crate::use_cases::{
     billing::{Accounts, Balance, BillingAvailability, History, Ledger, require_billing},
     errors::ApplicationError,
+    identity::accounts::ListedBalance,
     instances::metering::HourUsage,
     pagination::Page,
 };
@@ -44,7 +48,11 @@ struct Funds {
 impl Funds {
     fn budget(&self) -> Result<Budget> {
         Ok(Budget {
-            bonus: self.bonus.parse()?,
+            bonus: self
+                .bonus
+                .parse::<num_bigint::BigInt>()?
+                .to_biguint()
+                .unwrap_or_default(),
             main: self.main.parse()?,
             limit: self.daily_limit.parse()?,
             spent: self.spent.parse()?,
@@ -64,6 +72,43 @@ impl BillingAvailability for PostgresStore {
 }
 
 impl PostgresStore {
+    pub(super) async fn listed_balances(
+        transaction: &mut Transaction<'_, Postgres>,
+        owner: Uuid,
+        users: &[Uuid],
+    ) -> Result<HashMap<Uuid, ListedBalance>> {
+        let rows = sqlx::query_as::<_, (Uuid, String, String)>(concat!(
+            "SELECT uuid, bonus, main FROM (",
+            balances!(),
+            " WHERE u.uuid = ANY($2::uuid[]) AND EXISTS (
+                 SELECT 1 FROM instance_settings s JOIN users reader ON reader.uuid = $3
+                 WHERE s.uuid = $4 AND s.pu_ff_billing_enable
+                   AND reader.role = $5 AND reader.status = $6
+             )) funds"
+        ))
+        .bind(Utc::now())
+        .bind(users)
+        .bind(owner)
+        .bind(Self::SETTINGS_UUID)
+        .bind(UserRole::Owner.as_wire())
+        .bind(UserStatus::Active.as_wire())
+        .fetch_all(&mut **transaction)
+        .await
+        .context("Read balances for the user list")?;
+        Ok(rows
+            .into_iter()
+            .map(|(uuid, bonus_balance_wei, main_balance_wei)| {
+                (
+                    uuid,
+                    ListedBalance {
+                        bonus_balance_wei,
+                        main_balance_wei,
+                    },
+                )
+            })
+            .collect())
+    }
+
     pub(super) async fn billing_write(
         &self,
     ) -> Result<Transaction<'static, Postgres>, ApplicationError> {
@@ -172,12 +217,29 @@ impl Accounts for PostgresStore {
             .bind(user)
             .fetch_one(&mut *tx)
             .await?;
-        let (is_billing_enabled,daily_bonus_wei,instance_eth_address)=sqlx::query_as("SELECT pu_ff_billing_enable,pu_billing_daily_bonus_credits::text,pu_billing_eth_address FROM instance_settings").fetch_one(&mut *tx).await?;
+        let (
+            is_billing_enabled,
+            daily_bonus_wei,
+            instance_eth_address,
+            base_message_price_wei,
+            base_storage_price_wei,
+        ) = sqlx::query_as(
+            "SELECT pu_ff_billing_enable,pu_billing_daily_bonus_credits::text,pu_billing_eth_address,
+                    CASE WHEN pu_ff_billing_enable THEN trim_scale(pu_billing_resource_price*100 /
+                        NULLIF(24::numeric*pu_billing_calibrated_ops_per_second,0))::text END,
+                    CASE WHEN pu_ff_billing_enable THEN trim_scale(pu_billing_resource_price*100*1000000000 /
+                        NULLIF(24::numeric*(pu_instance_pg_size_limit+pu_instance_cc_size_limit),0))::text END
+             FROM instance_settings",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(Balance {
             is_billing_enabled,
             daily_bonus_wei,
             instance_eth_address,
+            base_message_price_wei,
+            base_storage_price_wei,
             eth_address: funds.eth_address,
             eth_bound_at: funds.eth_bound_at,
             main_balance_wei: funds.main,
@@ -224,13 +286,17 @@ impl Accounts for PostgresStore {
     async fn grant(&self, user: Uuid, amount: String) -> Result<bool, ApplicationError> {
         let mut tx = self.billing_write().await?;
         let updated = sqlx::query(
-            "UPDATE users SET bonus_balance_wei=bonus_balance_wei+$2::text::numeric WHERE uuid=$1",
+            "WITH adjusted AS (
+                UPDATE users SET bonus_balance_wei=bonus_balance_wei+$2::text::numeric
+                WHERE uuid=$1 RETURNING uuid
+             ) INSERT INTO billing_bonus_adjustments(user_uuid, amount_wei)
+             SELECT uuid,$2::text::numeric FROM adjusted",
         )
         .bind(user)
         .bind(amount)
         .execute(&mut *tx)
         .await
-        .context("Grant a billing bonus")?;
+        .context("Adjust a billing bonus")?;
         tx.commit().await.context("Commit billing bonus")?;
         self.billing_changed().await;
         Ok(updated.rows_affected() == 1)

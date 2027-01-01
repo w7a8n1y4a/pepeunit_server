@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "pepeunit-backend",
-    "version": "1.8.0",
+    "version": "1.8.1",
     "description": "Pepeunit REST API v1. Use an account JWT in x-auth-token to read the local instance at /api/v1/instance."
   },
   "tags": [
@@ -72,6 +72,378 @@
     }
   ],
   "paths": {
+    "/api/v1/billing": {
+      "get": {
+        "tags": [
+          "Billing"
+        ],
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "operationId": "readBillingBalance",
+        "summary": "Read the current account balance",
+        "description": "Available while billing is disabled. Base prices reflect the current configuration with a load multiplier of one. They are estimates for the calculator, and can differ from the published prices for the last completed hour.",
+        "responses": {
+          "200": {
+            "description": "Current account balance and preferences",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingBalance"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "An active account is required"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "Billing"
+        ],
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "operationId": "updateBillingPreferences",
+        "summary": "Set the current account spending preferences",
+        "description": "Requires active billing. The daily limit applies to both balances together and resets at midnight UTC.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BillingPreferences"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current account balance and preferences",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingBalance"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "An active account is required"
+          },
+          "405": {
+            "description": "Billing disabled"
+          },
+          "422": {
+            "description": "Invalid spending preferences"
+          }
+        }
+      }
+    },
+    "/api/v1/billing/history": {
+      "get": {
+        "tags": [
+          "Billing"
+        ],
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "operationId": "readBillingHistory",
+        "summary": "Read personal or instance billing history",
+        "description": "An account sees its own transactions. Admin and Owner may request instance=true, including unmatched finalized ETH deposits. Use group_by=day for UTC dates, user for historical payers or wallet for deposit senders. User and wallet groups require instance access. Pass the same group_by and a returned group_key as group to list the members. Sort amounts numerically in wei. Only hours with an actual debit are included. Search a login, account UUID, key hash, UTC timestamp, wei amount, transaction, address or block.",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "hours",
+                "deposits",
+                "bonuses"
+              ],
+              "default": "hours"
+            }
+          },
+          {
+            "name": "instance",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "search_string",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 256
+            }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "none",
+                "day",
+                "user",
+                "wallet"
+              ],
+              "default": "none"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "time",
+                "amount"
+              ],
+              "default": "time"
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "desc",
+                "asc"
+              ],
+              "default": "desc"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matching entries or groups. Count precedes pagination.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "total_count",
+                    "items"
+                  ],
+                  "properties": {
+                    "total_count": {
+                      "type": "integer"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "user_uuid",
+                          "login",
+                          "hash_public_key",
+                          "occurred_at",
+                          "amount_wei",
+                          "group_key",
+                          "operation_count"
+                        ],
+                        "properties": {
+                          "user_uuid": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "uuid"
+                          },
+                          "login": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "hash_public_key": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "occurred_at": {
+                            "type": "string",
+                            "format": "date-time",
+                            "description": "Latest transaction time for a group."
+                          },
+                          "amount_wei": {
+                            "type": "string",
+                            "pattern": "^-?[0-9]+$",
+                            "description": "Total charged or deposited, or signed bonus adjustment."
+                          },
+                          "group_key": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "operation_count": {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "tx_hash": {
+                            "type": "string"
+                          },
+                          "from_address": {
+                            "type": "string"
+                          },
+                          "to_address": {
+                            "type": "string"
+                          },
+                          "block_hash": {
+                            "type": "string"
+                          },
+                          "bonus_debit_wei": {
+                            "type": "string"
+                          },
+                          "main_debit_wei": {
+                            "type": "string"
+                          },
+                          "calculated_wei": {
+                            "type": "string"
+                          },
+                          "effective_daily_limit_wei": {
+                            "type": "string"
+                          },
+                          "weighted_messages": {
+                            "type": "string"
+                          },
+                          "stored_bytes": {
+                            "type": "string"
+                          },
+                          "chain_id": {
+                            "type": "integer"
+                          },
+                          "block_number": {
+                            "type": "integer"
+                          },
+                          "id": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "422": {
+            "description": "Invalid filters or page"
+          }
+        }
+      }
+    },
+    "/api/v1/billing/bonus": {
+      "post": {
+        "tags": [
+          "Billing"
+        ],
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "operationId": "adjustBillingBonus",
+        "summary": "Adjust the bonus balance",
+        "description": "Owner only, including their own account. Requires active billing. A negative adjustment can exceed the current bonus and does not debit the main balance. Nonpositive bonuses are unavailable for spending.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "user_uuid",
+                  "amount_wei"
+                ],
+                "properties": {
+                  "user_uuid": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "amount_wei": {
+                    "type": "string",
+                    "pattern": "^-?[1-9][0-9]{0,77}$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Bonus adjusted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Owner required"
+          },
+          "405": {
+            "description": "Billing disabled"
+          },
+          "422": {
+            "description": "Invalid amount or unknown account"
+          }
+        }
+      }
+    },
     "/api/v1/billing/wallet/challenge": {
       "post": {
         "tags": [
@@ -1680,7 +2052,7 @@
           "Users"
         ],
         "summary": "List users",
-        "description": "Each word in search_string must match part of the login or public key hash, ignoring case. A shortened hash such as abcdef-012345 or abcdef0…f012345 matches both ends of the hash.",
+        "description": "Each word in search_string must match part of the login or public key hash, ignoring case. A shortened hash such as abcdef-012345 or abcdef0…f012345 matches both ends of the hash. Only the active instance Owner receives both balance fields, and only while billing is enabled. Other responses omit both fields.",
         "operationId": "listUsers",
         "security": [
           {
@@ -7811,6 +8183,110 @@
         ],
         "title": "CurrentInstanceSchemaV1"
       },
+      "BillingPreferences": {
+        "type": "object",
+        "required": [
+          "is_billing_bonus_only",
+          "billing_daily_limit_wei"
+        ],
+        "properties": {
+          "is_billing_bonus_only": {
+            "type": "boolean",
+            "description": "When true, only bonus funds may be spent."
+          },
+          "billing_daily_limit_wei": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,77})$",
+            "description": "Daily spending limit in whole wei. Zero prevents all spending."
+          }
+        }
+      },
+      "BillingBalance": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/BillingPreferences"
+          },
+          {
+            "type": "object",
+            "required": [
+              "is_billing_enabled",
+              "eth_address",
+              "eth_bound_at",
+              "instance_eth_address",
+              "bonus_balance_wei",
+              "main_balance_wei",
+              "spent_today_wei",
+              "daily_bonus_wei",
+              "base_message_price_wei",
+              "base_storage_price_wei"
+            ],
+            "properties": {
+              "is_billing_enabled": {
+                "type": "boolean"
+              },
+              "eth_address": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^0x[0-9a-f]{40}$",
+                "description": "Current deposit sender address linked to the account, if any."
+              },
+              "eth_bound_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "instance_eth_address": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^0x[0-9a-f]{40}$",
+                "description": "Instance deposit address, if configured."
+              },
+              "bonus_balance_wei": {
+                "type": "string",
+                "pattern": "^-?[0-9]+$",
+                "description": "Signed bonus balance in whole wei."
+              },
+              "main_balance_wei": {
+                "type": "string",
+                "pattern": "^[0-9]+$",
+                "description": "Remaining main balance in whole wei."
+              },
+              "spent_today_wei": {
+                "type": "string",
+                "pattern": "^[0-9]+$",
+                "description": "Total debited today from both balances in whole wei, in UTC."
+              },
+              "daily_bonus_wei": {
+                "type": "string",
+                "pattern": "^[0-9]+$",
+                "description": "Daily target for the bonus balance in whole wei."
+              },
+              "base_message_price_wei": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[0-9]+(?:[.][0-9]+)?$",
+                "description": "Estimated price of 3,600 local messages in wei. Null when billing is disabled or the base price is unavailable."
+              },
+              "base_storage_price_wei": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "pattern": "^[0-9]+(?:[.][0-9]+)?$",
+                "description": "Estimated price of storing 1 GB for one hour in wei. Null when billing is disabled or the base price is unavailable."
+              }
+            }
+          }
+        ]
+      },
       "PublishedMessagePriceWei": {
         "type": ["string", "null"],
         "pattern": "^[0-9]+(?:[.][0-9]+)?$",
@@ -12407,6 +12883,36 @@
         "type": "object",
         "title": "UserUpdate"
       },
+      "ListedUser": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/UserRead"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "bonus_balance_wei": {
+                "type": "string",
+                "pattern": "^-?[0-9]+$",
+                "description": "Signed bonus balance in wei. Only included for the Owner when billing is enabled."
+              },
+              "main_balance_wei": {
+                "type": "string",
+                "pattern": "^[0-9]+$",
+                "description": "Remaining main balance in wei. Only included for the Owner when billing is enabled."
+              }
+            },
+            "dependentRequired": {
+              "bonus_balance_wei": [
+                "main_balance_wei"
+              ],
+              "main_balance_wei": [
+                "bonus_balance_wei"
+              ]
+            }
+          }
+        ]
+      },
       "UsersResult": {
         "properties": {
           "count": {
@@ -12415,7 +12921,7 @@
           },
           "users": {
             "items": {
-              "$ref": "#/components/schemas/UserRead"
+              "$ref": "#/components/schemas/ListedUser"
             },
             "type": "array",
             "title": "Users"

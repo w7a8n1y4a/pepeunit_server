@@ -1,3 +1,5 @@
+pub mod transactions;
+
 use super::{
     errors::{ApplicationError, Fault},
     identity::authorization::Authorization,
@@ -28,6 +30,8 @@ pub struct Balance {
     pub billing_daily_limit_wei: String,
     pub spent_today_wei: String,
     pub daily_bonus_wei: String,
+    pub base_message_price_wei: Option<String>,
+    pub base_storage_price_wei: Option<String>,
 }
 
 pub enum History {
@@ -129,11 +133,12 @@ impl<S: Accounts> GiveBonus<S> {
     ) -> Result<(), ApplicationError> {
         Authorization(agent).user(UserRole::Owner)?;
         require_billing(self.0.billing_enabled().await?)?;
-        amount(&value)?;
-        if value == "0" {
+        let magnitude = value.strip_prefix('-').unwrap_or(&value);
+        amount(magnitude)?;
+        if magnitude == "0" {
             return Err(Fault::invalid(
                 ErrorCode::InstanceSettingsInvalid,
-                "The bonus must be positive",
+                "The bonus adjustment must be non-zero",
             )
             .into());
         }

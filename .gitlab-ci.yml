@@ -493,11 +493,7 @@ release:
   resource_group: release-publish-$CI_COMMIT_REF_SLUG
   tags:
     - shell-main-pc
-  needs:
-    - job: tag
-      artifacts: false
-    - job: tag:arm64
-      artifacts: false
+  dependencies: []
   rules:
     - if: $CI_COMMIT_TAG
       when: on_success
